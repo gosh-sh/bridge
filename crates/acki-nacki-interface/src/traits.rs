@@ -6,8 +6,8 @@ use crate::{
     address::ExtendedAddress,
     error::{AckiNackiError, Result},
     types::{
-        AccountInfo, AckiNackiTransaction, ChildTransaction, ContractCallRequest,
-        TransactionReceipt, TransactionStatus, TxHash,
+        AccountHistory, AccountInfo, AckiNackiTransaction, ChildTransaction, ContractCallRequest,
+        MessageInfo, TransactionReceipt, TransactionStatus, TxHash,
     },
 };
 
@@ -59,6 +59,35 @@ pub trait IAckiNacki: Send + Sync {
 
     /// State of the account at `address`; `None` when no such account exists.
     async fn get_account_info(&self, _address: &ExtendedAddress) -> Result<Option<AccountInfo>> {
+        Err(AckiNackiError::NotImplemented)
+    }
+
+    /// Every transaction of `address` with `from_unix <= now <= to_unix`,
+    /// oldest first, with the index time the pages were read at. A page that
+    /// cannot be read is an error, never a shorter history.
+    async fn account_transactions(
+        &self,
+        _address: &ExtendedAddress,
+        _from_unix: u64,
+        _to_unix: u64,
+    ) -> Result<AccountHistory> {
+        Err(AckiNackiError::NotImplemented)
+    }
+
+    /// A message by its hash; `None` when the node answered and has no such
+    /// message.
+    async fn get_message(&self, _message_id: &str) -> Result<Option<MessageInfo>> {
+        Err(AckiNackiError::NotImplemented)
+    }
+
+    /// Time of the freshest block this GraphQL node sees, unix seconds.
+    async fn index_time_unix(&self) -> Result<u64> {
+        Err(AckiNackiError::NotImplemented)
+    }
+
+    /// The signed external message of a call, base64, without sending it: the
+    /// message `call_contract` would send, so its length can be measured first.
+    async fn encode_call(&self, _call: &ContractCallRequest) -> Result<String> {
         Err(AckiNackiError::NotImplemented)
     }
 }

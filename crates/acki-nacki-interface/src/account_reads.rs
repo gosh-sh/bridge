@@ -1,0 +1,626 @@
+//! Parsing of the blockchain-API answers behind an account's history, a
+//! message and the node's index time, kept free of the `tvm-sdk` feature so it
+//! is testable in the default build.
+//!
+//! Every function here refuses what it cannot read. An answer with a missing
+//! field, a page that is not a page, a time that is not a plausible time: an
+//! error, never an empty history and never "no such message". Only an answer
+//! that is well formed and says there is nothing is read as nothing.
+
+use serde_json::Value;
+
+use crate::{
+    error::{AckiNackiError, Result},
+    types::{AccountHistory, AccountTransaction, ChildOutcome, MessageInfo, TxHash},
+};
+
+/// How far ahead of the local clock the node's index time may be before it is
+/// taken for a value in the wrong unit.
+const MAX_INDEX_TIME_AHEAD_SECS: u64 = 3600;
+
+fn unreadable(what: &str, detail: &str) -> AckiNackiError {
+    AckiNackiError::SerializationError(format!("{what}: {detail}"))
+}
+
+/// The node's `info.lastBlockTime` as unix seconds.
+///
+/// The resolver returns `blocks.gen_utime` as it is, in seconds, although the
+/// schema comment says milliseconds; the value is not divided. A zero (the
+/// field is not served) and a value more than an hour ahead of the local
+/// clock (a node that started to return milliseconds) are errors: the first
+/// would be a time in 1970, the second would make every "the index is past
+/// this moment" comparison true.
+pub(crate) fn validate_index_time(value: &Value, local_now_unix: u64) -> Result<u64> {
+    let seconds = value
+        .as_f64()
+        .filter(|v| v.is_finite() && v.fract() == 0.0 && *v >= 0.0 && *v <= u64::MAX as f64)
+        .ok_or_else(|| {
+            unreadable(
+                "info.lastBlockTime",
+                &format!("not a whole number of seconds: {value}"),
+            )
+        })? as u64;
+    if seconds == 0 {
+        return Err(unreadable(
+            "info.lastBlockTime",
+            "is 0: the node does not serve the index time",
+        ));
+    }
+    if seconds > local_now_unix.saturating_add(MAX_INDEX_TIME_AHEAD_SECS) {
+        return Err(unreadable(
+            "info.lastBlockTime",
+            &format!(
+                "{seconds} is more than an hour ahead of the local clock ({local_now_unix}): the \
+                 node may be returning another unit"
+            ),
+        ));
+    }
+    Ok(seconds)
+}
+
+/// `index_time_unix` from the `data` of `{ info { lastBlockTime } }`.
+pub(crate) fn parse_index_time(data: &Value, local_now_unix: u64) -> Result<u64> {
+    validate_index_time(
+        data.pointer("/info/lastBlockTime").unwrap_or(&Value::Null),
+        local_now_unix,
+    )
+}
+
+fn strict_tx_hash(id: &str) -> Option<TxHash> {
+    let bytes = hex::decode(id.trim_start_matches("0x")).ok()?;
+    TxHash::try_from(bytes.as_slice()).ok()
+}
+
+fn parse_account_transaction(node: &Value) -> Result<AccountTransaction> {
+    let what = "account transaction";
+    let id = node
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| unreadable(what, "no id"))?;
+    let tx_hash = strict_tx_hash(id)
+        .ok_or_else(|| unreadable(what, &format!("id {id:?} is not a 32-byte hash")))?;
+    let now = node
+        .get("now")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| unreadable(what, &format!("{id}: no time")))?;
+    let aborted = node
+        .get("aborted")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| unreadable(what, &format!("{id}: no abort flag")))?;
+    let in_message_id = match node.get("in_msg") {
+        Some(Value::Null) => None,
+        Some(Value::String(s)) if s.is_empty() => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        _ => return Err(unreadable(what, &format!("{id}: no in_msg"))),
+    };
+    let out_message_ids = node
+        .get("out_msgs")
+        .and_then(Value::as_array)
+        .ok_or_else(|| unreadable(what, &format!("{id}: no out_msgs")))?
+        .iter()
+        .map(|m| {
+            m.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| unreadable(what, &format!("{id}: out_msgs entry is not a string")))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(AccountTransaction {
+        tx_hash,
+        now,
+        aborted,
+        in_message_id,
+        out_message_ids,
+    })
+}
+
+/// One page of an account's transactions, as the node returned it, before the
+/// time window is applied.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct HistoryPage {
+    pub transactions: Vec<AccountTransaction>,
+    /// The node's index time in the same answer.
+    pub index_time_unix: u64,
+    /// The cursor of the next page; `None` on the last page.
+    pub next_cursor: Option<String>,
+}
+
+/// A page from the `data` of a `{ info { lastBlockTime } blockchain { account
+/// { transactions { edges { node } pageInfo } } } }` answer. `hasNextPage`
+/// must be present, and a page that has a successor must carry the cursor to
+/// it.
+pub(crate) fn parse_history_page(data: &Value, local_now_unix: u64) -> Result<HistoryPage> {
+    let what = "account transactions page";
+    let index_time_unix = parse_index_time(data, local_now_unix)?;
+    let connection = data
+        .pointer("/blockchain/account/transactions")
+        .filter(|c| c.is_object())
+        .ok_or_else(|| unreadable(what, "no transactions connection in the answer"))?;
+    let transactions = connection
+        .get("edges")
+        .and_then(Value::as_array)
+        .ok_or_else(|| unreadable(what, "no edges"))?
+        .iter()
+        .map(|edge| parse_account_transaction(edge.get("node").unwrap_or(&Value::Null)))
+        .collect::<Result<Vec<_>>>()?;
+    let has_next = connection
+        .pointer("/pageInfo/hasNextPage")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| unreadable(what, "no pageInfo.hasNextPage"))?;
+    let next_cursor = if has_next {
+        let cursor = connection
+            .pointer("/pageInfo/endCursor")
+            .and_then(Value::as_str)
+            .filter(|c| !c.is_empty())
+            .ok_or_else(|| unreadable(what, "hasNextPage without an endCursor"))?;
+        Some(cursor.to_owned())
+    } else {
+        None
+    };
+    Ok(HistoryPage {
+        transactions,
+        index_time_unix,
+        next_cursor,
+    })
+}
+
+/// Collects the pages of one history. The history is complete only when the
+/// last page (no next cursor) has been pushed; [`HistoryReader::finish`]
+/// refuses an unfinished one.
+#[derive(Debug)]
+pub(crate) struct HistoryReader {
+    from_unix: u64,
+    to_unix: u64,
+    transactions: Vec<AccountTransaction>,
+    index_time_min: Option<u64>,
+    seen_cursors: Vec<String>,
+    next_cursor: Option<String>,
+    finished: bool,
+}
+
+impl HistoryReader {
+    pub(crate) fn new(from_unix: u64, to_unix: u64) -> Self {
+        Self {
+            from_unix,
+            to_unix,
+            transactions: Vec::new(),
+            index_time_min: None,
+            seen_cursors: Vec::new(),
+            next_cursor: None,
+            finished: false,
+        }
+    }
+
+    /// The cursor the next request must pass as `after`, or `None` when the
+    /// next request is the first one or the history is complete.
+    pub(crate) fn next_cursor(&self) -> Option<&str> {
+        self.next_cursor.as_deref()
+    }
+
+    pub(crate) fn is_finished(&self) -> bool {
+        self.finished
+    }
+
+    pub(crate) fn push(&mut self, page: HistoryPage) -> Result<()> {
+        if self.finished {
+            return Err(unreadable("account history", "a page after the last one"));
+        }
+        if let Some(cursor) = &page.next_cursor {
+            // A node that returns the cursor it was just given would be read
+            // forever; a history that does not advance is not a history.
+            if self.seen_cursors.iter().any(|c| c == cursor) {
+                return Err(unreadable(
+                    "account history",
+                    &format!("the cursor {cursor:?} came back: the pages do not advance"),
+                ));
+            }
+            self.seen_cursors.push(cursor.clone());
+        }
+        self.index_time_min = Some(
+            self.index_time_min
+                .map_or(page.index_time_unix, |m| m.min(page.index_time_unix)),
+        );
+        self.transactions.extend(
+            page.transactions
+                .into_iter()
+                .filter(|t| self.from_unix <= t.now && t.now <= self.to_unix),
+        );
+        self.finished = page.next_cursor.is_none();
+        self.next_cursor = page.next_cursor;
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> Result<AccountHistory> {
+        if !self.finished {
+            return Err(unreadable("account history", "the last page was not read"));
+        }
+        let index_time_unix_min = self
+            .index_time_min
+            .ok_or_else(|| unreadable("account history", "no page was read"))?;
+        // The node lists oldest first; a stable sort keeps the node's order
+        // among transactions of the same second.
+        self.transactions.sort_by_key(|t| t.now);
+        Ok(AccountHistory {
+            transactions: self.transactions,
+            index_time_unix_min,
+        })
+    }
+}
+
+/// The transaction that took a message, strictly: a transaction that is
+/// present but cannot be read is an error, because reading it as absent would
+/// say the message was never executed.
+fn parse_dst_transaction(tx: &Value) -> Result<ChildOutcome> {
+    let what = "message dst_transaction";
+    let id = tx
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| unreadable(what, "no id"))?;
+    let tx_hash = strict_tx_hash(id)
+        .ok_or_else(|| unreadable(what, &format!("id {id:?} is not a 32-byte hash")))?;
+    let aborted = tx
+        .get("aborted")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| unreadable(what, &format!("{id}: no abort flag")))?;
+    let exit_code = match tx.pointer("/compute/exit_code") {
+        None | Some(Value::Null) => None,
+        Some(code) => Some(
+            code.as_i64()
+                .and_then(|c| i32::try_from(c).ok())
+                .ok_or_else(|| unreadable(what, &format!("{id}: exit code {code} unreadable")))?,
+        ),
+    };
+    Ok(ChildOutcome {
+        tx_hash,
+        exit_code,
+        aborted,
+    })
+}
+
+/// A message from the `data` of a `{ blockchain { message(hash:) } }` answer.
+/// `Ok(None)` only for an answer that has `blockchain` and a null `message`.
+pub(crate) fn parse_message(data: &Value, requested_id: &str) -> Result<Option<MessageInfo>> {
+    let what = "message";
+    let blockchain = data
+        .get("blockchain")
+        .filter(|b| b.is_object())
+        .ok_or_else(|| unreadable(what, "no blockchain object in the answer"))?;
+    let message = match blockchain.get("message") {
+        Some(Value::Null) => return Ok(None),
+        Some(m) if m.is_object() => m,
+        _ => return Err(unreadable(what, "no message field in the answer")),
+    };
+    let message_id = message
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| unreadable(what, "no id"))?;
+    if !message_id.eq_ignore_ascii_case(requested_id) {
+        return Err(unreadable(
+            what,
+            &format!("asked for {requested_id}, the node returned {message_id}"),
+        ));
+    }
+    let text = |key: &str| match message.get(key) {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(s)) => Ok(s.clone()),
+        Some(_) => Err(unreadable(
+            what,
+            &format!("{message_id}: {key} is not text"),
+        )),
+    };
+    let body_base64 = match message.get("body") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => return Err(unreadable(what, &format!("{message_id}: body is not text"))),
+    };
+    let dst_transaction = match message.get("dst_transaction") {
+        None => {
+            return Err(unreadable(
+                what,
+                &format!("{message_id}: no dst_transaction field"),
+            ))
+        },
+        Some(Value::Null) => None,
+        Some(tx) => Some(parse_dst_transaction(tx)?),
+    };
+    Ok(Some(MessageInfo {
+        message_id: message_id.to_owned(),
+        src: text("src")?,
+        dst: text("dst")?,
+        body_base64,
+        dst_transaction,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    const LOCAL_NOW: u64 = 1_791_000_030;
+
+    fn tx_node(n: u8, now: u64, aborted: bool, in_msg: Value) -> Value {
+        json!({ "node": {
+            "id": format!("{n:02x}").repeat(32),
+            "now": now,
+            "aborted": aborted,
+            "in_msg": in_msg,
+            "out_msgs": [format!("{:02x}", n + 1).repeat(32)],
+        } })
+    }
+
+    fn page(edges: Vec<Value>, last_block_time: Value, next: Option<&str>) -> Value {
+        json!({
+            "info": { "lastBlockTime": last_block_time },
+            "blockchain": { "account": { "transactions": {
+                "edges": edges,
+                "pageInfo": { "hasNextPage": next.is_some(), "endCursor": next },
+            } } },
+        })
+    }
+
+    fn read(pages: &[Value], from: u64, to: u64) -> Result<AccountHistory> {
+        let mut reader = HistoryReader::new(from, to);
+        for p in pages {
+            reader.push(parse_history_page(p, LOCAL_NOW)?)?;
+        }
+        reader.finish()
+    }
+
+    #[test]
+    fn two_pages_are_one_history_with_the_smaller_index_time() {
+        let first = page(
+            vec![
+                tx_node(1, 1_790_999_000, false, json!("aa".repeat(32))),
+                tx_node(2, 1_790_999_100, true, json!(null)),
+            ],
+            json!(1_791_000_200u64),
+            Some("c1"),
+        );
+        let second = page(
+            vec![tx_node(3, 1_790_999_200, false, json!(""))],
+            json!(1_791_000_150u64),
+            None,
+        );
+        let history = read(&[first, second], 0, u64::MAX).unwrap();
+        assert_eq!(history.index_time_unix_min, 1_791_000_150);
+        let nows: Vec<_> = history.transactions.iter().map(|t| t.now).collect();
+        assert_eq!(nows, [1_790_999_000, 1_790_999_100, 1_790_999_200]);
+        assert_eq!(
+            history.transactions[0].in_message_id.as_deref(),
+            Some("aa".repeat(32).as_str())
+        );
+        assert!(history.transactions[1].aborted);
+        assert_eq!(history.transactions[1].in_message_id, None);
+        assert_eq!(history.transactions[2].in_message_id, None);
+        assert_eq!(history.transactions[0].out_message_ids, ["02".repeat(32)]);
+        assert_eq!(history.transactions[0].tx_hash, [1u8; 32]);
+    }
+
+    #[test]
+    fn the_smaller_index_time_wins_in_either_order() {
+        let first = page(vec![], json!(1_791_000_150u64), Some("c1"));
+        let second = page(vec![], json!(1_791_000_200u64), None);
+        assert_eq!(
+            read(&[first, second], 0, u64::MAX)
+                .unwrap()
+                .index_time_unix_min,
+            1_791_000_150
+        );
+    }
+
+    #[test]
+    fn transactions_outside_the_window_are_dropped_and_its_edges_are_inclusive() {
+        let p = page(
+            vec![
+                tx_node(1, 99, false, json!(null)),
+                tx_node(2, 100, false, json!(null)),
+                tx_node(3, 150, false, json!(null)),
+                tx_node(4, 200, false, json!(null)),
+                tx_node(5, 201, false, json!(null)),
+            ],
+            json!(1_791_000_000u64),
+            None,
+        );
+        let history = read(&[p], 100, 200).unwrap();
+        let nows: Vec<_> = history.transactions.iter().map(|t| t.now).collect();
+        assert_eq!(nows, [100, 150, 200]);
+    }
+
+    #[test]
+    fn a_window_with_nothing_in_it_is_an_empty_history_not_an_error() {
+        let p = page(vec![], json!(1_791_000_000u64), None);
+        let history = read(&[p], 0, u64::MAX).unwrap();
+        assert!(history.transactions.is_empty());
+        assert_eq!(history.index_time_unix_min, 1_791_000_000);
+    }
+
+    #[test]
+    fn a_history_whose_last_page_was_not_read_is_refused() {
+        let mut reader = HistoryReader::new(0, u64::MAX);
+        let p = page(vec![], json!(1_791_000_000u64), Some("c1"));
+        reader
+            .push(parse_history_page(&p, LOCAL_NOW).unwrap())
+            .unwrap();
+        assert!(!reader.is_finished());
+        assert_eq!(reader.next_cursor(), Some("c1"));
+        assert!(reader.finish().is_err());
+        assert!(HistoryReader::new(0, 1).finish().is_err());
+    }
+
+    #[test]
+    fn a_cursor_that_comes_back_is_refused() {
+        let mut reader = HistoryReader::new(0, u64::MAX);
+        let p = || page(vec![], json!(1_791_000_000u64), Some("c1"));
+        reader
+            .push(parse_history_page(&p(), LOCAL_NOW).unwrap())
+            .unwrap();
+        assert!(reader
+            .push(parse_history_page(&p(), LOCAL_NOW).unwrap())
+            .is_err());
+    }
+
+    #[test]
+    fn unreadable_pages_are_errors_not_empty_lists() {
+        let good = || tx_node(1, 100, false, json!(null));
+        let time = || json!(1_791_000_000u64);
+        // Not a page at all.
+        assert!(parse_history_page(&json!({}), LOCAL_NOW).is_err());
+        assert!(parse_history_page(
+            &json!({ "info": { "lastBlockTime": 1_791_000_000u64 },
+            "blockchain": { "account": null } }),
+            LOCAL_NOW
+        )
+        .is_err());
+        // No edges, no pageInfo.
+        let mut p = page(vec![good()], time(), None);
+        p["blockchain"]["account"]["transactions"]
+            .as_object_mut()
+            .unwrap()
+            .remove("edges");
+        assert!(parse_history_page(&p, LOCAL_NOW).is_err());
+        let mut p = page(vec![good()], time(), None);
+        p["blockchain"]["account"]["transactions"]
+            .as_object_mut()
+            .unwrap()
+            .remove("pageInfo");
+        assert!(parse_history_page(&p, LOCAL_NOW).is_err());
+        // More pages without a cursor.
+        let p = page(vec![good()], time(), None);
+        let mut p2 = p.clone();
+        p2["blockchain"]["account"]["transactions"]["pageInfo"] =
+            json!({ "hasNextPage": true, "endCursor": null });
+        assert!(parse_history_page(&p2, LOCAL_NOW).is_err());
+        // A transaction missing a field, or with a short hash.
+        for field in ["id", "now", "aborted", "in_msg", "out_msgs"] {
+            let mut node = good();
+            node["node"].as_object_mut().unwrap().remove(field);
+            assert!(
+                parse_history_page(&page(vec![node], time(), None), LOCAL_NOW).is_err(),
+                "missing {field}"
+            );
+        }
+        let mut node = good();
+        node["node"]["id"] = json!("abcd");
+        assert!(parse_history_page(&page(vec![node], time(), None), LOCAL_NOW).is_err());
+        // No index time in the page.
+        let mut p = page(vec![good()], time(), None);
+        p.as_object_mut().unwrap().remove("info");
+        assert!(parse_history_page(&p, LOCAL_NOW).is_err());
+        let mut p = page(vec![good()], time(), None);
+        p["info"]["lastBlockTime"] = json!(null);
+        assert!(parse_history_page(&p, LOCAL_NOW).is_err());
+    }
+
+    #[test]
+    fn a_page_with_an_index_time_in_another_unit_is_refused() {
+        let p = page(vec![], json!(1_791_000_000_000u64), None);
+        assert!(parse_history_page(&p, LOCAL_NOW).is_err());
+    }
+
+    #[test]
+    fn the_index_time_is_seconds_returned_as_they_are() {
+        let data = json!({ "info": { "lastBlockTime": 1_791_000_000u64 } });
+        assert_eq!(parse_index_time(&data, LOCAL_NOW).unwrap(), 1_791_000_000);
+        // The resolver's type is a float; a float with no fraction is the same time.
+        let data = json!({ "info": { "lastBlockTime": 1_791_000_000.0 } });
+        assert_eq!(parse_index_time(&data, LOCAL_NOW).unwrap(), 1_791_000_000);
+    }
+
+    #[test]
+    fn the_index_time_in_milliseconds_zero_or_unreadable_is_an_error() {
+        for bad in [
+            json!(1_791_000_000_000u64),
+            json!(0),
+            json!(-5),
+            json!(1_791_000_000.5),
+            json!("1791000000"),
+            json!(null),
+        ] {
+            let data = json!({ "info": { "lastBlockTime": bad } });
+            assert!(parse_index_time(&data, LOCAL_NOW).is_err(), "{bad}");
+        }
+        assert!(parse_index_time(&json!({}), LOCAL_NOW).is_err());
+    }
+
+    #[test]
+    fn the_index_time_may_lead_the_local_clock_by_less_than_an_hour() {
+        let ok = json!(LOCAL_NOW + 3600);
+        let late = json!(LOCAL_NOW + 3601);
+        assert!(validate_index_time(&ok, LOCAL_NOW).is_ok());
+        assert!(validate_index_time(&late, LOCAL_NOW).is_err());
+    }
+
+    fn message(dst_transaction: Value) -> Value {
+        json!({ "blockchain": { "message": {
+            "id": "ab".repeat(32),
+            "src": "",
+            "dst": "0:cd",
+            "body": "te6cc",
+            "dst_transaction": dst_transaction,
+        } } })
+    }
+
+    #[test]
+    fn a_message_without_a_dst_transaction_has_none() {
+        let info = parse_message(&message(json!(null)), &"ab".repeat(32))
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.message_id, "ab".repeat(32));
+        assert_eq!(info.src, "");
+        assert_eq!(info.dst, "0:cd");
+        assert_eq!(info.body_base64.as_deref(), Some("te6cc"));
+        assert_eq!(info.dst_transaction, None);
+    }
+
+    #[test]
+    fn a_message_exposes_the_hash_abort_and_exit_code_of_its_transaction() {
+        let tx = json!({ "id": "bb".repeat(32), "aborted": true, "compute": { "exit_code": 51 } });
+        let info = parse_message(&message(tx), &"ab".repeat(32))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            info.dst_transaction,
+            Some(ChildOutcome {
+                tx_hash: [0xbb; 32],
+                exit_code: Some(51),
+                aborted: true
+            })
+        );
+        let tx = json!({ "id": "bb".repeat(32), "aborted": false, "compute": null });
+        let info = parse_message(&message(tx), &"ab".repeat(32))
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.dst_transaction.unwrap().exit_code, None);
+    }
+
+    #[test]
+    fn an_absent_message_is_none_and_an_unreadable_answer_is_an_error() {
+        let id = "ab".repeat(32);
+        assert_eq!(
+            parse_message(&json!({ "blockchain": { "message": null } }), &id).unwrap(),
+            None
+        );
+        assert!(parse_message(&json!({}), &id).is_err());
+        assert!(parse_message(&json!({ "blockchain": null }), &id).is_err());
+        assert!(parse_message(&json!({ "blockchain": {} }), &id).is_err());
+        // Another message than the one asked for.
+        assert!(parse_message(&message(json!(null)), &"cd".repeat(32)).is_err());
+        // A transaction that is there but cannot be read is not "not executed".
+        for tx in [
+            json!({ "id": "bb".repeat(32) }),
+            json!({ "aborted": false }),
+            json!({ "id": "bb", "aborted": false }),
+            json!({ "id": "bb".repeat(32), "aborted": false, "compute": { "exit_code": "x" } }),
+        ] {
+            assert!(parse_message(&message(tx.clone()), &id).is_err(), "{tx}");
+        }
+        // The field itself missing.
+        let mut m = message(json!(null));
+        m["blockchain"]["message"]
+            .as_object_mut()
+            .unwrap()
+            .remove("dst_transaction");
+        assert!(parse_message(&m, &id).is_err());
+    }
+}

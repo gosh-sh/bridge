@@ -193,6 +193,50 @@ impl ChildOutcome {
     }
 }
 
+/// One transaction of an account, as its history lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountTransaction {
+    /// Transaction hash.
+    pub tx_hash: TxHash,
+    /// Transaction time, unix seconds.
+    pub now: u64,
+    /// Whether the transaction was aborted.
+    pub aborted: bool,
+    /// Hash of the message that triggered the transaction, when it has one.
+    pub in_message_id: Option<String>,
+    /// Hashes of the messages the transaction sent.
+    pub out_message_ids: Vec<String>,
+}
+
+/// A message read by its hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageInfo {
+    /// Message hash.
+    pub message_id: String,
+    /// Source, as the node prints it; empty for an external inbound message.
+    pub src: String,
+    /// Destination, as the node prints it; empty when the message has none.
+    pub dst: String,
+    /// Body as a base64 BOC, when the node returns one.
+    pub body_base64: Option<String>,
+    /// The transaction that took the message at its destination: its hash,
+    /// whether it was aborted and its compute exit code. `None` when the node
+    /// knows the message but no transaction executed it.
+    pub dst_transaction: Option<ChildOutcome>,
+}
+
+/// The transactions of an account over a time window, and how fresh the
+/// index they were read from was.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountHistory {
+    /// Oldest first; every page up to the last one was read.
+    pub transactions: Vec<AccountTransaction>,
+    /// The smallest index time (unix seconds) among the requests that read
+    /// the pages: each page request asks the node for it together with the
+    /// transactions, so both come from the same node.
+    pub index_time_unix_min: u64,
+}
+
 /// State of an account as the blockchain API reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountInfo {

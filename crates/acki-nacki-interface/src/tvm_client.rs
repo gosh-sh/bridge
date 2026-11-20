@@ -22,13 +22,14 @@ use tvm_client::{
 };
 
 use crate::{
+    account_reads::{parse_history_page, parse_index_time, parse_message, HistoryReader},
     address::ExtendedAddress,
     children::{parse_internal_children, parse_message_dst_transaction},
     error::{AckiNackiError, Result},
     traits::IAckiNacki,
     types::{
-        AccountInfo, AckiNackiTransaction, ChildTransaction, ContractCallRequest,
-        TransactionReceipt, TransactionStatus, TxHash,
+        AccountHistory, AccountInfo, AckiNackiTransaction, ChildTransaction, ContractCallRequest,
+        MessageInfo, TransactionReceipt, TransactionStatus, TxHash,
     },
 };
 
@@ -124,31 +125,7 @@ impl IAckiNacki for TvmAckiNacki {
     }
 
     async fn call_contract(&self, call: ContractCallRequest) -> Result<TxHash> {
-        let mut call_set = CallSet::some_with_function_and_input(&call.function, call.params);
-        if call.function == "finalizeDeposit" {
-            let config = tvm_client::client::config(self.context.clone())
-                .map_err(format_tvm_client_error)?;
-            let lifetime = (config.abi.message_expiration_timeout / 1000).clamp(1, 240);
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            if let Some(call) = call_set.as_mut() {
-                call.header = Some(FunctionHeader {
-                    expire: Some((now + u64::from(lifetime)) as u32),
-                    ..Default::default()
-                });
-            }
-        }
-        let encode_params = ParamsOfEncodeMessage {
-            abi: self.bridge_abi.clone(),
-            address: Some(call.to.workchain_address()),
-            call_set,
-            signer: Signer::Keys {
-                keys: self.keys.clone(),
-            },
-            ..Default::default()
-        };
+        let encode_params = self.call_encode_params(&call)?;
         let process_params = ParamsOfProcessMessage {
             message_encode_params: encode_params,
             send_events: false,
@@ -352,9 +329,95 @@ impl IAckiNacki for TvmAckiNacki {
         );
         Ok(AccountInfo::from_blockchain_api(&self.gql(gql).await?))
     }
+
+    async fn account_transactions(
+        &self,
+        address: &ExtendedAddress,
+        from_unix: u64,
+        to_unix: u64,
+    ) -> Result<AccountHistory> {
+        let mut reader = HistoryReader::new(from_unix, to_unix);
+        while !reader.is_finished() {
+            let after = reader
+                .next_cursor()
+                .map(|c| format!(", after: {}", Value::String(c.to_owned())))
+                .unwrap_or_default();
+            let gql = format!(
+                "{{ info {{ lastBlockTime }} blockchain {{ account(account_id:\"{}\", \
+                 dapp_id:\"{}\") {{ transactions(first: 50, archive: true{after}) {{ edges {{ \
+                 node {{ id now aborted in_msg out_msgs }} }} pageInfo {{ hasNextPage endCursor \
+                 }} }} }} }} }}",
+                address.account_id(),
+                address.dapp_id()
+            );
+            let data = self.gql(gql).await?;
+            reader.push(parse_history_page(&data, local_unix_time())?)?;
+        }
+        reader.finish()
+    }
+
+    async fn get_message(&self, message_id: &str) -> Result<Option<MessageInfo>> {
+        if message_id.is_empty() || !message_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(AckiNackiError::InvalidTransaction(format!(
+                "message id {message_id:?} is not a hex hash"
+            )));
+        }
+        let gql = format!(
+            "{{ blockchain {{ message(hash:\"{message_id}\") {{ id src dst body dst_transaction \
+             {{ id aborted compute {{ exit_code }} }} }} }} }}"
+        );
+        parse_message(&self.gql(gql).await?, message_id)
+    }
+
+    async fn index_time_unix(&self) -> Result<u64> {
+        let data = self.gql("{ info { lastBlockTime } }".to_owned()).await?;
+        parse_index_time(&data, local_unix_time())
+    }
+
+    async fn encode_call(&self, call: &ContractCallRequest) -> Result<String> {
+        let encoded = encode_message(self.context.clone(), self.call_encode_params(call)?)
+            .await
+            .map_err(format_tvm_client_error)?;
+        Ok(encoded.message)
+    }
+}
+
+fn local_unix_time() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 impl TvmAckiNacki {
+    /// The parameters of the external message for `call`. `call_contract`
+    /// sends exactly what these encode and `encode_call` encodes exactly
+    /// these, so the length measured by one is the length sent by the other.
+    fn call_encode_params(&self, call: &ContractCallRequest) -> Result<ParamsOfEncodeMessage> {
+        let mut call_set =
+            CallSet::some_with_function_and_input(&call.function, call.params.clone());
+        if call.function == "finalizeDeposit" {
+            let config = tvm_client::client::config(self.context.clone())
+                .map_err(format_tvm_client_error)?;
+            let lifetime = (config.abi.message_expiration_timeout / 1000).clamp(1, 240);
+            if let Some(call) = call_set.as_mut() {
+                call.header = Some(FunctionHeader {
+                    expire: Some((local_unix_time() + u64::from(lifetime)) as u32),
+                    ..Default::default()
+                });
+            }
+        }
+        Ok(ParamsOfEncodeMessage {
+            abi: self.bridge_abi.clone(),
+            address: Some(call.to.workchain_address()),
+            call_set,
+            signer: Signer::Keys {
+                keys: self.keys.clone(),
+            },
+            ..Default::default()
+        })
+    }
+
     async fn gql(&self, query_text: String) -> Result<Value> {
         let res = query(self.context.clone(), ParamsOfQuery {
             query: query_text,
@@ -532,5 +595,72 @@ mod tests {
             Some(51)
         );
         assert_eq!(parse_exit_code_from_message("no code here"), None);
+    }
+
+    const FINALIZE_ABI: &str = r#"{
+        "ABI version": 2, "version": "2.4", "header": ["pubkey", "time", "expire"],
+        "functions": [{ "name": "finalizeDeposit", "inputs": [
+            {"name": "chainId", "type": "uint256"}, {"name": "header", "type": "bytes"},
+            {"name": "txIndex", "type": "uint16"}, {"name": "receiptProof", "type": "bytes[]"},
+            {"name": "logIndex", "type": "uint16"}], "outputs": [] }]
+    }"#;
+
+    fn offline_client() -> TvmAckiNacki {
+        let keys = tvm_client::crypto::generate_random_sign_keys(Arc::new(
+            ClientContext::new(ClientConfig::default()).unwrap(),
+        ))
+        .unwrap();
+        TvmAckiNacki::connect(TvmClientConfig {
+            graphql_endpoints: vec!["http://127.0.0.1:1/graphql".to_owned()],
+            keys,
+            bridge_abi: Abi::Json(FINALIZE_ABI.to_owned()),
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_encoded_finalize_deposit_decodes_back_to_its_parameters() {
+        let client = offline_client();
+        let params = json!({
+            "chainId": "42161",
+            "header": "f90211a0",
+            "txIndex": 7,
+            "receiptProof": ["aabb", "ccddee"],
+            "logIndex": 3,
+        });
+        let call = ContractCallRequest {
+            from: ExtendedAddress::parse(&format!("{}::{}", "11".repeat(32), "22".repeat(32)))
+                .unwrap(),
+            to: ExtendedAddress::parse(&format!("{}::{}", "33".repeat(32), "44".repeat(32)))
+                .unwrap(),
+            function: "finalizeDeposit".to_owned(),
+            params: params.clone(),
+        };
+        let message = client.encode_call(&call).await.unwrap();
+        assert!(!message.is_empty());
+        let decoded = tvm_client::abi::decode_message(
+            client.context.clone(),
+            tvm_client::abi::ParamsOfDecodeMessage {
+                abi: Abi::Json(FINALIZE_ABI.to_owned()),
+                message,
+                allow_partial: false,
+                function_name: None,
+                data_layout: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(decoded.name, "finalizeDeposit");
+        let input = decoded.value.unwrap();
+        assert_eq!(input["header"], "f90211a0");
+        assert_eq!(input["receiptProof"], json!(["aabb", "ccddee"]));
+        assert_eq!(input["txIndex"], "7");
+        assert_eq!(input["logIndex"], "3");
+        assert_eq!(
+            input["chainId"],
+            "0x000000000000000000000000000000000000000000000000000000000000a4b1"
+        );
+        // The header carries the expiry that `call_contract` also sets.
+        let header = decoded.header.unwrap();
+        assert!(header.expire.unwrap() as u64 >= local_unix_time());
     }
 }

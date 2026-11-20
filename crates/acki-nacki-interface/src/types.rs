@@ -267,6 +267,46 @@ impl AccountInfo {
             data: text("data"),
         })
     }
+
+    /// [`Self::from_blockchain_api`], refusing what it cannot read: an answer
+    /// without the account or its `info` field, a state that is not one of
+    /// the four, a code hash or data that is not text. `None` only for `info:
+    /// null`, an account the API does not know.
+    pub fn from_blockchain_api_strict(res: &Value) -> crate::error::Result<Option<Self>> {
+        let unreadable = |detail: String| {
+            crate::error::AckiNackiError::SerializationError(format!("account info: {detail}"))
+        };
+        let account = res
+            .pointer("/blockchain/account")
+            .filter(|a| a.is_object())
+            .ok_or_else(|| unreadable("no blockchain.account in the answer".to_owned()))?;
+        let info = match account.get("info") {
+            Some(Value::Null) => return Ok(None),
+            Some(info) if info.is_object() => info,
+            _ => return Err(unreadable("no info field".to_owned())),
+        };
+        // `acc_type`: 0 uninit, 1 active, 2 frozen, 3 non-exist.
+        let acc_type = info
+            .get("acc_type")
+            .and_then(|v| v.as_u64())
+            .filter(|t| *t <= 3)
+            .ok_or_else(|| {
+                unreadable(format!(
+                    "the state {:?} is not one of the four",
+                    info.get("acc_type")
+                ))
+            })?;
+        let text = |k: &str| match info.get(k) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.clone())),
+            Some(other) => Err(unreadable(format!("{k} is not text: {other}"))),
+        };
+        Ok(Some(Self {
+            active: acc_type == 1,
+            code_hash: text("code_hash")?,
+            data: text("data")?,
+        }))
+    }
 }
 
 /// Event log from a transaction
@@ -352,5 +392,47 @@ mod tests {
         assert!(!AccountInfo::from_blockchain_api(&uninit).unwrap().active);
         let absent = serde_json::json!({ "blockchain": { "account": { "info": null } } });
         assert_eq!(AccountInfo::from_blockchain_api(&absent), None);
+    }
+
+    #[test]
+    fn the_strict_account_reading_refuses_a_state_it_cannot_read() {
+        let info =
+            |info: Value| serde_json::json!({ "blockchain": { "account": { "info": info } } });
+        let active =
+            info(serde_json::json!({ "acc_type": 1, "code_hash": "bd44", "data": "te6c" }));
+        assert_eq!(
+            AccountInfo::from_blockchain_api_strict(&active).unwrap(),
+            AccountInfo::from_blockchain_api(&active)
+        );
+        let frozen = info(serde_json::json!({ "acc_type": 2, "code_hash": null, "data": null }));
+        assert!(
+            !AccountInfo::from_blockchain_api_strict(&frozen)
+                .unwrap()
+                .unwrap()
+                .active
+        );
+        assert_eq!(
+            AccountInfo::from_blockchain_api_strict(&info(Value::Null)).unwrap(),
+            None,
+            "an account the API does not know"
+        );
+        // The lenient reading takes an unreadable state for "not active"; the
+        // strict one refuses it, and the rest it cannot read.
+        let no_state = info(serde_json::json!({ "code_hash": "bd44" }));
+        assert!(!AccountInfo::from_blockchain_api(&no_state).unwrap().active);
+        for broken in [
+            no_state,
+            info(serde_json::json!({ "acc_type": "1" })),
+            info(serde_json::json!({ "acc_type": 7 })),
+            info(serde_json::json!({ "acc_type": 1, "data": 5 })),
+            serde_json::json!({ "blockchain": { "account": {} } }),
+            serde_json::json!({ "blockchain": { "account": null } }),
+            serde_json::json!({}),
+        ] {
+            assert!(
+                AccountInfo::from_blockchain_api_strict(&broken).is_err(),
+                "{broken}"
+            );
+        }
     }
 }

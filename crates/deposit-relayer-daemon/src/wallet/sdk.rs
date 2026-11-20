@@ -28,7 +28,7 @@ use tvm_client::{
         ParamsOfDecodeMessageBody, ParamsOfEncodeMessage, ParamsOfEncodeMessageBody, Signer,
     },
     account::{get_account, ParamsOfGetAccount},
-    crypto::KeyPair,
+    crypto::{nacl_sign_keypair_from_secret_key, KeyPair, ParamsOfNaclSignKeyPairFromSecret},
     error::ClientError,
     processing::{
         send_message, wait_for_transaction, ParamsOfSendMessage, ParamsOfWaitForTransaction,
@@ -36,7 +36,7 @@ use tvm_client::{
     },
     tvm::{
         run_executor, run_tvm, AccountForExecutor, ExecutionOptions, ParamsOfRunExecutor,
-        ParamsOfRunTvm,
+        ParamsOfRunTvm, StdContractError,
     },
     ClientContext,
 };
@@ -48,7 +48,7 @@ use super::{
 use crate::{
     error::RelayerError,
     state::{unix_now_secs, WalletAttempt},
-    submitter::{finalize_verdict, FinalizeVerdict},
+    submitter::{finalize_verdict, ChildReads, FinalizeVerdict},
     voucher::{self, DepositIdentity},
     witness::DepositWitness,
 };
@@ -254,10 +254,10 @@ fn judge_transaction(tx: &Value, judge: Judge) -> LocalRun {
 /// false`: a contract exception before it accepted the message (with its
 /// code), no gas, no state, a frozen or suspended account. A cell tree over
 /// the executor's limit is one too: the node records such a message as a
-/// compute phase skipped for a bad state (acki-nacki
-/// `node/src/block/producer/builder/build_actions.rs:366-371`), so it does
-/// not run. `None` for any other error, such as an unreadable account or
-/// message.
+/// compute phase skipped for a bad state (acki-nacki `dev @ f574d3d1`,
+/// `try_prepare_transaction` in `node/src/block/producer/builder/
+/// build_actions.rs`), so it does not run. `None` for any other error, such
+/// as an unreadable account or message.
 fn refused_by_account(e: &ClientError) -> Option<LocalRun> {
     use tvm_client::tvm::ErrorCode;
     let exit_code = e
@@ -305,20 +305,40 @@ fn is_tx_hash(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// The wallet's own replay protection and expiry check: the message, or a
+/// later one of the wallet, already ran, or it expired before it ran now.
+/// Neither is the wallet refusing the call; the SDK's re-post of a delivery
+/// whose answer was lost meets the first.
+const REPLAY_OR_EXPIRY: [i32; 2] = [
+    StdContractError::ReplayProtection as i32,
+    StdContractError::ExtMessageExpired as i32,
+];
+
 /// Classifies the node's answer to `send_message` of the wallet's message.
 ///
 /// Only an answer for which the node's own code shows the message cannot run
-/// frees the attempt ([`SendAnswer::NotTaken`]). The wallet's exit code, or an
-/// answer with `aborted = true`, is the wallet refusing it. Everything else,
-/// known or unknown, is in doubt. The code references are to the acki-nacki
-/// node's source (`http-server/src/api/ext_messages/`,
-/// `node/src/external_messages/thread_state.rs`,
-/// `node/src/block/producer/builder/build_actions.rs`).
+/// frees the attempt ([`SendAnswer::NotTaken`]). The wallet's exit code (but
+/// its replay and expiry codes), or an answer with `aborted = true`, is the
+/// wallet refusing it. Everything else, known or unknown, is in doubt.
 ///
-/// The SDK delivers the same message again, unchanged, after a network error
-/// and when the node redirects it to another producer
-/// (`tvm_client/src/net/server_link.rs`, `query_http` and `send_message`);
-/// the answer classified here is the last delivery's.
+/// Read against the acki-nacki node at `dev @ f574d3d1`; the functions named
+/// below are in `http-server/src/api/ext_messages/` (`mod.rs`, `v2.rs`),
+/// `node/src/external_messages/thread_state.rs` and
+/// `node/src/block/producer/builder/build_actions.rs` unless another file is
+/// named.
+///
+/// A refused message can be run again by the node until it expires (a block
+/// the node gives up hands its messages back to the queue,
+/// `BlockProducer` in `node/src/block/producer/producer_service/
+/// block_producer.rs`); the wallet path therefore waits out its expiry before
+/// the deposit's next send.
+///
+/// The SDK delivers the same message again, unchanged, after a transport
+/// error or an HTTP 429 or 5xx (`query_http` in
+/// `tvm_client/src/net/server_link.rs`, up to `QUERY_HTTP_MAX_ATTEMPTS`, a
+/// constant), and when the node names another producer or thread
+/// (`ServerLink::send_message`, up to `message_retries_count`). The answer
+/// classified here is the last delivery's.
 pub fn classify_send(result: Result<ResultOfSendMessage, ClientError>) -> SendAnswer {
     match result {
         Ok(answer) => classify_result(answer),
@@ -333,10 +353,10 @@ fn classify_result(answer: ResultOfSendMessage) -> SendAnswer {
         .unwrap_or_else(|| "?".to_owned());
     let tx = answer.tx_hash.clone().unwrap_or_else(|| "?".to_owned());
     // A result is answered only for a transaction whose compute phase exited
-    // 0 and that has no error (`ext_messages/mod.rs:75`); it carries the
-    // transaction's `aborted` (`:89`). An aborted transaction of an external
-    // message is not put in the block (`build_actions.rs:418-436`), so no
-    // transaction will show for it.
+    // 0 and that has no error, and it carries the transaction's `aborted`
+    // (`From<ExtMsgFeedback> for ExtMsgResponse`). An aborted transaction of
+    // an external message is not put in the block (`after_transaction`), so
+    // no transaction will show for it.
     if answer.aborted == Some(true) {
         return SendAnswer::WalletRefused {
             reason: format!(
@@ -348,12 +368,21 @@ fn classify_result(answer: ResultOfSendMessage) -> SendAnswer {
         };
     }
     if let Some(code) = answer.exit_code.filter(|c| *c != 0) {
+        if REPLAY_OR_EXPIRY.contains(&code) {
+            return SendAnswer::InDoubt {
+                reason: format!(
+                    "the wallet's replay or expiry check answered for message {message} (exit \
+                     code {code}): it, or a later message of the wallet, may have run"
+                ),
+            };
+        }
         return SendAnswer::WalletRefused {
             reason: format!("the wallet refused its message {message} with exit code {code}"),
         };
     }
     // Without a transaction hash nothing can be awaited: the node prints
-    // "None" when the feedback has none (`ext_messages/mod.rs:73`).
+    // "None" when the feedback has none (`From<ExtMsgFeedback> for
+    // ExtMsgResponse`).
     match answer.tx_hash.filter(|h| is_tx_hash(h)) {
         Some(tx_hash) => SendAnswer::Accepted {
             tx_hash: tx_hash.to_ascii_lowercase(),
@@ -377,13 +406,18 @@ fn classify_error(e: &ClientError) -> SendAnswer {
     };
     match node_code(e) {
         // The compute phase of the wallet's transaction exited non-zero; the
-        // node answers with its exit code (`build_actions.rs:3133-3143`). The
-        // transaction is aborted and not put in the block. A block that is
-        // given up hands its messages back to the queue
-        // (`block_producer.rs:708, 874`), and the message meets the same
-        // wallet state again; should a later run go through all the same, the
-        // voucher, checked from its account before any next send, shows it.
+        // node answers with its exit code (`create_feedback`). The
+        // transaction is aborted and not put in the block. The message can
+        // still run again until it expires; the flow waits that out. The
+        // wallet's replay and expiry codes are not its refusal.
         Some("TVM_ERROR") => match node_exit_code(e).filter(|c| *c != 0) {
+            Some(code) if REPLAY_OR_EXPIRY.contains(&code) => in_doubt(
+                &format!(
+                    "the wallet's replay or expiry check answered (exit code {code}): the \
+                     message, or a later one of the wallet, may have run"
+                ),
+                e,
+            ),
             Some(code) => SendAnswer::WalletRefused {
                 reason: format!(
                     "the wallet refused its message with exit code {code}: {}",
@@ -398,60 +432,63 @@ fn classify_error(e: &ClientError) -> SendAnswer {
             },
         },
         // Answered by the producer of the wallet's thread (a node that is not
-        // producing answers NOT_BLOCK_PRODUCER first, `thread_state.rs:243`),
-        // after it found no copy of the message in its queue (the duplicate
-        // check comes first, `:272`), for a message its queue rejected: it was
-        // not inserted and its hash not recorded (`:276-313`;
-        // `node/libs/inbound-external-messages/src/state.rs:300-320` only
-        // collects it as unused). The message is in no queue of that producer
-        // and will not run.
+        // producing answers NOT_BLOCK_PRODUCER first) after it found no copy
+        // of the message in its queue (the duplicate check comes first), for a
+        // delivery its queue rejected: not inserted, its hash not recorded
+        // (`ThreadState::push_external_messages`;
+        // `Messages::push_external_messages` in
+        // `node/libs/inbound-external-messages/src/state.rs` only collects it
+        // as unused). That delivery will not run. The SDK's re-post after a
+        // transport error cannot be switched off, so an earlier delivery may
+        // have run; the flow waits out the message's expiry before the next
+        // send.
         Some("QUEUE_OVERFLOW") => SendAnswer::NotTaken {
             reason: format!(
                 "the node's queue was full and it did not take the message: {}",
                 detail()
             ),
         },
-        // A copy of the message is queued (`thread_state.rs:272`), already in
-        // the block being built (`build_actions.rs:2561-2571`) or still in
-        // flight (`node/src/multithreading/routing/service.rs:479-489`): that
-        // copy may run.
+        // A copy of the message is queued (`ThreadState::push_external_messages`),
+        // already in the block being built (the external-message loop of
+        // `build_actions.rs`) or still in flight (the feedback registry of
+        // `node/src/multithreading/routing/service.rs`): that copy may run.
         Some("DUPLICATE_MESSAGE") => in_doubt("a copy of the message is with the node", e),
-        // Declared (`ext_messages/mod.rs:192-193`) but produced nowhere in the
-        // node's code: nothing shows what it means.
+        // Declared in `FeedbackErrorCode` (`mod.rs`) but produced nowhere in
+        // the node's code: nothing shows what it means.
         Some("MESSAGE_EXPIRED") | Some("TOO_MANY_REQUESTS_IN_QUEUE") => {
             in_doubt("the node gave a code nothing in its source produces", e)
         },
         // Answered by a node that is not the producer of the thread, before
-        // the message reaches its queue (`ext_messages/v2.rs:188-207`). The SDK
-        // resends to the producer it names; the producer may hold a copy from
-        // an earlier delivery.
+        // the message reaches its queue (`ExtMessagesHandler::handle` in
+        // `v2.rs`). The SDK resends to the producer it names; the producer may
+        // hold a copy from an earlier delivery.
         Some("WRONG_PRODUCER") => in_doubt("the node is not the thread's producer", e),
         // A node that stopped producing answers so for new messages and for
-        // every message it had queued (`thread_state.rs:243-262`, drained by
-        // `clear_queue_for_non_producer`, `:333-370`), including one a block it
-        // was building may already hold.
+        // every message it had queued (`push_external_messages`,
+        // `clear_queue_for_non_producer`), including one a block it was
+        // building may already hold.
         Some("NOT_BLOCK_PRODUCER") => in_doubt("the node stopped producing the thread", e),
         // A producer of another thread dropped the message at block build
-        // (`build_actions.rs:2580-2587`); the SDK resends it to the right
+        // (`create_thread_mismatch_feedback`); the SDK resends it to the right
         // thread, whose producer may hold a copy.
         Some("THREAD_MISMATCH") => in_doubt("the message reached another thread", e),
-        // Feedback from a block under construction (`build_actions.rs:3144-
-        // 3156`); a block that is not finalized gives its messages back to the
-        // queue (`node/src/block/producer/producer_service/block_producer.rs:
-        // 708, 874`), and the message runs again.
+        // Feedback from a block under construction (`create_feedback`); a
+        // block the node gives up hands its messages back to the queue, and
+        // the message runs again.
         Some("COMPUTE_SKIPPED") => in_doubt(
             "the wallet's compute phase was skipped in a block under construction",
             e,
         ),
-        // The destination is a redirect account (`build_actions.rs:2649-2660`):
+        // The destination is a redirect account (`create_wrong_dapp_id_feedback`):
         // the wallet moved, and its new place may take the message.
         Some("WRONG_DAPP_ID") => in_doubt("the node found the wallet moved", e),
-        // Only for a message to a Miner contract (`build_actions.rs:2602-2622`),
-        // which the wallet is not: an answer that does not fit.
+        // Only for a message to a Miner contract
+        // (`create_unsigned_miner_message_feedback`), which the wallet is not:
+        // an answer that does not fit.
         Some("UNSIGNED_MINER_MESSAGE") => in_doubt("the node took the wallet for a Miner", e),
         // The message router failed to forward the message or to read the
-        // producer's answer (`message-router/src/process_ext_messages.rs:247,
-        // 301, 345, 382`); the producer may have taken it.
+        // producer's answer (`message-router/src/process_ext_messages.rs`);
+        // the producer may have taken it.
         Some("INTERNAL_ERROR") => in_doubt("the node's message router failed", e),
         Some(_) => in_doubt("the node gave a code the relayer does not classify", e),
         // No node code: a timeout, a broken connection, an HTTP error, the
@@ -612,7 +649,7 @@ impl<C: IAckiNacki> SdkWalletRead<C> {
             .get_or_try_init(|| async {
                 let data = self
                     .client
-                    .get_account_info(&self.bridge)
+                    .get_account_info_strict(&self.bridge)
                     .await?
                     .and_then(|info| info.data)
                     .ok_or_else(|| {
@@ -758,6 +795,17 @@ fn to_address(v: U256, name: &str) -> Result<Address, RelayerError> {
     Ok(Address::from_slice(&v.to_be_bytes::<32>()[12..]))
 }
 
+/// A transaction as the wallet path judges a callback: `Some(true)` for one
+/// not aborted with exit code zero, `Some(false)` for one aborted or with a
+/// non-zero exit code, `None` for one not aborted that reports no exit code.
+fn judged(outcome: &ChildOutcome) -> Option<bool> {
+    match (outcome.aborted, outcome.exit_code) {
+        (false, Some(0)) => Some(true),
+        (true, _) | (false, Some(_)) => Some(false),
+        (false, None) => None,
+    }
+}
+
 fn has_message(tx: &AccountTransaction, message_id: &str) -> bool {
     tx.in_message_id
         .as_deref()
@@ -766,12 +814,13 @@ fn has_message(tx: &AccountTransaction, message_id: &str) -> bool {
 
 #[async_trait]
 impl<C: IAckiNacki + 'static> WalletRead for SdkWalletRead<C> {
-    /// The voucher account's state through `get_account_info`: active is a
-    /// voucher, no account or one not active is none, a read that fails or a
-    /// client that cannot read accounts is an `Err`.
+    /// The voucher account's state through `get_account_info_strict`: active
+    /// is a voucher, no account or one not active is none; a read that fails,
+    /// a state that cannot be read, or a client that cannot read accounts is
+    /// an `Err`.
     async fn voucher_active(&self, id: &DepositIdentity) -> Result<bool, RelayerError> {
         let address = self.voucher_address(id).await?;
-        let info = self.client.get_account_info(&address).await?;
+        let info = self.client.get_account_info_strict(&address).await?;
         debug!(voucher = %address, ?info, "voucher read for the wallet path");
         Ok(info.is_some_and(|i| i.active))
     }
@@ -779,7 +828,9 @@ impl<C: IAckiNacki + 'static> WalletRead for SdkWalletRead<C> {
     /// The voucher's history, oldest first; its first transaction that is
     /// not aborted and sends an internal message to the bridge is its
     /// constructor's (a voucher has no other function that sends anything);
-    /// that message's transaction at the bridge; and the message's body.
+    /// that message's transaction at the bridge, read strictly; and the
+    /// message's body. The callback is judged only on a transaction with an
+    /// exit code or an abort.
     async fn voucher_callback(
         &self,
         id: &DepositIdentity,
@@ -794,11 +845,17 @@ impl<C: IAckiNacki + 'static> WalletRead for SdkWalletRead<C> {
             .iter()
             .filter(|t| !t.aborted && !t.out_message_ids.is_empty())
         {
-            let children = self.client.get_internal_children(&tx.tx_hash).await?;
+            let children = self
+                .client
+                .get_internal_children_strict(&tx.tx_hash)
+                .await?;
             let Some(callback) = children.iter().find(|c| self.is_bridge(&c.dst)) else {
                 continue;
             };
             let Some(outcome) = &callback.outcome else {
+                return Ok(None);
+            };
+            let Some(success) = judged(outcome) else {
                 return Ok(None);
             };
             let Some(body) = self
@@ -810,7 +867,7 @@ impl<C: IAckiNacki + 'static> WalletRead for SdkWalletRead<C> {
                 return Ok(None);
             };
             return Ok(Some(Callback {
-                success: outcome.is_success(),
+                success,
                 details: self.recovery_details(&body, outcome).await?,
             }));
         }
@@ -853,8 +910,15 @@ impl<C: IAckiNacki + 'static> WalletRead for SdkWalletRead<C> {
             .map(|t| t.tx_hash))
     }
 
+    /// The wallet transaction's internal messages, read strictly: none at
+    /// all is also what an index that has the transaction but not yet its
+    /// messages shows, so `Ok(None)`; some, and none to the bridge, is not
+    /// this attempt's transaction, an `Err`.
     async fn bridge_tx(&self, wallet_tx: &TxHash) -> Result<Option<BridgeTx>, RelayerError> {
-        let children = self.client.get_internal_children(wallet_tx).await?;
+        let children = self.client.get_internal_children_strict(wallet_tx).await?;
+        if children.is_empty() {
+            return Ok(None);
+        }
         let Some(to_bridge) = children.iter().find(|c| self.is_bridge(&c.dst)) else {
             return Err(RelayerError::other(format!(
                 "wallet transaction {} sent no internal message to the bridge {} (its internal \
@@ -872,24 +936,28 @@ impl<C: IAckiNacki + 'static> WalletRead for SdkWalletRead<C> {
     }
 
     /// The external path's reading of the same transactions
-    /// ([`finalize_verdict`]), whose verdicts separate a failed voucher deploy
-    /// from a failed callback. A client that cannot read child transactions is
-    /// an `Err`.
+    /// ([`finalize_verdict`]), with the children read strictly, whose
+    /// verdicts separate a failed voucher deploy from a failed callback. A
+    /// credit needs the callback's exit code zero: one without an exit code is
+    /// not judged. A client that cannot read child transactions is an `Err`.
     async fn settle(&self, bridge_tx: &TxHash) -> Result<Option<Settled>, RelayerError> {
-        Ok(finalize_verdict(self.client.as_ref(), bridge_tx)
-            .await?
-            .map(|verdict| match verdict {
-                FinalizeVerdict::Credited => Settled::Credited,
-                FinalizeVerdict::VoucherExisted => Settled::VoucherExisted,
-                FinalizeVerdict::VoucherNotDeployed {
+        Ok(
+            match finalize_verdict(self.client.as_ref(), bridge_tx, ChildReads::Strict).await? {
+                None => None,
+                Some(FinalizeVerdict::Credited {
+                    callback,
+                }) => judged(&callback).map(|_| Settled::Credited),
+                Some(FinalizeVerdict::VoucherExisted) => Some(Settled::VoucherExisted),
+                Some(FinalizeVerdict::VoucherNotDeployed {
                     reason,
-                } => Settled::VoucherNotDeployed {
+                }) => Some(Settled::VoucherNotDeployed {
                     reason,
-                },
-                FinalizeVerdict::CallbackFailed {
+                }),
+                Some(FinalizeVerdict::CallbackFailed {
                     ..
-                } => Settled::CallbackFailed,
-            }))
+                }) => Some(Settled::CallbackFailed),
+            },
+        )
     }
 
     async fn absence_confirmed(&self, attempt: &WalletAttempt) -> Result<bool, RelayerError> {
@@ -944,8 +1012,9 @@ pub struct SdkWalletIo<C: IAckiNacki> {
 }
 
 impl<C: IAckiNacki> SdkWalletIo<C> {
-    /// The wallet `wallet`, signed for with `keys`. Nothing is read: see
-    /// [`Self::check_wallet`].
+    /// The wallet `wallet`, signed for with `keys`, whose public key must be
+    /// the one its secret key gives. Nothing is read from the network: see
+    /// [`Self::check_wallet`]. No refusal prints the secret key.
     pub fn new(
         read: SdkWalletRead<C>,
         wallet: ExtendedAddress,
@@ -955,6 +1024,25 @@ impl<C: IAckiNacki> SdkWalletIo<C> {
         if !hex32(&keys.public) || !hex32(&keys.secret) {
             return Err(RelayerError::other(format!(
                 "the keys of the wallet {wallet} are not an ed25519 pair of 64 hex digits each"
+            )));
+        }
+        // The SDK's own error here quotes the secret: it is not passed on.
+        let derived = nacl_sign_keypair_from_secret_key(
+            read.ctx.clone(),
+            ParamsOfNaclSignKeyPairFromSecret {
+                secret: keys.secret.clone(),
+            },
+        )
+        .map_err(|_| {
+            RelayerError::other(format!(
+                "the secret key of the wallet {wallet} is not an ed25519 secret key"
+            ))
+        })?;
+        if !derived.public.eq_ignore_ascii_case(&keys.public) {
+            return Err(RelayerError::other(format!(
+                "the keys of the wallet {wallet} do not match: the public key {} is not the one \
+                 their secret key gives",
+                keys.public
             )));
         }
         let node = Arc::new(LiveNode {
@@ -987,7 +1075,7 @@ impl<C: IAckiNacki> SdkWalletIo<C> {
                 "the wallet {wallet} cannot send finalizeDeposit: {reason}"
             )))
         };
-        let info = match self.read.client.get_account_info(wallet).await {
+        let info = match self.read.client.get_account_info_strict(wallet).await {
             Ok(info) => info,
             Err(e) => return refuse(format!("its account could not be read: {e}")),
         };

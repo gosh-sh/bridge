@@ -230,7 +230,8 @@ pub trait WalletRead: Send + Sync {
     /// for one not aborted with exit code zero, `false` for one aborted or
     /// with a non-zero exit code. `Ok(None)`: the message, or its bridge
     /// transaction, is not found (yet). A message found whose transaction is
-    /// not visible is `Ok(None)`, never a failed callback.
+    /// not visible, or is not aborted and reports no exit code, is
+    /// `Ok(None)`, never a callback judged either way.
     async fn voucher_callback(
         &self,
         id: &DepositIdentity,
@@ -254,9 +255,11 @@ pub trait WalletRead: Send + Sync {
 
     /// The bridge transaction that took the internal message `wallet_tx` sent
     /// to the bridge. `Ok(None)`: the bridge's transaction for that message is
-    /// not visible (yet). A wallet transaction that sent no message to the
-    /// bridge at all is an `Err` that says so: it cannot be the transaction of
-    /// this attempt.
+    /// not visible (yet), and so is a wallet transaction that shows no
+    /// internal message at all, which is also what an index that has the
+    /// transaction but not yet its messages shows. A wallet transaction whose
+    /// internal messages all went elsewhere is an `Err` that says so: it
+    /// cannot be the transaction of this attempt.
     async fn bridge_tx(&self, wallet_tx: &TxHash) -> Result<Option<BridgeTx>, RelayerError>;
 
     /// The verdict on a bridge transaction that exited 0, from the

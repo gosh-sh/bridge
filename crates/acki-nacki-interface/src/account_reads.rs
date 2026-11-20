@@ -18,7 +18,7 @@ use crate::{
 /// value in the wrong unit.
 const MAX_INDEX_TIME_AHEAD_SECS: u64 = 3600;
 
-fn unreadable(what: &str, detail: &str) -> AckiNackiError {
+pub(crate) fn unreadable(what: &str, detail: &str) -> AckiNackiError {
     AckiNackiError::SerializationError(format!("{what}: {detail}"))
 }
 
@@ -281,7 +281,7 @@ pub(crate) fn normalize_message_id(message_id: &str) -> Result<String> {
 /// The transaction that took a message, strictly: a transaction that is
 /// present but cannot be read is an error, because reading it as absent would
 /// say the message was never executed.
-fn parse_dst_transaction(tx: &Value) -> Result<ChildOutcome> {
+pub(crate) fn parse_dst_transaction(tx: &Value) -> Result<ChildOutcome> {
     let what = "message dst_transaction";
     let id = tx
         .get("id")

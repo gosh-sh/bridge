@@ -1,4 +1,7 @@
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Mutex,
+};
 
 use acki_nacki_interface::{
     AccountHistory, AccountInfo, AckiNackiError, AckiNackiTransaction, ChildTransaction,
@@ -37,6 +40,13 @@ struct Script {
     /// By account id; an account missing here does not exist.
     accounts: HashMap<String, Answer<AccountInfo>>,
     getter: Option<Value>,
+    /// Accounts whose answer has a state that cannot be read: the lenient
+    /// reading takes it for "not active", the strict one refuses it.
+    unreadable_accounts: HashSet<String>,
+    /// Transactions whose answer lacks the abort flag of a child's
+    /// transaction: the lenient reading takes it for `false`, the strict one
+    /// refuses it.
+    unreadable_children: HashSet<TxHash>,
 }
 
 #[derive(Default)]
@@ -123,7 +133,26 @@ impl IAckiNacki for FakeClient {
             .children
             .as_ref()
             .ok_or(AckiNackiError::NotImplemented)?;
-        Ok(children.get(tx_hash).cloned().unwrap_or_default())
+        let mut children = children.get(tx_hash).cloned().unwrap_or_default();
+        if script.unreadable_children.contains(tx_hash) {
+            for outcome in children.iter_mut().filter_map(|c| c.outcome.as_mut()) {
+                outcome.aborted = false;
+            }
+        }
+        Ok(children)
+    }
+
+    async fn get_internal_children_strict(
+        &self,
+        tx_hash: &TxHash,
+    ) -> acki_nacki_interface::Result<Vec<ChildTransaction>> {
+        if self.script().unreadable_children.contains(tx_hash) {
+            self.record(format!("get_internal_children {}", hex::encode(tx_hash)));
+            return Err(AckiNackiError::SerializationError(
+                "message dst_transaction: no abort flag".to_owned(),
+            ));
+        }
+        self.get_internal_children(tx_hash).await
     }
 
     async fn get_account_info(
@@ -131,10 +160,38 @@ impl IAckiNacki for FakeClient {
         address: &ExtendedAddress,
     ) -> acki_nacki_interface::Result<Option<AccountInfo>> {
         self.record(format!("get_account_info {}", address.account_id()));
+        if self
+            .script()
+            .unreadable_accounts
+            .contains(address.account_id())
+        {
+            return Ok(Some(AccountInfo {
+                active: false,
+                code_hash: None,
+                data: None,
+            }));
+        }
         match self.script().accounts.get(address.account_id()) {
             None => Ok(None),
             Some(answer) => answer.clone().map(Some).map_err(|e| net(&e)),
         }
+    }
+
+    async fn get_account_info_strict(
+        &self,
+        address: &ExtendedAddress,
+    ) -> acki_nacki_interface::Result<Option<AccountInfo>> {
+        if self
+            .script()
+            .unreadable_accounts
+            .contains(address.account_id())
+        {
+            self.record(format!("get_account_info {}", address.account_id()));
+            return Err(AckiNackiError::SerializationError(
+                "account info: the state is not one of the four".to_owned(),
+            ));
+        }
+        self.get_account_info(address).await
     }
 
     async fn account_transactions(
@@ -336,7 +393,7 @@ fn a_wallet_exit_code_is_a_wallet_refusal() {
         matches!(&answer, SendAnswer::WalletRefused { reason } if reason.contains("exit code 100")),
         "{answer:?}"
     );
-    let answer = classify_send(Ok(result(Some(false), Some(57), Some(&"cd".repeat(32)))));
+    let answer = classify_send(Ok(result(Some(false), Some(100), Some(&"cd".repeat(32)))));
     assert!(
         matches!(answer, SendAnswer::WalletRefused { .. }),
         "{answer:?}"
@@ -344,6 +401,26 @@ fn a_wallet_exit_code_is_a_wallet_refusal() {
     // A TVM error with no exit code says nothing about the wallet.
     let answer = classify_send(Err(node_error("TVM_ERROR", None)));
     assert!(matches!(answer, SendAnswer::InDoubt { .. }), "{answer:?}");
+}
+
+/// The wallet's replay protection (52) refuses a message that, or a later
+/// one of the wallet, already ran: the SDK's re-post of a delivery whose
+/// answer was lost meets it. Its expiry check (57) says the message did not
+/// run now, not that it never ran. Neither is the wallet refusing the call.
+#[test]
+fn a_replayed_or_expired_wallet_message_is_in_doubt() {
+    for code in [52, 57] {
+        let answer = classify_send(Err(node_error("TVM_ERROR", Some(code))));
+        assert!(
+            matches!(&answer, SendAnswer::InDoubt { reason } if reason.contains(&code.to_string())),
+            "{code}: {answer:?}"
+        );
+        let answer = classify_send(Ok(result(Some(false), Some(code), Some(&"cd".repeat(32)))));
+        assert!(
+            matches!(answer, SendAnswer::InDoubt { .. }),
+            "{code}: {answer:?}"
+        );
+    }
 }
 
 #[test]
@@ -895,10 +972,12 @@ async fn the_bridge_transaction_is_the_one_that_took_the_wallets_message() {
         None,
         "not visible yet"
     );
-    // A wallet transaction that sent nothing to the bridge is not this
-    // attempt's.
+    // A wallet transaction whose internal messages all went elsewhere is not
+    // this attempt's.
     assert!(read.bridge_tx(&tx(4)).await.is_err());
-    assert!(read.bridge_tx(&tx(5)).await.is_err());
+    // No internal message at all is also what an index that has the
+    // transaction but not yet its messages shows: not visible yet.
+    assert_eq!(read.bridge_tx(&tx(5)).await.unwrap(), None);
     client.script().children = None;
     assert!(read.bridge_tx(&tx(1)).await.is_err());
 }
@@ -943,6 +1022,155 @@ async fn settle_tells_a_failed_callback_from_a_failed_deploy_and_cannot_settle_w
     ));
     client.script().children = None;
     assert!(read.settle(&tx(1)).await.is_err());
+}
+
+/// `true` only for exit code zero, not aborted; `false` only for aborted or
+/// a non-zero exit code; a transaction without an exit code that is not
+/// aborted is not judged.
+#[tokio::test]
+async fn a_callback_without_an_exit_code_is_not_judged() {
+    let client = Arc::new(FakeClient::default());
+    let body = confirm_body(
+        "confirmTokenDeposit",
+        Some(&format!("0x{}", "55".repeat(20))),
+    )
+    .await;
+    let read = with_voucher_code(reader(&client));
+    let outcome = |exit_code, aborted| {
+        Some(ChildOutcome {
+            tx_hash: tx(3),
+            exit_code,
+            aborted,
+        })
+    };
+    voucher_chain(&client, body.clone(), outcome(None, false));
+    assert_eq!(
+        read.voucher_callback(&shellnet_identity()).await.unwrap(),
+        None
+    );
+    voucher_chain(&client, body, outcome(None, true));
+    assert!(
+        !read
+            .voucher_callback(&shellnet_identity())
+            .await
+            .unwrap()
+            .unwrap()
+            .success
+    );
+    // The callback's transaction in `settle`: the same rule.
+    let child = |n: u8, exit_code, aborted| ChildTransaction {
+        message_id: format!("{n:02x}").repeat(32),
+        dst: "0:any".to_owned(),
+        outcome: Some(ChildOutcome {
+            tx_hash: tx(n),
+            exit_code,
+            aborted,
+        }),
+    };
+    client.script().children = Some(HashMap::from([
+        (tx(1), vec![child(2, Some(0), false)]),
+        (tx(2), vec![child(3, None, false)]),
+    ]));
+    assert_eq!(read.settle(&tx(1)).await.unwrap(), None);
+}
+
+/// The wallet path decides on what it reads: an account whose state cannot
+/// be read is an error, never "no voucher" or "not active".
+#[tokio::test]
+async fn an_account_whose_state_cannot_be_read_is_an_error_on_the_wallet_path() {
+    let client = Arc::new(FakeClient::default());
+    client
+        .script()
+        .unreadable_accounts
+        .insert(VOUCHER.to_owned());
+    let read = with_voucher_code(reader(&client));
+    assert!(read.voucher_active(&shellnet_identity()).await.is_err());
+    let account = "dd".repeat(32);
+    client.script().unreadable_accounts.insert(account.clone());
+    let node = Arc::new(FakeNode::default());
+    let err = io_with(
+        &client,
+        &node,
+        &account,
+        generate_random_sign_keys(ctx()).unwrap(),
+    )
+    .check_wallet()
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains(&account) && err.contains("could not be read"),
+        "{err}"
+    );
+}
+
+/// A transaction answer without the abort flag of a child's transaction is
+/// an error on the wallet path, never "not aborted".
+#[tokio::test]
+async fn a_transaction_answer_without_its_abort_flag_is_an_error_on_the_wallet_path() {
+    let client = Arc::new(FakeClient::default());
+    let read = reader(&client);
+    let child = |n: u8, dst: &str, exit_code: i32, aborted: bool| ChildTransaction {
+        message_id: format!("{n:02x}").repeat(32),
+        dst: dst.to_owned(),
+        outcome: Some(ChildOutcome {
+            tx_hash: tx(n),
+            exit_code: Some(exit_code),
+            aborted,
+        }),
+    };
+    // Wallet transaction 1 to the bridge's 2; the bridge's transaction 5 set
+    // off the voucher's 6, whose callback ran in 7, aborted.
+    client.script().children = Some(HashMap::from([
+        (tx(1), vec![child(2, &format!("0:{BRIDGE}"), 0, true)]),
+        (tx(5), vec![child(6, "0:voucher", 0, false)]),
+        (tx(6), vec![child(7, &format!("0:{BRIDGE}"), 0, true)]),
+    ]));
+    client.script().unreadable_children.extend([tx(1), tx(6)]);
+    assert!(read.bridge_tx(&tx(1)).await.is_err());
+    assert!(read.settle(&tx(5)).await.is_err());
+    // The voucher's callback read through an answer without the flag.
+    let body = confirm_body(
+        "confirmTokenDeposit",
+        Some(&format!("0x{}", "55".repeat(20))),
+    )
+    .await;
+    voucher_chain(
+        &client,
+        body,
+        Some(ChildOutcome {
+            tx_hash: tx(3),
+            exit_code: Some(0),
+            aborted: true,
+        }),
+    );
+    client.script().unreadable_children.insert(tx(2));
+    let read = with_voucher_code(reader(&client));
+    assert!(read.voucher_callback(&shellnet_identity()).await.is_err());
+}
+
+/// A public key that does not belong to the secret key would pass the
+/// custodian check and then fail every signature: refused at start, and the
+/// text does not carry the secret.
+#[test]
+fn a_key_pair_whose_public_key_is_not_its_secrets_is_refused() {
+    let client = Arc::new(FakeClient::default());
+    let (ours, theirs) = (
+        generate_random_sign_keys(ctx()).unwrap(),
+        generate_random_sign_keys(ctx()).unwrap(),
+    );
+    let account = "dd".repeat(32);
+    let mixed = KeyPair {
+        public: ours.public.clone(),
+        secret: theirs.secret.clone(),
+    };
+    let err = SdkWalletIo::new(reader(&client), wallet_address(&account), mixed)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains(&account), "{err}");
+    assert!(!err.contains(&theirs.secret), "{err}");
+    assert!(SdkWalletIo::new(reader(&client), wallet_address(&account), ours).is_ok());
 }
 
 // ─────────────────────────────────────────────────────────────────────

@@ -26,7 +26,10 @@ use crate::{
         normalize_message_id, parse_history_page, parse_index_time, parse_message, HistoryReader,
     },
     address::ExtendedAddress,
-    children::{parse_internal_children, parse_message_dst_transaction},
+    children::{
+        parse_internal_children, parse_internal_children_strict, parse_message_dst_transaction,
+        parse_message_dst_transaction_strict,
+    },
     error::{AckiNackiError, Result},
     traits::IAckiNacki,
     types::{
@@ -322,6 +325,29 @@ impl IAckiNacki for TvmAckiNacki {
         Ok(children)
     }
 
+    async fn get_internal_children_strict(
+        &self,
+        tx_hash: &TxHash,
+    ) -> Result<Vec<ChildTransaction>> {
+        let gql = format!(
+            "{{ blockchain {{ transaction(hash:\"{}\") {{ out_messages {{ id dst msg_type_name \
+             dst_transaction {{ id aborted compute {{ exit_code }} }} }} }} }} }}",
+            hex::encode(tx_hash)
+        );
+        let mut children = parse_internal_children_strict(&self.gql(gql).await?)?;
+        // Nested under `out_messages` the link can come back null while the
+        // same message queried on its own carries it.
+        for child in children.iter_mut().filter(|c| c.outcome.is_none()) {
+            let gql = format!(
+                "{{ blockchain {{ message(hash:\"{}\") {{ dst_transaction {{ id aborted compute \
+                 {{ exit_code }} }} }} }} }}",
+                child.message_id
+            );
+            child.outcome = parse_message_dst_transaction_strict(&self.gql(gql).await?)?;
+        }
+        Ok(children)
+    }
+
     async fn get_account_info(&self, address: &ExtendedAddress) -> Result<Option<AccountInfo>> {
         let gql = format!(
             "{{ blockchain {{ account(account_id:\"{}\", dapp_id:\"{}\") {{ info {{ acc_type \
@@ -330,6 +356,13 @@ impl IAckiNacki for TvmAckiNacki {
             address.dapp_id()
         );
         Ok(AccountInfo::from_blockchain_api(&self.gql(gql).await?))
+    }
+
+    async fn get_account_info_strict(
+        &self,
+        address: &ExtendedAddress,
+    ) -> Result<Option<AccountInfo>> {
+        AccountInfo::from_blockchain_api_strict(&self.gql(account_info_query(address)).await?)
     }
 
     async fn account_transactions(
@@ -387,6 +420,16 @@ impl IAckiNacki for TvmAckiNacki {
             .map_err(format_tvm_client_error)?;
         Ok(encoded.message)
     }
+}
+
+/// The query `get_account_info` sends, for its strict variant.
+fn account_info_query(address: &ExtendedAddress) -> String {
+    format!(
+        "{{ blockchain {{ account(account_id:\"{}\", dapp_id:\"{}\") {{ info {{ acc_type \
+         code_hash data }} }} }} }}",
+        address.account_id(),
+        address.dapp_id()
+    )
 }
 
 fn local_unix_time() -> u64 {

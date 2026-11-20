@@ -30,8 +30,8 @@ use std::{
 };
 
 use acki_nacki_interface::{
-    types::TxHash, AckiNackiError, ContractCallRequest, ExtendedAddress, IAckiNacki,
-    TransactionStatus,
+    types::TxHash, AckiNackiError, ChildOutcome, ChildTransaction, ContractCallRequest,
+    ExtendedAddress, IAckiNacki, TransactionStatus,
 };
 use alloy::primitives::U256;
 use async_trait::async_trait;
@@ -614,8 +614,10 @@ fn classify_call_error(msg: &str) -> SubmitOutcome {
 /// bridge, which is where the mint happens.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FinalizeVerdict {
-    /// The voucher was deployed and its callback's transaction succeeded.
-    Credited,
+    /// The voucher was deployed and its callback's transaction succeeded:
+    /// not aborted, and an exit code of zero or none reported. `callback` is
+    /// that transaction.
+    Credited { callback: ChildOutcome },
     /// The voucher's constructor had run before (exit 51).
     VoucherExisted,
     /// The voucher deploy failed otherwise; nothing was minted.
@@ -624,13 +626,35 @@ pub(crate) enum FinalizeVerdict {
     CallbackFailed { reason: String },
 }
 
+/// How [`finalize_verdict`] reads child transactions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChildReads {
+    /// [`IAckiNacki::get_internal_children`], as the external path always has.
+    Lenient,
+    /// [`IAckiNacki::get_internal_children_strict`]: an answer that cannot be
+    /// read is an error.
+    Strict,
+}
+
+async fn children_of<C: IAckiNacki + ?Sized>(
+    client: &C,
+    tx: &TxHash,
+    reads: ChildReads,
+) -> Result<Vec<ChildTransaction>, AckiNackiError> {
+    match reads {
+        ChildReads::Lenient => client.get_internal_children(tx).await,
+        ChildReads::Strict => client.get_internal_children_strict(tx).await,
+    }
+}
+
 /// The [`FinalizeVerdict`] on the `finalizeDeposit` transaction `root`;
 /// `None` while the voucher deploy or the callback is not yet visible.
 pub(crate) async fn finalize_verdict<C: IAckiNacki + ?Sized>(
     client: &C,
     root: &TxHash,
+    reads: ChildReads,
 ) -> Result<Option<FinalizeVerdict>, AckiNackiError> {
-    let children = client.get_internal_children(root).await?;
+    let children = children_of(client, root, reads).await?;
     let Some(voucher) = children.first() else {
         // Empty is also "transaction not indexed yet": GraphQL returns
         // `transaction: null` and `parse_internal_children` yields `[]`.
@@ -655,13 +679,15 @@ pub(crate) async fn finalize_verdict<C: IAckiNacki + ?Sized>(
         }));
     }
 
-    let confirms = client.get_internal_children(&deploy.tx_hash).await?;
+    let confirms = children_of(client, &deploy.tx_hash, reads).await?;
     let Some(confirm) = confirms.first() else {
         return Ok(None);
     };
     match &confirm.outcome {
         None => Ok(None),
-        Some(c) if c.is_success() => Ok(Some(FinalizeVerdict::Credited)),
+        Some(c) if c.is_success() => Ok(Some(FinalizeVerdict::Credited {
+            callback: c.clone(),
+        })),
         Some(c) => Ok(Some(FinalizeVerdict::CallbackFailed {
             reason: format!(
                 "confirmDeposit failed (exit_code={:?}, aborted={}) after voucher {} was \
@@ -681,10 +707,12 @@ async fn settle_finalize<C: IAckiNacki>(
     client: &C,
     root: &TxHash,
 ) -> Result<Option<SubmitOutcome>, AckiNackiError> {
-    Ok(finalize_verdict(client, root)
+    Ok(finalize_verdict(client, root, ChildReads::Lenient)
         .await?
         .map(|verdict| match verdict {
-            FinalizeVerdict::Credited => SubmitOutcome::Finalized {
+            FinalizeVerdict::Credited {
+                ..
+            } => SubmitOutcome::Finalized {
                 tx_hash: Some(*root),
             },
             FinalizeVerdict::VoucherExisted => SubmitOutcome::AlreadyFinalized,

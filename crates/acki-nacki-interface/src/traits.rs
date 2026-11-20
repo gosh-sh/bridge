@@ -57,8 +57,30 @@ pub trait IAckiNacki: Send + Sync {
         Err(AckiNackiError::NotImplemented)
     }
 
+    /// [`Self::get_internal_children`] for callers that decide on the answer:
+    /// a message or a transaction the answer has but that cannot be read (no
+    /// abort flag, no id, no destination, an exit code that is not a number)
+    /// is an error, never a default. No transaction in the answer (not
+    /// indexed yet) is no children, as there.
+    async fn get_internal_children_strict(
+        &self,
+        _tx_hash: &TxHash,
+    ) -> Result<Vec<ChildTransaction>> {
+        Err(AckiNackiError::NotImplemented)
+    }
+
     /// State of the account at `address`; `None` when no such account exists.
     async fn get_account_info(&self, _address: &ExtendedAddress) -> Result<Option<AccountInfo>> {
+        Err(AckiNackiError::NotImplemented)
+    }
+
+    /// [`Self::get_account_info`] for callers that decide on the answer: a
+    /// state that cannot be read is an error, never "not active". `None` only
+    /// for an account the node does not know.
+    async fn get_account_info_strict(
+        &self,
+        _address: &ExtendedAddress,
+    ) -> Result<Option<AccountInfo>> {
         Err(AckiNackiError::NotImplemented)
     }
 

@@ -227,6 +227,22 @@ impl IAckiNacki for MockAckiNacki {
             .get(address.account_id())
             .cloned())
     }
+
+    /// The mock holds read values, not answers: nothing is unreadable.
+    async fn get_internal_children_strict(
+        &self,
+        tx_hash: &TxHash,
+    ) -> Result<Vec<ChildTransaction>> {
+        self.get_internal_children(tx_hash).await
+    }
+
+    /// The mock holds read values, not answers: nothing is unreadable.
+    async fn get_account_info_strict(
+        &self,
+        address: &ExtendedAddress,
+    ) -> Result<Option<AccountInfo>> {
+        self.get_account_info(address).await
+    }
 }
 
 /// Mock transaction sender with retry logic

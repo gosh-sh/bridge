@@ -3,7 +3,11 @@
 
 use serde_json::Value;
 
-use crate::types::{ChildOutcome, ChildTransaction, TxHash};
+use crate::{
+    account_reads::{parse_dst_transaction, unreadable},
+    error::Result,
+    types::{ChildOutcome, ChildTransaction, TxHash},
+};
 
 fn tx_hash(id: &str) -> Option<TxHash> {
     let bytes = hex::decode(id.trim_start_matches("0x")).ok()?;
@@ -58,6 +62,74 @@ pub(crate) fn parse_message_dst_transaction(res: &Value) -> Option<ChildOutcome>
         .and_then(child_outcome)
 }
 
+/// [`parse_internal_children`], refusing what it cannot read: an answer
+/// without the transaction field, a transaction without its out-messages, a
+/// message without its type, or an internal one without its id, its
+/// destination or its `dst_transaction` field, and a destination transaction
+/// without its id or its abort flag or with an exit code that is not a
+/// number. A null transaction (not indexed yet) is no children, as there.
+pub(crate) fn parse_internal_children_strict(res: &Value) -> Result<Vec<ChildTransaction>> {
+    let what = "transaction out_messages";
+    let tx = match res.pointer("/blockchain/transaction") {
+        Some(Value::Null) => return Ok(vec![]),
+        Some(tx) if tx.is_object() => tx,
+        _ => return Err(unreadable(what, "no blockchain.transaction in the answer")),
+    };
+    let messages = tx
+        .get("out_messages")
+        .and_then(Value::as_array)
+        .ok_or_else(|| unreadable(what, "no out_messages list"))?;
+    let mut children = Vec::new();
+    for m in messages {
+        let kind = m
+            .get("msg_type_name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| unreadable(what, &format!("a message without its type: {m}")))?;
+        if kind != "Internal" {
+            continue;
+        }
+        let text = |key: &str| {
+            m.get(key)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| unreadable(what, &format!("an internal message without {key}: {m}")))
+        };
+        let outcome = match m.get("dst_transaction") {
+            None => {
+                return Err(unreadable(
+                    what,
+                    &format!("an internal message without dst_transaction: {m}"),
+                ))
+            },
+            Some(Value::Null) => None,
+            Some(tx) => Some(parse_dst_transaction(tx)?),
+        };
+        children.push(ChildTransaction {
+            message_id: text("id")?,
+            dst: text("dst")?,
+            outcome,
+        });
+    }
+    Ok(children)
+}
+
+/// [`parse_message_dst_transaction`], refusing a destination transaction it
+/// cannot read. `None` for a message the node does not know, or one with no
+/// transaction yet.
+pub(crate) fn parse_message_dst_transaction_strict(res: &Value) -> Result<Option<ChildOutcome>> {
+    let what = "message dst_transaction";
+    let message = match res.pointer("/blockchain/message") {
+        Some(Value::Null) => return Ok(None),
+        Some(m) if m.is_object() => m,
+        _ => return Err(unreadable(what, "no blockchain.message in the answer")),
+    };
+    match message.get("dst_transaction") {
+        None => Err(unreadable(what, "no dst_transaction field")),
+        Some(Value::Null) => Ok(None),
+        Some(tx) => parse_dst_transaction(tx).map(Some),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -90,6 +162,96 @@ mod tests {
 
         let unexecuted = json!({ "blockchain": { "message": { "dst_transaction": null } } });
         assert_eq!(parse_message_dst_transaction(&unexecuted), None);
+    }
+
+    #[test]
+    fn the_strict_reading_refuses_a_transaction_it_cannot_read() {
+        let voucher_tx = "cc".repeat(32);
+        let answer = |dst_transaction: Value| {
+            json!({ "blockchain": { "transaction": { "out_messages": [
+                { "id": "ffff", "dst": "", "msg_type_name": "ExtOut", "dst_transaction": null },
+                { "id": "m1", "dst": "0:01", "msg_type_name": "Internal",
+                  "dst_transaction": dst_transaction },
+            ] } } })
+        };
+        let read = parse_internal_children_strict(&answer(
+            json!({ "id": voucher_tx, "aborted": true, "compute": { "exit_code": 51 } }),
+        ))
+        .unwrap();
+        assert_eq!(read.len(), 1, "external out-messages are not children");
+        assert_eq!(read[0].outcome.as_ref().unwrap().exit_code, Some(51));
+        assert!(read[0].outcome.as_ref().unwrap().aborted);
+        let read = parse_internal_children_strict(&answer(Value::Null)).unwrap();
+        assert_eq!(read[0].outcome, None, "not executed yet");
+        // The lenient reading takes a missing abort flag for `false`; the
+        // strict one refuses it, and the rest it cannot read.
+        let no_abort = json!({ "id": voucher_tx, "compute": { "exit_code": 0 } });
+        assert!(
+            !parse_internal_children(&answer(no_abort.clone()))[0]
+                .outcome
+                .as_ref()
+                .unwrap()
+                .aborted
+        );
+        for tx in [
+            no_abort,
+            json!({ "aborted": false }),
+            json!({ "id": "cc", "aborted": false }),
+            json!({ "id": voucher_tx, "aborted": false, "compute": { "exit_code": "0" } }),
+        ] {
+            assert!(
+                parse_internal_children_strict(&answer(tx.clone())).is_err(),
+                "{tx}"
+            );
+        }
+        for broken in [
+            json!({}),
+            json!({ "blockchain": {} }),
+            json!({ "blockchain": { "transaction": {} } }),
+            json!({ "blockchain": { "transaction": { "out_messages": [
+                { "id": "m1", "dst": "0:01", "dst_transaction": null } ] } } }),
+            json!({ "blockchain": { "transaction": { "out_messages": [
+                { "dst": "0:01", "msg_type_name": "Internal", "dst_transaction": null } ] } } }),
+            json!({ "blockchain": { "transaction": { "out_messages": [
+                { "id": "m1", "msg_type_name": "Internal", "dst_transaction": null } ] } } }),
+            json!({ "blockchain": { "transaction": { "out_messages": [
+                { "id": "m1", "dst": "0:01", "msg_type_name": "Internal" } ] } } }),
+        ] {
+            assert!(parse_internal_children_strict(&broken).is_err(), "{broken}");
+        }
+        // Not indexed yet: no children, as in the lenient reading.
+        let unindexed = json!({ "blockchain": { "transaction": null } });
+        assert!(parse_internal_children_strict(&unindexed)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn the_strict_reading_of_a_message_refuses_a_transaction_it_cannot_read() {
+        let tx = |t: Value| json!({ "blockchain": { "message": { "dst_transaction": t } } });
+        let read = parse_message_dst_transaction_strict(&tx(
+            json!({ "id": "bb".repeat(32), "aborted": false, "compute": { "exit_code": 0 } }),
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(read.is_success());
+        assert_eq!(
+            parse_message_dst_transaction_strict(&tx(Value::Null)).unwrap(),
+            None
+        );
+        let unknown = json!({ "blockchain": { "message": null } });
+        assert_eq!(
+            parse_message_dst_transaction_strict(&unknown).unwrap(),
+            None
+        );
+        assert!(
+            parse_message_dst_transaction_strict(&tx(json!({ "id": "bb".repeat(32) }))).is_err()
+        );
+        assert!(
+            parse_message_dst_transaction_strict(&json!({ "blockchain": { "message": {} } }))
+                .is_err()
+        );
+        assert!(parse_message_dst_transaction_strict(&json!({})).is_err());
     }
 
     #[test]

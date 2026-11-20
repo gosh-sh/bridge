@@ -737,8 +737,12 @@ fn build_paid_path<C: IAckiNacki + 'static>(
     let keys_json = std::fs::read_to_string(&keys_path).map_err(|e| {
         anyhow::anyhow!("read the keys of the wallet {address} from {keys_path}: {e}")
     })?;
-    let keys: KeyPair = serde_json::from_str(&keys_json).map_err(|e| {
-        anyhow::anyhow!("parse the keys of the wallet {address} in {keys_path}: {e}")
+    // The parser's message quotes what it met, which may be the secret key.
+    let keys: KeyPair = serde_json::from_str(&keys_json).map_err(|_| {
+        anyhow::anyhow!(
+            "{keys_path} is not a keys file of the wallet {address}: a JSON object with `public` \
+             and `secret` is expected"
+        )
     })?;
     let io = SdkWalletIo::new(reader.clone(), address, keys)?;
     Ok((reader, Some(io)))
@@ -1106,7 +1110,11 @@ mod tests {
         format!("{}::{account}", "cc".repeat(32))
     }
 
-    fn daemon(extra: &[&str]) -> Result<Args, clap::Error> {
+    /// Parsing reads the process's environment: a test that sets a variable
+    /// holds this while it is set, and every parse holds it too.
+    static ENVIRONMENT: Mutex<()> = Mutex::new(());
+
+    fn parse(extra: &[&str]) -> Result<Args, clap::Error> {
         let mut argv = vec![
             "deposit-relayer",
             "daemon",
@@ -1121,6 +1129,11 @@ mod tests {
         ];
         argv.extend_from_slice(extra);
         Args::try_parse_from(argv)
+    }
+
+    fn daemon(extra: &[&str]) -> Result<Args, clap::Error> {
+        let _environment = ENVIRONMENT.lock().unwrap_or_else(|e| e.into_inner());
+        parse(extra)
     }
 
     fn wallet_args(args: Args) -> WalletArgs {
@@ -1165,6 +1178,67 @@ mod tests {
         assert!(none.an_wallet.is_none() && none.an_wallet_keys.is_none());
         let off = wallet_args(daemon(&["--wallet-max-sends-per-day", "0"]).unwrap());
         assert_eq!(off.wallet_max_sends_per_day, 0);
+    }
+
+    /// `requires` holds for values given through the environment as it does
+    /// for flags.
+    #[test]
+    fn the_wallet_and_its_keys_from_the_environment_are_given_together() {
+        let _environment = ENVIRONMENT.lock().unwrap_or_else(|e| e.into_inner());
+        let address = wallet(&"dd".repeat(32));
+        for (name, value) in [
+            ("AN_WALLET", address.as_str()),
+            ("AN_WALLET_KEYS", "/keys/wallet.json"),
+        ] {
+            std::env::set_var(name, value);
+            let parsed = parse(&[]);
+            std::env::remove_var(name);
+            let err = parsed.unwrap_err();
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "{name}: {err}"
+            );
+        }
+        std::env::set_var("AN_WALLET", &address);
+        std::env::set_var("AN_WALLET_KEYS", "/keys/wallet.json");
+        std::env::set_var("WALLET_MAX_SENDS_PER_DAY", "0");
+        let parsed = parse(&[]);
+        for name in ["AN_WALLET", "AN_WALLET_KEYS", "WALLET_MAX_SENDS_PER_DAY"] {
+            std::env::remove_var(name);
+        }
+        let both = wallet_args(parsed.unwrap());
+        assert_eq!(both.an_wallet.as_deref(), Some(address.as_str()));
+        assert_eq!(
+            both.an_wallet_keys,
+            Some(PathBuf::from("/keys/wallet.json"))
+        );
+        assert_eq!(both.wallet_max_sends_per_day, 0);
+    }
+
+    /// A wallet keys file that is not one is named by its path, without
+    /// what is in it: a parser's message quotes the content it met.
+    #[test]
+    fn a_wallet_keys_file_that_is_not_one_is_refused_without_its_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = "5ec2e7".repeat(10);
+        let path = dir.path().join("wallet.keys.json");
+        std::fs::write(&path, format!("\"{secret}\"")).unwrap();
+        let args = wallet_args(
+            daemon(&[
+                "--an-wallet",
+                &wallet(&"dd".repeat(32)),
+                "--an-wallet-keys",
+                path.to_str().unwrap(),
+            ])
+            .unwrap(),
+        );
+        let err = build_paid_path(Arc::new(MockAckiNacki::new()), &live_config(&args))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains(path.to_str().unwrap()), "{err}");
+        assert!(!err.contains(&secret), "{err}");
     }
 
     fn keys_file(dir: &Path) -> PathBuf {

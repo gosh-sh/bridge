@@ -19,7 +19,9 @@
 //! - `daemon` — long-running loop: listen → collect the receipt proof → submit,
 //!   with exponential backoff and SIGINT/SIGTERM-aware shutdown. Live submit
 //!   uses tvm_client 3.0 (`dapp_id::account_id` addresses); pass `--dry-run` to
-//!   mock the AN side.
+//!   mock the AN side. A deposit an external message cannot carry is sent from
+//!   the operator's wallet (`--an-wallet`, `--an-wallet-keys`), at most
+//!   `--wallet-max-sends-per-day` times in any 24 hours.
 //!
 //! - `status` — print the state file path.
 //!
@@ -36,16 +38,17 @@ use std::{
     time::Duration,
 };
 
-use acki_nacki_interface::{TvmAckiNacki, TvmClientConfig};
+use acki_nacki_interface::{IAckiNacki, TvmAckiNacki, TvmClientConfig};
 use alloy::{primitives::Address, providers::ProviderBuilder};
 use clap::{Parser, Subcommand};
 use deposit_relayer_daemon::{
     bridge_abi, check_gas_credit, fetch_deposit_from_receipt, prepare_dir,
-    refuse_unrecognised_state, resolve_from_block, AnConfig, AnInterfaceSubmitter, AnSubmitConfig,
-    AnSubmitter, BackoffConfig, DeploymentIdentity, DepositSource, DepositWitness, EthLogSource,
-    MockAnSubmitter, ReceiptWitnessBuilder, Relayer, RelayerConfig, RelayerMetrics, RelayerState,
-    ServiceDirs, StateLock, SubmitOutcome, WitnessBuilder, BRIDGE_DEPLOY_BLOCK_ENV,
-    LOG_FILE_PREFIX, STATE_FILE_NAME,
+    refuse_unrecognised_state, resolve_from_block,
+    wallet::sdk::{SdkWalletIo, SdkWalletRead},
+    AnConfig, AnInterfaceSubmitter, AnSubmitConfig, AnSubmitter, BackoffConfig, DeploymentIdentity,
+    DepositSource, DepositWitness, EthLogSource, MockAnSubmitter, ReceiptWitnessBuilder, Relayer,
+    RelayerConfig, RelayerMetrics, RelayerState, ServiceDirs, StateLock, SubmitOutcome, WalletIo,
+    WalletRead, WitnessBuilder, BRIDGE_DEPLOY_BLOCK_ENV, LOG_FILE_PREFIX, STATE_FILE_NAME,
 };
 use tracing::{error, info, warn};
 use tvm_client::crypto::KeyPair;
@@ -82,6 +85,26 @@ struct DirArgs {
     /// Created when missing.
     #[arg(long, env = "DEPOSIT_RELAYER_LOG_DIR")]
     log_dir: PathBuf,
+}
+
+/// The operator's wallet of `daemon`: it sends `finalizeDeposit` for a
+/// deposit whose receipt check takes more gas than an external message may
+/// spend, and pays for it.
+#[derive(clap::Args, Debug, Clone)]
+struct WalletArgs {
+    /// The operator's wallet, an `UpdateCustodianMultisigWallet_v2` of one
+    /// custodian (`dapp_id::account_id`). Given with `--an-wallet-keys`;
+    /// checked at start. Without it a deposit that needs a wallet waits in
+    /// `wallet_deposit_ids`. Ignored by `--dry-run`.
+    #[arg(long, env = "AN_WALLET", requires = "an_wallet_keys")]
+    an_wallet: Option<String>,
+    /// Path to the tvm-cli keys JSON of the wallet's custodian.
+    #[arg(long, env = "AN_WALLET_KEYS", requires = "an_wallet")]
+    an_wallet_keys: Option<PathBuf>,
+    /// At most this many sends from the wallet in any 24 hours; `0` keeps
+    /// them off (the wallet is still checked at start).
+    #[arg(long, env = "WALLET_MAX_SENDS_PER_DAY", default_value_t = 20)]
+    wallet_max_sends_per_day: u32,
 }
 
 #[derive(Subcommand, Debug)]
@@ -179,8 +202,11 @@ enum Cmd {
         /// Relayer signer address (`dapp_id::account_id`, SDK 3.0 form).
         #[arg(long, env = "AN_SENDER")]
         an_sender: Option<String>,
+        #[command(flatten)]
+        wallet: Box<WalletArgs>,
         /// Run the submit stage against an in-memory mock AN instead of
-        /// tvm_client.
+        /// tvm_client. Nothing is read from Acki Nacki and nothing is sent
+        /// from a wallet.
         #[arg(long)]
         dry_run: bool,
         #[arg(long, default_value_t = 5)]
@@ -380,6 +406,7 @@ async fn real_main() -> anyhow::Result<()> {
             an_keys_path,
             an_token_bridge,
             an_sender,
+            wallet,
             dry_run,
             backoff_initial_secs,
             backoff_max_secs,
@@ -411,19 +438,13 @@ async fn real_main() -> anyhow::Result<()> {
                 multiplier: backoff_multiplier,
             };
             backoff.validate().map_err(|e| anyhow::anyhow!(e))?;
-            let mut an_cfg = AnConfig::default();
-            if let Some(url) = an_graphql_url {
-                an_cfg.graphql_url = url;
-            }
-            if let Some(path) = an_keys_path {
-                an_cfg.keys_path = path;
-            }
-            if let Some(addr) = an_token_bridge {
-                an_cfg.token_bridge = addr;
-            }
-            if let Some(addr) = an_sender {
-                an_cfg.sender = addr;
-            }
+            let an_cfg = daemon_an_config(
+                an_graphql_url,
+                an_keys_path,
+                an_token_bridge,
+                an_sender,
+                &wallet,
+            );
             run_daemon(
                 service_dirs.state_file(),
                 rpc_url,
@@ -432,6 +453,7 @@ async fn real_main() -> anyhow::Result<()> {
                 confirmations,
                 start_deposit_id,
                 an_cfg,
+                wallet.wallet_max_sends_per_day,
                 dry_run,
                 backoff,
                 force_state,
@@ -647,6 +669,137 @@ async fn prove_one(
     Ok(())
 }
 
+/// The Acki Nacki settings of `daemon`, from its flags.
+fn daemon_an_config(
+    an_graphql_url: Option<String>,
+    an_keys_path: Option<String>,
+    an_token_bridge: Option<String>,
+    an_sender: Option<String>,
+    wallet: &WalletArgs,
+) -> AnConfig {
+    AnConfig {
+        graphql_url: an_graphql_url.unwrap_or_default(),
+        keys_path: an_keys_path.unwrap_or_default(),
+        token_bridge: an_token_bridge.unwrap_or_default(),
+        sender: an_sender.unwrap_or_default(),
+        wallet: wallet.an_wallet.clone().unwrap_or_default(),
+        wallet_keys_path: wallet
+            .an_wallet_keys
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+        ..AnConfig::default()
+    }
+}
+
+/// The wallet path of a live daemon.
+struct PaidPath {
+    /// Reads that need neither the wallet nor its keys: always set, so that
+    /// a recorded send is settled by the wallet recorded with it, whatever
+    /// wallet is configured now, or none.
+    reader: Arc<dyn WalletRead>,
+    /// The operator's wallet and its daily cap, when `--an-wallet` is set.
+    wallet: Option<(Arc<dyn WalletIo>, u32)>,
+}
+
+/// What `--dry-run` runs against: the in-memory mock of the bridge and no
+/// wallet path. Nothing is read from Acki Nacki and nothing is signed or
+/// sent; wallet settings are ignored, with a warning.
+fn dry_run_side(an_cfg: &AnConfig) -> (Arc<MockAnSubmitter>, Option<PaidPath>) {
+    if !an_cfg.wallet.is_empty() || !an_cfg.wallet_keys_path.is_empty() {
+        warn!(
+            wallet = %an_cfg.wallet,
+            "--dry-run ignores --an-wallet and --an-wallet-keys: nothing is read from Acki Nacki \
+             and nothing is sent from a wallet; a deposit that needs a wallet waits in \
+             wallet_deposit_ids"
+        );
+    }
+    (Arc::new(MockAnSubmitter::accepting()), None)
+}
+
+/// The reader of the wallet path and, when `--an-wallet` is set, the
+/// wallet: built from the settings and the keys file, nothing read from the
+/// network yet.
+#[allow(clippy::type_complexity)]
+fn build_paid_path<C: IAckiNacki + 'static>(
+    client: Arc<C>,
+    an_cfg: &AnConfig,
+) -> anyhow::Result<(SdkWalletRead<C>, Option<SdkWalletIo<C>>)> {
+    let reader = SdkWalletRead::new(
+        client,
+        an_cfg.sdk_context()?,
+        an_cfg.token_bridge_address()?,
+        bridge_abi(),
+    )?;
+    let Some((address, keys_path)) = an_cfg.wallet_settings()? else {
+        return Ok((reader, None));
+    };
+    let keys_json = std::fs::read_to_string(&keys_path).map_err(|e| {
+        anyhow::anyhow!("read the keys of the wallet {address} from {keys_path}: {e}")
+    })?;
+    let keys: KeyPair = serde_json::from_str(&keys_json).map_err(|e| {
+        anyhow::anyhow!("parse the keys of the wallet {address} in {keys_path}: {e}")
+    })?;
+    let io = SdkWalletIo::new(reader.clone(), address, keys)?;
+    Ok((reader, Some(io)))
+}
+
+/// The wallet path of a live daemon: the reads always, and the operator's
+/// wallet when it is set, checked before the first tick, whatever its daily
+/// cap. A wallet that fails the check stops the daemon with the reason.
+async fn live_paid_path<C: IAckiNacki + 'static>(
+    client: Arc<C>,
+    an_cfg: &AnConfig,
+    max_sends_per_day: u32,
+) -> anyhow::Result<PaidPath> {
+    let (reader, io) = build_paid_path(client, an_cfg)?;
+    let wallet = match io {
+        None => {
+            info!(
+                "no --an-wallet: a deposit that needs a wallet waits in wallet_deposit_ids; \
+                 configure --an-wallet and --an-wallet-keys, or finalize it by hand with \
+                 finalize-one"
+            );
+            None
+        },
+        Some(io) => {
+            io.check_wallet().await?;
+            info!(
+                wallet = %io.wallet(),
+                max_sends_per_day,
+                "the operator's wallet is a v2 multisig of one custodian with the given key{}",
+                if max_sends_per_day == 0 {
+                    "; sends from it are off (--wallet-max-sends-per-day 0)"
+                } else {
+                    ""
+                },
+            );
+            Some((Arc::new(io) as Arc<dyn WalletIo>, max_sends_per_day))
+        },
+    };
+    Ok(PaidPath {
+        reader: Arc::new(reader),
+        wallet,
+    })
+}
+
+/// `relayer` with the wallet path `paid`, if any.
+fn with_paid_path<S, W, A>(relayer: Relayer<S, W, A>, paid: Option<PaidPath>) -> Relayer<S, W, A>
+where
+    S: DepositSource,
+    W: WitnessBuilder,
+    A: AnSubmitter,
+{
+    let Some(paid) = paid else {
+        return relayer;
+    };
+    let relayer = relayer.with_wallet_reader(paid.reader);
+    match paid.wallet {
+        Some((io, max_sends_per_day)) => relayer.with_wallet(io, max_sends_per_day),
+        None => relayer,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_daemon(
     state_path: PathBuf,
@@ -656,6 +809,7 @@ async fn run_daemon(
     confirmations: u64,
     start_deposit_id: u64,
     an_cfg: AnConfig,
+    wallet_max_sends_per_day: u32,
     dry_run: bool,
     backoff: BackoffConfig,
     force_state: bool,
@@ -702,6 +856,7 @@ async fn run_daemon(
             "running in --dry-run mode: receipt proofs are built from the real chain but deposits \
              are 'finalized' only in an in-memory mock AN"
         );
+        let (submitter, paid) = dry_run_side(&an_cfg);
         run_daemon_loop(
             state_path,
             start_deposit_id,
@@ -714,7 +869,8 @@ async fn run_daemon(
             scan_cursor,
             source,
             witness,
-            Arc::new(MockAnSubmitter::accepting()),
+            submitter,
+            paid,
         )
         .await
     } else {
@@ -736,15 +892,18 @@ async fn run_daemon(
         }
         let keys_json = std::fs::read_to_string(&an_cfg.keys_path)?;
         let keys: KeyPair = serde_json::from_str(&keys_json)?;
-        let tvm = TvmAckiNacki::connect(TvmClientConfig {
-            graphql_endpoints: vec![an_cfg.graphql_url.clone()],
-            keys,
-            bridge_abi: bridge_abi(),
-        })
-        .map_err(|e| anyhow::anyhow!("connect tvm_client: {e}"))?;
+        let tvm = Arc::new(
+            TvmAckiNacki::connect(TvmClientConfig {
+                graphql_endpoints: vec![an_cfg.graphql_url.clone()],
+                keys,
+                bridge_abi: bridge_abi(),
+            })
+            .map_err(|e| anyhow::anyhow!("connect tvm_client: {e}"))?,
+        );
+        let paid = live_paid_path(tvm.clone(), &an_cfg, wallet_max_sends_per_day).await?;
         let submit_cfg = an_cfg.to_submit_config();
         let submitter =
-            AnInterfaceSubmitter::new(Arc::new(tvm), submit_cfg).with_voucher_check(bridge_abi())?;
+            AnInterfaceSubmitter::new(tvm, submit_cfg).with_voucher_check(bridge_abi())?;
         run_daemon_loop(
             state_path,
             start_deposit_id,
@@ -758,6 +917,7 @@ async fn run_daemon(
             source,
             witness,
             Arc::new(submitter),
+            Some(paid),
         )
         .await
     }
@@ -777,6 +937,7 @@ async fn run_daemon_loop<S, W, A>(
     source: Arc<S>,
     witness: Arc<W>,
     submitter: Arc<A>,
+    paid: Option<PaidPath>,
 ) -> anyhow::Result<()>
 where
     S: DepositSource,
@@ -794,7 +955,7 @@ where
         anchor_wait_warn_after_secs,
         scan_cursor: Some(scan_cursor),
     };
-    let mut relayer = Relayer::new(cfg, source, witness, submitter)?;
+    let mut relayer = with_paid_path(Relayer::new(cfg, source, witness, submitter)?, paid);
     let metrics = RelayerMetrics::new();
 
     let shutdown = async {
@@ -921,4 +1082,392 @@ fn init_tracing(log_dir: Option<&Path>) -> std::io::Result<()> {
         },
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use acki_nacki_interface::{
+        types::TxHash, AccountHistory, AckiNackiError, AckiNackiTransaction, ContractCallRequest,
+        MessageInfo, MockAckiNacki, TransactionReceipt, TransactionStatus,
+    };
+    use alloy::primitives::{B256, U256};
+    use async_trait::async_trait;
+    use deposit_relayer_daemon::{
+        state::WalletAttempt, DepositEvent, DepositLogRef, InMemoryDepositSource,
+        MockWitnessBuilder, TickOutcome,
+    };
+
+    use super::*;
+
+    const BRIDGE: &str = "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a";
+    const NOW: u64 = 1_800_000_000;
+
+    fn wallet(account: &str) -> String {
+        format!("{}::{account}", "cc".repeat(32))
+    }
+
+    fn daemon(extra: &[&str]) -> Result<Args, clap::Error> {
+        let mut argv = vec![
+            "deposit-relayer",
+            "daemon",
+            "--state-dir",
+            "/state",
+            "--log-dir",
+            "/log",
+            "--rpc-url",
+            "http://127.0.0.1:1",
+            "--bridge-address",
+            "0x0000000000000000000000000000000000000001",
+        ];
+        argv.extend_from_slice(extra);
+        Args::try_parse_from(argv)
+    }
+
+    fn wallet_args(args: Args) -> WalletArgs {
+        match args.cmd {
+            Cmd::Daemon {
+                wallet, ..
+            } => *wallet,
+            other => panic!("not daemon: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_wallet_and_its_keys_are_given_together() {
+        let address = wallet(&"dd".repeat(32));
+        for one in [vec!["--an-wallet", address.as_str()], vec![
+            "--an-wallet-keys",
+            "/keys/wallet.json",
+        ]] {
+            let err = daemon(&one).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "{err}"
+            );
+        }
+        let both = wallet_args(
+            daemon(&[
+                "--an-wallet",
+                &address,
+                "--an-wallet-keys",
+                "/keys/wallet.json",
+            ])
+            .unwrap(),
+        );
+        assert_eq!(both.an_wallet.as_deref(), Some(address.as_str()));
+        assert_eq!(
+            both.an_wallet_keys,
+            Some(PathBuf::from("/keys/wallet.json"))
+        );
+        assert_eq!(both.wallet_max_sends_per_day, 20);
+        let none = wallet_args(daemon(&[]).unwrap());
+        assert!(none.an_wallet.is_none() && none.an_wallet_keys.is_none());
+        let off = wallet_args(daemon(&["--wallet-max-sends-per-day", "0"]).unwrap());
+        assert_eq!(off.wallet_max_sends_per_day, 0);
+    }
+
+    fn keys_file(dir: &Path) -> PathBuf {
+        let ctx = deposit_relayer_daemon::voucher::offline_context().unwrap();
+        let keys = tvm_client::crypto::generate_random_sign_keys(ctx).unwrap();
+        let path = dir.join("wallet.keys.json");
+        std::fs::write(&path, serde_json::to_vec(&keys).unwrap()).unwrap();
+        path
+    }
+
+    fn live_config(wallet_args: &WalletArgs) -> AnConfig {
+        daemon_an_config(
+            Some("http://127.0.0.1:1/graphql".to_owned()),
+            Some("/keys/sender.json".to_owned()),
+            Some(format!("{BRIDGE}::{BRIDGE}")),
+            Some(wallet(&"ee".repeat(32))),
+            wallet_args,
+        )
+    }
+
+    /// Over the gas an external message may spend: a wallet must send it.
+    fn wallet_deposit(id: u64) -> DepositEvent {
+        DepositEvent {
+            deposit_id: id,
+            token: Address::repeat_byte(0x7c),
+            sender: Address::repeat_byte(0x11),
+            amount: U256::from(1_000_001u64),
+            an_account: B256::repeat_byte(0x33),
+            timestamp: U256::from(1_700_000_000u64),
+            tx_hash: B256::repeat_byte(0xaa),
+            log_index: 250,
+            block_number: 100 + id,
+            block_hash: B256::repeat_byte(0xcd),
+            source_contract: Address::repeat_byte(0x22),
+            source_chain_id: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_with_a_wallet_path_deposit_touches_neither_acki_nacki_nor_the_wallet() {
+        let dir = tempfile::tempdir().unwrap();
+        // The wallet settings point at a keys file that is not there: a dry
+        // run that read them would fail.
+        let args = wallet_args(
+            daemon(&[
+                "--dry-run",
+                "--an-wallet",
+                &wallet(&"dd".repeat(32)),
+                "--an-wallet-keys",
+                dir.path().join("missing.json").to_str().unwrap(),
+            ])
+            .unwrap(),
+        );
+        let an_cfg = daemon_an_config(None, None, None, None, &args);
+        let (submitter, paid) = dry_run_side(&an_cfg);
+        assert!(paid.is_none());
+
+        let source = Arc::new(InMemoryDepositSource::new());
+        source.insert(wallet_deposit(0));
+        let cfg = RelayerConfig {
+            outstanding_backoff_secs: 0,
+            ..RelayerConfig::new(dir.path().join("state.json"))
+        };
+        let mut relayer = with_paid_path(
+            Relayer::new(
+                cfg,
+                source,
+                Arc::new(MockWitnessBuilder::new()),
+                submitter.clone(),
+            )
+            .unwrap(),
+            paid,
+        );
+        assert!(matches!(
+            relayer.tick().await.unwrap(),
+            TickOutcome::WalletNeeded {
+                deposit_id: 0
+            }
+        ));
+        assert_eq!(relayer.state().wallet_deposit_ids, [0]);
+        assert!(
+            !submitter.calls().contains(&"submit"),
+            "{:?}",
+            submitter.calls()
+        );
+    }
+
+    /// Records the reads the wallet path makes, and has nothing to show.
+    #[derive(Default)]
+    struct RecordingClient(Mutex<Vec<String>>);
+
+    #[async_trait]
+    impl IAckiNacki for RecordingClient {
+        async fn send_transaction(
+            &self,
+            _: AckiNackiTransaction,
+        ) -> acki_nacki_interface::Result<TxHash> {
+            Err(AckiNackiError::NotImplemented)
+        }
+
+        async fn call_contract(
+            &self,
+            _: ContractCallRequest,
+        ) -> acki_nacki_interface::Result<TxHash> {
+            Err(AckiNackiError::NotImplemented)
+        }
+
+        async fn get_transaction_status(
+            &self,
+            _: &TxHash,
+        ) -> acki_nacki_interface::Result<TransactionStatus> {
+            Err(AckiNackiError::NotImplemented)
+        }
+
+        async fn get_transaction_receipt(
+            &self,
+            _: &TxHash,
+        ) -> acki_nacki_interface::Result<TransactionReceipt> {
+            Err(AckiNackiError::NotImplemented)
+        }
+
+        async fn wait_for_confirmation(
+            &self,
+            _: &TxHash,
+            _: u64,
+        ) -> acki_nacki_interface::Result<TransactionReceipt> {
+            Err(AckiNackiError::NotImplemented)
+        }
+
+        async fn get_block_number(&self) -> acki_nacki_interface::Result<u64> {
+            Err(AckiNackiError::NotImplemented)
+        }
+
+        async fn get_balance(&self, _: &str) -> acki_nacki_interface::Result<u64> {
+            Err(AckiNackiError::NotImplemented)
+        }
+
+        async fn run_getter(
+            &self,
+            _: &str,
+            _: &str,
+            _: serde_json::Value,
+        ) -> acki_nacki_interface::Result<serde_json::Value> {
+            Err(AckiNackiError::NotImplemented)
+        }
+
+        async fn get_message(
+            &self,
+            message_id: &str,
+        ) -> acki_nacki_interface::Result<Option<MessageInfo>> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("get_message {message_id}"));
+            Ok(None)
+        }
+
+        async fn account_transactions(
+            &self,
+            address: &acki_nacki_interface::ExtendedAddress,
+            _: u64,
+            _: u64,
+        ) -> acki_nacki_interface::Result<AccountHistory> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("account_transactions {address}"));
+            Ok(AccountHistory {
+                transactions: vec![],
+                index_time_unix_min: NOW,
+            })
+        }
+
+        async fn index_time_unix(&self) -> acki_nacki_interface::Result<u64> {
+            self.0.lock().unwrap().push("index_time_unix".to_owned());
+            Ok(NOW)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_daemon_without_wallet_settings_still_resolves_a_saved_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        // A send recorded from wallet A, then a start with no wallet at all.
+        let saved = wallet(&"aa".repeat(32));
+        let deposit = wallet_deposit(0);
+        let mut state = RelayerState::default();
+        state.record_pending(
+            0,
+            NOW - 120,
+            0,
+            Some(DepositLogRef {
+                block_number: deposit.block_number,
+                tx_hash: deposit.tx_hash,
+                log_index: deposit.log_index,
+            }),
+        );
+        state
+            .reserve_wallet_attempt(
+                WalletAttempt {
+                    deposit_id: 0,
+                    message_id: "ab".repeat(32),
+                    expire_unix: NOW + 60,
+                    wallet: saved.clone(),
+                    reserved_unix: 0,
+                    sent: false,
+                },
+                NOW - 120,
+            )
+            .unwrap();
+        state.save(&path).unwrap();
+
+        let none = wallet_args(daemon(&[]).unwrap());
+        let client = Arc::new(RecordingClient::default());
+        let paid = live_paid_path(client.clone(), &live_config(&none), 20)
+            .await
+            .unwrap();
+        assert!(paid.wallet.is_none());
+
+        let source = Arc::new(InMemoryDepositSource::new());
+        source.insert(deposit);
+        let cfg = RelayerConfig {
+            outstanding_backoff_secs: 0,
+            ..RelayerConfig::new(&path)
+        };
+        let submitter = Arc::new(MockAnSubmitter::accepting());
+        let mut relayer = with_paid_path(
+            Relayer::new(
+                cfg,
+                source,
+                Arc::new(MockWitnessBuilder::new()),
+                submitter.clone(),
+            )
+            .unwrap()
+            .with_clock(|| NOW),
+            Some(paid),
+        );
+        assert!(matches!(
+            relayer.tick().await.unwrap(),
+            TickOutcome::WalletWaiting {
+                deposit_id: 0,
+                ..
+            }
+        ));
+        let calls = client.0.lock().unwrap().clone();
+        assert_eq!(calls, [
+            format!("get_message {}", "ab".repeat(32)),
+            format!("account_transactions {saved}"),
+            "index_time_unix".to_owned(),
+        ]);
+        assert!(
+            relayer.state().open_wallet_attempt(0).is_some(),
+            "still open"
+        );
+        assert!(!submitter.calls().contains(&"submit"));
+    }
+
+    #[tokio::test]
+    async fn a_wallet_that_cannot_send_stops_the_daemon_before_its_first_tick() {
+        let dir = tempfile::tempdir().unwrap();
+        let account = "dd".repeat(32);
+        let keys = keys_file(dir.path());
+        let args = wallet_args(
+            daemon(&[
+                "--an-wallet",
+                &wallet(&account),
+                "--an-wallet-keys",
+                keys.to_str().unwrap(),
+                "--wallet-max-sends-per-day",
+                "0",
+            ])
+            .unwrap(),
+        );
+        let an_cfg = live_config(&args);
+        // Built from the settings and the keys, even with sends off.
+        let (_, io) = build_paid_path(Arc::new(MockAckiNacki::new()), &an_cfg).unwrap();
+        assert_eq!(io.unwrap().wallet(), wallet(&account));
+        // Checked before the first tick, even with sends off.
+        let client = Arc::new(MockAckiNacki::new());
+        client.set_account(&account, acki_nacki_interface::AccountInfo {
+            active: false,
+            code_hash: None,
+            data: None,
+        });
+        let err = live_paid_path(client, &an_cfg, 0)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err.contains(&wallet(&account)) && err.contains("not active"),
+            "{err}"
+        );
+        // Keys that cannot be read stop it too, naming the file.
+        let missing = dir.path().join("missing.json");
+        let cfg = AnConfig {
+            wallet_keys_path: missing.display().to_string(),
+            ..an_cfg
+        };
+        let err = build_paid_path(Arc::new(MockAckiNacki::new()), &cfg)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains(&missing.display().to_string()), "{err}");
+    }
 }

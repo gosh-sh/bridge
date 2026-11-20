@@ -43,11 +43,16 @@ pub struct SignedSend {
     pub value: u64,
 }
 
-/// A local run of a message on an account's current state.
+/// A local run of a message on an account's current state. What the run
+/// covers is the method's to say: [`WalletIo::dry_run_bridge`] and
+/// [`WalletIo::dry_run_wallet`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LocalRun {
-    /// The run ended without an exception.
+    /// The run, as far as its method requires, ended without an exception
+    /// and without an abort.
     pub ok: bool,
+    /// The run's exit code. With `ok: false`, the code it failed with
+    /// whenever there is one.
     pub exit_code: Option<i32>,
 }
 
@@ -75,6 +80,9 @@ pub enum SendAnswer {
 /// voucher's callback message (`confirmTokenDeposit`): the values the bridge
 /// proved and passed to the voucher. Never from a witness: a self-consistent
 /// file with a forged header and a real `depositId` leads to the real voucher.
+/// The last two fields come from the bridge transaction that took the
+/// callback, so the owner can see why it failed: a recovery mint may be
+/// refused by the same limit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecoveryDetails {
     pub chain_id: u64,
@@ -88,6 +96,10 @@ pub struct RecoveryDetails {
     /// The token is USDC. On this version of the bridge it always is: it
     /// registers no other deposit token.
     pub usdc: bool,
+    /// Hash of the bridge transaction that took the callback, when known.
+    pub callback_tx: Option<String>,
+    /// That transaction's exit code, when it has one.
+    pub callback_exit_code: Option<i32>,
 }
 
 /// What an existing voucher says about its deposit.
@@ -122,7 +134,9 @@ pub enum AttemptFate {
     /// minted.
     VoucherNotDeployed { reason: String },
     /// The voucher existed already (exit 51) or its callback failed after our
-    /// send: the voucher's own callback decides.
+    /// send: the voucher's own callback decides. Never
+    /// [`VoucherOutcome::Absent`]: a voucher the transactions show and the
+    /// account state does not is [`AttemptFate::InDoubt`].
     Voucher(VoucherOutcome),
     /// The node did not take the message; the deposit's attempt is released.
     NotTaken { reason: String },
@@ -149,10 +163,17 @@ pub enum Prepared {
     WalletShort { reason: String },
 }
 
-/// The voucher's original callback into the bridge.
+/// The voucher's original callback into the bridge: the message the voucher's
+/// successful constructor sent, and the bridge transaction that took it. It
+/// exists only once that transaction is found: while the message or its
+/// transaction is not visible, [`WalletRead::voucher_callback`] answers
+/// `Ok(None)`, never a `Callback`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Callback {
-    /// The bridge transaction that took the callback succeeded.
+    /// `true` only for a bridge transaction that was found, is not aborted and
+    /// has exit code zero; `false` only for one that was found and is aborted
+    /// or has a non-zero exit code. A failed callback leads the bridge owner
+    /// to mint by hand, so `false` is never a guess.
     pub success: bool,
     /// Decoded from the callback message's body.
     pub details: RecoveryDetails,
@@ -161,20 +182,27 @@ pub struct Callback {
 /// The bridge transaction that took the wallet's internal message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BridgeTx {
+    /// The bridge transaction's hash.
     pub hash: TxHash,
+    /// The transaction was aborted.
     pub aborted: bool,
+    /// The compute phase's exit code. `None` when the node reported none; the
+    /// flow then judges the transaction by `aborted` alone.
     pub exit_code: Option<i32>,
 }
 
 /// What a bridge transaction that exited 0 led to: the verdicts
 /// `settle_finalize` reaches for the external path, seen by the wallet path.
+/// See [`WalletRead::settle`] for what each requires.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Settled {
-    /// The voucher was deployed and its callback minted.
+    /// The voucher was deployed, and its callback's transaction was found and
+    /// succeeded: the callback minted.
     Credited,
     /// The voucher deploy failed; nothing was minted.
     VoucherNotDeployed { reason: String },
-    /// The voucher was deployed and its callback failed.
+    /// The voucher was deployed, and its callback's transaction was found and
+    /// failed.
     CallbackFailed,
     /// The voucher's constructor had run before (exit 51).
     VoucherExisted,
@@ -194,7 +222,14 @@ pub trait WalletRead: Send + Sync {
     /// successful constructor of this very voucher, and the bridge
     /// transaction that took it, followed from the voucher's own account. It
     /// is chosen by where it comes from, never by method name or selector; its
-    /// details are decoded from that message's body. `Ok(None)`: not found.
+    /// details are decoded from that message's body.
+    ///
+    /// `Ok(Some(_))` only once the bridge transaction that took the message is
+    /// found, with [`Callback::success`] read from that transaction: `true`
+    /// for one not aborted with exit code zero, `false` for one aborted or
+    /// with a non-zero exit code. `Ok(None)`: the message, or its bridge
+    /// transaction, is not found (yet). A message found whose transaction is
+    /// not visible is `Ok(None)`, never a failed callback.
     async fn voucher_callback(
         &self,
         id: &DepositIdentity,
@@ -216,12 +251,28 @@ pub trait WalletRead: Send + Sync {
         message_id: &str,
     ) -> Result<Option<TxHash>, RelayerError>;
 
-    /// The bridge transaction that took the internal message `wallet_tx` sent.
-    /// `Ok(None)`: not visible yet.
+    /// The bridge transaction that took the internal message `wallet_tx` sent
+    /// to the bridge. `Ok(None)`: the bridge's transaction for that message is
+    /// not visible (yet). A wallet transaction that sent no message to the
+    /// bridge at all is an `Err` that says so: it cannot be the transaction of
+    /// this attempt.
     async fn bridge_tx(&self, wallet_tx: &TxHash) -> Result<Option<BridgeTx>, RelayerError>;
 
-    /// The verdict on a bridge transaction that exited 0. `Ok(None)` while the
-    /// voucher deploy or its callback is not visible yet.
+    /// The verdict on a bridge transaction that exited 0, from the
+    /// transactions it set off:
+    ///
+    /// - [`Settled::Credited`] only when the voucher deploy succeeded and the
+    ///   callback's transaction was found and succeeded (not aborted, exit code
+    ///   zero);
+    /// - [`Settled::CallbackFailed`] only when the voucher deploy succeeded and
+    ///   the callback's transaction was found and failed (aborted, or a
+    ///   non-zero exit code);
+    /// - [`Settled::VoucherExisted`] when the voucher deploy failed with exit
+    ///   51, [`Settled::VoucherNotDeployed`] when it failed otherwise.
+    ///
+    /// `Ok(None)` while the voucher deploy or the callback's transaction is
+    /// not visible yet. A client that cannot read child transactions is an
+    /// `Err`, never a verdict.
     async fn settle(&self, bridge_tx: &TxHash) -> Result<Option<Settled>, RelayerError>;
 
     /// `true` only when it is confirmed that `attempt`'s message never
@@ -230,16 +281,19 @@ pub trait WalletRead: Send + Sync {
     /// 1. the index time, read first, is more than 60 seconds past
     ///    `attempt.expire_unix`;
     /// 2. then the whole transaction history of `attempt.wallet` (the wallet
-    ///    saved with the attempt, whatever wallet is configured now) over the
-    ///    message's lifetime, from `reserved_unix` to `expire_unix`, is read,
-    ///    and the index time that history was read at is also more than 60
-    ///    seconds past `expire_unix`;
+    ///    saved with the attempt, whatever wallet is configured now) is read
+    ///    over the window from `reserved_unix - 3600` (saturating at zero) to
+    ///    `expire_unix + 60`, both ends inclusive, and the index time that
+    ///    history was read at is also more than 60 seconds past `expire_unix`;
     /// 3. it has no transaction for `attempt.message_id`.
     ///
     /// The other order is wrong: the index can catch up between the two
     /// reads, and an empty history read before that would release the
-    /// attempt. Any read error, or a client that cannot read histories, is
-    /// `Ok(false)`: not confirmed.
+    /// attempt. The window starts an hour early because `reserved_unix` is the
+    /// relayer's clock, which may run ahead of the chain's. The message cannot
+    /// run before it was signed or after it expired, so a wider window cannot
+    /// hide its transaction and a narrower one can. Any read error, or a
+    /// client that cannot read histories, is `Ok(false)`: not confirmed.
     async fn absence_confirmed(&self, attempt: &WalletAttempt) -> Result<bool, RelayerError>;
 }
 
@@ -249,8 +303,12 @@ pub trait WalletIo: WalletRead {
     /// The sending wallet, `dapp_id::account_id`.
     fn wallet(&self) -> String;
 
-    /// Runs `finalizeDeposit` locally on the bridge account's current state,
-    /// as an internal message from the wallet that carries `value`.
+    /// Runs `finalizeDeposit` locally on the bridge account's current state:
+    /// the internal message from the wallet with `value` attached, with the
+    /// gas that `value` buys, not unlimited gas, at least as far as the point
+    /// where the bridge accepts the message (`tvm.accept()`). `ok: true` only
+    /// if it got there without an exception; `ok: false` carries the exit
+    /// code whenever there is one.
     async fn dry_run_bridge(
         &self,
         witness: &DepositWitness,
@@ -261,7 +319,14 @@ pub trait WalletIo: WalletRead {
     /// bridge with `value` attached. Sends nothing.
     async fn sign(&self, witness: &DepositWitness, value: u64) -> Result<SignedSend, RelayerError>;
 
-    /// Runs the signed message locally on the wallet account's current state.
+    /// Runs the signed message locally on the wallet account's current state,
+    /// as the whole transaction it would be: compute phase, action phase and
+    /// fees, the wallet's top-up from its SHELL reserve included. A compute
+    /// phase alone does not do. A wallet whose balance is exactly the value it
+    /// has to send, with no top-up, fails this run: the forwarding fee and the
+    /// wallet's own execution are paid on top. `ok: true` only if the
+    /// transaction neither throws nor aborts; `ok: false` carries the exit code
+    /// whenever there is one.
     async fn dry_run_wallet(&self, msg: &SignedSend) -> Result<LocalRun, RelayerError>;
 
     /// Hands exactly this message to the node, once, and classifies the

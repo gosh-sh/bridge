@@ -1,0 +1,795 @@
+use alloy::primitives::{Address, Bytes, B256};
+use deposit_receipt::MAX_MESSAGE_BASE64;
+
+use super::*;
+use crate::wallet::{
+    fake::{identity_arg, witness_arg, FakeWalletIo, FakeWalletRead},
+    BridgeTx, Callback, LocalRun,
+};
+
+const WALLET_A: &str = "0:aa::bb";
+const WALLET_B: &str = "0:cc::dd";
+const WALLET_TX: TxHash = [0x11; 32];
+const BRIDGE_TX: TxHash = [0x22; 32];
+const CHAIN_ID: u64 = 11_155_111;
+const DEPOSIT_ID: u64 = 7;
+
+fn evm_bridge() -> Address {
+    Address::repeat_byte(0x32)
+}
+
+fn id() -> DepositIdentity {
+    DepositIdentity {
+        deposit_id: U256::from(DEPOSIT_ID),
+        contract_addr: U256::from_be_slice(evm_bridge().as_slice()),
+        chain_id: U256::from(CHAIN_ID),
+    }
+}
+
+/// Over the gas credit, within a transaction: a wallet-path deposit.
+fn witness() -> DepositWitness {
+    let w = DepositWitness {
+        chain_id: CHAIN_ID,
+        block_number: 1,
+        block_hash: B256::repeat_byte(0xcd),
+        header: Bytes::from(vec![0xf9; 600]),
+        tx_index: 0,
+        receipt_proof: vec![Bytes::from(vec![0xf8; 100])],
+        log_index: 300,
+    };
+    assert!(w.needs_wallet());
+    w
+}
+
+/// What the voucher's callback carried: none of it is in the witness.
+fn usdc_details() -> RecoveryDetails {
+    RecoveryDetails {
+        chain_id: CHAIN_ID,
+        evm_bridge: evm_bridge(),
+        deposit_id: DEPOSIT_ID,
+        recipient: format!("0:{}", "77".repeat(32)),
+        amount: 1_000_000,
+        evm_token: Address::repeat_byte(0x1c),
+        usdc: true,
+        callback_tx: Some("cc".repeat(32)),
+        // ERR_TVL_CAP: a recovery mint checks it too.
+        callback_exit_code: Some(235),
+    }
+}
+
+fn other_token_details() -> RecoveryDetails {
+    RecoveryDetails {
+        usdc: false,
+        evm_token: Address::repeat_byte(0x5e),
+        ..usdc_details()
+    }
+}
+
+fn callback(success: bool) -> Callback {
+    Callback {
+        success,
+        details: usdc_details(),
+    }
+}
+
+fn signed() -> SignedSend {
+    SignedSend {
+        boc_base64: "A".repeat(1_000),
+        message_id: "ab".repeat(32),
+        expire_unix: 2_000_000,
+        value: witness().wallet_value(),
+    }
+}
+
+fn attempt(wallet: &str) -> WalletAttempt {
+    WalletAttempt {
+        deposit_id: DEPOSIT_ID,
+        message_id: signed().message_id,
+        expire_unix: 2_000_000,
+        wallet: wallet.to_owned(),
+        reserved_unix: 1_999_000,
+        sent: true,
+    }
+}
+
+fn bridge_tx(aborted: bool, exit_code: Option<i32>) -> BridgeTx {
+    BridgeTx {
+        hash: BRIDGE_TX,
+        aborted,
+        exit_code,
+    }
+}
+
+fn refused(exit_code: i32) -> LocalRun {
+    LocalRun {
+        ok: false,
+        exit_code: Some(exit_code),
+    }
+}
+
+fn accepted() -> SendAnswer {
+    SendAnswer::Accepted {
+        tx_hash: "ee".repeat(32),
+    }
+}
+
+/// Scripts a wallet whose message the node took, whose transaction showed
+/// and whose bridge transaction exited 0.
+fn sent_and_taken(io: &FakeWalletIo) {
+    io.answer_await_sent(Ok(Some(WALLET_TX)))
+        .answer_bridge_tx(Ok(Some(bridge_tx(false, Some(0)))));
+}
+
+async fn run_prepare(
+    script: fn(&FakeWalletIo),
+) -> (Result<Prepared, RelayerError>, Vec<&'static str>) {
+    let io = FakeWalletIo::new(WALLET_A);
+    script(&io);
+    let result = prepare(&io, &id(), &witness()).await;
+    (result, io.calls())
+}
+
+#[tokio::test]
+async fn prepare_runs_its_five_checks_in_order_and_stops_at_the_first_refusal() {
+    let io = FakeWalletIo::new(WALLET_A);
+    let w = witness();
+    let Prepared::Ready(msg) = prepare(&io, &id(), &w).await.unwrap() else {
+        panic!("every check passes");
+    };
+    assert_eq!(io.calls(), [
+        "voucher_active",
+        "dry_run_bridge",
+        "sign",
+        "dry_run_wallet"
+    ]);
+    let value = format!("{} {}", w.wallet_value(), witness_arg(&w));
+    assert_eq!(io.args("voucher_active"), [identity_arg(&id())]);
+    assert_eq!(io.args("dry_run_bridge"), [value.as_str()]);
+    assert_eq!(io.args("sign"), [value.as_str()]);
+    assert_eq!(io.args("dry_run_wallet"), [msg.message_id.as_str()]);
+    assert!(io.sent_message_ids().is_empty());
+
+    let (got, calls) = run_prepare(|io| {
+        io.answer_voucher_active(Ok(true))
+            .answer_voucher_callback(Ok(Some(callback(true))));
+    })
+    .await;
+    assert_eq!(
+        got.unwrap(),
+        Prepared::VoucherExists(VoucherOutcome::Credited)
+    );
+    assert_eq!(calls, ["voucher_active", "voucher_callback"]);
+
+    let (got, calls) = run_prepare(|io| {
+        io.answer_dry_run_bridge(Ok(refused(231)));
+    })
+    .await;
+    assert!(matches!(got.unwrap(), Prepared::BridgeRefused { .. }));
+    assert_eq!(calls, ["voucher_active", "dry_run_bridge"]);
+
+    let (got, calls) = run_prepare(|io| {
+        io.answer_sign(Ok(SignedSend {
+            boc_base64: "A".repeat(MAX_MESSAGE_BASE64 + 1),
+            ..signed()
+        }));
+    })
+    .await;
+    assert!(matches!(got.unwrap(), Prepared::TooLarge { .. }));
+    assert_eq!(calls, ["voucher_active", "dry_run_bridge", "sign"]);
+
+    let (got, calls) = run_prepare(|io| {
+        io.answer_dry_run_wallet(Ok(refused(100)));
+    })
+    .await;
+    assert!(matches!(got.unwrap(), Prepared::WalletShort { .. }));
+    assert_eq!(calls, [
+        "voucher_active",
+        "dry_run_bridge",
+        "sign",
+        "dry_run_wallet"
+    ]);
+}
+
+#[tokio::test]
+async fn an_unreadable_voucher_stops_prepare_with_an_error() {
+    let (got, calls) = run_prepare(|io| {
+        io.answer_voucher_active(Err("the voucher account could not be read"));
+    })
+    .await;
+    assert!(got.is_err());
+    assert_eq!(calls, ["voucher_active"]);
+
+    // A voucher that is there but whose callback cannot be read stops it
+    // too: neither dry run follows.
+    let (got, calls) = run_prepare(|io| {
+        io.answer_voucher_active(Ok(true))
+            .answer_voucher_callback(Err("the voucher's history could not be read"));
+    })
+    .await;
+    assert!(got.is_err());
+    assert_eq!(calls, ["voucher_active", "voucher_callback"]);
+}
+
+#[tokio::test]
+async fn a_bridge_dry_run_refusal_signs_nothing() {
+    let (got, calls) = run_prepare(|io| {
+        io.answer_dry_run_bridge(Ok(refused(231)));
+    })
+    .await;
+    assert_eq!(got.unwrap(), Prepared::BridgeRefused {
+        exit_code: Some(231)
+    });
+    assert_eq!(calls, ["voucher_active", "dry_run_bridge"]);
+
+    let (got, calls) = run_prepare(|io| {
+        io.answer_dry_run_bridge(Err("the bridge account could not be read"));
+    })
+    .await;
+    assert!(got.is_err());
+    assert_eq!(calls, ["voucher_active", "dry_run_bridge"]);
+}
+
+#[tokio::test]
+async fn a_message_over_64000_characters_is_too_large() {
+    let (got, calls) = run_prepare(|io| {
+        io.answer_sign(Ok(SignedSend {
+            boc_base64: "A".repeat(64_001),
+            ..signed()
+        }));
+    })
+    .await;
+    let Prepared::TooLarge {
+        reason,
+    } = got.unwrap()
+    else {
+        panic!("64,001 characters are over the limit");
+    };
+    assert!(reason.contains("64001"), "{reason}");
+    assert_eq!(calls, ["voucher_active", "dry_run_bridge", "sign"]);
+
+    let (got, calls) = run_prepare(|io| {
+        io.answer_sign(Ok(SignedSend {
+            boc_base64: "A".repeat(64_000),
+            ..signed()
+        }));
+    })
+    .await;
+    assert!(matches!(got.unwrap(), Prepared::Ready(_)));
+    assert_eq!(calls.last(), Some(&"dry_run_wallet"));
+
+    let (got, calls) = run_prepare(|io| {
+        io.answer_sign(Err("the key could not sign"));
+    })
+    .await;
+    assert!(got.is_err());
+    assert_eq!(calls, ["voucher_active", "dry_run_bridge", "sign"]);
+}
+
+#[tokio::test]
+async fn a_wallet_dry_run_refusal_is_wallet_short() {
+    let (got, _) = run_prepare(|io| {
+        io.answer_dry_run_wallet(Ok(refused(100)));
+    })
+    .await;
+    let Prepared::WalletShort {
+        reason,
+    } = got.unwrap()
+    else {
+        panic!("the wallet's run failed");
+    };
+    assert!(reason.contains("100"), "{reason}");
+
+    let (got, calls) = run_prepare(|io| {
+        io.answer_dry_run_wallet(Err("the wallet account could not be read"));
+    })
+    .await;
+    assert!(got.is_err());
+    assert_eq!(calls.last(), Some(&"dry_run_wallet"));
+}
+
+#[tokio::test]
+async fn an_aborted_answer_ends_the_attempt_without_waiting_for_a_transaction() {
+    let io = FakeWalletIo::new(WALLET_A);
+    sent_and_taken(&io);
+    let answer = SendAnswer::WalletRefused {
+        reason: "aborted = true".to_owned(),
+    };
+    let fate = after_send(&io, &id(), &signed(), answer).await.unwrap();
+    assert_eq!(fate, AttemptFate::WalletRefused {
+        reason: "aborted = true".to_owned()
+    });
+    assert!(io.calls().is_empty(), "{:?}", io.calls());
+}
+
+#[tokio::test]
+async fn a_duplicate_message_answer_leaves_the_attempt_in_doubt() {
+    for code in ["DUPLICATE_MESSAGE", "MESSAGE_EXPIRED"] {
+        let io = FakeWalletIo::new(WALLET_A);
+        sent_and_taken(&io);
+        let answer = SendAnswer::InDoubt {
+            reason: code.to_owned(),
+        };
+        let fate = after_send(&io, &id(), &signed(), answer).await.unwrap();
+        assert_eq!(fate, AttemptFate::InDoubt {
+            reason: code.to_owned()
+        });
+        assert!(io.calls().is_empty(), "{:?}", io.calls());
+    }
+}
+
+#[tokio::test]
+async fn a_queue_overflow_answer_is_not_taken() {
+    let io = FakeWalletIo::new(WALLET_A);
+    sent_and_taken(&io);
+    let answer = SendAnswer::NotTaken {
+        reason: "QUEUE_OVERFLOW".to_owned(),
+    };
+    let fate = after_send(&io, &id(), &signed(), answer).await.unwrap();
+    assert_eq!(fate, AttemptFate::NotTaken {
+        reason: "QUEUE_OVERFLOW".to_owned()
+    });
+    assert!(io.calls().is_empty(), "{:?}", io.calls());
+}
+
+#[tokio::test]
+async fn a_refused_bridge_transaction_is_not_settled() {
+    // Paused after the dry run: aborted with the bridge's code. A non-zero
+    // exit code is a refusal even where the transaction is not marked
+    // aborted, and an aborted one is a refusal whatever its exit code.
+    for tx in [
+        bridge_tx(true, Some(231)),
+        bridge_tx(false, Some(231)),
+        bridge_tx(true, None),
+        bridge_tx(true, Some(0)),
+    ] {
+        let io = FakeWalletIo::new(WALLET_A);
+        io.answer_await_sent(Ok(Some(WALLET_TX)))
+            .answer_bridge_tx(Ok(Some(tx.clone())))
+            .answer_settle(Ok(Some(Settled::Credited)));
+        let fate = after_send(&io, &id(), &signed(), accepted()).await.unwrap();
+        assert!(
+            matches!(&fate, AttemptFate::BridgeRefused { exit_code, .. }
+                if *exit_code == tx.exit_code),
+            "{tx:?}: {fate:?}"
+        );
+        assert_eq!(io.calls(), ["await_sent", "bridge_tx"], "{tx:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_credited_send_is_credited() {
+    let io = FakeWalletIo::new(WALLET_A);
+    sent_and_taken(&io);
+    io.answer_settle(Ok(Some(Settled::Credited)));
+    let fate = after_send(&io, &id(), &signed(), accepted()).await.unwrap();
+    assert_eq!(fate, AttemptFate::Credited {
+        bridge_tx: BRIDGE_TX
+    });
+    assert_eq!(io.args("bridge_tx"), [hex::encode(WALLET_TX)]);
+    assert_eq!(io.args("settle"), [hex::encode(BRIDGE_TX)]);
+
+    let io = FakeWalletIo::new(WALLET_A);
+    sent_and_taken(&io);
+    io.answer_settle(Ok(Some(Settled::VoucherNotDeployed {
+        reason: "cell underflow".to_owned(),
+    })));
+    let fate = after_send(&io, &id(), &signed(), accepted()).await.unwrap();
+    assert_eq!(fate, AttemptFate::VoucherNotDeployed {
+        reason: "cell underflow".to_owned()
+    });
+}
+
+#[tokio::test]
+async fn an_accepted_send_waits_for_the_wallet_transaction_before_the_bridges() {
+    let io = FakeWalletIo::new(WALLET_A);
+    sent_and_taken(&io);
+    io.answer_send(accepted())
+        .answer_settle(Ok(Some(Settled::Credited)));
+    let msg = signed();
+    let answer = io.send(&msg).await;
+    let fate = after_send(&io, &id(), &msg, answer).await.unwrap();
+    assert!(matches!(fate, AttemptFate::Credited { .. }), "{fate:?}");
+    assert_eq!(io.calls(), ["send", "await_sent", "bridge_tx", "settle"]);
+    assert_eq!(io.args("await_sent"), [format!(
+        "{} {}",
+        msg.message_id,
+        "ee".repeat(32)
+    )]);
+    assert_eq!(io.sent_message_ids(), [msg.message_id]);
+}
+
+#[tokio::test]
+async fn an_accepted_send_whose_transaction_never_shows_is_in_doubt() {
+    let io = FakeWalletIo::new(WALLET_A);
+    io.answer_await_sent(Ok(None));
+    let fate = after_send(&io, &id(), &signed(), accepted()).await.unwrap();
+    assert!(matches!(fate, AttemptFate::InDoubt { .. }), "{fate:?}");
+    assert_eq!(io.calls(), ["await_sent"]);
+
+    // The wallet's transaction shows, the bridge's does not yet.
+    let io = FakeWalletIo::new(WALLET_A);
+    io.answer_await_sent(Ok(Some(WALLET_TX)))
+        .answer_bridge_tx(Ok(None));
+    let fate = after_send(&io, &id(), &signed(), accepted()).await.unwrap();
+    assert!(matches!(fate, AttemptFate::InDoubt { .. }), "{fate:?}");
+    assert_eq!(io.calls(), ["await_sent", "bridge_tx"]);
+
+    // The bridge exited 0, the voucher's verdict is not visible yet.
+    let io = FakeWalletIo::new(WALLET_A);
+    sent_and_taken(&io);
+    io.answer_settle(Ok(None));
+    let fate = after_send(&io, &id(), &signed(), accepted()).await.unwrap();
+    assert!(matches!(fate, AttemptFate::InDoubt { .. }), "{fate:?}");
+    assert_eq!(io.calls(), ["await_sent", "bridge_tx", "settle"]);
+
+    // Each read after the send that fails is an error, never a verdict.
+    for script in [
+        (|io: &FakeWalletIo| {
+            io.answer_await_sent(Err("waiting failed"));
+        }) as fn(&FakeWalletIo),
+        |io| {
+            io.answer_await_sent(Ok(Some(WALLET_TX)))
+                .answer_bridge_tx(Err("no index"));
+        },
+        |io| {
+            sent_and_taken(io);
+            io.answer_settle(Err("no index"));
+        },
+    ] {
+        let io = FakeWalletIo::new(WALLET_A);
+        script(&io);
+        assert!(after_send(&io, &id(), &signed(), accepted()).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn resolve_needs_only_a_reader() {
+    let read = FakeWalletRead::new();
+    read.answer_wallet_tx(Ok(Some(WALLET_TX)))
+        .answer_bridge_tx(Ok(Some(bridge_tx(false, Some(0)))))
+        .answer_settle(Ok(Some(Settled::Credited)));
+    let fate = resolve(&read, &id(), &attempt(WALLET_A)).await.unwrap();
+    assert_eq!(fate, AttemptFate::Credited {
+        bridge_tx: BRIDGE_TX
+    });
+    assert_eq!(read.calls(), ["wallet_tx", "bridge_tx", "settle"]);
+}
+
+#[tokio::test]
+async fn a_failed_callback_after_our_send_carries_the_callbacks_details() {
+    let io = FakeWalletIo::new(WALLET_A);
+    sent_and_taken(&io);
+    io.answer_settle(Ok(Some(Settled::CallbackFailed)))
+        .answer_voucher_active(Ok(true))
+        .answer_voucher_callback(Ok(Some(callback(false))));
+    let fate = after_send(&io, &id(), &signed(), accepted()).await.unwrap();
+    assert_eq!(
+        fate,
+        AttemptFate::Voucher(VoucherOutcome::CallbackFailed(usdc_details()))
+    );
+    assert_eq!(io.calls(), [
+        "await_sent",
+        "bridge_tx",
+        "settle",
+        "voucher_active",
+        "voucher_callback"
+    ]);
+}
+
+#[tokio::test]
+async fn a_failed_callback_that_the_voucher_contradicts_decides_nothing() {
+    // `settle` saw the callback fail; the voucher's own reads then say
+    // something else. Two reads that disagree report no credit.
+    fn in_doubt(fate: &AttemptFate) -> bool {
+        matches!(fate, AttemptFate::InDoubt { .. })
+    }
+    for (active, found, judge) in [
+        (
+            Ok(true),
+            Ok(Some(callback(true))),
+            in_doubt as fn(&AttemptFate) -> bool,
+        ),
+        (Ok(false), Ok(None), in_doubt),
+        (Ok(true), Ok(None), |fate| {
+            *fate == AttemptFate::Voucher(VoucherOutcome::Unconfirmed)
+        }),
+        (Ok(true), Ok(Some(callback(false))), |fate| {
+            *fate == AttemptFate::Voucher(VoucherOutcome::CallbackFailed(usdc_details()))
+        }),
+    ] {
+        let io = FakeWalletIo::new(WALLET_A);
+        sent_and_taken(&io);
+        io.answer_settle(Ok(Some(Settled::CallbackFailed)))
+            .answer_voucher_active(active)
+            .answer_voucher_callback(found.clone());
+        let fate = after_send(&io, &id(), &signed(), accepted()).await.unwrap();
+        assert!(judge(&fate), "{active:?} {found:?}: {fate:?}");
+    }
+}
+
+#[tokio::test]
+async fn exit_51_is_judged_by_the_vouchers_own_callback() {
+    for (found, want) in [
+        (
+            Some(callback(true)),
+            AttemptFate::Voucher(VoucherOutcome::Credited),
+        ),
+        (
+            Some(callback(false)),
+            AttemptFate::Voucher(VoucherOutcome::CallbackFailed(usdc_details())),
+        ),
+        (None, AttemptFate::Voucher(VoucherOutcome::Unconfirmed)),
+    ] {
+        let io = FakeWalletIo::new(WALLET_A);
+        sent_and_taken(&io);
+        io.answer_settle(Ok(Some(Settled::VoucherExisted)))
+            .answer_voucher_active(Ok(true))
+            .answer_voucher_callback(Ok(found));
+        let fate = after_send(&io, &id(), &signed(), accepted()).await.unwrap();
+        assert_eq!(fate, want);
+        assert_eq!(io.args("voucher_callback"), [identity_arg(&id())]);
+    }
+
+    // Exit 51 with no active voucher contradicts itself: no verdict.
+    let io = FakeWalletIo::new(WALLET_A);
+    sent_and_taken(&io);
+    io.answer_settle(Ok(Some(Settled::VoucherExisted)))
+        .answer_voucher_active(Ok(false));
+    let fate = after_send(&io, &id(), &signed(), accepted()).await.unwrap();
+    assert!(matches!(fate, AttemptFate::InDoubt { .. }), "{fate:?}");
+}
+
+#[tokio::test]
+async fn resolve_finds_a_transaction_that_was_indexed_after_expire() {
+    let read = FakeWalletRead::new();
+    read.answer_wallet_tx(Ok(None))
+        .answer_wallet_tx(Ok(Some(WALLET_TX)))
+        .answer_absence_confirmed(Ok(false))
+        .answer_bridge_tx(Ok(Some(bridge_tx(false, Some(0)))))
+        .answer_settle(Ok(Some(Settled::Credited)));
+    let expired = attempt(WALLET_A);
+
+    let first = resolve(&read, &id(), &expired).await.unwrap();
+    assert!(matches!(first, AttemptFate::InDoubt { .. }), "{first:?}");
+    let second = resolve(&read, &id(), &expired).await.unwrap();
+    assert_eq!(second, AttemptFate::Credited {
+        bridge_tx: BRIDGE_TX
+    });
+    assert_eq!(read.calls(), [
+        "wallet_tx",
+        "absence_confirmed",
+        "wallet_tx",
+        "bridge_tx",
+        "settle"
+    ]);
+}
+
+#[tokio::test]
+async fn resolve_without_a_transaction_is_in_doubt_until_absence_is_confirmed() {
+    let read = FakeWalletRead::new();
+    read.answer_absence_confirmed(Ok(false))
+        .answer_absence_confirmed(Ok(true));
+    let saved = attempt(WALLET_A);
+    let fate = resolve(&read, &id(), &saved).await.unwrap();
+    assert!(matches!(fate, AttemptFate::InDoubt { .. }), "{fate:?}");
+    assert_eq!(
+        resolve(&read, &id(), &saved).await.unwrap(),
+        AttemptFate::AbsenceConfirmed
+    );
+    assert_eq!(read.calls(), [
+        "wallet_tx",
+        "absence_confirmed",
+        "wallet_tx",
+        "absence_confirmed"
+    ]);
+
+    let read = FakeWalletRead::new();
+    read.answer_absence_confirmed(Err("the history could not be read"));
+    assert!(resolve(&read, &id(), &saved).await.is_err());
+
+    let read = FakeWalletRead::new();
+    read.answer_wallet_tx(Err("the history could not be read"))
+        .answer_absence_confirmed(Ok(true));
+    assert!(resolve(&read, &id(), &saved).await.is_err());
+    assert_eq!(read.calls(), ["wallet_tx"]);
+}
+
+#[tokio::test]
+async fn resolve_asks_the_history_of_the_wallet_saved_with_the_attempt() {
+    let io = FakeWalletIo::new(WALLET_B);
+    assert_eq!(io.wallet(), WALLET_B);
+    let saved = attempt(WALLET_A);
+    resolve(&io, &id(), &saved).await.unwrap();
+    let asked = format!("{WALLET_A} {}", saved.message_id);
+    assert_eq!(io.args("wallet_tx"), [asked.as_str()]);
+    assert_eq!(io.args("absence_confirmed"), [format!(
+        "{asked} deposit {DEPOSIT_ID}"
+    )]);
+}
+
+#[tokio::test]
+async fn two_deposits_of_one_receipt_are_told_apart_in_the_calls() {
+    let io = FakeWalletIo::new(WALLET_A);
+    let first = witness();
+    let second = DepositWitness {
+        log_index: first.log_index + 1,
+        ..first.clone()
+    };
+    let second_id = DepositIdentity {
+        deposit_id: U256::from(DEPOSIT_ID + 1),
+        ..id()
+    };
+    prepare(&io, &id(), &first).await.unwrap();
+    prepare(&io, &second_id, &second).await.unwrap();
+    for name in ["voucher_active", "dry_run_bridge", "sign"] {
+        let args = io.args(name);
+        assert_eq!(args.len(), 2, "{name}: {args:?}");
+        assert_ne!(args[0], args[1], "{name}");
+    }
+}
+
+#[tokio::test]
+async fn resolve_refuses_an_attempt_of_another_deposit() {
+    let read = FakeWalletRead::new();
+    read.answer_wallet_tx(Ok(Some(WALLET_TX)));
+    let other = WalletAttempt {
+        deposit_id: DEPOSIT_ID + 1,
+        ..attempt(WALLET_A)
+    };
+    assert!(resolve(&read, &id(), &other).await.is_err());
+    assert!(read.calls().is_empty());
+}
+
+#[tokio::test]
+async fn an_existing_voucher_is_credited_failed_or_unconfirmed() {
+    let read = FakeWalletRead::new();
+    assert_eq!(
+        voucher_outcome(&read, &id()).await.unwrap(),
+        VoucherOutcome::Absent
+    );
+    assert_eq!(read.calls(), ["voucher_active"]);
+
+    for (found, want) in [
+        (Some(callback(true)), VoucherOutcome::Credited),
+        (
+            Some(callback(false)),
+            VoucherOutcome::CallbackFailed(usdc_details()),
+        ),
+        (None, VoucherOutcome::Unconfirmed),
+    ] {
+        let read = FakeWalletRead::new();
+        read.answer_voucher_active(Ok(true))
+            .answer_voucher_callback(Ok(found));
+        assert_eq!(voucher_outcome(&read, &id()).await.unwrap(), want);
+        assert_eq!(read.calls(), ["voucher_active", "voucher_callback"]);
+    }
+
+    let read = FakeWalletRead::new();
+    read.answer_voucher_active(Err("unreadable"));
+    assert!(voucher_outcome(&read, &id()).await.is_err());
+    let read = FakeWalletRead::new();
+    read.answer_voucher_active(Ok(true))
+        .answer_voucher_callback(Err("unreadable"));
+    assert!(voucher_outcome(&read, &id()).await.is_err());
+}
+
+#[tokio::test]
+async fn a_callback_that_names_another_deposit_is_an_error() {
+    let others = [
+        RecoveryDetails {
+            deposit_id: DEPOSIT_ID + 1,
+            ..usdc_details()
+        },
+        RecoveryDetails {
+            chain_id: 1,
+            ..usdc_details()
+        },
+        RecoveryDetails {
+            evm_bridge: Address::repeat_byte(0x33),
+            ..usdc_details()
+        },
+    ];
+    for details in others {
+        for success in [true, false] {
+            let read = FakeWalletRead::new();
+            read.answer_voucher_active(Ok(true))
+                .answer_voucher_callback(Ok(Some(Callback {
+                    success,
+                    details: details.clone(),
+                })));
+            assert!(voucher_outcome(&read, &id()).await.is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_flow_futures_are_send() {
+    fn send<F: std::future::Future + Send>(f: F) -> F {
+        f
+    }
+    let io = FakeWalletIo::new(WALLET_A);
+    let w = witness();
+    send(prepare(&io, &id(), &w)).await.unwrap();
+    send(after_send(&io, &id(), &signed(), accepted()))
+        .await
+        .unwrap();
+    send(resolve(&io, &id(), &attempt(WALLET_A))).await.unwrap();
+    send(voucher_outcome(&io, &id())).await.unwrap();
+}
+
+#[test]
+fn the_recovery_message_names_the_function_by_token_and_asks_for_the_operators_record() {
+    let m = recovery_message(&usdc_details());
+    assert!(m.starts_with(
+        "The voucher's callback failed. Before minting, check the record of recovery mints for an \
+         earlier manual payout of this deposit."
+    ));
+    assert!(m.contains("mintAndSendBridged") && m.contains("record of recovery mints"));
+    assert!(!m.contains("UsdcMinted") && !m.to_lowercase().contains("event"));
+    assert!(m.contains("depositId") && m.contains("0x"));
+    assert!(recovery_message(&other_token_details()).contains("mintAndSendTokenBridged"));
+
+    let d = usdc_details();
+    for printed in [
+        CHAIN_ID.to_string(),
+        d.evm_bridge.to_string(),
+        d.recipient.clone(),
+        d.amount.to_string(),
+    ] {
+        assert!(m.contains(&printed), "{printed} is missing from: {m}");
+    }
+    assert!(m.contains(&format!("depositId {DEPOSIT_ID}")), "{m}");
+    assert!(!m.contains("mintAndSendTokenBridged"), "{m}");
+    assert!(
+        m.contains("in that record by network, EVM bridge address and depositId")
+            && m.contains("record the payout under the same three"),
+        "{m}"
+    );
+    // Why the callback failed, when the transaction that took it is known.
+    assert!(
+        m.contains(&format!(
+            "The callback ran in transaction {} and ended with exit code 235.",
+            "cc".repeat(32)
+        )),
+        "{m}"
+    );
+    let code_only = recovery_message(&RecoveryDetails {
+        callback_tx: None,
+        ..usdc_details()
+    });
+    assert!(
+        code_only.contains("The callback ended with exit code 235.")
+            && !code_only.contains("ran in transaction"),
+        "{code_only}"
+    );
+    let tx_only = recovery_message(&RecoveryDetails {
+        callback_exit_code: None,
+        ..usdc_details()
+    });
+    assert!(
+        tx_only.contains(&format!(
+            "The callback ran in transaction {}.",
+            "cc".repeat(32)
+        )) && !tx_only.contains("exit code"),
+        "{tx_only}"
+    );
+    let bare = recovery_message(&RecoveryDetails {
+        callback_tx: None,
+        callback_exit_code: None,
+        ..usdc_details()
+    });
+    assert!(
+        !bare.contains("ran in transaction") && !bare.contains("exit code"),
+        "{bare}"
+    );
+    for text in [&code_only, &tx_only, &bare] {
+        assert!(text.starts_with("The voucher's callback failed. Before minting,"));
+    }
+    let other = recovery_message(&other_token_details());
+    assert!(!other.to_lowercase().contains("event"), "{other}");
+    assert_eq!(mint_function(&usdc_details()), "mintAndSendBridged");
+    assert_eq!(
+        mint_function(&other_token_details()),
+        "mintAndSendTokenBridged"
+    );
+}

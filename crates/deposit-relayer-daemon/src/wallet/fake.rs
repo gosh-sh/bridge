@@ -48,6 +48,24 @@ fn reply<T>(answer: Answer<T>) -> Result<T, RelayerError> {
     answer.map_err(|e| RelayerError::AckiNacki(e.to_owned()))
 }
 
+/// How the fake records a deposit identity: every part of it, so two
+/// deposits of one EVM bridge, or of two bridges, never record alike.
+pub(crate) fn identity_arg(id: &DepositIdentity) -> String {
+    format!(
+        "deposit {} chain {} bridge {:#x}",
+        id.deposit_id, id.chain_id, id.contract_addr
+    )
+}
+
+/// How the fake records a witness: what places its deposit log, so two
+/// deposits of one receipt (another `log_index`) never record alike.
+pub(crate) fn witness_arg(w: &DepositWitness) -> String {
+    format!(
+        "chain {} block {} tx {} log {}",
+        w.chain_id, w.block_hash, w.tx_index, w.log_index
+    )
+}
+
 struct ReadScripts {
     log: Vec<(&'static str, String)>,
     voucher_active: Script<Answer<bool>>,
@@ -97,11 +115,16 @@ impl FakeWalletRead {
         self.with(|s| s.log.iter().map(|(name, _)| *name).collect())
     }
 
-    /// The arguments of every call of `name`, in order. `wallet_tx` and
-    /// `absence_confirmed` record `"<wallet> <message id>"`, `await_sent`
-    /// `"<message id> <tx hash>"`, `dry_run_bridge` and `sign` the value,
-    /// `dry_run_wallet` and `send` the message id, the voucher reads the
-    /// deposit id and `bridge_tx` and `settle` the hex hash.
+    /// The arguments of every call of `name`, in order, enough to tell two
+    /// deposits apart:
+    ///
+    /// - `voucher_active`, `voucher_callback`: [`identity_arg`];
+    /// - `dry_run_bridge`, `sign`: `"<value> "` and [`witness_arg`];
+    /// - `wallet_tx`: `"<wallet> <message id>"`;
+    /// - `absence_confirmed`: `"<wallet> <message id> deposit <deposit id>"`;
+    /// - `dry_run_wallet`, `send`: the message id;
+    /// - `await_sent`: `"<message id> <tx hash>"`;
+    /// - `bridge_tx`, `settle`: the hash in hex.
     pub(crate) fn args(&self, name: &str) -> Vec<String> {
         self.with(|s| {
             s.log
@@ -146,7 +169,7 @@ impl FakeWalletRead {
 #[async_trait]
 impl WalletRead for FakeWalletRead {
     async fn voucher_active(&self, id: &DepositIdentity) -> Result<bool, RelayerError> {
-        self.record("voucher_active", id.deposit_id.to_string());
+        self.record("voucher_active", identity_arg(id));
         reply(self.with(|s| s.voucher_active.next()))
     }
 
@@ -154,7 +177,7 @@ impl WalletRead for FakeWalletRead {
         &self,
         id: &DepositIdentity,
     ) -> Result<Option<Callback>, RelayerError> {
-        self.record("voucher_callback", id.deposit_id.to_string());
+        self.record("voucher_callback", identity_arg(id));
         reply(self.with(|s| s.voucher_callback.next()))
     }
 
@@ -180,7 +203,10 @@ impl WalletRead for FakeWalletRead {
     async fn absence_confirmed(&self, attempt: &WalletAttempt) -> Result<bool, RelayerError> {
         self.record(
             "absence_confirmed",
-            format!("{} {}", attempt.wallet, attempt.message_id),
+            format!(
+                "{} {} deposit {}",
+                attempt.wallet, attempt.message_id, attempt.deposit_id
+            ),
         );
         reply(self.with(|s| s.absence_confirmed.next()))
     }
@@ -317,19 +343,19 @@ impl WalletIo for FakeWalletIo {
 
     async fn dry_run_bridge(
         &self,
-        _witness: &DepositWitness,
+        witness: &DepositWitness,
         value: u64,
     ) -> Result<LocalRun, RelayerError> {
-        self.read.record("dry_run_bridge", value.to_string());
+        self.read.record(
+            "dry_run_bridge",
+            format!("{value} {}", witness_arg(witness)),
+        );
         reply(self.with(|s| s.dry_run_bridge.next()))
     }
 
-    async fn sign(
-        &self,
-        _witness: &DepositWitness,
-        value: u64,
-    ) -> Result<SignedSend, RelayerError> {
-        self.read.record("sign", value.to_string());
+    async fn sign(&self, witness: &DepositWitness, value: u64) -> Result<SignedSend, RelayerError> {
+        self.read
+            .record("sign", format!("{value} {}", witness_arg(witness)));
         let scripted = self.with(|s| {
             s.signed += 1;
             s.sign.next().ok_or(s.signed)

@@ -56,17 +56,36 @@ otherwise). The token and limit checks follow, and only then does the bridge
 accept the message, so a refused deposit costs it nothing. A deposit already
 finalized is not refused before accept: it passes every check, the bridge pays
 for that transaction, and it ends at its existing voucher without a second
-mint. An external message may spend 500 000 gas before it is accepted: a
-typical deposit takes 110 000 to 210 000, one with 60 ERC-20 transfers before
-the `Deposit` in its receipt 360 000 to 450 000. A deposit whose proof takes
-more cannot be finalized, and the CLI and `deposit-relayer` refuse to send it
-(`DepositWitness::check_gas` in `crates/deposit-receipt`). Only other events in
-the deposit's own transaction make a proof that large: about 65 logs before the
-`Deposit` in a block of thousands of transactions, about 88 in a small block.
+mint. The check runs before the bridge accepts the message, and an external
+message may spend 500 000 gas before that. A deposit alone takes about 93 000
+gas, one with 60 ERC-20 transfers before the `Deposit` in its receipt about
+247 000 (measured in `tvm-debugger`, `scripts/measure_finalize_gas.py`). Three
+outcomes follow from the estimate `DepositWitness::estimated_gas` in
+`crates/deposit-receipt` makes of a proof (`55 600 + 14 000` per proof node
+`+ 5` per byte of header and proof `+ 1 840` per `logIndex`):
+
+- **Up to 500 000 gas: an external message.** By the estimate, 149 transfers of
+  157 bytes before the `Deposit` fit, or 126 when the deposit sits at the end
+  of a large block (a proof of 7 nodes). The size of the other logs decides, not
+  only their number: a receipt with hundreds of very small logs is sent through
+  a wallet earlier than its real cost requires.
+- **Over 500 000 and up to 10 000 000 gas (one transaction's limit): a message
+  from a wallet.** An internal message from the operator's
+  `UpdateCustodianMultisigWallet_v2` calls `finalizeDeposit` with the same arguments and
+  attaches the value that pays for the check. `deposit-relayer` sends it from its wallet
+  (`--an-wallet`), or anyone can with `deposit-relayer prove-one` and
+  `finalize-one --an-wallet`. `ackinacki-bridge` has no wallet path and ends
+  such a deposit at exit 35.
+- **Over 10 000 000 gas: not finalizable.** No message can finalize it. A
+  message longer than 64 000 base64 characters (what one request to a node
+  carries; about 260 transfers of 157 bytes by calculation, not measured end
+  to end) is not finalizable either.
+
+Only other events in the deposit's own transaction make a proof that large.
 `AckiNackiBridge.deposit` called on its own emits three to eight, so **make
 every deposit a transaction of its own**, not one step of a batch or of another
-contract's call that emits dozens of events: the USDC of such a deposit stays
-in the EVM bridge, which has no refund.
+contract's call that emits dozens of events: a deposit that cannot be finalized
+leaves its USDC in the EVM bridge, which has no refund.
 Three writers
 fill the anchor set: the owner, the light clients and the Arbitrum block
 verifiers. The owner admits or retracts hashes with `setAcceptedBlockHash`

@@ -33,7 +33,8 @@ three chains, the relayers and the end-user CLI between them, and the interfaces
   own ball with the same label.
 - **Color** — each relayer and the CLI has its own: its box and every connection it makes.
 - **Dashed arrow** — a dependency: a process the component starts, a library it links, or a contract
-  that reads another.
+  that reads another. The operator's wallet is drawn this way too, for the call it forwards to
+  `eccBridge`.
 - Writes are drawn to the contract interface they call; physically they go through the chain's node:
   the RPC node on Arbitrum, the Block Manager's `REST /v2/messages` on Acki Nacki. Reads go through the
   RPC node (Arbitrum, Sepolia) or the Block Manager (Acki Nacki). A getter called through the SDK
@@ -63,9 +64,11 @@ Paths are relative to the repository root.
 | `ackinacki-bridge` (CLI) | `AckiNackiBridge` | `withdrawByProof` | `crates/bridge-relayer-daemon/src/bridge.rs:1394`, called from `crates/ackinacki-bridge/src/orchestrator.rs:1104` |
 | `ackinacki-bridge` (CLI), `relayer daemon-live` | `aggregate-proof` | process | started at `crates/bridge-relayer-daemon/src/aggregator.rs:606`; the CLI hands it the binary at `crates/ackinacki-bridge/src/orchestrator.rs:973`, the daemon at `crates/bridge-relayer-daemon/src/bin/relayer.rs:2525` |
 | `deposit-relayer daemon` | `deposit-receipt` | library: `fetch` | `ReceiptWitnessBuilder::build` in `crates/deposit-relayer-daemon/src/witness.rs` |
-| `deposit-receipt` | Arbitrum RPC node | JSON-RPC: `eth_getTransactionReceipt`, `eth_getBlockByHash`, `eth_getBlockReceipts` | `crates/deposit-receipt/src/lib.rs:207`, `:219`, `:228`; through the caller's provider, so the same RPC node the CLI or the daemon uses |
+| `deposit-receipt` | Arbitrum RPC node | JSON-RPC: `eth_getTransactionReceipt`, `eth_getBlockByHash`, `eth_getBlockReceipts` | `crates/deposit-receipt/src/lib.rs:734`, `:741`, `:754` (`fetch`); through the caller's provider, so the same RPC node the CLI or the daemon uses |
 | `deposit-relayer daemon` | `eccBridge` | `finalizeDeposit` | `crates/acki-nacki-interface/src/tvm_client.rs:130` |
-| `deposit-relayer daemon` | Block Manager | `REST /v2/account`, `/v2/messages`: `isAcceptedBlockHash`, `finalizeDeposit`; GraphQL: `account` (the bridge and the deposit's voucher) | `crates/deposit-relayer-daemon/src/submitter.rs:659`; GraphQL `submitter.rs:269`, `:297`; through `crates/acki-nacki-interface/src/tvm_client.rs:109` (`get_account`), `:157` (`process_message`), `:346` (`account`) |
+| `deposit-relayer daemon` | operator's wallet (`UpdateCustodianMultisigWallet_v2`, one custodian) | `sendTransaction` carrying `finalizeDeposit`, for a deposit an external message cannot carry | `SdkWalletIo::sign` and `SdkWalletIo::send` in `crates/deposit-relayer-daemon/src/wallet/sdk.rs` |
+| operator's wallet | `eccBridge` | `finalizeDeposit` as an internal message with the value that pays for the receipt check | `internal_message` in `crates/deposit-relayer-daemon/src/wallet/sdk.rs` |
+| `deposit-relayer daemon` | Block Manager | `REST /v2/account`, `/v2/messages`: `isAcceptedBlockHash`, `finalizeDeposit`, the wallet's message and its getters; GraphQL: `account` (the bridge and the deposit's voucher), the wallet's and the bridge's transactions | `crates/deposit-relayer-daemon/src/submitter.rs:659`; GraphQL `submitter.rs:269`, `:297`; through `crates/acki-nacki-interface/src/tvm_client.rs:109` (`get_account`), `:157` (`process_message`), `:346` (`account`) |
 | `relayer daemon-withdraw-live` | `AckiNackiBridge` | `withdrawByProof` | `crates/bridge-relayer-daemon/src/bridge.rs:1426`, called from `crates/bridge-relayer-daemon/src/withdraw_claimer.rs:646` |
 | `relayer daemon-withdraw-live` | Block Manager | GraphQL: the bridge account's `messages`, `block`, `blockByHeight` | `crates/bridge-relayer-daemon/src/withdraw_claimer.rs:420`, the witness through `crates/bridge-prover-libraries/bridge-event-witness/src/enrich.rs:540`; client at `crates/bridge-relayer-daemon/src/bin/relayer.rs:2800` |
 | `relayer daemon-withdraw-live` | `aggregate-proof` | process | the binary handed over at `crates/bridge-relayer-daemon/src/bin/relayer.rs:2852` |
@@ -85,6 +88,10 @@ Paths are relative to the repository root.
 | `ArbitrumBlockVerifier` | `eccBridge` | `acceptBlockHashFromL2Verifier` | `contracts/an/exchange/ArbitrumBlockVerifier.sol:136` |
 | `EthBeaconLightClient` | `eccBridge` | `acceptBlockHashFromLightClient` | `contracts/an/exchange/EthBeaconLightClient.sol:678` |
 | `DepositVoucher` | `eccBridge` | `confirmTokenDeposit` | `contracts/an/exchange/DepositVoucher.sol:53` |
+
+`deposit-receipt` also tells which way a deposit can go: an external message (up to 500,000 gas of receipt
+check), the operator's wallet (up to 10,000,000), or none. The CLI sends only the first; `deposit-relayer`
+the first two.
 
 Both the CLI and `deposit-relayer daemon` send `finalizeDeposit` for the same deposit; the second is
 a no-op, because the `DepositVoucher` address is derived from the deposit's identity
@@ -127,7 +134,7 @@ container layout is in [`docker/README.md`](../docker/README.md).
 |---|---|---|---|
 | `~/.bridge-deposit-state/` | `{op}.json`, the record of one deposit; `{op}.lock`, held while a run works on that deposit; `deposit.lock`, held from asking the wallet until the deposit is on chain, so one run does that at a time | `crates/ackinacki-bridge/src/deposit/args.rs:562` | `crates/ackinacki-bridge/src/deposit/store.rs:278`, `deposit/locks.rs:182`, `:153` |
 | `~/.bridge-withdraw-state/` | `<key>.json`, the record of one withdrawal; `<key>.lock`, held while a run works on it | `crates/ackinacki-bridge/src/orchestrator.rs:2399` | `crates/ackinacki-bridge/src/idempotency.rs:919`, `:1079` |
-| `deposit-relayer-state.json` | deposit ids processed and finalized (or parked), the outstanding ones, the scan cursor | none, `--state-dir` is required: `crates/deposit-relayer-daemon/src/bin/deposit-relayer.rs:71` | `crates/deposit-relayer-daemon/src/dirs.rs:20`, `state.rs:105` |
+| `deposit-relayer-state.json` | deposit ids processed and finalized (or parked), the outstanding ones, the scan cursor, the deposits waiting for a wallet (`wallet_deposit_ids`), the wallet's open sends (`wallet_attempts`) and send times (`wallet_send_times_unix`) | none, `--state-dir` is required: `crates/deposit-relayer-daemon/src/bin/deposit-relayer.rs:71` | `crates/deposit-relayer-daemon/src/dirs.rs:20`, `state.rs:105` |
 | `deposit-relayer-state.json.lock` | an exclusive lock held while the daemon runs; a second one refuses to start | in the state directory | `crates/deposit-relayer-daemon/src/state.rs:586` |
 | `./state/` | `prover_state.json`: the layer windows, the BK-set commitment, the last key block applied; `prover_bk_set.json`; `relayer-state.json`, the daemon's cursor, which `daemon-live` keeps only here and refuses another `--state-dir` for | `crates/bridge-relayer-daemon/src/bin/relayer.rs:415` | `crates/bridge-prover-libraries/bridge-prover-lib/src/bridge_state.rs:157`, `paths.rs:83`, `:87`; `crates/bridge-relayer-daemon/src/bin/relayer.rs:95`, `:65` |
 | `withdraw-claims.json` | every `WithdrawalInitiated` `daemon-withdraw-live` saw and where it stands: pending (waiting for the bundle that covers it, or for the next round after a failure), paid, paid by someone else, or not for this bridge | `./state`, `--withdraw-state-dir`: `crates/bridge-relayer-daemon/src/bin/relayer.rs:505` | `crates/bridge-relayer-daemon/src/withdraw_claimer.rs:65`, `:169`, `:203` |

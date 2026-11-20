@@ -121,9 +121,11 @@ crates/
   acki-nacki-interface/    traits + mocks for AN node access; BkSetClient for /v2/bk_set{,_update}
   deposit-chain-ids/       the EVM chains the deposit bridge accepts — single source of truth
   deposit-receipt/         finalizeDeposit's witness from an EVM RPC: header, receipts-trie proof,
-                           log index
+                           log index; its local check and the gas estimate that picks the external
+                           message or the operator's wallet
   eth-frontend/            Ethereum client (alloy)
-  deposit-relayer-daemon/  ETH→AN relayer: Deposit logs → receipt proof → finalizeDeposit on AN
+  deposit-relayer-daemon/  ETH→AN relayer: Deposit logs → receipt proof → finalizeDeposit on AN, from the
+                           operator's wallet when an external message cannot carry it
   eth-light-client-relayer/ finality_update → step/rotate proofs → EthBeaconLightClient on AN;
                            arbitrum-anchors: Arbitrum deposit blocks → proveBlock on AN
   bridge-prover-libraries/ AN→ETH prover workspace (gosh halo2 fork): prover lib and live driver,
@@ -170,7 +172,7 @@ Pinned in the `Cargo.toml` files; clone them next to this repository when you ne
 | Repository | Role |
 |---|---|
 | `gosh-sh/acki-nacki-to-eth-bridge-halo2-circuits` | The AN→ETH circuits (1A/1B, 2, 4). Vendored under `crates/bridge-circuits/` — nothing in this repository fetches it any more; a clone of the upstream repo is only useful if you want its issue tracker or its pre-vendor history |
-| `tvmlabs/tvm-sdk` | TVM SDK, including `tvm-debugger`, which `scripts/test_an_bridge_limits.py` runs the bridge on, and the `ZKHALO2VERIFYWITHVK` opcode the Ethereum light client's step proofs are verified with |
+| `tvmlabs/tvm-sdk` | TVM SDK (`v3.1.0.an` for the root workspace, `deposit-relayer` and `eth-lc-relayer`; `v3.0.6.an` for the prover workspace), including `tvm-debugger`, which `scripts/test_an_bridge_limits.py` runs the bridge on, and the `ZKHALO2VERIFYWITHVK` opcode the Ethereum light client's step proofs are verified with |
 | `acki-nacki` | The node. Pins a commit of this repository and places the files `contracts/an/place.json` lists |
 | `gosh-sh/halo2-lib-zkevm-sha256-and-bls12-381`, `gosh-sh/halo2-axiom`, `gosh-sh/gosh-halo2-crypto-lib`, `gosh-sh/axiom-eth`, `gosh-sh/snark-verifier` | The gosh halo2 forks and chips the circuits and provers build on |
 

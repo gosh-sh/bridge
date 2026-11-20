@@ -63,7 +63,9 @@ header, the receipt-trie path to the deposit transaction's receipt and the log's
 hashes the header with the VM's keccak, requires the hash to be a block hash accepted for that chain
 id (anchored by the owner, the Ethereum light client or the Arbitrum block verifier), proves the
 receipt against the header's receipts root, and reads every deposit field out of the log, which must
-be a `Deposit` event emitted by a trusted EVM bridge. Then it mints.
+be a `Deposit` event emitted by a trusted EVM bridge. Then it mints. A receipt whose check costs
+more than the 500,000 gas an external message may spend is finalized by a message from the operator's
+wallet instead (`deposit-relayer`, `crates/deposit-relayer-daemon/docs/operator_runbook.md`).
 Each transfer is capped at 50 USDC, and the outstanding principal at 10,000 USDC
 per L1 chain.
 
@@ -129,7 +131,7 @@ Every component and the interface each connection goes through, with its call si
 | `contracts/ethereum/src/` | The bridge, four verifier adapters, the SHPLONK shim, oracles. Solidity 0.8.19, Foundry. |
 | `contracts/ethereum/verifiers/` | Production SHPLONK Yul **creation bytecode** (`.bin`) per circuit, the generated Solidity source (`.sol`) it compiles from, and reference calldata. The `.bin` is what deploys; the `.sol` is what `aggregate-proof` self-checks a proof against. |
 | `contracts/ethereum/script/` | Deploy scripts; `ShplonkDeployLib.sol` wires `.bin` → shim → typed adapter. |
-| `crates/deposit-receipt/` | Builds the `finalizeDeposit` arguments for one deposit from an EVM RPC (block header, receipt-trie proof, log index), checking them the way the AN bridge will. |
+| `crates/deposit-receipt/` | Builds the `finalizeDeposit` arguments for one deposit from an EVM RPC (block header, receipt-trie proof, log index), checking them the way the AN bridge will (`DepositWitness::verify`), and estimating the gas the AN bridge needs to check them, which decides whether an external message or the operator's wallet sends them. |
 | `crates/deposit-relayer-daemon/` | Watches the `Deposit` log, builds the receipt proof, submits `finalizeDeposit` on AN. |
 | `crates/deposit-chain-ids/` | The single allowlist of deposit source chains, shared by the relayer and the CLI. |
 | `crates/bridge-prover-libraries/` | AN-side prover: block-id tree, bridge state, live driver, Circuit-4 event witness. Standalone workspace. |

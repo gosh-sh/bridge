@@ -1,0 +1,367 @@
+//! Scripted [`WalletRead`] and [`WalletIo`] for the crate's tests.
+//!
+//! Each method returns the answers scripted for it in order and then repeats
+//! the last one; before any is scripted it returns a default that neither
+//! credits nor releases anything. Every call is recorded with its arguments.
+//! Nothing here models the chain.
+
+use std::{collections::VecDeque, ops::Deref, sync::Mutex};
+
+use acki_nacki_interface::types::TxHash;
+use async_trait::async_trait;
+
+use super::{BridgeTx, Callback, LocalRun, SendAnswer, Settled, SignedSend, WalletIo, WalletRead};
+use crate::{
+    error::RelayerError, state::WalletAttempt, voucher::DepositIdentity, witness::DepositWitness,
+};
+
+/// A scripted answer; `Err` becomes [`RelayerError::AckiNacki`].
+pub(crate) type Answer<T> = Result<T, &'static str>;
+
+/// When the messages [`FakeWalletIo::sign`] makes by default expire: far
+/// enough ahead for any test.
+pub(crate) const FAKE_EXPIRE_UNIX: u64 = 4_000_000_000;
+
+struct Script<T> {
+    queue: VecDeque<T>,
+    default: T,
+}
+
+impl<T: Clone> Script<T> {
+    fn new(default: T) -> Self {
+        Self {
+            queue: VecDeque::new(),
+            default,
+        }
+    }
+
+    fn next(&mut self) -> T {
+        match self.queue.len() {
+            0 => self.default.clone(),
+            1 => self.queue[0].clone(),
+            _ => self.queue.pop_front().expect("queue is not empty"),
+        }
+    }
+}
+
+fn reply<T>(answer: Answer<T>) -> Result<T, RelayerError> {
+    answer.map_err(|e| RelayerError::AckiNacki(e.to_owned()))
+}
+
+struct ReadScripts {
+    log: Vec<(&'static str, String)>,
+    voucher_active: Script<Answer<bool>>,
+    voucher_callback: Script<Answer<Option<Callback>>>,
+    wallet_tx: Script<Answer<Option<TxHash>>>,
+    bridge_tx: Script<Answer<Option<BridgeTx>>>,
+    settle: Script<Answer<Option<Settled>>>,
+    absence_confirmed: Script<Answer<bool>>,
+}
+
+/// A reader with no wallet and no keys.
+pub(crate) struct FakeWalletRead {
+    inner: Mutex<ReadScripts>,
+}
+
+impl Default for FakeWalletRead {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(ReadScripts {
+                log: Vec::new(),
+                voucher_active: Script::new(Ok(false)),
+                voucher_callback: Script::new(Ok(None)),
+                wallet_tx: Script::new(Ok(None)),
+                bridge_tx: Script::new(Ok(None)),
+                settle: Script::new(Ok(None)),
+                absence_confirmed: Script::new(Ok(false)),
+            }),
+        }
+    }
+}
+
+impl FakeWalletRead {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&mut ReadScripts) -> R) -> R {
+        f(&mut self.inner.lock().expect("fake wallet lock"))
+    }
+
+    fn record(&self, name: &'static str, args: String) {
+        self.with(|s| s.log.push((name, args)));
+    }
+
+    /// Names of the methods called, in order, of both traits.
+    pub(crate) fn calls(&self) -> Vec<&'static str> {
+        self.with(|s| s.log.iter().map(|(name, _)| *name).collect())
+    }
+
+    /// The arguments of every call of `name`, in order. `wallet_tx` and
+    /// `absence_confirmed` record `"<wallet> <message id>"`, `await_sent`
+    /// `"<message id> <tx hash>"`, `dry_run_bridge` and `sign` the value,
+    /// `dry_run_wallet` and `send` the message id, the voucher reads the
+    /// deposit id and `bridge_tx` and `settle` the hex hash.
+    pub(crate) fn args(&self, name: &str) -> Vec<String> {
+        self.with(|s| {
+            s.log
+                .iter()
+                .filter(|(n, _)| *n == name)
+                .map(|(_, a)| a.clone())
+                .collect()
+        })
+    }
+
+    pub(crate) fn answer_voucher_active(&self, a: Answer<bool>) -> &Self {
+        self.with(|s| s.voucher_active.queue.push_back(a));
+        self
+    }
+
+    pub(crate) fn answer_voucher_callback(&self, a: Answer<Option<Callback>>) -> &Self {
+        self.with(|s| s.voucher_callback.queue.push_back(a));
+        self
+    }
+
+    pub(crate) fn answer_wallet_tx(&self, a: Answer<Option<TxHash>>) -> &Self {
+        self.with(|s| s.wallet_tx.queue.push_back(a));
+        self
+    }
+
+    pub(crate) fn answer_bridge_tx(&self, a: Answer<Option<BridgeTx>>) -> &Self {
+        self.with(|s| s.bridge_tx.queue.push_back(a));
+        self
+    }
+
+    pub(crate) fn answer_settle(&self, a: Answer<Option<Settled>>) -> &Self {
+        self.with(|s| s.settle.queue.push_back(a));
+        self
+    }
+
+    pub(crate) fn answer_absence_confirmed(&self, a: Answer<bool>) -> &Self {
+        self.with(|s| s.absence_confirmed.queue.push_back(a));
+        self
+    }
+}
+
+#[async_trait]
+impl WalletRead for FakeWalletRead {
+    async fn voucher_active(&self, id: &DepositIdentity) -> Result<bool, RelayerError> {
+        self.record("voucher_active", id.deposit_id.to_string());
+        reply(self.with(|s| s.voucher_active.next()))
+    }
+
+    async fn voucher_callback(
+        &self,
+        id: &DepositIdentity,
+    ) -> Result<Option<Callback>, RelayerError> {
+        self.record("voucher_callback", id.deposit_id.to_string());
+        reply(self.with(|s| s.voucher_callback.next()))
+    }
+
+    async fn wallet_tx(
+        &self,
+        wallet: &str,
+        message_id: &str,
+    ) -> Result<Option<TxHash>, RelayerError> {
+        self.record("wallet_tx", format!("{wallet} {message_id}"));
+        reply(self.with(|s| s.wallet_tx.next()))
+    }
+
+    async fn bridge_tx(&self, wallet_tx: &TxHash) -> Result<Option<BridgeTx>, RelayerError> {
+        self.record("bridge_tx", hex::encode(wallet_tx));
+        reply(self.with(|s| s.bridge_tx.next()))
+    }
+
+    async fn settle(&self, bridge_tx: &TxHash) -> Result<Option<Settled>, RelayerError> {
+        self.record("settle", hex::encode(bridge_tx));
+        reply(self.with(|s| s.settle.next()))
+    }
+
+    async fn absence_confirmed(&self, attempt: &WalletAttempt) -> Result<bool, RelayerError> {
+        self.record(
+            "absence_confirmed",
+            format!("{} {}", attempt.wallet, attempt.message_id),
+        );
+        reply(self.with(|s| s.absence_confirmed.next()))
+    }
+}
+
+struct IoScripts {
+    dry_run_bridge: Script<Answer<LocalRun>>,
+    /// Scripted messages; with none, `sign` makes one per call.
+    sign: Script<Option<Answer<SignedSend>>>,
+    signed: u64,
+    dry_run_wallet: Script<Answer<LocalRun>>,
+    send: Script<SendAnswer>,
+    await_sent: Script<Answer<Option<TxHash>>>,
+}
+
+/// A wallet and its reader. Read answers are scripted through the reader it
+/// dereferences to; both traits record into one call list.
+///
+/// By default both local runs pass, `sign` makes a new 1,000-character
+/// message per call (ids `0…01`, `0…02`, … as 64 hex digits, carrying the
+/// value it was given), `send` answers [`SendAnswer::InDoubt`] and
+/// `await_sent` finds nothing.
+pub(crate) struct FakeWalletIo {
+    read: FakeWalletRead,
+    wallet: String,
+    io: Mutex<IoScripts>,
+}
+
+const PASSED: LocalRun = LocalRun {
+    ok: true,
+    exit_code: Some(0),
+};
+
+impl FakeWalletIo {
+    pub(crate) fn new(wallet: &str) -> Self {
+        Self {
+            read: FakeWalletRead::new(),
+            wallet: wallet.to_owned(),
+            io: Mutex::new(IoScripts {
+                dry_run_bridge: Script::new(Ok(PASSED)),
+                sign: Script::new(None),
+                signed: 0,
+                dry_run_wallet: Script::new(Ok(PASSED)),
+                send: Script::new(SendAnswer::InDoubt {
+                    reason: "the fake wallet has no scripted answer to send".to_owned(),
+                }),
+                await_sent: Script::new(Ok(None)),
+            }),
+        }
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&mut IoScripts) -> R) -> R {
+        f(&mut self.io.lock().expect("fake wallet lock"))
+    }
+
+    /// Ids of the messages handed to `send`, in order.
+    pub(crate) fn sent_message_ids(&self) -> Vec<String> {
+        self.read.args("send")
+    }
+
+    pub(crate) fn answer_dry_run_bridge(&self, a: Answer<LocalRun>) -> &Self {
+        self.with(|s| s.dry_run_bridge.queue.push_back(a));
+        self
+    }
+
+    pub(crate) fn answer_sign(&self, a: Answer<SignedSend>) -> &Self {
+        self.with(|s| s.sign.queue.push_back(Some(a)));
+        self
+    }
+
+    pub(crate) fn answer_dry_run_wallet(&self, a: Answer<LocalRun>) -> &Self {
+        self.with(|s| s.dry_run_wallet.queue.push_back(a));
+        self
+    }
+
+    pub(crate) fn answer_send(&self, a: SendAnswer) -> &Self {
+        self.with(|s| s.send.queue.push_back(a));
+        self
+    }
+
+    pub(crate) fn answer_await_sent(&self, a: Answer<Option<TxHash>>) -> &Self {
+        self.with(|s| s.await_sent.queue.push_back(a));
+        self
+    }
+}
+
+impl Deref for FakeWalletIo {
+    type Target = FakeWalletRead;
+
+    fn deref(&self) -> &FakeWalletRead {
+        &self.read
+    }
+}
+
+#[async_trait]
+impl WalletRead for FakeWalletIo {
+    async fn voucher_active(&self, id: &DepositIdentity) -> Result<bool, RelayerError> {
+        self.read.voucher_active(id).await
+    }
+
+    async fn voucher_callback(
+        &self,
+        id: &DepositIdentity,
+    ) -> Result<Option<Callback>, RelayerError> {
+        self.read.voucher_callback(id).await
+    }
+
+    async fn wallet_tx(
+        &self,
+        wallet: &str,
+        message_id: &str,
+    ) -> Result<Option<TxHash>, RelayerError> {
+        self.read.wallet_tx(wallet, message_id).await
+    }
+
+    async fn bridge_tx(&self, wallet_tx: &TxHash) -> Result<Option<BridgeTx>, RelayerError> {
+        self.read.bridge_tx(wallet_tx).await
+    }
+
+    async fn settle(&self, bridge_tx: &TxHash) -> Result<Option<Settled>, RelayerError> {
+        self.read.settle(bridge_tx).await
+    }
+
+    async fn absence_confirmed(&self, attempt: &WalletAttempt) -> Result<bool, RelayerError> {
+        self.read.absence_confirmed(attempt).await
+    }
+}
+
+#[async_trait]
+impl WalletIo for FakeWalletIo {
+    fn wallet(&self) -> String {
+        self.wallet.clone()
+    }
+
+    async fn dry_run_bridge(
+        &self,
+        _witness: &DepositWitness,
+        value: u64,
+    ) -> Result<LocalRun, RelayerError> {
+        self.read.record("dry_run_bridge", value.to_string());
+        reply(self.with(|s| s.dry_run_bridge.next()))
+    }
+
+    async fn sign(
+        &self,
+        _witness: &DepositWitness,
+        value: u64,
+    ) -> Result<SignedSend, RelayerError> {
+        self.read.record("sign", value.to_string());
+        let scripted = self.with(|s| {
+            s.signed += 1;
+            s.sign.next().ok_or(s.signed)
+        });
+        match scripted {
+            Ok(answer) => reply(answer),
+            Err(n) => Ok(SignedSend {
+                boc_base64: "A".repeat(1_000),
+                message_id: format!("{n:064x}"),
+                expire_unix: FAKE_EXPIRE_UNIX,
+                value,
+            }),
+        }
+    }
+
+    async fn dry_run_wallet(&self, msg: &SignedSend) -> Result<LocalRun, RelayerError> {
+        self.read.record("dry_run_wallet", msg.message_id.clone());
+        reply(self.with(|s| s.dry_run_wallet.next()))
+    }
+
+    async fn send(&self, msg: &SignedSend) -> SendAnswer {
+        self.read.record("send", msg.message_id.clone());
+        self.with(|s| s.send.next())
+    }
+
+    async fn await_sent(
+        &self,
+        msg: &SignedSend,
+        tx_hash: &str,
+    ) -> Result<Option<TxHash>, RelayerError> {
+        self.read
+            .record("await_sent", format!("{} {tx_hash}", msg.message_id));
+        reply(self.with(|s| s.await_sent.next()))
+    }
+}

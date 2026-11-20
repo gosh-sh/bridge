@@ -56,6 +56,7 @@ pub mod submitter;
 pub mod supported_chains;
 pub mod types;
 pub mod voucher;
+pub mod wallet;
 pub mod witness;
 
 pub use an_config::{bridge_abi, AnConfig, BRIDGE_ABI_JSON};
@@ -81,6 +82,11 @@ pub use supported_chains::{
     CHAIN_ID_SEPOLIA, SUPPORTED_DEPOSIT_CHAIN_IDS,
 };
 pub use types::DepositEvent;
+pub use voucher::DepositIdentity;
+pub use wallet::{
+    AttemptFate, BridgeTx, Callback, LocalRun, Prepared, RecoveryDetails, SendAnswer, Settled,
+    SignedSend, VoucherOutcome, WalletIo, WalletRead,
+};
 pub use witness::{
     check_gas_credit, check_witness_matches, DepositWitness, MockWitnessBuilder,
     ReceiptWitnessBuilder, WitnessBuilder,

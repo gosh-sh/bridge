@@ -4,12 +4,19 @@
 //! target `deposit_id` it:
 //!
 //! 1. asks the [`DepositSource`] for the confirmed `Deposit` event;
-//! 2. cheaply checks whether AN already finalized it
-//!    ([`AnSubmitter::is_finalized`]) so a replay sends nothing; then waits for
-//!    [`AnSubmitter::is_block_accepted`] before building anything;
-//! 3. collects the block header and receipt proof via the [`WitnessBuilder`];
-//! 4. submits them to AN via the [`AnSubmitter`] (`finalizeDeposit`);
-//! 5. on success — advances [`RelayerState`] and persists it; otherwise records
+//! 2. settles a send from the operator's wallet recorded for that deposit and
+//!    not settled yet, before it looks at anything else, and ends the tick
+//!    there;
+//! 3. cheaply checks whether AN already finalized it
+//!    ([`AnSubmitter::is_finalized`]) so a replay sends nothing. On the wallet
+//!    path an active voucher alone is no credit: its callback decides. Then it
+//!    waits for [`AnSubmitter::is_block_accepted`] before building anything;
+//! 4. collects the block header and receipt proof via the [`WitnessBuilder`];
+//! 5. by the gas of the bridge's check of that proof, submits `finalizeDeposit`
+//!    as an external message via the [`AnSubmitter`], or sends it from the
+//!    operator's wallet (see `wallet_path`), or records the deposit as
+//!    unprovable;
+//! 6. on success — advances [`RelayerState`] and persists it; otherwise records
 //!    the attempt on that id with backoff. A failed deposit stays outstanding
 //!    and does not block a later id. A deposit that is not made yet is waited
 //!    for, not counted as an attempt.
@@ -24,6 +31,7 @@ use std::{
     time::Duration,
 };
 
+use deposit_receipt::{check_message_size, GasPath};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, error, info, warn};
 
@@ -31,10 +39,20 @@ use crate::{
     error::RelayerError,
     metrics::{self as prom, StageTimer},
     source::{advance_scan_cursor, DepositSource},
-    state::{unix_now_secs, DeploymentIdentity, RelayerState},
+    state::{unix_now_secs, DeploymentIdentity, RealStateFs, RelayerState, StateFs},
     submitter::{AnSubmitter, SubmitOutcome},
-    witness::{check_gas_credit, WitnessBuilder},
+    types::DepositEvent,
+    wallet::{WalletIo, WalletRead},
+    witness::WitnessBuilder,
 };
+
+mod wallet_path;
+#[cfg(test)]
+mod wallet_tests;
+
+/// The most sends from the operator's wallet made for one deposit. A deposit
+/// whose second send ends without a credit is parked for the operator.
+pub const WALLET_SENDS_PER_DEPOSIT: u32 = 2;
 
 /// Static configuration for one relayer instance.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -85,6 +103,11 @@ fn default_outstanding_backoff_secs() -> u64 {
 }
 
 const ANCHOR_WAIT_WARN_REPEAT_SECS: u64 = 15 * 60;
+
+/// Said of a deposit no message can carry: `finalizeDeposit` never ran, so
+/// paying it out by hand would credit it twice if a message ever got through.
+const NOT_SENT_NO_PAYOUT: &str = "nothing was sent and its voucher is unspent: do not pay it out \
+                                  by hand, since a later delivery would credit it a second time";
 
 impl RelayerConfig {
     /// Sensible defaults: start at deposit 0, 2-second polling.
@@ -140,12 +163,36 @@ pub enum TickOutcome {
     /// The deposit was parked after `--skip-after-attempts` and is no longer
     /// retried. Operator must run `finalize-one` manually.
     Skipped { deposit_id: u64, reason: String },
-    /// The deposit cannot be finalized from its receipt (its transaction
-    /// failed, the log is not a `Deposit` the AN bridge reads, or header and
-    /// proof are over the message limit). Recorded in
+    /// The deposit cannot be finalized: its transaction failed, its log is
+    /// not a `Deposit` the AN bridge reads, the bridge's check of its receipt
+    /// takes more gas than one transaction may spend, or the message that
+    /// would carry it is longer than a node takes. Recorded in
     /// `unprovable_deposit_ids` and advanced past at once; `finalize-one`
     /// cannot help.
     Unprovable { deposit_id: u64, reason: String },
+    /// The deposit is on the wallet path and nothing new was sent for it in
+    /// this tick: the daily cap is reached, the wallet's local run fails, the
+    /// outcome of an earlier send is not known yet, a send was given back and
+    /// waits for its delay, or the deposit's voucher exists and its callback
+    /// is not found. Not a failure; retried after the deposit's delay.
+    WalletWaiting { deposit_id: u64, reason: String },
+    /// The deposit needs a send from a wallet, and no wallet is configured or
+    /// sending is off. Recorded in `wallet_deposit_ids`; the cursor moves on.
+    /// A start with a wallet puts it back in the queue.
+    WalletNeeded { deposit_id: u64 },
+    /// The deposit's voucher exists and its callback failed: nothing was
+    /// minted, and no new `finalizeDeposit` can mint. Recorded in
+    /// `parked_deposit_ids`; `reason` is the message for the bridge owner.
+    NeedsOwner { deposit_id: u64, reason: String },
+}
+
+/// The clock the tick reads, unix seconds.
+type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+/// The operator's wallet and how many sends it may make in any 24 hours.
+struct WalletSender {
+    io: Arc<dyn WalletIo>,
+    max_sends_per_day: u32,
 }
 
 /// Single relayer instance. Holds a [`DepositSource`], a [`WitnessBuilder`]
@@ -163,6 +210,14 @@ pub struct Relayer<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> {
     outstanding_round_end: Option<u64>,
     /// Alternate ready retries with forward work while both exist.
     retry_outstanding_next: bool,
+    /// Reads of the paid path that need no wallet: see
+    /// [`Self::with_wallet_reader`].
+    reader: Option<Arc<dyn WalletRead>>,
+    /// Sends from the operator's wallet: see [`Self::with_wallet`].
+    wallet: Option<WalletSender>,
+    clock: Clock,
+    /// How a send from the wallet is recorded before it leaves the process.
+    state_fs: Arc<dyn StateFs + Send + Sync>,
 }
 
 impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
@@ -189,8 +244,14 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
                         .map(|o| o.deposit_id)
                         .collect::<Vec<_>>(),
                     old_last_finalized_deposit_id = ?dropped.last_finalized_deposit_id,
+                    old_open_wallet_attempts = dropped.wallet_attempts.len(),
+                    old_wallet_attempts = ?dropped.wallet_attempts,
+                    old_waiting_wallet_deposits = dropped.wallet_deposit_ids.len(),
+                    old_wallet_deposit_ids = ?dropped.wallet_deposit_ids,
                     start_deposit_id = config.start_deposit_id,
-                    "--force-state: state.json belonged to another deployment; starting over",
+                    "--force-state: state.json belonged to another deployment; starting over. \
+                     Open wallet attempts are dropped unsettled: check each message id in its \
+                     wallet's history by hand",
                 );
                 if let Some(cursor) = &config.scan_cursor {
                     *cursor
@@ -209,7 +270,70 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
             last_outstanding_retry: None,
             outstanding_round_end: None,
             retry_outstanding_next,
+            reader: None,
+            wallet: None,
+            clock: Arc::new(unix_now_secs),
+            state_fs: Arc::new(RealStateFs),
         })
+    }
+
+    /// Reads of the paid path that need neither the wallet nor its keys: the
+    /// reconciliation of a recorded send, by the wallet recorded with it, and
+    /// the outcome of an existing voucher. Set in live mode whether or not a
+    /// wallet is configured. A relayer without it (`--dry-run`, tests) reads
+    /// nothing for the paid path: a recorded send waits, an active voucher
+    /// counts as a finalized deposit as before, and a deposit that needs a
+    /// wallet waits in `wallet_deposit_ids`.
+    pub fn with_wallet_reader(mut self, reader: Arc<dyn WalletRead>) -> Self {
+        self.reader = Some(reader);
+        self
+    }
+
+    /// Turns on sends of `finalizeDeposit` from the operator's wallet, at
+    /// most `max_sends_per_day` in any 24 hours and
+    /// [`WALLET_SENDS_PER_DEPOSIT`] for one deposit; `0` keeps them off. With
+    /// sends on, the deposits set aside in `wallet_deposit_ids` go back into
+    /// the queue. Without [`Self::with_wallet_reader`], `io` serves the reads
+    /// as well.
+    pub fn with_wallet(mut self, io: Arc<dyn WalletIo>, max_sends_per_day: u32) -> Self {
+        if max_sends_per_day > 0 {
+            let requeued = self.state.requeue_wallet_deposits();
+            if !requeued.is_empty() {
+                info!(
+                    wallet = %io.wallet(),
+                    requeued = ?requeued,
+                    "sends from the operator's wallet are on: deposits waiting for a wallet are \
+                     back in the queue"
+                );
+                self.retry_outstanding_next = true;
+            }
+        }
+        self.wallet = Some(WalletSender {
+            io,
+            max_sends_per_day,
+        });
+        self
+    }
+
+    /// The clock the tick reads, unix seconds: retry deadlines, the 24 hours
+    /// of the daily cap, the age of a recorded send and the time a signed
+    /// message has left before it expires. The system clock unless a test
+    /// sets another.
+    pub fn with_clock(mut self, clock: impl Fn() -> u64 + Send + Sync + 'static) -> Self {
+        self.clock = Arc::new(clock);
+        self
+    }
+
+    /// How a send from the wallet is written to disk before it leaves the
+    /// process; the real file system unless a test watches it.
+    #[cfg(test)]
+    pub(crate) fn with_state_fs(mut self, state_fs: Arc<dyn StateFs + Send + Sync>) -> Self {
+        self.state_fs = state_fs;
+        self
+    }
+
+    fn now(&self) -> u64 {
+        (self.clock)()
     }
 
     /// Read-only access to the persisted state (for tests + CLI status).
@@ -224,7 +348,7 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
     /// deposit is available, use that same tick for a retry instead of leaving
     /// the slot idle. Both queues get turns even under continuous arrivals.
     pub async fn tick(&mut self) -> Result<TickOutcome, RelayerError> {
-        let now = unix_now_secs();
+        let now = self.now();
         let forward = self.state.next_target_at(self.config.start_deposit_id, now);
         if self.retry_outstanding_next {
             self.retry_outstanding_next = false;
@@ -314,22 +438,21 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
             });
         }
 
-        // 2. Cheap pre-check — send nothing on replays. Needs the event: the deposit's
-        //    AN identity includes its source contract and chain.
+        // 2. A send from the operator's wallet recorded for this deposit comes first:
+        //    until its fate is known nothing else is looked at, and nothing new is
+        //    sent.
+        if self.state.open_wallet_attempt(target).is_some() {
+            return self.settle_open_attempt(&event).await;
+        }
+
+        // 3. Cheap pre-check — send nothing on replays. Needs the event: the deposit's
+        //    AN identity includes its source contract and chain. On the wallet path an
+        //    active voucher is judged by its callback.
         let timer = StageTimer::start("is_finalized");
         let finalized = self.submitter.is_finalized(&event).await;
         timer.finish();
         if finalized? {
-            self.mark_finalized_block(event.block_number);
-            self.state.record_progress(target);
-            self.persist_state()?;
-            info!(
-                deposit_id = target,
-                "already finalized on AN; advancing without submitting"
-            );
-            return Ok(TickOutcome::AlreadyFinalized {
-                deposit_id: target,
-            });
+            return self.finish_on_active_voucher(&event).await;
         }
 
         // Ethereum confirmation depth is not AN anchor readiness: the light
@@ -339,7 +462,7 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
         let accepted = self.submitter.is_block_accepted(&event).await;
         timer.finish();
         if !accepted? {
-            let now = unix_now_secs();
+            let now = self.now();
             let first_wait = self
                 .state
                 .outstanding(target)
@@ -400,51 +523,39 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
             self.persist_state()?;
         }
 
-        // 3. Collect the header and receipt proof. Treated as recoverable: a transient
+        // 4. Collect the header and receipt proof. Treated as recoverable: a transient
         //    RPC failure shouldn't crash the daemon. The stage keeps its `prove` metric
         //    label.
         let timer = StageTimer::start("prove");
-        let built = self
-            .witness
-            .build(&event)
-            .await
-            .and_then(|w| check_gas_credit(&w).map(|()| w));
+        let built = self.witness.build(&event).await;
         timer.finish();
         let witness = match built {
             Ok(b) => b,
             // The same deposit gets the same answer every time: no retry
             // holds the queue behind it.
-            Err(RelayerError::Unprovable(reason)) => {
-                self.state.record_unprovable(target);
-                self.persist_state()?;
-                error!(
-                    deposit_id = target,
-                    reason = %reason,
-                    unprovable = ?self.state.unprovable_deposit_ids,
-                    "deposit cannot be finalized from its receipt; recorded in \
-                     unprovable_deposit_ids and skipped at once. finalize-one cannot help",
-                );
-                return Ok(TickOutcome::Unprovable {
-                    deposit_id: target,
-                    reason: format!("unprovable: {reason}"),
-                });
-            },
-            Err(e) => {
-                if let Some(outcome) =
-                    self.record_failure(target, &format!("receipt proof: {e}"), Some(&event))?
-                {
-                    return Ok(outcome);
-                }
-                let reason = e.to_string();
-                warn!(deposit_id = target, reason = %reason, "building the receipt proof failed");
-                return Ok(TickOutcome::ProofFailed {
-                    deposit_id: target,
-                    reason,
-                });
-            },
+            Err(RelayerError::Unprovable(reason)) => return self.unprovable(target, reason),
+            Err(e) => return self.proof_failed(&event, e),
         };
 
-        // 4. Submit + finalise on AN.
+        // 5. The gas of the bridge's check decides how the deposit is sent.
+        match witness.gas_path() {
+            GasPath::External => {},
+            GasPath::Wallet => return self.wallet_path(&event, &witness).await,
+            GasPath::TooMuch => {
+                let reason = witness.check_wallet().err().unwrap_or_else(|| {
+                    "its receipt check takes more gas than a transaction may spend".to_owned()
+                });
+                return self.unprovable(target, format!("{reason}; {NOT_SENT_NO_PAYOUT}"));
+            },
+        }
+        // The gas does not bound the message's length: measure it first. Too
+        // long here is final, since a wallet's message would be longer still.
+        let len = self.submitter.finalize_message_len(&witness).await?;
+        if let Err(reason) = check_message_size(len) {
+            return self.unprovable(target, format!("{reason}; {NOT_SENT_NO_PAYOUT}"));
+        }
+
+        // 6. Submit + finalise on AN.
         let timer = StageTimer::start("submit");
         let submitted = self.submitter.submit(&event, &witness).await;
         timer.finish();
@@ -480,44 +591,116 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
             },
             SubmitOutcome::Rejected {
                 reason,
-            } => {
-                if let Some(outcome) =
-                    self.record_failure(target, &format!("AN rejected: {reason}"), Some(&event))?
-                {
-                    return Ok(outcome);
-                }
-                warn!(
-                    deposit_id = target,
-                    attempts = self.state.attempts_since_progress,
-                    reason = %reason,
-                    "AN rejected finalizeDeposit",
-                );
-                Ok(TickOutcome::AnRejected {
-                    deposit_id: target,
-                    reason,
-                })
-            },
+            } => self.an_rejected(&event, reason),
             SubmitOutcome::Pending {
                 reason,
-            } => {
-                self.state.record_pending(
-                    target,
-                    unix_now_secs(),
-                    self.config.outstanding_backoff_secs,
-                    Some(deposit_log_ref(&event)),
-                );
-                self.persist_state()?;
-                info!(
-                    deposit_id = target,
-                    reason = %reason,
-                    "finalizeDeposit still pending; will retry",
-                );
-                Ok(TickOutcome::AnPending {
-                    deposit_id: target,
-                    reason,
-                })
-            },
+            } => self.an_pending(&event, reason),
         }
+    }
+
+    /// AN refused `finalizeDeposit` for this deposit: a failed attempt.
+    fn an_rejected(
+        &mut self,
+        event: &DepositEvent,
+        reason: String,
+    ) -> Result<TickOutcome, RelayerError> {
+        let target = event.deposit_id;
+        if let Some(outcome) =
+            self.record_failure(target, &format!("AN rejected: {reason}"), Some(event))?
+        {
+            return Ok(outcome);
+        }
+        warn!(
+            deposit_id = target,
+            attempts = self.state.attempts_since_progress,
+            reason = %reason,
+            "AN rejected finalizeDeposit",
+        );
+        Ok(TickOutcome::AnRejected {
+            deposit_id: target,
+            reason,
+        })
+    }
+
+    /// `finalizeDeposit` cannot be settled yet (still pending, a paused lane, a
+    /// full capacity): retried after the delay, not counted as a failure.
+    fn an_pending(
+        &mut self,
+        event: &DepositEvent,
+        reason: String,
+    ) -> Result<TickOutcome, RelayerError> {
+        let target = event.deposit_id;
+        let now = self.now();
+        self.state.record_pending(
+            target,
+            now,
+            self.config.outstanding_backoff_secs,
+            Some(deposit_log_ref(event)),
+        );
+        self.persist_state()?;
+        info!(
+            deposit_id = target,
+            reason = %reason,
+            "finalizeDeposit still pending; will retry",
+        );
+        Ok(TickOutcome::AnPending {
+            deposit_id: target,
+            reason,
+        })
+    }
+
+    /// The deposit's voucher exists and nothing else is asked of it: counted
+    /// as finalized, as the external path always has.
+    fn finalized_before(&mut self, event: &DepositEvent) -> Result<TickOutcome, RelayerError> {
+        let target = event.deposit_id;
+        self.mark_finalized_block(event.block_number);
+        self.state.record_progress(target);
+        self.persist_state()?;
+        info!(
+            deposit_id = target,
+            "already finalized on AN; advancing without submitting"
+        );
+        Ok(TickOutcome::AlreadyFinalized {
+            deposit_id: target,
+        })
+    }
+
+    /// No message can carry the deposit, now or later.
+    fn unprovable(&mut self, target: u64, reason: String) -> Result<TickOutcome, RelayerError> {
+        self.state.record_unprovable(target);
+        self.persist_state()?;
+        error!(
+            deposit_id = target,
+            reason = %reason,
+            unprovable = ?self.state.unprovable_deposit_ids,
+            "deposit cannot be finalized from its receipt; recorded in \
+             unprovable_deposit_ids and skipped at once. finalize-one cannot help",
+        );
+        Ok(TickOutcome::Unprovable {
+            deposit_id: target,
+            reason: format!("unprovable: {reason}"),
+        })
+    }
+
+    /// The header and receipt proof could not be collected: a failed attempt,
+    /// retried with backoff.
+    fn proof_failed(
+        &mut self,
+        event: &DepositEvent,
+        e: RelayerError,
+    ) -> Result<TickOutcome, RelayerError> {
+        let target = event.deposit_id;
+        if let Some(outcome) =
+            self.record_failure(target, &format!("receipt proof: {e}"), Some(event))?
+        {
+            return Ok(outcome);
+        }
+        let reason = e.to_string();
+        warn!(deposit_id = target, reason = %reason, "building the receipt proof failed");
+        Ok(TickOutcome::ProofFailed {
+            deposit_id: target,
+            reason,
+        })
     }
 
     /// Convenience: tick repeatedly with `poll_interval` between iterations,
@@ -541,15 +724,33 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
     }
 
     fn persist_state(&mut self) -> Result<(), RelayerError> {
+        self.take_scan_cursor()?;
+        let saved = self.state.save(&self.config.state_path);
+        let target = self.state.next_target(self.config.start_deposit_id);
+        self.publish_state_gauges(target);
+        saved
+    }
+
+    /// Like [`Self::persist_state`], and the file is on disk once this
+    /// returns `Ok`, through a power loss: a send from the wallet may follow
+    /// only then.
+    fn persist_state_durably(&mut self) -> Result<(), RelayerError> {
+        self.take_scan_cursor()?;
+        let saved = self
+            .state
+            .save_durable_with(&self.config.state_path, self.state_fs.as_ref());
+        let target = self.state.next_target(self.config.start_deposit_id);
+        self.publish_state_gauges(target);
+        saved
+    }
+
+    fn take_scan_cursor(&mut self) -> Result<(), RelayerError> {
         if let Some(cursor) = &self.config.scan_cursor {
             self.state.scan_done_through_block = *cursor
                 .lock()
                 .map_err(|e| RelayerError::other(e.to_string()))?;
         }
-        let saved = self.state.save(&self.config.state_path);
-        let target = self.state.next_target(self.config.start_deposit_id);
-        self.publish_state_gauges(target);
-        saved
+        Ok(())
     }
 
     /// Mirror `state.json` and the current target into the Prometheus gauges.
@@ -563,13 +764,25 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
         metrics::gauge!(prom::WAITING_FOR_ANCHOR).set(waits.len() as f64);
         metrics::gauge!(prom::OLDEST_ANCHOR_WAIT_TIMESTAMP_SECONDS)
             .set(waits.into_iter().min().unwrap_or(0) as f64);
+        // An entry kept for a deposit set aside for a wallet only carries its
+        // send count: that deposit is not being retried.
+        let retried = self
+            .state
+            .outstanding_deposits
+            .iter()
+            .filter(|o| !self.state.wallet_deposit_ids.contains(&o.deposit_id))
+            .count();
         prom::set_state_gauges(
             target,
             self.state.attempts_since_progress,
             self.state.parked_deposit_ids.len(),
             self.state.unprovable_deposit_ids.len(),
-            self.state.outstanding_deposits.len(),
+            retried,
             self.state.scan_done_through_block,
+        );
+        prom::set_wallet_gauges(
+            self.state.wallet_deposit_ids.len(),
+            self.state.wallet_attempts.len(),
         );
     }
 
@@ -593,12 +806,9 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
         event: Option<&crate::types::DepositEvent>,
     ) -> Result<Option<TickOutcome>, RelayerError> {
         let log = event.map(deposit_log_ref);
-        self.state.record_attempt_at(
-            deposit_id,
-            unix_now_secs(),
-            self.config.outstanding_backoff_secs,
-            log,
-        );
+        let now = self.now();
+        self.state
+            .record_attempt_at(deposit_id, now, self.config.outstanding_backoff_secs, log);
         if let Some(limit) = self.config.skip_after_attempts {
             if limit > 0 && self.state.outstanding_attempts(deposit_id) >= limit {
                 self.state.record_skip(deposit_id);
@@ -690,6 +900,13 @@ mod tests {
 
         async fn is_finalized(&self, event: &DepositEvent) -> Result<bool, RelayerError> {
             self.inner.is_finalized(event).await
+        }
+
+        async fn finalize_message_len(
+            &self,
+            witness: &DepositWitness,
+        ) -> Result<usize, RelayerError> {
+            self.inner.finalize_message_len(witness).await
         }
 
         async fn submit(
@@ -1607,6 +1824,10 @@ mod tests {
             Ok(false)
         }
 
+        async fn finalize_message_len(&self, _: &DepositWitness) -> Result<usize, RelayerError> {
+            Ok(1_000)
+        }
+
         async fn submit(
             &self,
             _: &DepositEvent,
@@ -1851,18 +2072,26 @@ mod tests {
         ));
     }
 
+    /// Over the gas credit a wallet can still carry a deposit; only one whose
+    /// check takes more than a whole transaction may spend cannot be
+    /// finalized. Even with a wallet configured, nothing is signed or sent.
     #[tokio::test]
-    async fn a_receipt_proof_over_the_gas_credit_is_unprovable_and_never_sent() {
+    async fn a_receipt_proof_over_a_transactions_gas_limit_is_unprovable_and_never_sent() {
         let dir = tempdir().unwrap();
         let source = Arc::new(InMemoryDepositSource::new());
-        source.insert(deposit(0));
+        source.insert(DepositEvent {
+            log_index: 6_000,
+            ..deposit(0)
+        });
         let submitter = Arc::new(MockAnSubmitter::accepting());
+        let io = Arc::new(crate::wallet::fake::FakeWalletIo::new("0:aa::bb"));
         let mut relayer = make_relayer(
             source,
-            Arc::new(MockWitnessBuilder::with_header_len(100_000)),
+            Arc::new(MockWitnessBuilder::new()),
             submitter.clone(),
             dir.path().join("state.json"),
-        );
+        )
+        .with_wallet(io.clone(), 20);
         match relayer.tick().await.unwrap() {
             TickOutcome::Unprovable {
                 deposit_id,
@@ -1870,11 +2099,15 @@ mod tests {
             } => {
                 assert_eq!(deposit_id, 0);
                 assert!(reason.contains("gas"), "{reason}");
+                assert!(!reason.contains("mintAndSend"), "{reason}");
             },
             other => panic!("expected Unprovable, got {other:?}"),
         }
         assert_eq!(relayer.state().unprovable_deposit_ids, vec![0]);
+        assert!(relayer.state().wallet_deposit_ids.is_empty());
         assert_eq!(submitter.finalized_count(), 0);
+        assert_eq!(submitter.calls(), ["is_finalized", "is_block_accepted"]);
+        assert!(io.calls().is_empty());
     }
 
     #[tokio::test]

@@ -222,6 +222,10 @@ struct IoScripts {
     await_sent: Script<Answer<Option<TxHash>>>,
 }
 
+/// Runs inside [`FakeWalletIo::send`], before it answers: a test sees there
+/// what the caller had done by the time the message left it.
+type OnSend = Box<dyn Fn(&SignedSend) + Send + Sync>;
+
 /// A wallet and its reader. Read answers are scripted through the reader it
 /// dereferences to; both traits record into one call list.
 ///
@@ -233,6 +237,7 @@ pub(crate) struct FakeWalletIo {
     read: FakeWalletRead,
     wallet: String,
     io: Mutex<IoScripts>,
+    on_send: Mutex<Option<OnSend>>,
 }
 
 const PASSED: LocalRun = LocalRun {
@@ -255,7 +260,14 @@ impl FakeWalletIo {
                 }),
                 await_sent: Script::new(Ok(None)),
             }),
+            on_send: Mutex::new(None),
         }
+    }
+
+    /// Call `f` with each message handed to `send`, at the moment it is
+    /// handed over.
+    pub(crate) fn on_send(&self, f: impl Fn(&SignedSend) + Send + Sync + 'static) {
+        *self.on_send.lock().expect("fake wallet lock") = Some(Box::new(f));
     }
 
     fn with<R>(&self, f: impl FnOnce(&mut IoScripts) -> R) -> R {
@@ -378,6 +390,9 @@ impl WalletIo for FakeWalletIo {
 
     async fn send(&self, msg: &SignedSend) -> SendAnswer {
         self.read.record("send", msg.message_id.clone());
+        if let Some(f) = self.on_send.lock().expect("fake wallet lock").as_ref() {
+            f(msg);
+        }
         self.with(|s| s.send.next())
     }
 

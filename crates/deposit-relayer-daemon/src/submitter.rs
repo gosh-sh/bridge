@@ -81,6 +81,13 @@ pub trait AnSubmitter: Send + Sync {
     /// rejects double-finalisation).
     async fn is_finalized(&self, event: &DepositEvent) -> Result<bool, RelayerError>;
 
+    /// The length, in base64 characters, of the external `finalizeDeposit`
+    /// message for `witness`: what [`deposit_receipt::check_message_size`]
+    /// judges before the message is sent. The message is encoded the way a
+    /// send encodes it and then dropped; nothing is sent, and its id is not
+    /// the id of any message sent later.
+    async fn finalize_message_len(&self, witness: &DepositWitness) -> Result<usize, RelayerError>;
+
     /// Send `finalizeDeposit` with `witness` and finalise the deposit.
     async fn submit(
         &self,
@@ -106,6 +113,8 @@ pub struct MockAnSubmitter {
 struct MockInner {
     nullifiers: HashSet<u64>,
     finalized_log: Vec<u64>,
+    calls: Vec<&'static str>,
+    message_len: Option<usize>,
 }
 
 impl MockAnSubmitter {
@@ -119,9 +128,27 @@ impl MockAnSubmitter {
             inner: Mutex::new(MockInner {
                 nullifiers: HashSet::new(),
                 finalized_log: Vec::new(),
+                calls: Vec::new(),
+                message_len: None,
             }),
             verifier,
         }
+    }
+
+    /// Answer [`AnSubmitter::finalize_message_len`] with `len` from now on.
+    /// Until this is called the mock answers the base64 length of the
+    /// witness's header and proof plus 512 bytes for the rest of a message.
+    pub fn set_message_len(&self, len: usize) {
+        self.inner.lock().expect("poisoned lock").message_len = Some(len);
+    }
+
+    /// Names of the [`AnSubmitter`] methods called, in order.
+    pub fn calls(&self) -> Vec<&'static str> {
+        self.inner.lock().expect("poisoned lock").calls.clone()
+    }
+
+    fn record(&self, name: &'static str) {
+        self.inner.lock().expect("poisoned lock").calls.push(name);
     }
 
     /// Pre-seed a finalised deposit (simulate another relayer having already
@@ -151,10 +178,12 @@ impl MockAnSubmitter {
 #[async_trait]
 impl AnSubmitter for MockAnSubmitter {
     async fn is_block_accepted(&self, _: &DepositEvent) -> Result<bool, RelayerError> {
+        self.record("is_block_accepted");
         Ok(true)
     }
 
     async fn is_finalized(&self, event: &DepositEvent) -> Result<bool, RelayerError> {
+        self.record("is_finalized");
         Ok(self
             .inner
             .lock()
@@ -163,11 +192,18 @@ impl AnSubmitter for MockAnSubmitter {
             .contains(&event.deposit_id))
     }
 
+    async fn finalize_message_len(&self, witness: &DepositWitness) -> Result<usize, RelayerError> {
+        self.record("finalize_message_len");
+        let scripted = self.inner.lock().expect("poisoned lock").message_len;
+        Ok(scripted.unwrap_or_else(|| (witness.payload_len() + 512).div_ceil(3) * 4))
+    }
+
     async fn submit(
         &self,
         event: &DepositEvent,
         witness: &DepositWitness,
     ) -> Result<SubmitOutcome, RelayerError> {
+        self.record("submit");
         check_witness_matches(event, witness)?;
         check_gas_credit(witness)?;
 
@@ -311,15 +347,7 @@ impl<C: IAckiNacki> AnInterfaceSubmitter<C> {
         witness: &DepositWitness,
     ) -> Result<SubmitOutcome, RelayerError> {
         check_gas_credit(witness)?;
-        let from = ExtendedAddress::parse(&self.config.from).map_err(RelayerError::from)?;
-        let to = ExtendedAddress::parse(&self.config.token_bridge).map_err(RelayerError::from)?;
-        let params = witness.finalize_params();
-        let call = ContractCallRequest {
-            from,
-            to,
-            function: "finalizeDeposit".to_string(),
-            params,
-        };
+        let call = self.finalize_call(witness)?;
 
         let sent = match self.client.call_contract(call).await {
             Ok(hash) => hash,
@@ -340,6 +368,17 @@ impl<C: IAckiNacki> AnInterfaceSubmitter<C> {
                 reason: "finalizeDeposit tx still pending after timeout".to_string(),
             }),
         }
+    }
+
+    /// The `finalizeDeposit` call for `witness`: what [`Self::submit_witness`]
+    /// sends and what [`AnSubmitter::finalize_message_len`] measures.
+    fn finalize_call(&self, witness: &DepositWitness) -> Result<ContractCallRequest, RelayerError> {
+        Ok(ContractCallRequest {
+            from: ExtendedAddress::parse(&self.config.from).map_err(RelayerError::from)?,
+            to: ExtendedAddress::parse(&self.config.token_bridge).map_err(RelayerError::from)?,
+            function: "finalizeDeposit".to_string(),
+            params: witness.finalize_params(),
+        })
     }
 
     /// Waits up to `confirm_timeout_secs` for [`settle_finalize`] to reach a
@@ -381,35 +420,35 @@ impl<C: IAckiNacki> AnInterfaceSubmitter<C> {
 
 /// TVM: the constructor of an already deployed contract was called again — a
 /// `DepositVoucher` for this deposit exists, so it was finalized before.
-const EXIT_CONSTRUCTOR_ALREADY_CALLED: i32 = 51;
+pub(crate) const EXIT_CONSTRUCTOR_ALREADY_CALLED: i32 = 51;
 /// TVM: cell underflow. From a voucher constructor, the signature of a bridge
 /// whose `_depositVoucherCode` predates the voucher's constructor ABI.
-const EXIT_CELL_UNDERFLOW: i32 = 9;
+pub(crate) const EXIT_CELL_UNDERFLOW: i32 = 9;
 
 // eccBridge `modifiers/errors.sol`.
-const EXIT_ZERO_AMOUNT: i32 = 204;
-const EXIT_INVALID_SENDER: i32 = 207;
-const EXIT_OVERFLOW: i32 = 214;
-const EXIT_HASH_MISMATCH: i32 = 219;
-const EXIT_UNSUPPORTED_SRC_CHAIN: i32 = 222;
-const EXIT_UNKNOWN_BLOCK: i32 = 224;
-const EXIT_ZERO_RECIPIENT: i32 = 230;
-const EXIT_PAUSED: i32 = 231;
-const EXIT_TRANSFER_TOO_LARGE: i32 = 234;
-const EXIT_TVL_CAP: i32 = 235;
-const EXIT_TOKEN_UNREGISTERED: i32 = 241;
-const EXIT_TOKEN_DEPOSITS_DISABLED: i32 = 243;
-const EXIT_NOT_DEPOSIT_LOG: i32 = 244;
+pub(crate) const EXIT_ZERO_AMOUNT: i32 = 204;
+pub(crate) const EXIT_INVALID_SENDER: i32 = 207;
+pub(crate) const EXIT_OVERFLOW: i32 = 214;
+pub(crate) const EXIT_HASH_MISMATCH: i32 = 219;
+pub(crate) const EXIT_UNSUPPORTED_SRC_CHAIN: i32 = 222;
+pub(crate) const EXIT_UNKNOWN_BLOCK: i32 = 224;
+pub(crate) const EXIT_ZERO_RECIPIENT: i32 = 230;
+pub(crate) const EXIT_PAUSED: i32 = 231;
+pub(crate) const EXIT_TRANSFER_TOO_LARGE: i32 = 234;
+pub(crate) const EXIT_TVL_CAP: i32 = 235;
+pub(crate) const EXIT_TOKEN_UNREGISTERED: i32 = 241;
+pub(crate) const EXIT_TOKEN_DEPOSITS_DISABLED: i32 = 243;
+pub(crate) const EXIT_NOT_DEPOSIT_LOG: i32 = 244;
 
 // eccBridge `EthTrie.sol`: the receipt proof.
-const EXIT_TRIE_SHORT: i32 = 300;
-const EXIT_TRIE_RLP: i32 = 301;
-const EXIT_TRIE_NODE_HASH: i32 = 302;
-const EXIT_TRIE_PATH: i32 = 303;
-const EXIT_TRIE_INLINE: i32 = 304;
-const EXIT_TRIE_ABSENT: i32 = 305;
-const EXIT_NO_LOG: i32 = 307;
-const EXIT_RECEIPT_STATUS: i32 = 308;
+pub(crate) const EXIT_TRIE_SHORT: i32 = 300;
+pub(crate) const EXIT_TRIE_RLP: i32 = 301;
+pub(crate) const EXIT_TRIE_NODE_HASH: i32 = 302;
+pub(crate) const EXIT_TRIE_PATH: i32 = 303;
+pub(crate) const EXIT_TRIE_INLINE: i32 = 304;
+pub(crate) const EXIT_TRIE_ABSENT: i32 = 305;
+pub(crate) const EXIT_NO_LOG: i32 = 307;
+pub(crate) const EXIT_RECEIPT_STATUS: i32 = 308;
 
 /// What 300–305 share: the proof does not lead from the header's
 /// `receiptsRoot` to the receipt.
@@ -423,7 +462,7 @@ const RECEIPT_PROOF_HINT: &str = "the receipt proof does not match the header's 
 /// fail-closed settings must be re-set by hand after every deploy or code
 /// upgrade (they are not threaded through `onCodeUpgrade`), so without this the
 /// first deposit after a redeploy reads as a broken bridge.
-fn describe_exit_code(code: i32) -> Option<&'static str> {
+pub(crate) fn describe_exit_code(code: i32) -> Option<&'static str> {
     match code {
         EXIT_ZERO_AMOUNT => Some("ERR_ZERO_AMOUNT — the proven deposit amount is zero"),
         EXIT_OVERFLOW => Some("ERR_OVERFLOW — the proven deposit amount does not fit a uint64"),
@@ -506,7 +545,7 @@ fn rejected(code: i32, context: &str, detail: &str) -> SubmitOutcome {
     }
 }
 
-fn classify_exit(code: i32, context: &str, detail: &str) -> SubmitOutcome {
+pub(crate) fn classify_exit(code: i32, context: &str, detail: &str) -> SubmitOutcome {
     match code {
         EXIT_CONSTRUCTOR_ALREADY_CALLED => SubmitOutcome::AlreadyFinalized,
         // A paused lane rejects every deposit; counting that against the
@@ -685,6 +724,11 @@ impl<C: IAckiNacki> AnSubmitter for AnInterfaceSubmitter<C> {
         }
     }
 
+    async fn finalize_message_len(&self, witness: &DepositWitness) -> Result<usize, RelayerError> {
+        let call = self.finalize_call(witness)?;
+        Ok(self.client.encode_call(&call).await?.len())
+    }
+
     async fn submit(
         &self,
         event: &DepositEvent,
@@ -793,8 +837,12 @@ mod tests {
         }
     }
 
+    /// Over the gas credit an external message cannot carry the deposit, but a
+    /// wallet can: the refusal says so and is not final. Over a transaction's
+    /// limit nothing can carry it. Neither sends anything.
     #[tokio::test]
-    async fn an_oversized_witness_is_refused_before_anything_is_sent() {
+    async fn a_witness_over_the_gas_credit_is_refused_before_an_external_send_as_needing_a_wallet()
+    {
         use acki_nacki_interface::MockAckiNacki;
 
         let client = Arc::new(MockAckiNacki::new());
@@ -803,13 +851,121 @@ mod tests {
             token_bridge: "unused".into(),
             confirm_timeout_secs: 1,
         });
-        let ev = event(4);
-        let big = MockWitnessBuilder::with_header_len(100_000).witness_for(&ev);
+        let over_credit = DepositEvent {
+            log_index: 250,
+            ..event(4)
+        };
+        let w = witness(&over_credit);
+        assert!(w.needs_wallet());
         assert!(matches!(
-            sub.submit(&ev, &big).await,
+            sub.submit(&over_credit, &w).await,
+            Err(RelayerError::NeedsWallet(_))
+        ));
+        let over_limit = DepositEvent {
+            log_index: 6_000,
+            ..event(4)
+        };
+        assert!(matches!(
+            sub.submit(&over_limit, &witness(&over_limit)).await,
             Err(RelayerError::Unprovable(_))
         ));
         assert_eq!(client.transaction_count(), 0);
+    }
+
+    /// A client that encodes a call into a message as long as its
+    /// parameters, and remembers what it encoded.
+    struct EncodingClient {
+        inner: acki_nacki_interface::MockAckiNacki,
+        encoded: Mutex<Vec<ContractCallRequest>>,
+    }
+
+    #[async_trait]
+    impl IAckiNacki for EncodingClient {
+        async fn send_transaction(
+            &self,
+            tx: acki_nacki_interface::AckiNackiTransaction,
+        ) -> acki_nacki_interface::Result<TxHash> {
+            self.inner.send_transaction(tx).await
+        }
+
+        async fn call_contract(
+            &self,
+            call: ContractCallRequest,
+        ) -> acki_nacki_interface::Result<TxHash> {
+            self.inner.call_contract(call).await
+        }
+
+        async fn get_transaction_status(
+            &self,
+            tx_hash: &TxHash,
+        ) -> acki_nacki_interface::Result<TransactionStatus> {
+            self.inner.get_transaction_status(tx_hash).await
+        }
+
+        async fn get_transaction_receipt(
+            &self,
+            tx_hash: &TxHash,
+        ) -> acki_nacki_interface::Result<acki_nacki_interface::TransactionReceipt> {
+            self.inner.get_transaction_receipt(tx_hash).await
+        }
+
+        async fn wait_for_confirmation(
+            &self,
+            tx_hash: &TxHash,
+            timeout_secs: u64,
+        ) -> acki_nacki_interface::Result<acki_nacki_interface::TransactionReceipt> {
+            self.inner
+                .wait_for_confirmation(tx_hash, timeout_secs)
+                .await
+        }
+
+        async fn get_block_number(&self) -> acki_nacki_interface::Result<u64> {
+            self.inner.get_block_number().await
+        }
+
+        async fn get_balance(&self, address: &str) -> acki_nacki_interface::Result<u64> {
+            self.inner.get_balance(address).await
+        }
+
+        async fn run_getter(
+            &self,
+            address: &str,
+            function: &str,
+            params: serde_json::Value,
+        ) -> acki_nacki_interface::Result<serde_json::Value> {
+            self.inner.run_getter(address, function, params).await
+        }
+
+        async fn encode_call(
+            &self,
+            call: &ContractCallRequest,
+        ) -> acki_nacki_interface::Result<String> {
+            self.encoded.lock().unwrap().push(call.clone());
+            Ok("A".repeat(call.params.to_string().len()))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_external_message_is_measured_on_the_finalize_call_a_send_makes_and_not_sent() {
+        let client = Arc::new(EncodingClient {
+            inner: acki_nacki_interface::MockAckiNacki::new(),
+            encoded: Mutex::new(Vec::new()),
+        });
+        let dapp = "1a".repeat(32);
+        let sub = AnInterfaceSubmitter::new(client.clone(), AnSubmitConfig {
+            from: format!("{dapp}::{}", "ff".repeat(32)),
+            token_bridge: format!("{dapp}::{dapp}"),
+            confirm_timeout_secs: 1,
+        });
+        let w = witness(&event(5));
+        let len = sub.finalize_message_len(&w).await.unwrap();
+        assert_eq!(len, w.finalize_params().to_string().len());
+        let encoded = client.encoded.lock().unwrap().clone();
+        assert_eq!(encoded.len(), 1);
+        assert_eq!(encoded[0].function, "finalizeDeposit");
+        assert_eq!(encoded[0].params, w.finalize_params());
+        assert_eq!(encoded[0].to.to_string(), format!("{dapp}::{dapp}"));
+        assert_eq!(client.inner.transaction_count(), 0);
     }
 
     const VOUCHER_TX: TxHash = [0x11; 32];

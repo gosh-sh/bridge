@@ -9,7 +9,7 @@
 //!
 //! | Metric | Type | Labels | Meaning |
 //! |---|---|---|---|
-//! | `deposit_relayer_ticks_total` | counter | `outcome` | One per `tick()`: `finalized`, `already_finalized`, `not_yet_available`, `waiting_for_anchor`, `proof_failed`, `an_rejected`, `an_pending`, `skipped`, `unprovable`, `error` |
+//! | `deposit_relayer_ticks_total` | counter | `outcome` | One per `tick()`: `finalized`, `already_finalized`, `not_yet_available`, `waiting_for_anchor`, `proof_failed`, `an_rejected`, `an_pending`, `skipped`, `unprovable`, `wallet_waiting`, `wallet_needed`, `needs_owner`, `error` |
 //! | `deposit_relayer_stage_duration_seconds` | histogram | `stage` | Wall time of `is_finalized`, `is_block_accepted`, `fetch_event`, `prove` (collecting the block header and receipt proof), `submit`, and the whole `tick` |
 //! | `deposit_relayer_eth_get_logs_total` | counter | `outcome` | `eth_getLogs` calls: `ok`, `retry` (retryable error, retried), `error` (given up) |
 //! | `deposit_relayer_eth_scanned_blocks_total` | counter | | Blocks covered by `eth_getLogs` windows (the idle-scan cost) |
@@ -21,7 +21,10 @@
 //! | `deposit_relayer_attempts_since_progress` | gauge | | Attempt count of the last failed outstanding id (`state.json`); reset when any id finalizes. Waiting for a deposit nobody made yet is not an attempt |
 //! | `deposit_relayer_parked_deposits` | gauge | | Deposits parked by `--skip-after-attempts` that still need `finalize-one` (`state.json` → `parked_deposit_ids`) |
 //! | `deposit_relayer_unprovable_deposits` | gauge | | Deposits that cannot be finalized from their receipt (failed transaction, a log the AN bridge does not read, over the message limit) (`state.json` → `unprovable_deposit_ids`) |
-//! | `deposit_relayer_outstanding_deposits` | gauge | | Deposits still to retry, including anchor waits (`state.json` → `outstanding_deposits`) |
+//! | `deposit_relayer_outstanding_deposits` | gauge | | Deposits still to retry, including anchor waits (`state.json` → `outstanding_deposits`, less the entries of deposits in `wallet_deposit_ids`) |
+//! | `deposit_relayer_wallet_deposits` | gauge | | Deposits that need a send from a wallet while none is configured or sending is off (`state.json` → `wallet_deposit_ids`); a start with a wallet puts them back in the queue |
+//! | `deposit_relayer_wallet_attempts_open` | gauge | | Sends from the operator's wallet whose outcome is not settled yet (`state.json` → `wallet_attempts`); nothing new is sent for such a deposit, so one that stays open needs the operator |
+//! | `deposit_relayer_wallet_sends_total` | counter | | Messages handed to the node from the operator's wallet; each one is paid for |
 //! | `deposit_relayer_waiting_for_anchor` | gauge | | Outstanding deposits waiting for an AN block anchor |
 //! | `deposit_relayer_oldest_anchor_wait_timestamp_seconds` | gauge | | First observation of the oldest anchor wait (persisted); 0 when none |
 //! | `deposit_relayer_backoff_seconds` | gauge | | Sleep the daemon applies after the last tick |
@@ -50,6 +53,9 @@ pub const ATTEMPTS_SINCE_PROGRESS: &str = "deposit_relayer_attempts_since_progre
 pub const PARKED_DEPOSITS: &str = "deposit_relayer_parked_deposits";
 pub const UNPROVABLE_DEPOSITS: &str = "deposit_relayer_unprovable_deposits";
 pub const OUTSTANDING_DEPOSITS: &str = "deposit_relayer_outstanding_deposits";
+pub const WALLET_DEPOSITS: &str = "deposit_relayer_wallet_deposits";
+pub const WALLET_ATTEMPTS_OPEN: &str = "deposit_relayer_wallet_attempts_open";
+pub const WALLET_SENDS_TOTAL: &str = "deposit_relayer_wallet_sends_total";
 pub const WAITING_FOR_ANCHOR: &str = "deposit_relayer_waiting_for_anchor";
 pub const OLDEST_ANCHOR_WAIT_TIMESTAMP_SECONDS: &str =
     "deposit_relayer_oldest_anchor_wait_timestamp_seconds";
@@ -121,7 +127,22 @@ pub fn describe() {
     );
     describe_gauge!(
         OUTSTANDING_DEPOSITS,
-        "Deposits still to retry, including anchor waits (state.json outstanding_deposits)."
+        "Deposits still to retry, including anchor waits (state.json outstanding_deposits, less \
+         the deposits in wallet_deposit_ids)."
+    );
+    describe_gauge!(
+        WALLET_DEPOSITS,
+        "Deposits that need a send from a wallet while none is configured or sending is off \
+         (state.json wallet_deposit_ids)."
+    );
+    describe_gauge!(
+        WALLET_ATTEMPTS_OPEN,
+        "Sends from the operator's wallet whose outcome is not settled yet (state.json \
+         wallet_attempts)."
+    );
+    describe_counter!(
+        WALLET_SENDS_TOTAL,
+        "Messages handed to the node from the operator's wallet."
     );
     describe_gauge!(
         BACKOFF_SECONDS,
@@ -188,6 +209,17 @@ pub fn set_state_gauges(
     if let Some(block) = scan_done_through_block {
         gauge!(SCAN_DONE_THROUGH_BLOCK).set(block as f64);
     }
+}
+
+/// Set the gauges of the wallet path that mirror `state.json`.
+pub fn set_wallet_gauges(wallet_deposits: usize, open_attempts: usize) {
+    gauge!(WALLET_DEPOSITS).set(wallet_deposits as f64);
+    gauge!(WALLET_ATTEMPTS_OPEN).set(open_attempts as f64);
+}
+
+/// Count one message handed to the node from the operator's wallet.
+pub fn record_wallet_send() {
+    counter!(WALLET_SENDS_TOTAL).increment(1);
 }
 
 /// Stopwatch for one stage; `finish` records the sample.

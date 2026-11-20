@@ -1,0 +1,673 @@
+//! The paid path of the tick: `finalizeDeposit` sent from the operator's
+//! wallet for a deposit whose receipt check takes more gas than an external
+//! message may spend, and the settling of such sends.
+//!
+//! Money leaves the wallet on every send, so the order here is the
+//! requirement, one function to a rule:
+//!
+//! - a send recorded for the deposit is settled before anything else of the
+//!   deposit is looked at, and while its fate is unknown nothing new is sent
+//!   for it; other deposits go on (`settle_open_attempt`);
+//! - an active voucher is a credit only when its callback says so
+//!   (`finish_on_active_voucher`, `voucher_verdict`);
+//! - both caps are checked, then the checks before a send run (`wallet_path`);
+//!   the send is recorded on disk, durably, before the message leaves, and the
+//!   message handed to the node is exactly the one whose id is on disk
+//!   (`send_recorded`);
+//! - a message with too little time left is signed anew before it is sent,
+//!   never after (`message_to_send`);
+//! - what a send led to updates the record, both counters and the deposit's
+//!   place in the lists (`apply_fate`).
+
+use std::{ops::ControlFlow, sync::Arc};
+
+use alloy::primitives::U256;
+use deposit_receipt::GasPath;
+use tracing::{error, info, warn};
+
+use super::{deposit_log_ref, Relayer, TickOutcome, NOT_SENT_NO_PAYOUT, WALLET_SENDS_PER_DEPOSIT};
+use crate::{
+    error::RelayerError,
+    metrics::{self as prom, StageTimer},
+    source::DepositSource,
+    state::WalletAttempt,
+    submitter::{classify_exit, AnSubmitter, SubmitOutcome},
+    types::DepositEvent,
+    voucher::DepositIdentity,
+    wallet::{flow, AttemptFate, Prepared, SignedSend, VoucherOutcome, WalletIo, WalletRead},
+    witness::{DepositWitness, WitnessBuilder},
+};
+
+/// A recorded message with less time than this before it expires is not
+/// handed to the node: one signed anew takes its place.
+const MIN_SECS_BEFORE_EXPIRY: u64 = 30;
+
+/// Why a relayer without a reader leaves a recorded send as it is.
+const NO_READER: &str = "no access to Acki Nacki in this mode";
+
+/// How a refusal of `finalizeDeposit` is handled: the way the external path
+/// handles a refusal with the same exit code.
+enum Refusal {
+    /// Counted as a failed attempt.
+    Failed(String),
+    /// Waited out without counting: a paused lane, a full capacity.
+    Waits(String),
+}
+
+/// What an exit code of the bridge means, by [`classify_exit`], the external
+/// path's reading of it. A code that path reads as an existing voucher (51)
+/// does not come from the bridge's own transaction; here it is a plain
+/// failure, never a credit.
+fn refusal_by_code(exit_code: Option<i32>, detail: &str) -> Refusal {
+    match exit_code.map(|code| classify_exit(code, "finalizeDeposit refused", detail)) {
+        Some(SubmitOutcome::Pending {
+            reason,
+        }) => Refusal::Waits(reason),
+        Some(SubmitOutcome::Rejected {
+            reason,
+        }) => Refusal::Failed(reason),
+        Some(
+            SubmitOutcome::AlreadyFinalized
+            | SubmitOutcome::Finalized {
+                ..
+            },
+        )
+        | None => Refusal::Failed(format!(
+            "finalizeDeposit refused (exit_code={exit_code:?}): {detail}"
+        )),
+    }
+}
+
+/// The deposit as the bridge hashes it into its voucher's address.
+fn deposit_identity(event: &DepositEvent) -> DepositIdentity {
+    DepositIdentity {
+        deposit_id: U256::from(event.deposit_id),
+        contract_addr: U256::from_be_slice(event.source_contract.as_slice()),
+        chain_id: U256::from(event.source_chain_id),
+    }
+}
+
+impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
+    /// The reads of the paid path: the reader, or the wallet when no reader
+    /// was given.
+    fn wallet_reader(&self) -> Option<Arc<dyn WalletRead>> {
+        self.reader.clone().or_else(|| {
+            self.wallet
+                .as_ref()
+                .map(|w| w.io.clone() as Arc<dyn WalletRead>)
+        })
+    }
+
+    /// The wallet and its daily cap, while sends are on.
+    fn wallet_sender(&self) -> Option<(Arc<dyn WalletIo>, u32)> {
+        self.wallet
+            .as_ref()
+            .filter(|w| w.max_sends_per_day > 0)
+            .map(|w| (w.io.clone(), w.max_sends_per_day))
+    }
+
+    /// Settles the send recorded for this deposit, by the wallet and the
+    /// message id recorded with it, and ends the tick. The reads need no
+    /// wallet and no keys. Read back from disk, `sent == false` proves
+    /// nothing (the process may have stopped right after the send), so a
+    /// recorded send is always reconciled, never cancelled.
+    pub(super) async fn settle_open_attempt(
+        &mut self,
+        event: &DepositEvent,
+    ) -> Result<TickOutcome, RelayerError> {
+        let result = self.reconcile_open_attempt(event).await;
+        self.warn_if_attempt_open(event.deposit_id, &result);
+        result
+    }
+
+    async fn reconcile_open_attempt(
+        &mut self,
+        event: &DepositEvent,
+    ) -> Result<TickOutcome, RelayerError> {
+        let Some(attempt) = self.state.open_wallet_attempt(event.deposit_id).cloned() else {
+            return Err(RelayerError::other(format!(
+                "deposit {} has no open wallet attempt to settle",
+                event.deposit_id
+            )));
+        };
+        let Some(reader) = self.wallet_reader() else {
+            return self.wallet_wait(event, NO_READER.to_owned());
+        };
+        match flow::resolve(reader.as_ref(), &deposit_identity(event), &attempt).await {
+            Ok(fate) => self.apply_fate(event, fate),
+            Err(e) => Err(self.back_off(event, e)),
+        }
+    }
+
+    /// What a send led to, or what the reconciliation of a recorded send
+    /// found, applied to the record, both counters and the deposit's place in
+    /// the lists.
+    fn apply_fate(
+        &mut self,
+        event: &DepositEvent,
+        fate: AttemptFate,
+    ) -> Result<TickOutcome, RelayerError> {
+        let id = event.deposit_id;
+        match fate {
+            AttemptFate::Credited {
+                bridge_tx,
+            } => {
+                self.state.close_wallet_attempt(id, None, false)?;
+                self.mark_finalized_block(event.block_number);
+                self.state.record_progress(id);
+                self.persist_state()?;
+                info!(
+                    deposit_id = id,
+                    bridge_tx = %hex::encode(bridge_tx),
+                    amount = ?event.amount,
+                    sender = %event.sender,
+                    "finalized on AN by a send from the operator's wallet",
+                );
+                Ok(TickOutcome::Finalized {
+                    deposit_id: id,
+                    tx_hash: Some(bridge_tx),
+                })
+            },
+            AttemptFate::WalletRefused {
+                reason,
+            } => self.spent_attempt(
+                event,
+                Refusal::Failed(format!("the wallet refused its call: {reason}")),
+            ),
+            AttemptFate::BridgeRefused {
+                exit_code,
+                reason,
+            } => self.spent_attempt(event, refusal_by_code(exit_code, &reason)),
+            AttemptFate::VoucherNotDeployed {
+                reason,
+            } => self.spent_attempt(event, Refusal::Failed(reason)),
+            AttemptFate::Voucher(VoucherOutcome::Absent) => Err(RelayerError::other(format!(
+                "deposit {id}: the outcome of a send from the wallet names a voucher that is not \
+                 there; the send stays open"
+            ))),
+            AttemptFate::Voucher(outcome) => {
+                // The send's fate is known: it met a voucher that exists. From
+                // here on that voucher's callback decides, read every turn.
+                self.state.close_wallet_attempt(id, None, false)?;
+                self.voucher_verdict(event, outcome)
+            },
+            AttemptFate::NotTaken {
+                reason,
+            } => {
+                self.state.close_wallet_attempt(
+                    id,
+                    Some(format!("the node did not take the message: {reason}")),
+                    true,
+                )?;
+                self.wallet_wait(
+                    event,
+                    format!(
+                        "the node did not take the wallet's message ({reason}); the deposit's \
+                         send is given back and a new message goes out after the delay"
+                    ),
+                )
+            },
+            AttemptFate::AbsenceConfirmed => {
+                let reason = "the recorded message was confirmed never to have run; the deposit's \
+                              send is given back and a new message goes out after the delay";
+                self.state
+                    .close_wallet_attempt(id, Some(reason.to_owned()), true)?;
+                self.wallet_wait(event, reason.to_owned())
+            },
+            AttemptFate::InDoubt {
+                reason,
+            } => self.wallet_wait(event, reason),
+        }
+    }
+
+    /// A send that reached the network and ended without a credit: it stays
+    /// counted in both caps, with its reason. After the deposit's last
+    /// allowed send the deposit is parked for the operator; before that the
+    /// refusal is handled as the external path handles the same code.
+    fn spent_attempt(
+        &mut self,
+        event: &DepositEvent,
+        refusal: Refusal,
+    ) -> Result<TickOutcome, RelayerError> {
+        let id = event.deposit_id;
+        let reason = match &refusal {
+            Refusal::Failed(reason) | Refusal::Waits(reason) => reason.clone(),
+        };
+        self.state
+            .close_wallet_attempt(id, Some(reason.clone()), false)?;
+        if self.state.wallet_sends_for(id) >= WALLET_SENDS_PER_DEPOSIT {
+            return self.park_after_wallet_sends(event, &reason);
+        }
+        self.refused(event, refusal)
+    }
+
+    fn refused(
+        &mut self,
+        event: &DepositEvent,
+        refusal: Refusal,
+    ) -> Result<TickOutcome, RelayerError> {
+        match refusal {
+            Refusal::Failed(reason) => self.an_rejected(event, reason),
+            Refusal::Waits(reason) => self.an_pending(event, reason),
+        }
+    }
+
+    /// The deposit's sends from the wallet are used up without a credit.
+    fn park_after_wallet_sends(
+        &mut self,
+        event: &DepositEvent,
+        last_reason: &str,
+    ) -> Result<TickOutcome, RelayerError> {
+        let id = event.deposit_id;
+        self.state.record_skip(id);
+        self.persist_state()?;
+        let reason = format!(
+            "{WALLET_SENDS_PER_DEPOSIT} sends from the operator's wallet ended without a credit; \
+             the last: {last_reason}"
+        );
+        error!(
+            deposit_id = id,
+            reason = %reason,
+            parked = ?self.state.parked_deposit_ids,
+            "deposit parked; check the wallet and the bridge, then run finalize-one manually",
+        );
+        Ok(TickOutcome::Skipped {
+            deposit_id: id,
+            reason,
+        })
+    }
+
+    /// The pre-check found the deposit's voucher active. On the external path
+    /// that is a finalized deposit, as it always was. On the wallet path the
+    /// voucher's own callback decides: another sender may have deployed the
+    /// voucher and its callback may have failed. The anchor is not needed for
+    /// that; a witness that cannot be built gives no verdict. A relayer
+    /// without a reader reads nothing and counts the deposit as before.
+    pub(super) async fn finish_on_active_voucher(
+        &mut self,
+        event: &DepositEvent,
+    ) -> Result<TickOutcome, RelayerError> {
+        let Some(reader) = self.wallet_reader() else {
+            return self.finalized_before(event);
+        };
+        let timer = StageTimer::start("prove");
+        let built = self.witness.build(event).await;
+        timer.finish();
+        let witness = match built {
+            Ok(w) => w,
+            Err(e) => return self.proof_failed(event, e),
+        };
+        if witness.gas_path() == GasPath::External {
+            return self.finalized_before(event);
+        }
+        match flow::voucher_outcome(reader.as_ref(), &deposit_identity(event)).await {
+            Ok(VoucherOutcome::Absent) => self.wallet_wait(
+                event,
+                "the voucher pre-check finds the deposit's voucher active and the wallet reader \
+                 finds none; nothing is sent until the two agree"
+                    .to_owned(),
+            ),
+            Ok(outcome) => self.voucher_verdict(event, outcome),
+            Err(e) => self.wallet_wait(event, format!("reading the deposit's voucher failed: {e}")),
+        }
+    }
+
+    /// What an existing voucher means for the deposit; nothing is sent in any
+    /// case. Only a callback found and successful is a credit. A failed
+    /// callback parks the deposit for the bridge owner, with the details the
+    /// callback carried. A callback not found yet leaves the deposit waiting.
+    fn voucher_verdict(
+        &mut self,
+        event: &DepositEvent,
+        outcome: VoucherOutcome,
+    ) -> Result<TickOutcome, RelayerError> {
+        let id = event.deposit_id;
+        match outcome {
+            VoucherOutcome::Absent => Err(RelayerError::other(format!(
+                "deposit {id}: a voucher was reported to exist and none is named"
+            ))),
+            VoucherOutcome::Credited => {
+                self.mark_finalized_block(event.block_number);
+                self.state.record_progress(id);
+                self.persist_state()?;
+                info!(
+                    deposit_id = id,
+                    "the deposit's voucher exists and its callback credited it; advancing without \
+                     sending"
+                );
+                Ok(TickOutcome::AlreadyFinalized {
+                    deposit_id: id,
+                })
+            },
+            VoucherOutcome::CallbackFailed(details) => {
+                let reason = flow::recovery_message(&details);
+                self.state.record_skip(id);
+                self.persist_state()?;
+                error!(
+                    deposit_id = id,
+                    parked = ?self.state.parked_deposit_ids,
+                    message = %reason,
+                    "deposit not credited: its voucher's callback failed; parked for the bridge \
+                     owner",
+                );
+                Ok(TickOutcome::NeedsOwner {
+                    deposit_id: id,
+                    reason,
+                })
+            },
+            VoucherOutcome::Unconfirmed => self.wallet_wait(
+                event,
+                "the deposit's voucher exists, but its callback is not found yet; nothing is sent \
+                 and the voucher is read again later"
+                    .to_owned(),
+            ),
+        }
+    }
+
+    /// A deposit the bridge can check only within a transaction's gas, sent
+    /// from the operator's wallet. Without a wallet, or with sends off, it is
+    /// set aside in `wallet_deposit_ids`. Both caps are checked first; the
+    /// checks before a send ([`flow::prepare`]) change no state, so the caps
+    /// still hold when the send is recorded.
+    pub(super) async fn wallet_path(
+        &mut self,
+        event: &DepositEvent,
+        witness: &DepositWitness,
+    ) -> Result<TickOutcome, RelayerError> {
+        let id = event.deposit_id;
+        let Some((io, max_sends_per_day)) = self.wallet_sender() else {
+            return self.wallet_needed(event);
+        };
+        if self.state.wallet_sends_for(id) >= WALLET_SENDS_PER_DEPOSIT {
+            let last = self
+                .state
+                .outstanding(id)
+                .and_then(|o| o.wallet_last_refusal.clone())
+                .unwrap_or_else(|| "not recorded".to_owned());
+            return self.park_after_wallet_sends(event, &last);
+        }
+        let now = self.now();
+        let sent_today = self.state.wallet_sends_last_day(now);
+        if sent_today >= max_sends_per_day {
+            return self.wallet_wait(
+                event,
+                format!(
+                    "the wallet made {sent_today} sends in the last 24 hours, as many as \
+                     --wallet-max-sends-per-day allows ({max_sends_per_day}); the deposit is sent \
+                     once that count drops"
+                ),
+            );
+        }
+        let msg = match flow::prepare(io.as_ref(), &deposit_identity(event), witness).await {
+            Ok(Prepared::Ready(msg)) => msg,
+            Ok(stopped) => return self.not_sent(event, stopped),
+            Err(e) => {
+                return self.wallet_wait(
+                    event,
+                    format!("the checks before a send from the wallet could not run: {e}"),
+                )
+            },
+        };
+        let result = self
+            .send_recorded(event, witness, io.as_ref(), msg, now)
+            .await;
+        self.warn_if_attempt_open(id, &result);
+        result
+    }
+
+    /// Where the checks before a send stopped. Nothing was sent, and nothing
+    /// is reserved: no reservation was made, or it was cancelled.
+    fn not_sent(
+        &mut self,
+        event: &DepositEvent,
+        stopped: Prepared,
+    ) -> Result<TickOutcome, RelayerError> {
+        match stopped {
+            Prepared::Ready(msg) => Err(RelayerError::other(format!(
+                "deposit {}: message {} passed every check and was not sent",
+                event.deposit_id, msg.message_id
+            ))),
+            Prepared::VoucherExists(outcome) => self.voucher_verdict(event, outcome),
+            Prepared::BridgeRefused {
+                exit_code,
+            } => self.refused(
+                event,
+                refusal_by_code(
+                    exit_code,
+                    "the bridge refused the call in its local run; nothing was sent from the \
+                     wallet",
+                ),
+            ),
+            Prepared::TooLarge {
+                reason,
+            } => self.unprovable(event.deposit_id, format!("{reason}; {NOT_SENT_NO_PAYOUT}")),
+            Prepared::WalletShort {
+                reason,
+            } => self.wallet_wait(event, reason),
+        }
+    }
+
+    /// Records the send in `state.json`, durably, and only then hands the
+    /// node exactly the message whose id is recorded. Once it is handed over
+    /// nothing is signed again: what follows only settles it.
+    async fn send_recorded(
+        &mut self,
+        event: &DepositEvent,
+        witness: &DepositWitness,
+        io: &dyn WalletIo,
+        msg: SignedSend,
+        now: u64,
+    ) -> Result<TickOutcome, RelayerError> {
+        let id = event.deposit_id;
+        self.state.reserve_wallet_attempt(
+            WalletAttempt {
+                deposit_id: id,
+                message_id: msg.message_id.clone(),
+                expire_unix: msg.expire_unix,
+                wallet: io.wallet(),
+                reserved_unix: now,
+                sent: false,
+            },
+            now,
+        )?;
+        self.save_reservation(id)?;
+        let msg = match self.message_to_send(event, witness, io, msg).await? {
+            ControlFlow::Continue(msg) => msg,
+            ControlFlow::Break(outcome) => return Ok(outcome),
+        };
+        let answer = io.send(&msg).await;
+        self.state.mark_wallet_attempt_sent(id)?;
+        prom::record_wallet_send();
+        info!(
+            deposit_id = id,
+            message_id = %msg.message_id,
+            wallet = %io.wallet(),
+            value = msg.value,
+            answer = ?answer,
+            "handed finalizeDeposit from the operator's wallet to the node",
+        );
+        match flow::after_send(io, &deposit_identity(event), &msg, answer).await {
+            Ok(fate) => self.apply_fate(event, fate),
+            Err(e) => Err(self.back_off(event, e)),
+        }
+    }
+
+    /// The message to hand to the node: the recorded one while at least
+    /// [`MIN_SECS_BEFORE_EXPIRY`] seconds are left before it expires.
+    /// Otherwise it never leaves, and one signed anew takes its place: that
+    /// one passes the size check and the wallet's local run, and its id and
+    /// expiry replace the recorded ones on disk before it is sent. The
+    /// reservation stays, so neither count grows. If anything on the way
+    /// fails, nothing has left in this tick: the reservation is cancelled on
+    /// disk and the deposit goes where the same outcome of the checks before a
+    /// send takes it. A message is signed anew at most once a tick.
+    async fn message_to_send(
+        &mut self,
+        event: &DepositEvent,
+        witness: &DepositWitness,
+        io: &dyn WalletIo,
+        recorded: SignedSend,
+    ) -> Result<ControlFlow<TickOutcome, SignedSend>, RelayerError> {
+        let id = event.deposit_id;
+        let mut msg = recorded;
+        let mut signed_anew = false;
+        loop {
+            let left = msg.expire_unix.saturating_sub(self.now());
+            if left >= MIN_SECS_BEFORE_EXPIRY {
+                return Ok(ControlFlow::Continue(msg));
+            }
+            if signed_anew {
+                self.cancel_reservation(id)?;
+                let reason = format!(
+                    "the wallet's message expires in {left} seconds even when signed anew; check \
+                     the relayer's clock"
+                );
+                return self.wallet_wait(event, reason).map(ControlFlow::Break);
+            }
+            let fresh = match flow::sign_checked(io, witness, msg.value).await {
+                Ok(Prepared::Ready(fresh)) => fresh,
+                Ok(stopped) => {
+                    self.cancel_reservation(id)?;
+                    return self.not_sent(event, stopped).map(ControlFlow::Break);
+                },
+                Err(e) => {
+                    self.cancel_reservation(id)?;
+                    let reason = format!("signing the wallet's message anew failed: {e}");
+                    return self.wallet_wait(event, reason).map(ControlFlow::Break);
+                },
+            };
+            self.state.replace_unsent_wallet_message(
+                id,
+                fresh.message_id.clone(),
+                fresh.expire_unix,
+            )?;
+            self.save_reservation(id)?;
+            info!(
+                deposit_id = id,
+                replaced = %msg.message_id,
+                message_id = %fresh.message_id,
+                left_secs = left,
+                "signed the wallet's message anew: too little time was left before it expired",
+            );
+            msg = fresh;
+            signed_anew = true;
+        }
+    }
+
+    /// Writes the reserved send to disk, durably. If that fails, nothing has
+    /// been sent: the reservation is taken back in memory, so that no later
+    /// save writes out a send that never left, and the write error ends the
+    /// tick.
+    fn save_reservation(&mut self, id: u64) -> Result<(), RelayerError> {
+        if let Err(e) = self.persist_state_durably() {
+            warn!(
+                deposit_id = id,
+                error = %e,
+                "recording a send from the wallet failed; nothing was sent",
+            );
+            self.state.cancel_unsent_wallet_attempt(id)?;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Takes back, on disk, a reservation whose message was not handed over
+    /// in this tick: no send is open, and both counters are as before it.
+    fn cancel_reservation(&mut self, id: u64) -> Result<(), RelayerError> {
+        self.state.cancel_unsent_wallet_attempt(id)?;
+        self.persist_state_durably()
+    }
+
+    /// The deposit waits on the wallet path with nothing new sent: retried
+    /// after its delay and not counted as a failure. A recorded send it has
+    /// stays as it is.
+    fn wallet_wait(
+        &mut self,
+        event: &DepositEvent,
+        reason: String,
+    ) -> Result<TickOutcome, RelayerError> {
+        let id = event.deposit_id;
+        let now = self.now();
+        self.state.record_pending(
+            id,
+            now,
+            self.config.outstanding_backoff_secs,
+            Some(deposit_log_ref(event)),
+        );
+        self.persist_state()?;
+        if self.state.open_wallet_attempt(id).is_none() {
+            warn!(deposit_id = id, reason = %reason, "wallet-path deposit waits; nothing was sent");
+        }
+        Ok(TickOutcome::WalletWaiting {
+            deposit_id: id,
+            reason,
+        })
+    }
+
+    /// No wallet can send the deposit now: it is set aside in
+    /// `wallet_deposit_ids` and the cursor moves on. Its log is kept, so that
+    /// after a start with a wallet the retry loads it from the stored
+    /// transaction.
+    fn wallet_needed(&mut self, event: &DepositEvent) -> Result<TickOutcome, RelayerError> {
+        let id = event.deposit_id;
+        let now = self.now();
+        self.state.record_pending(
+            id,
+            now,
+            self.config.outstanding_backoff_secs,
+            Some(deposit_log_ref(event)),
+        );
+        self.state.record_wallet_needed(id);
+        self.persist_state()?;
+        warn!(
+            deposit_id = id,
+            waiting = ?self.state.wallet_deposit_ids,
+            "deposit needs a send from a wallet: its receipt check takes more gas than an \
+             external message may spend. Recorded in wallet_deposit_ids. Set --an-wallet and \
+             --an-wallet-keys with a non-zero --wallet-max-sends-per-day and restart, or finalize \
+             it by hand with prove-one and finalize-one --an-wallet",
+        );
+        Ok(TickOutcome::WalletNeeded {
+            deposit_id: id,
+        })
+    }
+
+    /// A read of the paid path failed: the error ends the tick, and the
+    /// deposit is put back by its delay in memory, so that a deposit whose
+    /// reads keep failing does not take every retry turn. A recorded send
+    /// stays open.
+    fn back_off(&mut self, event: &DepositEvent, e: RelayerError) -> RelayerError {
+        let now = self.now();
+        self.state.record_pending(
+            event.deposit_id,
+            now,
+            self.config.outstanding_backoff_secs,
+            Some(deposit_log_ref(event)),
+        );
+        e
+    }
+
+    /// Every tick that leaves a send unsettled says so, with its message, its
+    /// wallet and its age, so that one that never settles can be found.
+    fn warn_if_attempt_open(&self, id: u64, result: &Result<TickOutcome, RelayerError>) {
+        let Some(attempt) = self.state.open_wallet_attempt(id) else {
+            return;
+        };
+        let reason = match result {
+            Ok(TickOutcome::WalletWaiting {
+                reason, ..
+            }) => reason.clone(),
+            Ok(other) => format!("{other:?}"),
+            Err(e) => e.to_string(),
+        };
+        warn!(
+            deposit_id = id,
+            message_id = %attempt.message_id,
+            wallet = %attempt.wallet,
+            age_secs = self.now().saturating_sub(attempt.reserved_unix),
+            reason = %reason,
+            "a send from the operator's wallet is not settled; nothing new is sent for this \
+             deposit until it is",
+        );
+    }
+}

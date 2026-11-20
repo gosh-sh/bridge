@@ -17,7 +17,9 @@
 //!    ([`submitter::AnInterfaceSubmitter`]). The bridge requires the header's
 //!    hash to be an accepted block of `chainId`, walks the receipt proof, reads
 //!    the `Deposit` log of that receipt and deploys a per-deposit
-//!    `DepositVoucher`, which mints.
+//!    `DepositVoucher`, which mints. A deposit whose receipt check takes more
+//!    gas than an external message may spend is sent instead from the
+//!    operator's wallet ([`wallet`]), within a daily and a per-deposit cap.
 //!
 //! ## Architecture
 //!
@@ -67,7 +69,7 @@ pub use dirs::{
     prepare_dir, refuse_unrecognised_state, ServiceDirs, LOG_FILE_PREFIX, STATE_FILE_NAME,
 };
 pub use error::RelayerError;
-pub use relayer::{Relayer, RelayerConfig, TickOutcome};
+pub use relayer::{Relayer, RelayerConfig, TickOutcome, WALLET_SENDS_PER_DEPOSIT};
 pub use source::{
     fetch_deposit_from_receipt, is_retryable_eth_rpc_error, receipt_log_index_from_block_log,
     resolve_from_block, AckiNackiBridge, DepositSource, EthLogSource, InMemoryDepositSource,

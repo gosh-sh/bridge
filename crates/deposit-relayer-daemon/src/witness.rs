@@ -20,6 +20,7 @@ use alloy::{
 };
 use async_trait::async_trait;
 pub use deposit_receipt::DepositWitness;
+use deposit_receipt::GasPath;
 
 use crate::{error::RelayerError, types::DepositEvent};
 
@@ -32,12 +33,19 @@ pub trait WitnessBuilder: Send + Sync {
     async fn build(&self, event: &DepositEvent) -> Result<DepositWitness, RelayerError>;
 }
 
-/// Refuses a witness the bridge could not check within the gas an external
-/// message may spend before the bridge accepts it
-/// ([`deposit_receipt::AN_GAS_CREDIT`]): no node takes such a message, so
-/// retrying cannot help.
+/// Refuses a witness an external message cannot carry: the bridge could not
+/// check it within the gas such a message may spend before it is accepted
+/// ([`deposit_receipt::AN_GAS_CREDIT`]). Only a witness over the gas of a
+/// whole transaction ([`GasPath::TooMuch`]) is final,
+/// [`RelayerError::Unprovable`]; one between the two limits
+/// ([`GasPath::Wallet`]) is [`RelayerError::NeedsWallet`], since a wallet can
+/// send it.
 pub fn check_gas_credit(witness: &DepositWitness) -> Result<(), RelayerError> {
-    witness.check_gas().map_err(RelayerError::Unprovable)
+    match witness.gas_path() {
+        GasPath::External => Ok(()),
+        GasPath::Wallet => witness.check_gas().map_err(RelayerError::NeedsWallet),
+        GasPath::TooMuch => witness.check_wallet().map_err(RelayerError::Unprovable),
+    }
 }
 
 /// Refuses a witness of another deposit: another chain, another block (the
@@ -282,14 +290,29 @@ mod tests {
         }
     }
 
+    /// Over the gas credit a deposit needs a wallet, which is not final; only
+    /// over the gas of a whole transaction can it not be finalized at all. The
+    /// log index moves the estimate here: a larger header would also make the
+    /// message too long, which is a different refusal.
     #[test]
-    fn a_proof_over_the_gas_credit_cannot_be_finalized() {
-        let ev = event(1);
-        let within = MockWitnessBuilder::with_header_len(30_000).witness_for(&ev);
-        check_gas_credit(&within).unwrap();
-        let over = MockWitnessBuilder::with_header_len(100_000).witness_for(&ev);
+    fn a_proof_over_the_gas_credit_needs_a_wallet_and_only_one_over_a_transaction_is_unprovable() {
+        let at = |log_index| {
+            MockWitnessBuilder::new().witness_for(&DepositEvent {
+                log_index,
+                ..event(1)
+            })
+        };
+        check_gas_credit(&at(2)).unwrap();
+        let over_credit = at(250);
+        assert_eq!(over_credit.gas_path(), GasPath::Wallet);
         assert!(matches!(
-            check_gas_credit(&over),
+            check_gas_credit(&over_credit),
+            Err(RelayerError::NeedsWallet(_))
+        ));
+        let over_limit = at(6_000);
+        assert_eq!(over_limit.gas_path(), GasPath::TooMuch);
+        assert!(matches!(
+            check_gas_credit(&over_limit),
             Err(RelayerError::Unprovable(_))
         ));
     }

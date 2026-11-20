@@ -710,6 +710,7 @@ async fn the_flow_futures_are_send() {
     let io = FakeWalletIo::new(WALLET_A);
     let w = witness();
     send(prepare(&io, &id(), &w)).await.unwrap();
+    send(sign_checked(&io, &w, w.wallet_value())).await.unwrap();
     send(after_send(&io, &id(), &signed(), accepted()))
         .await
         .unwrap();

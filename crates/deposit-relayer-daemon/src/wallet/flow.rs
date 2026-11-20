@@ -87,6 +87,21 @@ pub async fn prepare(
             exit_code: bridge.exit_code,
         });
     }
+    sign_checked(io, witness, value).await
+}
+
+/// Steps 3 to 5 of [`prepare`]: the wallet's call signed with `value`
+/// attached, then its length and its local run on the wallet checked. The
+/// answer is [`Prepared::Ready`], [`Prepared::TooLarge`] or
+/// [`Prepared::WalletShort`]. On its own it signs anew a message that was
+/// recorded but not sent yet and has too little time left before it expires;
+/// the voucher and the bridge's local run were checked for the message it
+/// replaces.
+pub async fn sign_checked(
+    io: &dyn WalletIo,
+    witness: &DepositWitness,
+    value: u64,
+) -> Result<Prepared, RelayerError> {
     let msg = io.sign(witness, value).await?;
     if let Err(reason) = check_message_size(msg.boc_base64.len()) {
         return Ok(Prepared::TooLarge {

@@ -42,6 +42,13 @@ pub enum RelayerError {
     #[error("the deposit needs a send from a wallet: {0}")]
     NeedsWallet(String),
 
+    /// The deposit's voucher exists and its callback failed: nothing was
+    /// minted, a new `finalizeDeposit` cannot mint, and only the bridge owner
+    /// can pay the deposit out. The text is the one written for the owner,
+    /// shown as it is.
+    #[error("{0}")]
+    NeedsOwner(String),
+
     /// The AN side rejected the finalize submission (the receipt proof was
     /// refused, or the deposit's voucher already exists). The
     /// relayer logs and moves on without double-submitting.

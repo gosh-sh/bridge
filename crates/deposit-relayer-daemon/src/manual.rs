@@ -1,0 +1,629 @@
+//! The two manual commands. `prove-one` writes a deposit's `finalizeDeposit`
+//! arguments to a portable file; `finalize-one` sends that file.
+//!
+//! `finalizeDeposit` needs no permission, so anyone can finalize anyone's
+//! deposit with these: from an external message, or from their own wallet
+//! when the bridge's check of the receipt takes more gas than an external
+//! message may spend. The file is the only input of `finalize-one` and
+//! nothing in it is trusted. The witness is checked first, before anything is
+//! read from Acki Nacki; the deposit's voucher is looked at before anything is
+//! sent; and the command reports a credit only for a voucher callback found
+//! and successful.
+
+use std::path::{Path, PathBuf};
+
+use acki_nacki_interface::IAckiNacki;
+use alloy::primitives::{B256, U256};
+use async_trait::async_trait;
+use deposit_receipt::{check_message_size, GasPath, WitnessIdentity, AN_GAS_CREDIT};
+use tracing::{info, warn};
+
+use crate::{
+    dirs::prepare_dir,
+    error::RelayerError,
+    relayer::NOT_SENT_NO_PAYOUT,
+    submitter::{classify_exit, AnInterfaceSubmitter, AnSubmitter, SubmitOutcome},
+    supported_chains::supported_deposit_chain_name,
+    types::DepositEvent,
+    voucher::DepositIdentity,
+    wallet::{flow, AttemptFate, Prepared, SignedSend, VoucherOutcome, WalletIo, WalletRead},
+    witness::{DepositWitness, WitnessBuilder},
+};
+
+/// What `prove-one` writes into its `--out-dir` and `finalize-one` reads from
+/// its `--bundle-dir`: the serialised [`DepositWitness`].
+pub const WITNESS_FILE_NAME: &str = "witness.json";
+
+/// A message is taken to be past running this long after its expiry: the
+/// margin the daemon waits out before it sends again for the same deposit.
+const PAST_EXPIRY_SECS: u64 = 60;
+
+/// Said of a deposit no message can carry when its voucher could not be read:
+/// [`NOT_SENT_NO_PAYOUT`] without the claim that the voucher is unspent.
+const NOT_SENT_VOUCHER_UNREAD: &str = "nothing was sent, and its voucher could not be read: do \
+                                       not pay it out by hand, since a later delivery would \
+                                       credit it a second time";
+
+/// Said after every end of `finalize-one` that a later run may change.
+const RUN_AGAIN: &str = "it reads the deposit's voucher before it sends anything";
+
+/// Said where a later run may end otherwise: the text it follows may be one
+/// the daemon also prints, and the daemon retries.
+const NO_RETRY: &str = "finalize-one does not retry by itself; run it again later";
+
+// ─────────────────────────────────────────────────────────────────────
+// prove-one
+// ─────────────────────────────────────────────────────────────────────
+
+/// What `prove-one` wrote.
+#[derive(Clone, Debug)]
+pub struct ProvedWitness {
+    /// The file written: [`WITNESS_FILE_NAME`] in the output directory.
+    pub path: PathBuf,
+    pub witness: DepositWitness,
+}
+
+impl ProvedWitness {
+    /// For a deposit an external message cannot carry, what sending it
+    /// takes; `None` for one an external message carries.
+    pub fn wallet_hint(&self) -> Option<String> {
+        let w = &self.witness;
+        w.needs_wallet().then(|| {
+            format!(
+                "the deposit needs a send from a wallet: its receipt check takes up to {} gas, \
+                 over the {AN_GAS_CREDIT} an external message may spend. Send this file with \
+                 finalize-one --an-wallet <dapp_id::account_id> --an-wallet-keys <keys.json>: the \
+                 wallet attaches {} nano-shell to pay for the check and pays the fees on top. \
+                 Whether the wallet's message fits one request to a node is checked by whoever \
+                 sends it",
+                w.estimated_gas(),
+                w.wallet_value(),
+            )
+        })
+    }
+}
+
+/// `prove-one`: the witness of `event`, written to `out_dir` as
+/// [`WITNESS_FILE_NAME`]. It is judged by gas alone, and refused only when
+/// the bridge could not check it within a transaction's gas. A deposit an
+/// external message cannot carry is written too: whether a message that
+/// carries it fits one request is for whoever builds that message, which this
+/// command does not.
+pub async fn prove_one(
+    builder: &dyn WitnessBuilder,
+    event: &DepositEvent,
+    out_dir: &Path,
+) -> Result<ProvedWitness, RelayerError> {
+    let witness = builder.build(event).await?;
+    witness
+        .check_wallet()
+        .map_err(|reason| RelayerError::Unprovable(format!("{reason}; no witness was written")))?;
+    prepare_dir("out", out_dir)?;
+    let path = out_dir.join(WITNESS_FILE_NAME);
+    let json = serde_json::to_vec_pretty(&witness)
+        .map_err(|e| RelayerError::other(format!("encode the witness: {e}")))?;
+    std::fs::write(&path, json)
+        .map_err(|e| RelayerError::other(format!("write {}: {e}", path.display())))?;
+    Ok(ProvedWitness {
+        path,
+        witness,
+    })
+}
+
+/// The witness `prove-one` wrote into `dir`, read as it is: nothing in it is
+/// checked yet.
+pub fn read_witness(dir: &Path) -> Result<DepositWitness, RelayerError> {
+    let path = dir.join(WITNESS_FILE_NAME);
+    let raw = std::fs::read(&path)
+        .map_err(|e| RelayerError::other(format!("read {}: {e}", path.display())))?;
+    serde_json::from_slice(&raw)
+        .map_err(|e| RelayerError::other(format!("parse {}: {e}", path.display())))
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// finalize-one
+// ─────────────────────────────────────────────────────────────────────
+
+/// The deposit `witness` proves, once it is checked as the bridge will check
+/// it, all but the anchor. A witness that fails is an error that says nothing
+/// was read or sent.
+pub fn witness_identity(witness: &DepositWitness) -> Result<WitnessIdentity, RelayerError> {
+    witness.verify().map_err(|reason| {
+        RelayerError::other(format!(
+            "the witness does not prove a deposit: {reason}. Nothing was read from Acki Nacki and \
+             nothing was sent; make the witness again with prove-one"
+        ))
+    })
+}
+
+/// `finalize-one`'s external message: the encoding, the send and the anchor
+/// read of the bridge, as the daemon's external path does them.
+#[async_trait]
+pub trait ExternalFinalize: Send + Sync {
+    /// The length, in base64 characters, of the external `finalizeDeposit`
+    /// message for `witness`, encoded as a send encodes it. Nothing is sent.
+    async fn encoded_len(&self, witness: &DepositWitness) -> Result<usize, RelayerError>;
+
+    /// Sends `finalizeDeposit` with `witness` as an external message and
+    /// follows it to the voucher's callback.
+    async fn submit(&self, witness: &DepositWitness) -> Result<SubmitOutcome, RelayerError>;
+
+    /// The bridge's `isAcceptedBlockHash(chainId, blockHash)`. A read that
+    /// fails is an `Err`, never `false`.
+    async fn is_block_accepted(
+        &self,
+        chain_id: u64,
+        block_hash: B256,
+    ) -> Result<bool, RelayerError>;
+}
+
+#[async_trait]
+impl<C: IAckiNacki> ExternalFinalize for AnInterfaceSubmitter<C> {
+    async fn encoded_len(&self, witness: &DepositWitness) -> Result<usize, RelayerError> {
+        AnSubmitter::finalize_message_len(self, witness).await
+    }
+
+    async fn submit(&self, witness: &DepositWitness) -> Result<SubmitOutcome, RelayerError> {
+        self.submit_witness(witness).await
+    }
+
+    async fn is_block_accepted(
+        &self,
+        chain_id: u64,
+        block_hash: B256,
+    ) -> Result<bool, RelayerError> {
+        self.is_accepted_block_hash(chain_id, block_hash).await
+    }
+}
+
+/// How `finalize-one` ended well. Every other end is an error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FinalizeOneOutcome {
+    /// This run's message was followed to the voucher's callback, which
+    /// succeeded. `tx`: the bridge transaction that took the message, when
+    /// it was reported.
+    Credited { tx: Option<[u8; 32]> },
+    /// The deposit's voucher exists, its callback was found and succeeded,
+    /// and the bridge accepts the witness's block.
+    AlreadyCredited,
+}
+
+impl FinalizeOneOutcome {
+    /// What the command prints for this outcome of the deposit `found`.
+    pub fn report(&self, found: &WitnessIdentity) -> String {
+        let deposit = deposit_name(found);
+        match self {
+            Self::Credited {
+                tx: Some(tx),
+            } => format!(
+                "{deposit} is credited: finalizeDeposit ran in bridge transaction {}, and the \
+                 voucher's callback succeeded",
+                hex::encode(tx)
+            ),
+            Self::Credited {
+                tx: None,
+            } => format!(
+                "{deposit} is credited: finalizeDeposit ran (its transaction was not reported), \
+                 and the voucher's callback succeeded"
+            ),
+            Self::AlreadyCredited => format!(
+                "{deposit} is credited: its voucher exists, the voucher's callback succeeded, and \
+                 the bridge accepts the witness's block"
+            ),
+        }
+    }
+}
+
+/// `depositId … of EVM bridge … on chain …`, as the texts name a deposit.
+fn deposit_name(found: &WitnessIdentity) -> String {
+    let chain = match supported_deposit_chain_name(found.chain_id) {
+        Some(name) => format!("{} ({name})", found.chain_id),
+        None => found.chain_id.to_string(),
+    };
+    format!(
+        "depositId {} of EVM bridge {} on chain {chain}",
+        found.deposit_id, found.emitter
+    )
+}
+
+/// `finalize-one`: sends the deposit `witness` proves, from an external
+/// message or, when an external message cannot carry it, from `wallet`.
+///
+/// `read` is required: the check of the voucher and the outcome by it are
+/// needed on both paths. `wallet` only when `--an-wallet` and
+/// `--an-wallet-keys` are given; `None` for the external path. Nothing here
+/// keeps state: there is no attempt record and no cap.
+///
+/// In this order:
+///
+/// 1. The witness is verified ([`witness_identity`]); a witness that fails ends
+///    the command before anything is read.
+/// 2. The deposit's voucher. One that exists decides, and nothing is sent: a
+///    credit only for a callback found and successful on a block the bridge
+///    accepts, the owner's text for a failed callback, otherwise a credit not
+///    confirmed. A voucher that cannot be read ends the command, except on the
+///    external path, where the bridge refuses a repeat for free.
+/// 3. The gas of the bridge's check: over a transaction's gas is refused; an
+///    external message is measured, then sent; a deposit only a wallet can send
+///    has its external message measured first (the wallet's is longer still),
+///    and is sent from `wallet` after the daemon's checks ([`flow::prepare`]),
+///    without a cap.
+///
+/// After a send, an existing voucher (exit 51) is judged as in step 2.
+pub async fn finalize_one(
+    witness: &DepositWitness,
+    read: &dyn WalletRead,
+    wallet: Option<&dyn WalletIo>,
+    external: &dyn ExternalFinalize,
+) -> Result<FinalizeOneOutcome, RelayerError> {
+    let deposit = Deposit::of(witness)?;
+    let path = witness.gas_path();
+    let voucher_read = match flow::voucher_outcome(read, &deposit.id).await {
+        Ok(VoucherOutcome::Absent) => true,
+        Ok(outcome) => return deposit.by_voucher(outcome, Sent::Nothing, external).await,
+        Err(e) if path == GasPath::External => {
+            warn!(
+                deposit = %deposit.name(),
+                error = %e,
+                "the deposit's voucher could not be read; the external message is sent anyway: \
+                 the bridge refuses a repeat for free, and what the send meets is judged by the \
+                 voucher",
+            );
+            false
+        },
+        Err(e) => {
+            return Err(RelayerError::other(format!(
+                "{}: its voucher could not be read: {e}. Nothing was sent. Run finalize-one again \
+                 once Acki Nacki answers",
+                deposit.name()
+            )))
+        },
+    };
+    match path {
+        GasPath::TooMuch => {
+            let reason = witness.check_wallet().err().unwrap_or_else(|| {
+                "its receipt check takes more gas than a transaction may spend".to_owned()
+            });
+            Err(RelayerError::Unprovable(format!(
+                "{reason}; {NOT_SENT_NO_PAYOUT}"
+            )))
+        },
+        GasPath::External => {
+            if let Some(io) = wallet {
+                info!(
+                    wallet = %io.wallet(),
+                    "an external message carries this deposit; nothing is sent from the wallet",
+                );
+            }
+            deposit.measure(external, voucher_read).await?;
+            deposit.send_external(read, external).await
+        },
+        GasPath::Wallet => {
+            // The wallet's message carries the external one's arguments and
+            // more: one whose external message does not fit a request cannot
+            // be sent at all. Settled before anything is run or signed.
+            deposit.measure(external, voucher_read).await?;
+            let Some(io) = wallet else {
+                let reason = witness.check_gas().err().unwrap_or_default();
+                return Err(RelayerError::NeedsWallet(format!(
+                    "{reason}. Run finalize-one again with --an-wallet <dapp_id::account_id> \
+                     --an-wallet-keys <keys.json>: the wallet attaches {} nano-shell to pay for \
+                     the check and pays the fees on top. Nothing was sent",
+                    witness.wallet_value()
+                )));
+            };
+            deposit.send_from_wallet(io, external).await
+        },
+    }
+}
+
+/// Whether the run had sent anything when it met the voucher.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sent {
+    Nothing,
+    Message,
+}
+
+/// The deposit a verified witness proves: what the texts name and what its
+/// voucher's address is derived from.
+struct Deposit<'a> {
+    witness: &'a DepositWitness,
+    found: WitnessIdentity,
+    id: DepositIdentity,
+}
+
+impl<'a> Deposit<'a> {
+    fn of(witness: &'a DepositWitness) -> Result<Self, RelayerError> {
+        let found = witness_identity(witness)?;
+        let id = DepositIdentity {
+            deposit_id: found.deposit_id,
+            contract_addr: U256::from_be_slice(found.emitter.as_slice()),
+            chain_id: U256::from(found.chain_id),
+        };
+        Ok(Self {
+            witness,
+            found,
+            id,
+        })
+    }
+
+    fn name(&self) -> String {
+        deposit_name(&self.found)
+    }
+
+    /// Refuses a deposit whose external message is longer than a node takes:
+    /// no message can carry it. `voucher_read`: the voucher was read and
+    /// found absent before.
+    async fn measure(
+        &self,
+        external: &dyn ExternalFinalize,
+        voucher_read: bool,
+    ) -> Result<(), RelayerError> {
+        let len = external.encoded_len(self.witness).await.map_err(|e| {
+            RelayerError::other(format!(
+                "the external finalizeDeposit message could not be encoded: {e}. Nothing was sent"
+            ))
+        })?;
+        check_message_size(len).map_err(|reason| {
+            let no_payout = if voucher_read {
+                NOT_SENT_NO_PAYOUT
+            } else {
+                NOT_SENT_VOUCHER_UNREAD
+            };
+            RelayerError::Unprovable(format!("{reason}; {no_payout}"))
+        })
+    }
+
+    /// What an existing voucher means: a credit only for a callback found and
+    /// successful, on a block the bridge accepts. A failed callback is the
+    /// owner's text, built from the callback; a callback not found is a credit
+    /// not confirmed.
+    async fn by_voucher(
+        &self,
+        outcome: VoucherOutcome,
+        sent: Sent,
+        external: &dyn ExternalFinalize,
+    ) -> Result<FinalizeOneOutcome, RelayerError> {
+        let deposit = self.name();
+        let sent = match sent {
+            Sent::Nothing => "Nothing was sent",
+            Sent::Message => "This run sent its message",
+        };
+        match outcome {
+            VoucherOutcome::Credited => {},
+            VoucherOutcome::CallbackFailed(details) => {
+                return Err(RelayerError::NeedsOwner(flow::recovery_message(&details)))
+            },
+            VoucherOutcome::Unconfirmed => {
+                return Err(RelayerError::other(format!(
+                    "{deposit}: its voucher exists, but the voucher's callback is not found yet, \
+                     so the credit is not confirmed. {sent}; a new finalizeDeposit cannot mint \
+                     for this deposit. Run finalize-one again in a few minutes: {RUN_AGAIN}"
+                )))
+            },
+            VoucherOutcome::Absent => {
+                return Err(RelayerError::other(format!(
+                    "{deposit}: one read of its voucher found it and another did not, so the \
+                     credit is not confirmed. {sent}. Run finalize-one again later: {RUN_AGAIN}"
+                )))
+            },
+        }
+        let (chain_id, block_hash) = (self.witness.chain_id, self.witness.block_hash);
+        match external.is_block_accepted(chain_id, block_hash).await {
+            Ok(true) => Ok(FinalizeOneOutcome::AlreadyCredited),
+            Ok(false) => Err(RelayerError::other(format!(
+                "{deposit}: its voucher exists and the voucher's callback succeeded, but the \
+                 bridge does not accept the witness's block {block_hash} of chain {chain_id}, so \
+                 this file does not show that the credited deposit is the one it holds. {sent}. \
+                 Make the witness again with prove-one from the deposit's transaction"
+            ))),
+            Err(e) => Err(RelayerError::other(format!(
+                "{deposit}: its voucher exists and the voucher's callback succeeded, but whether \
+                 the bridge accepts the witness's block {block_hash} of chain {chain_id} could \
+                 not be read: {e}. The credit is not confirmed for this file. {sent}. Run \
+                 finalize-one again later: {RUN_AGAIN}"
+            ))),
+        }
+    }
+
+    /// The external message, sent once. Exit 51 is never a credit by
+    /// itself: another sender may have deployed the voucher between the
+    /// check and the run, and the check may not have read at all.
+    async fn send_external(
+        &self,
+        read: &dyn WalletRead,
+        external: &dyn ExternalFinalize,
+    ) -> Result<FinalizeOneOutcome, RelayerError> {
+        let deposit = self.name();
+        let outcome = external.submit(self.witness).await.map_err(|e| {
+            RelayerError::other(format!(
+                "{deposit}: sending finalizeDeposit failed, or what it led to is not known: {e}. \
+                 The credit is not confirmed. Run finalize-one again later: {RUN_AGAIN}"
+            ))
+        })?;
+        match outcome {
+            SubmitOutcome::Finalized {
+                tx_hash,
+            } => Ok(FinalizeOneOutcome::Credited {
+                tx: tx_hash,
+            }),
+            SubmitOutcome::AlreadyFinalized => match flow::voucher_outcome(read, &self.id).await {
+                Ok(VoucherOutcome::Absent) => Err(RelayerError::other(format!(
+                    "{deposit}: the message this run sent met an existing voucher (exit 51), but \
+                     the voucher reads as absent, so the credit is not confirmed. Run \
+                     finalize-one again later: {RUN_AGAIN}"
+                ))),
+                Ok(outcome) => self.by_voucher(outcome, Sent::Message, external).await,
+                Err(e) => Err(RelayerError::other(format!(
+                    "{deposit}: the message this run sent met an existing voucher (exit 51), and \
+                     the voucher could not be read: {e}. The credit is not confirmed. Run \
+                     finalize-one again later: {RUN_AGAIN}"
+                ))),
+            },
+            SubmitOutcome::Rejected {
+                reason,
+            } => {
+                // The refusal of a callback that failed after this run's
+                // message deployed the voucher carries no payout: the
+                // voucher's callback does.
+                if let Ok(VoucherOutcome::CallbackFailed(details)) =
+                    flow::voucher_outcome(read, &self.id).await
+                {
+                    return Err(RelayerError::NeedsOwner(flow::recovery_message(&details)));
+                }
+                Err(RelayerError::AnRejected(reason))
+            },
+            SubmitOutcome::Pending {
+                reason,
+            } => Err(RelayerError::other(format!(
+                "{deposit}: the credit is not confirmed: {reason}. {NO_RETRY}: {RUN_AGAIN}"
+            ))),
+        }
+    }
+
+    /// The daemon's checks before a send from the wallet, the send, and what
+    /// it led to. No attempt is recorded and no cap applies. A message the
+    /// node may still run is not followed by another: the error says when a
+    /// next run may send.
+    async fn send_from_wallet(
+        &self,
+        io: &dyn WalletIo,
+        external: &dyn ExternalFinalize,
+    ) -> Result<FinalizeOneOutcome, RelayerError> {
+        let msg = match flow::prepare(io, &self.id, self.witness).await {
+            Ok(Prepared::Ready(msg)) => msg,
+            Ok(Prepared::VoucherExists(outcome)) => {
+                return self.by_voucher(outcome, Sent::Nothing, external).await
+            },
+            Ok(Prepared::BridgeRefused {
+                exit_code,
+            }) => {
+                return Err(RelayerError::AnRejected(bridge_refusal(
+                    exit_code,
+                    "the bridge refuses the call in its local run; nothing was sent from the \
+                     wallet",
+                )))
+            },
+            Ok(Prepared::TooLarge {
+                reason,
+            }) => {
+                return Err(RelayerError::Unprovable(format!(
+                    "{reason}; {NOT_SENT_NO_PAYOUT}"
+                )))
+            },
+            Ok(Prepared::WalletShort {
+                reason,
+            }) => return Err(RelayerError::other(format!("{reason}. Nothing was sent"))),
+            Err(e) => {
+                return Err(RelayerError::other(format!(
+                    "the checks before a send from the wallet {} could not run: {e}. Nothing was \
+                     sent",
+                    io.wallet()
+                )))
+            },
+        };
+        let answer = io.send(&msg).await;
+        info!(
+            message_id = %msg.message_id,
+            wallet = %io.wallet(),
+            value = msg.value,
+            answer = ?answer,
+            "handed finalizeDeposit from the wallet to the node",
+        );
+        let fate = match flow::after_send(io, &self.id, &msg, answer).await {
+            Ok(fate) => fate,
+            Err(e) => {
+                return Err(may_still_run(
+                    io,
+                    &msg,
+                    format!("what the wallet's message led to could not be read: {e}"),
+                ))
+            },
+        };
+        match fate {
+            AttemptFate::Credited {
+                bridge_tx,
+            } => Ok(FinalizeOneOutcome::Credited {
+                tx: Some(bridge_tx),
+            }),
+            AttemptFate::Voucher(outcome) => {
+                self.by_voucher(outcome, Sent::Message, external).await
+            },
+            AttemptFate::BridgeRefused {
+                exit_code,
+                reason,
+            } => Err(RelayerError::AnRejected(bridge_refusal(exit_code, &reason))),
+            AttemptFate::VoucherNotDeployed {
+                reason,
+            } => Err(RelayerError::other(format!(
+                "{}: finalizeDeposit ran, but its voucher was not deployed: {reason}. Nothing was \
+                 credited",
+                self.name()
+            ))),
+            AttemptFate::WalletRefused {
+                reason,
+            } => Err(may_still_run(
+                io,
+                &msg,
+                format!("the wallet refused its call: {reason}"),
+            )),
+            AttemptFate::NotTaken {
+                reason,
+            } => Err(may_still_run(
+                io,
+                &msg,
+                format!("the node did not take the wallet's message: {reason}"),
+            )),
+            AttemptFate::InDoubt {
+                reason,
+            } => Err(may_still_run(
+                io,
+                &msg,
+                format!("what the wallet's message led to is not known: {reason}"),
+            )),
+            AttemptFate::AbsenceConfirmed => Err(RelayerError::other(format!(
+                "message {} of wallet {} was confirmed never to have run; nothing was credited. \
+                 Run finalize-one again: {RUN_AGAIN}",
+                msg.message_id,
+                io.wallet()
+            ))),
+        }
+    }
+}
+
+/// A message the node may still run: the node answers a send before the
+/// message's fate is final, and may run a message it refused, or one
+/// delivered twice, until it expires. The command keeps no record, so it
+/// says when a next run may send.
+fn may_still_run(io: &dyn WalletIo, msg: &SignedSend, what: String) -> RelayerError {
+    RelayerError::other(format!(
+        "{what}. The node may still run message {} of wallet {} until it expires at unix time {}: \
+         do not run finalize-one for this deposit again before unix time {}. The next run reads \
+         the deposit's voucher before it sends anything",
+        msg.message_id,
+        io.wallet(),
+        msg.expire_unix,
+        msg.expire_unix.saturating_add(PAST_EXPIRY_SECS),
+    ))
+}
+
+/// A refusal of `finalizeDeposit` by its exit code, as the external path
+/// names it. A code that path reads as an existing voucher (51) does not come
+/// from the bridge's own transaction; here it is a plain refusal. One the
+/// daemon waits out (a paused lane, a full capacity) says that this command
+/// does not.
+fn bridge_refusal(exit_code: Option<i32>, detail: &str) -> String {
+    match exit_code.map(|code| classify_exit(code, "finalizeDeposit refused", detail)) {
+        Some(SubmitOutcome::Rejected {
+            reason,
+        }) => reason,
+        Some(SubmitOutcome::Pending {
+            reason,
+        }) => format!("{reason}. {NO_RETRY}"),
+        _ => format!("finalizeDeposit refused (exit_code={exit_code:?}): {detail}"),
+    }
+}
+
+#[cfg(test)]
+#[path = "manual_tests.rs"]
+mod tests;

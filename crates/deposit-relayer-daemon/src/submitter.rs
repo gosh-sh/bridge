@@ -33,7 +33,7 @@ use acki_nacki_interface::{
     types::TxHash, AckiNackiError, ChildOutcome, ChildTransaction, ContractCallRequest,
     ExtendedAddress, IAckiNacki, TransactionStatus,
 };
-use alloy::primitives::U256;
+use alloy::primitives::{B256, U256};
 use async_trait::async_trait;
 use serde_json::json;
 use tokio::sync::OnceCell;
@@ -368,6 +368,28 @@ impl<C: IAckiNacki> AnInterfaceSubmitter<C> {
                 reason: "finalizeDeposit tx still pending after timeout".to_string(),
             }),
         }
+    }
+
+    /// The bridge's `isAcceptedBlockHash(chainId, blockHash)`: whether block
+    /// `block_hash` of `chain_id` is in its canonical-chain anchor set. A read
+    /// that fails, or an answer that is not a boolean, is an `Err`.
+    pub async fn is_accepted_block_hash(
+        &self,
+        chain_id: u64,
+        block_hash: B256,
+    ) -> Result<bool, RelayerError> {
+        let output = self
+            .client
+            .run_getter(
+                &self.config.token_bridge,
+                "isAcceptedBlockHash",
+                accepted_block_hash_params(chain_id, block_hash),
+            )
+            .await?;
+        output
+            .get("value0")
+            .and_then(serde_json::Value::as_bool)
+            .ok_or_else(|| RelayerError::other("isAcceptedBlockHash: expected a boolean value0"))
     }
 
     /// The `finalizeDeposit` call for `witness`: what [`Self::submit_witness`]
@@ -748,28 +770,18 @@ fn parse_exit_code_loose(msg: &str) -> Option<i32> {
     None
 }
 
-fn accepted_block_hash_params(event: &DepositEvent) -> serde_json::Value {
+fn accepted_block_hash_params(chain_id: u64, block_hash: B256) -> serde_json::Value {
     json!({
-        "chainId": event.source_chain_id.to_string(),
-        "blockHash": format!("{:#x}", event.block_hash),
+        "chainId": chain_id.to_string(),
+        "blockHash": format!("{block_hash:#x}"),
     })
 }
 
 #[async_trait]
 impl<C: IAckiNacki> AnSubmitter for AnInterfaceSubmitter<C> {
     async fn is_block_accepted(&self, event: &DepositEvent) -> Result<bool, RelayerError> {
-        let output = self
-            .client
-            .run_getter(
-                &self.config.token_bridge,
-                "isAcceptedBlockHash",
-                accepted_block_hash_params(event),
-            )
-            .await?;
-        output
-            .get("value0")
-            .and_then(serde_json::Value::as_bool)
-            .ok_or_else(|| RelayerError::other("isAcceptedBlockHash: expected a boolean value0"))
+        self.is_accepted_block_hash(event.source_chain_id, event.block_hash)
+            .await
     }
 
     async fn is_finalized(&self, event: &DepositEvent) -> Result<bool, RelayerError> {
@@ -820,7 +832,7 @@ mod tests {
             .parse()
             .unwrap();
         assert_eq!(
-            accepted_block_hash_params(&deposit),
+            accepted_block_hash_params(deposit.source_chain_id, deposit.block_hash),
             json!({
                 "chainId": "11155111",
                 "blockHash": "0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",

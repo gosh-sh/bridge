@@ -11,10 +11,13 @@
 //!   receipt proof, and writes them to `--out-dir` as `witness.json`: the
 //!   `finalizeDeposit` arguments, without an AN node. Pass `--tx-hash` +
 //!   `--log-index` to skip `eth_getLogs` and locate the deposit via receipt
-//!   only.
+//!   only. A deposit an external message cannot carry is written too, with the
+//!   value a wallet attaches to send it.
 //!
-//! - `finalize-one` — sends the `witness.json` of a `prove-one` to
-//!   `eccBridge.finalizeDeposit` on Acki Nacki.
+//! - `finalize-one` — checks the `witness.json` of a `prove-one`, then the
+//!   deposit's voucher, and sends the witness to `eccBridge.finalizeDeposit` on
+//!   Acki Nacki: as an external message, or from the wallet given with
+//!   `--an-wallet` and `--an-wallet-keys`. Exits 0 only for a credited deposit.
 //!
 //! - `daemon` — long-running loop: listen → collect the receipt proof → submit,
 //!   with exponential backoff and SIGINT/SIGTERM-aware shutdown. Live submit
@@ -42,20 +45,16 @@ use acki_nacki_interface::{IAckiNacki, TvmAckiNacki, TvmClientConfig};
 use alloy::{primitives::Address, providers::ProviderBuilder};
 use clap::{Parser, Subcommand};
 use deposit_relayer_daemon::{
-    bridge_abi, check_gas_credit, fetch_deposit_from_receipt, prepare_dir,
-    refuse_unrecognised_state, resolve_from_block,
+    bridge_abi, fetch_deposit_from_receipt, manual, prepare_dir, refuse_unrecognised_state,
+    resolve_from_block,
     wallet::sdk::{SdkWalletIo, SdkWalletRead},
-    AnConfig, AnInterfaceSubmitter, AnSubmitConfig, AnSubmitter, BackoffConfig, DeploymentIdentity,
-    DepositSource, DepositWitness, EthLogSource, MockAnSubmitter, ReceiptWitnessBuilder, Relayer,
-    RelayerConfig, RelayerMetrics, RelayerState, ServiceDirs, StateLock, SubmitOutcome, WalletIo,
-    WalletRead, WitnessBuilder, BRIDGE_DEPLOY_BLOCK_ENV, LOG_FILE_PREFIX, STATE_FILE_NAME,
+    AnConfig, AnInterfaceSubmitter, AnSubmitter, BackoffConfig, DeploymentIdentity, DepositSource,
+    EthLogSource, MockAnSubmitter, ReceiptWitnessBuilder, Relayer, RelayerConfig, RelayerMetrics,
+    RelayerState, ServiceDirs, StateLock, WalletIo, WalletRead, WitnessBuilder,
+    BRIDGE_DEPLOY_BLOCK_ENV, LOG_FILE_PREFIX, STATE_FILE_NAME,
 };
 use tracing::{error, info, warn};
 use tvm_client::crypto::KeyPair;
-
-/// What `prove-one` writes into `--out-dir` and `finalize-one` reads from
-/// `--bundle-dir`: the serialised `DepositWitness`.
-const WITNESS_FILE_NAME: &str = "witness.json";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -107,6 +106,22 @@ struct WalletArgs {
     wallet_max_sends_per_day: u32,
 }
 
+/// The wallet of `finalize-one`: the daemon's two wallet settings, under the
+/// same names and rules, for one send.
+#[derive(clap::Args, Debug, Clone)]
+struct OneSendWalletArgs {
+    /// A wallet to send `finalizeDeposit` from when an external message
+    /// cannot carry the deposit: an `UpdateCustodianMultisigWallet_v2` of one
+    /// custodian (`dapp_id::account_id`), anyone's. Given with
+    /// `--an-wallet-keys`; checked before anything is sent. It attaches the
+    /// value `prove-one` names and pays the fees on top.
+    #[arg(long, env = "AN_WALLET", requires = "an_wallet_keys")]
+    an_wallet: Option<String>,
+    /// Path to the tvm-cli keys JSON of the wallet's custodian.
+    #[arg(long, env = "AN_WALLET_KEYS", requires = "an_wallet")]
+    an_wallet_keys: Option<PathBuf>,
+}
+
 #[derive(Subcommand, Debug)]
 enum Cmd {
     /// Read-only: list confirmed Deposit events from `--start`.
@@ -136,6 +151,11 @@ enum Cmd {
     },
     /// Find one depositId, write its `finalizeDeposit` arguments to
     /// `--out-dir/witness.json`.
+    ///
+    /// Refused only when the bridge could not check the deposit within a
+    /// transaction's gas. A deposit an external message cannot carry is
+    /// written too, and the command says what a wallet attaches to send it
+    /// with `finalize-one --an-wallet`.
     ProveOne {
         /// EVM JSON-RPC. Must serve `eth_getLogs`, transaction receipts and
         /// `eth_getBlockReceipts` for at least the last 7 days (30 preferred).
@@ -256,9 +276,17 @@ enum Cmd {
     /// on Acki Nacki, bypassing the Ethereum stages.
     ///
     /// This is the operator path for finalising a specific deposit — one the
-    /// daemon parked after `--skip-after-attempts` — and the contract/node
-    /// readiness self-test. The deposit's block must already be accepted by
-    /// the AN bridge (exit 224 otherwise).
+    /// daemon parked after `--skip-after-attempts` or set aside in
+    /// `wallet_deposit_ids` — and the contract/node readiness self-test.
+    /// Anyone can run it for any deposit. The deposit's block must already be
+    /// accepted by the AN bridge (exit 224 otherwise).
+    ///
+    /// The witness is checked first, before anything is read from Acki
+    /// Nacki, then the deposit's voucher: a deposit whose voucher exists is
+    /// not sent again. A deposit an external message cannot carry is sent
+    /// from the wallet of `--an-wallet` and `--an-wallet-keys`. Nothing is
+    /// recorded between runs. Exits 0 only when the deposit is credited: its
+    /// voucher's callback was found and succeeded.
     FinalizeOne {
         /// Directory holding `witness.json` — a `prove-one --out-dir`.
         #[arg(long)]
@@ -278,6 +306,8 @@ enum Cmd {
         /// Relayer signer address (`dapp_id::account_id`, SDK 3.0 form).
         #[arg(long, env = "AN_SENDER")]
         an_sender: String,
+        #[command(flatten)]
+        wallet: OneSendWalletArgs,
     },
     /// Print the state file path and exit.
     Status {
@@ -386,12 +416,16 @@ async fn real_main() -> anyhow::Result<()> {
             an_keys_path,
             an_token_bridge,
             an_sender,
+            wallet,
         } => finalize_one(
             bundle_dir,
-            an_graphql_url,
-            an_keys_path,
-            an_token_bridge,
-            an_sender,
+            finalize_one_an_config(
+                an_graphql_url,
+                an_keys_path,
+                an_token_bridge,
+                an_sender,
+                wallet,
+            ),
         )
         .await
         .map_err(log_err("finalize-one")),
@@ -469,65 +503,75 @@ async fn real_main() -> anyhow::Result<()> {
     }
 }
 
-async fn finalize_one(
-    bundle_dir: PathBuf,
+/// The Acki Nacki settings of `finalize-one`, from its flags.
+fn finalize_one_an_config(
     an_graphql_url: String,
     an_keys_path: String,
     an_token_bridge: String,
     an_sender: String,
-) -> anyhow::Result<()> {
-    let path = bundle_dir.join(WITNESS_FILE_NAME);
-    let raw = std::fs::read(&path).map_err(|e| anyhow::anyhow!("read {}: {e}", path.display()))?;
-    let witness: DepositWitness = serde_json::from_slice(&raw)
-        .map_err(|e| anyhow::anyhow!("parse {}: {e}", path.display()))?;
-    check_gas_credit(&witness)?;
+    wallet: OneSendWalletArgs,
+) -> AnConfig {
+    AnConfig {
+        graphql_url: an_graphql_url,
+        keys_path: an_keys_path,
+        token_bridge: an_token_bridge,
+        sender: an_sender,
+        wallet: wallet.an_wallet.unwrap_or_default(),
+        wallet_keys_path: wallet
+            .an_wallet_keys
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+        ..AnConfig::default()
+    }
+}
+
+/// `finalize-one`: the witness is read and checked before anything is read
+/// from Acki Nacki; the wallet, when one is given, is checked before anything
+/// is sent; [`manual::finalize_one`] does the rest.
+async fn finalize_one(bundle_dir: PathBuf, an_cfg: AnConfig) -> anyhow::Result<()> {
+    let witness = manual::read_witness(&bundle_dir)?;
+    let found = manual::witness_identity(&witness)?;
     info!(
-        chain_id = witness.chain_id,
-        block_number = witness.block_number,
+        chain_id = found.chain_id,
+        evm_bridge = %found.emitter,
+        deposit_id = %found.deposit_id,
         block_hash = %witness.block_hash,
         tx_index = witness.tx_index,
         log_index = witness.log_index,
         payload_len = witness.payload_len(),
-        "submitting finalizeDeposit(chainId, header, txIndex, receiptProof, logIndex) to AN",
+        gas_path = ?witness.gas_path(),
+        "the witness proves this deposit against its own header; whether the bridge accepts the \
+         block is the bridge's to say",
     );
 
-    let keys_json = std::fs::read_to_string(&an_keys_path)?;
+    let keys_json = std::fs::read_to_string(&an_cfg.keys_path)?;
     let keys: KeyPair = serde_json::from_str(&keys_json)?;
-    let tvm = TvmAckiNacki::connect(TvmClientConfig {
-        graphql_endpoints: vec![an_graphql_url],
-        keys,
-        bridge_abi: bridge_abi(),
-    })
-    .map_err(|e| anyhow::anyhow!("connect tvm_client: {e}"))?;
-
-    let submit_cfg = AnSubmitConfig {
-        from: an_sender,
-        token_bridge: an_token_bridge,
-        confirm_timeout_secs: 60,
-    };
-    let submitter = AnInterfaceSubmitter::new(Arc::new(tvm), submit_cfg);
-
-    match submitter.submit_witness(&witness).await? {
-        SubmitOutcome::Finalized {
-            tx_hash,
-        } => {
-            info!(
-                tx = tx_hash.map(hex::encode).unwrap_or_default(),
-                "finalizeDeposit ACCEPTED — deposit finalised on AN",
-            );
-            Ok(())
-        },
-        SubmitOutcome::AlreadyFinalized => {
-            info!("deposit already finalised on AN (its voucher exists)");
-            Ok(())
-        },
-        SubmitOutcome::Rejected {
-            reason,
-        } => anyhow::bail!("finalizeDeposit rejected by AN: {reason}"),
-        SubmitOutcome::Pending {
-            reason,
-        } => anyhow::bail!("finalizeDeposit still pending on AN: {reason}"),
+    let tvm = Arc::new(
+        TvmAckiNacki::connect(TvmClientConfig {
+            graphql_endpoints: vec![an_cfg.graphql_url.clone()],
+            keys,
+            bridge_abi: bridge_abi(),
+        })
+        .map_err(|e| anyhow::anyhow!("connect tvm_client: {e}"))?,
+    );
+    let (reader, io) = build_paid_path(tvm.clone(), &an_cfg)?;
+    if let Some(io) = &io {
+        io.check_wallet().await?;
+        info!(
+            wallet = %io.wallet(),
+            "the wallet is a v2 multisig of one custodian with the given key",
+        );
     }
+    let submitter = AnInterfaceSubmitter::new(tvm, an_cfg.to_submit_config());
+    let outcome = manual::finalize_one(
+        &witness,
+        &reader,
+        io.as_ref().map(|io| io as &dyn WalletIo),
+        &submitter,
+    )
+    .await?;
+    info!("{}", outcome.report(&found));
+    Ok(())
 }
 
 async fn ensure_supported_rpc_chain(
@@ -647,17 +691,11 @@ async fn prove_one(
         "found deposit; collecting its block header and receipt proof",
     );
 
-    let witness = ReceiptWitnessBuilder::new(provider, bridge_address)
-        .build(&event)
-        .await?;
-    check_gas_credit(&witness)?;
-
-    prepare_dir("out", &out_dir).map_err(|e| anyhow::anyhow!(e))?;
-    let path = out_dir.join(WITNESS_FILE_NAME);
-    std::fs::write(&path, serde_json::to_vec_pretty(&witness)?)
-        .map_err(|e| anyhow::anyhow!("write {}: {e}", path.display()))?;
+    let builder = ReceiptWitnessBuilder::new(provider, bridge_address);
+    let proved = manual::prove_one(&builder, &event, &out_dir).await?;
+    let witness = &proved.witness;
     info!(
-        file = %path.display(),
+        file = %proved.path.display(),
         chain_id = witness.chain_id,
         block_number = witness.block_number,
         block_hash = %witness.block_hash,
@@ -666,6 +704,9 @@ async fn prove_one(
         payload_len = witness.payload_len(),
         "wrote the finalizeDeposit arguments",
     );
+    if let Some(hint) = proved.wallet_hint() {
+        info!("{hint}");
+    }
     Ok(())
 }
 
@@ -1214,6 +1255,89 @@ mod tests {
             Some(PathBuf::from("/keys/wallet.json"))
         );
         assert_eq!(both.wallet_max_sends_per_day, 0);
+    }
+
+    /// `finalize-one`'s wallet settings, and the Acki Nacki settings built
+    /// from them, with the environment as it is.
+    fn finalize_one_parse(extra: &[&str]) -> Result<AnConfig, clap::Error> {
+        let mut argv = vec![
+            "deposit-relayer",
+            "finalize-one",
+            "--bundle-dir",
+            "/bundle",
+            "--an-graphql-url",
+            "http://127.0.0.1:1/graphql",
+            "--an-keys-path",
+            "/keys/sender.json",
+            "--an-token-bridge",
+            "1a::1a",
+            "--an-sender",
+            "1a::ee",
+        ];
+        argv.extend_from_slice(extra);
+        match Args::try_parse_from(argv)?.cmd {
+            Cmd::FinalizeOne {
+                an_graphql_url,
+                an_keys_path,
+                an_token_bridge,
+                an_sender,
+                wallet,
+                ..
+            } => Ok(finalize_one_an_config(
+                an_graphql_url,
+                an_keys_path,
+                an_token_bridge,
+                an_sender,
+                wallet,
+            )),
+            other => panic!("not finalize-one: {other:?}"),
+        }
+    }
+
+    /// `finalize-one` takes the daemon's two wallet settings under the same
+    /// names and rules, from flags and from the environment; without them
+    /// there is no wallet, and the external path needs none.
+    #[test]
+    fn finalize_one_takes_the_wallet_and_its_keys_together() {
+        let _environment = ENVIRONMENT.lock().unwrap_or_else(|e| e.into_inner());
+        let address = wallet(&"dd".repeat(32));
+        for one in [vec!["--an-wallet", address.as_str()], vec![
+            "--an-wallet-keys",
+            "/keys/wallet.json",
+        ]] {
+            let err = finalize_one_parse(&one).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "{err}"
+            );
+        }
+        for (name, value) in [
+            ("AN_WALLET", address.as_str()),
+            ("AN_WALLET_KEYS", "/keys/wallet.json"),
+        ] {
+            std::env::set_var(name, value);
+            let parsed = finalize_one_parse(&[]);
+            std::env::remove_var(name);
+            assert_eq!(
+                parsed.unwrap_err().kind(),
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "{name}"
+            );
+        }
+        let both = finalize_one_parse(&[
+            "--an-wallet",
+            &address,
+            "--an-wallet-keys",
+            "/keys/wallet.json",
+        ])
+        .unwrap();
+        let (got, keys) = both.wallet_settings().unwrap().unwrap();
+        assert_eq!(got.to_string(), address);
+        assert_eq!(keys, "/keys/wallet.json");
+        assert_eq!(both.sender, "1a::ee");
+        let none = finalize_one_parse(&[]).unwrap();
+        assert!(none.wallet_settings().unwrap().is_none());
     }
 
     /// A wallet keys file that is not one is named by its path, without

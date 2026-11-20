@@ -49,6 +49,7 @@ pub mod dirs;
 pub mod error;
 #[cfg(test)]
 mod fake_rpc;
+pub mod manual;
 pub mod metrics;
 pub mod redact;
 pub mod relayer;

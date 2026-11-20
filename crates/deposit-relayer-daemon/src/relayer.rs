@@ -106,8 +106,9 @@ const ANCHOR_WAIT_WARN_REPEAT_SECS: u64 = 15 * 60;
 
 /// Said of a deposit no message can carry: `finalizeDeposit` never ran, so
 /// paying it out by hand would credit it twice if a message ever got through.
-const NOT_SENT_NO_PAYOUT: &str = "nothing was sent and its voucher is unspent: do not pay it out \
-                                  by hand, since a later delivery would credit it a second time";
+pub(crate) const NOT_SENT_NO_PAYOUT: &str = "nothing was sent and its voucher is unspent: do not \
+                                             pay it out by hand, since a later delivery would \
+                                             credit it a second time";
 
 impl RelayerConfig {
     /// Sensible defaults: start at deposit 0, 2-second polling.

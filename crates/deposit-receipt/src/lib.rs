@@ -228,15 +228,25 @@ impl DepositWitness {
 
     /// An upper bound on the gas `finalizeDeposit` spends before it accepts
     /// the message: every proof node is hashed and parsed, every byte of the
-    /// receipt is walked, and every log before `logIndex` is skipped. Fitted
-    /// to eccBridge 1.19.0 in tvm-debugger (`scripts/measure_finalize_gas.py`),
-    /// it exceeds the measured gas by 4.3–19% from 3 to 7 proof nodes, 0 to 250
-    /// logs before the deposit and up to 44 KiB of header and nodes.
+    /// receipt is walked, and every log before `logIndex` is skipped.
+    ///
+    /// Fitted to eccBridge 1.19.0 in tvm-debugger
+    /// (`scripts/measure_finalize_gas.py`) on proofs of 3 and 7 nodes, up to
+    /// 250 logs before the deposit, logs from 24 to 1,061 bytes and one of
+    /// 30 KiB. It is at least 4% above every measured shape, and a deposit
+    /// that measures 5% under [`AN_GAS_CREDIT`] or less is never sent through
+    /// a wallet. The gas of a log steps with the alignment of its cells, not
+    /// smoothly with its size, so a linear estimate carries that slack, and
+    /// the shapes it exceeds most are the cheap ones.
+    ///
+    /// The measurements were taken on a bridge with few accepted blocks;
+    /// 1,000 more add about 100 gas, and each level of the dictionary of a
+    /// larger set costs one cell load, which the margin also covers.
     pub fn estimated_gas(&self) -> u64 {
-        50_500
-            + 13_250 * self.receipt_proof.len() as u64
+        55_600
+            + 14_000 * self.receipt_proof.len() as u64
             + 5 * self.payload_len() as u64
-            + 1_875 * u64::from(self.log_index)
+            + 1_840 * u64::from(self.log_index)
     }
 
     /// Where the deposit can be sent, by the gas its check takes.

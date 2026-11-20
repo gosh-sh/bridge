@@ -2688,7 +2688,10 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber 0.3.23",
+ "tvm_block",
+ "tvm_block_json",
  "tvm_client",
+ "tvm_types",
 ]
 
 [[package]]

@@ -28,6 +28,7 @@ use crate::{
 #[cfg(test)]
 pub(crate) mod fake;
 pub mod flow;
+pub mod sdk;
 
 /// A signed wallet call, ready to be handed to the node.
 #[derive(Clone, Debug, PartialEq, Eq)]

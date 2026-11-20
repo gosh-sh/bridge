@@ -43,6 +43,12 @@ tvm_client = { git = "https://github.com/tvmlabs/tvm-sdk.git", tag = "v3.1.0.an"
     "std",
     "rustls-tls-webpki-roots",
 ] }
+# The local runs of the wallet path execute under the node's blockchain
+# config, read from its JSON form and handed to the executor as a BOC. Same
+# tag as `tvm_client`, which already depends on them.
+tvm_block = { git = "https://github.com/tvmlabs/tvm-sdk.git", tag = "v3.1.0.an" }
+tvm_block_json = { git = "https://github.com/tvmlabs/tvm-sdk.git", tag = "v3.1.0.an" }
+tvm_types = { git = "https://github.com/tvmlabs/tvm-sdk.git", tag = "v3.1.0.an" }
 
 # `tvm_client` → `tvm_vm` links the gosh halo2 forks. Inside the tvm-sdk
 # workspace that is arranged by its root `[patch]` tables, which do not travel

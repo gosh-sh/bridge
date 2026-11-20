@@ -1,0 +1,1321 @@
+use std::{collections::HashMap, sync::Mutex};
+
+use acki_nacki_interface::{
+    AccountHistory, AccountInfo, AckiNackiError, AckiNackiTransaction, ChildTransaction,
+    ContractCallRequest, MessageInfo, TransactionReceipt, TransactionStatus,
+};
+use alloy::primitives::B256;
+use deposit_receipt::check_message_size;
+use tvm_block::Deserializable;
+use tvm_client::{
+    abi::{decode_message, DeploySet, ParamsOfDecodeMessage},
+    boc::{get_boc_hash, ParamsOfGetBocHash},
+    crypto::generate_random_sign_keys,
+    ClientConfig,
+};
+
+use super::*;
+use crate::{an_config::bridge_abi, types::DepositEvent, witness::MockWitnessBuilder};
+
+// ─────────────────────────────────────────────────────────────────────
+// A client and a node that answer from a script and record the calls
+// ─────────────────────────────────────────────────────────────────────
+
+type Answer<T> = Result<T, String>;
+
+#[derive(Default)]
+struct Script {
+    calls: Vec<String>,
+    /// `None`: the client cannot read the index time.
+    index_time: Option<Answer<u64>>,
+    /// By account id; an account missing here is a read error.
+    histories: HashMap<String, Answer<AccountHistory>>,
+    /// By message id; a message missing here is "no such message".
+    messages: HashMap<String, Answer<Option<MessageInfo>>>,
+    /// By transaction; `None`: the client cannot read child transactions.
+    children: Option<HashMap<TxHash, Vec<ChildTransaction>>>,
+    /// By account id; an account missing here does not exist.
+    accounts: HashMap<String, Answer<AccountInfo>>,
+    getter: Option<Value>,
+}
+
+#[derive(Default)]
+struct FakeClient(Mutex<Script>);
+
+impl FakeClient {
+    fn script(&self) -> std::sync::MutexGuard<'_, Script> {
+        self.0.lock().unwrap()
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.script().calls.clone()
+    }
+
+    fn record(&self, call: String) {
+        self.script().calls.push(call);
+    }
+}
+
+fn net(e: &str) -> AckiNackiError {
+    AckiNackiError::NetworkError(e.to_owned())
+}
+
+#[async_trait]
+impl IAckiNacki for FakeClient {
+    async fn send_transaction(
+        &self,
+        _: AckiNackiTransaction,
+    ) -> acki_nacki_interface::Result<TxHash> {
+        Err(AckiNackiError::NotImplemented)
+    }
+
+    async fn call_contract(&self, _: ContractCallRequest) -> acki_nacki_interface::Result<TxHash> {
+        Err(AckiNackiError::NotImplemented)
+    }
+
+    async fn get_transaction_status(
+        &self,
+        _: &TxHash,
+    ) -> acki_nacki_interface::Result<TransactionStatus> {
+        Err(AckiNackiError::NotImplemented)
+    }
+
+    async fn get_transaction_receipt(
+        &self,
+        _: &TxHash,
+    ) -> acki_nacki_interface::Result<TransactionReceipt> {
+        Err(AckiNackiError::NotImplemented)
+    }
+
+    async fn wait_for_confirmation(
+        &self,
+        _: &TxHash,
+        _: u64,
+    ) -> acki_nacki_interface::Result<TransactionReceipt> {
+        Err(AckiNackiError::NotImplemented)
+    }
+
+    async fn get_block_number(&self) -> acki_nacki_interface::Result<u64> {
+        Err(AckiNackiError::NotImplemented)
+    }
+
+    async fn get_balance(&self, _: &str) -> acki_nacki_interface::Result<u64> {
+        Err(AckiNackiError::NotImplemented)
+    }
+
+    async fn run_getter(
+        &self,
+        to: &str,
+        function: &str,
+        params: Value,
+    ) -> acki_nacki_interface::Result<Value> {
+        self.record(format!("run_getter {to} {function} {params}"));
+        self.script().getter.clone().ok_or_else(|| net("no getter"))
+    }
+
+    async fn get_internal_children(
+        &self,
+        tx_hash: &TxHash,
+    ) -> acki_nacki_interface::Result<Vec<ChildTransaction>> {
+        self.record(format!("get_internal_children {}", hex::encode(tx_hash)));
+        let script = self.script();
+        let children = script
+            .children
+            .as_ref()
+            .ok_or(AckiNackiError::NotImplemented)?;
+        Ok(children.get(tx_hash).cloned().unwrap_or_default())
+    }
+
+    async fn get_account_info(
+        &self,
+        address: &ExtendedAddress,
+    ) -> acki_nacki_interface::Result<Option<AccountInfo>> {
+        self.record(format!("get_account_info {}", address.account_id()));
+        match self.script().accounts.get(address.account_id()) {
+            None => Ok(None),
+            Some(answer) => answer.clone().map(Some).map_err(|e| net(&e)),
+        }
+    }
+
+    async fn account_transactions(
+        &self,
+        address: &ExtendedAddress,
+        from_unix: u64,
+        to_unix: u64,
+    ) -> acki_nacki_interface::Result<AccountHistory> {
+        self.record(format!(
+            "account_transactions {} {from_unix} {to_unix}",
+            address.account_id()
+        ));
+        match self.script().histories.get(address.account_id()) {
+            None => Err(net("unknown account")),
+            Some(answer) => answer.clone().map_err(|e| net(&e)),
+        }
+    }
+
+    async fn get_message(
+        &self,
+        message_id: &str,
+    ) -> acki_nacki_interface::Result<Option<MessageInfo>> {
+        self.record(format!("get_message {message_id}"));
+        match self.script().messages.get(message_id) {
+            None => Ok(None),
+            Some(answer) => answer.clone().map_err(|e| net(&e)),
+        }
+    }
+
+    async fn index_time_unix(&self) -> acki_nacki_interface::Result<u64> {
+        self.record("index_time_unix".to_owned());
+        match &self.script().index_time {
+            None => Err(AckiNackiError::NotImplemented),
+            Some(answer) => answer.clone().map_err(|e| net(&e)),
+        }
+    }
+}
+
+#[derive(Default)]
+struct FakeNode {
+    bocs: Mutex<HashMap<String, String>>,
+    reads: Mutex<Vec<String>>,
+    sent: Mutex<Vec<(String, String)>>,
+    waited: Mutex<Vec<(String, Option<String>)>>,
+    send_answer: Mutex<Option<Result<ResultOfSendMessage, ClientError>>>,
+    wait_answer: Mutex<Option<Result<ResultOfProcessMessage, ClientError>>>,
+}
+
+#[async_trait]
+impl SdkNode for FakeNode {
+    async fn account_boc(&self, address: &ExtendedAddress) -> Result<String, RelayerError> {
+        self.reads
+            .lock()
+            .unwrap()
+            .push(address.account_id().to_owned());
+        self.bocs
+            .lock()
+            .unwrap()
+            .get(address.account_id())
+            .cloned()
+            .ok_or_else(|| RelayerError::AckiNacki("no state".into()))
+    }
+
+    async fn send_message(
+        &self,
+        params: ParamsOfSendMessage,
+    ) -> Result<ResultOfSendMessage, ClientError> {
+        self.sent
+            .lock()
+            .unwrap()
+            .push((params.message, params.dapp_id));
+        self.send_answer
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_else(|| Err(ClientError::with_code_message(1, "no answer".into())))
+    }
+
+    async fn wait_for_transaction(
+        &self,
+        params: ParamsOfWaitForTransaction,
+    ) -> Result<ResultOfProcessMessage, ClientError> {
+        self.waited
+            .lock()
+            .unwrap()
+            .push((params.message, params.tx_hash));
+        self.wait_answer
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_else(|| Err(ClientError::with_code_message(1, "no answer".into())))
+    }
+}
+
+fn ctx() -> Arc<ClientContext> {
+    Arc::new(ClientContext::new(ClientConfig::default()).unwrap())
+}
+
+const BRIDGE: &str = "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a";
+const BRIDGE_DAPP: &str = "2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b";
+const WALLET_DAPP: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+fn bridge() -> ExtendedAddress {
+    ExtendedAddress::parse(&format!("{BRIDGE_DAPP}::{BRIDGE}")).unwrap()
+}
+
+fn wallet_address(account: &str) -> ExtendedAddress {
+    ExtendedAddress::parse(&format!("{WALLET_DAPP}::{account}")).unwrap()
+}
+
+fn reader(client: &Arc<FakeClient>) -> SdkWalletRead<FakeClient> {
+    SdkWalletRead::new(client.clone(), ctx(), bridge(), bridge_abi()).unwrap()
+}
+
+/// The shellnet voucher of `voucher::tests`: its code, and the deposit
+/// whose voucher it is.
+const VOUCHER_CODE: &str = include_str!("../../tests/fixtures/deposit_voucher_code.b64");
+const VOUCHER: &str = "ffd5c4e7770b73e67ad8a44c828c0d2ee2e642cbbff53096ffd0c68ed0f9a80e";
+
+fn shellnet_identity() -> DepositIdentity {
+    DepositIdentity {
+        deposit_id: U256::from(1u64),
+        contract_addr: U256::from_str_radix("32b9e87acaa1ad7d61a81f93dd9d525f64ff4f38", 16)
+            .unwrap(),
+        chain_id: U256::from(11_155_111u64),
+    }
+}
+
+fn with_voucher_code(read: SdkWalletRead<FakeClient>) -> SdkWalletRead<FakeClient> {
+    read.voucher_code
+        .set(VOUCHER_CODE.trim().to_owned())
+        .unwrap();
+    read
+}
+
+fn event(log_index: u64, header_len: usize) -> (DepositEvent, DepositWitness) {
+    let event = DepositEvent {
+        deposit_id: 3,
+        token: Address::repeat_byte(0x7c),
+        sender: Address::repeat_byte(0x11),
+        amount: U256::from(42u64),
+        an_account: B256::repeat_byte(0x77),
+        timestamp: U256::ZERO,
+        tx_hash: B256::repeat_byte(0xaa),
+        log_index,
+        block_number: 1,
+        block_hash: B256::repeat_byte(0xcd),
+        source_contract: Address::repeat_byte(0x22),
+        source_chain_id: 421_614,
+    };
+    let witness = MockWitnessBuilder::with_header_len(header_len).witness_for(&event);
+    (event, witness)
+}
+
+fn tx(n: u8) -> TxHash {
+    [n; 32]
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// classify_send
+// ─────────────────────────────────────────────────────────────────────
+
+fn node_error(code: &str, exit_code: Option<i32>) -> ClientError {
+    let mut e = ClientError::with_code_message(505, "the node refused the message".into());
+    e.data_mut()["node_error"]["extensions"]["code"] = json!(code);
+    e.data_mut()["node_error"]["extensions"]["details"] =
+        json!({ "exit_code": exit_code, "message_hash": "ab".repeat(32) });
+    e
+}
+
+fn result(
+    aborted: Option<bool>,
+    exit_code: Option<i32>,
+    tx_hash: Option<&str>,
+) -> ResultOfSendMessage {
+    ResultOfSendMessage {
+        message_hash: Some("ab".repeat(32)),
+        tx_hash: tx_hash.map(str::to_owned),
+        aborted,
+        exit_code,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn an_aborted_answer_is_a_wallet_refusal() {
+    let hash = "cd".repeat(32);
+    let answer = classify_send(Ok(result(Some(true), Some(0), Some(&hash))));
+    assert!(
+        matches!(&answer, SendAnswer::WalletRefused { reason } if reason.contains("aborted")),
+        "{answer:?}"
+    );
+}
+
+#[test]
+fn a_wallet_exit_code_is_a_wallet_refusal() {
+    let answer = classify_send(Err(node_error("TVM_ERROR", Some(100))));
+    assert!(
+        matches!(&answer, SendAnswer::WalletRefused { reason } if reason.contains("exit code 100")),
+        "{answer:?}"
+    );
+    let answer = classify_send(Ok(result(Some(false), Some(57), Some(&"cd".repeat(32)))));
+    assert!(
+        matches!(answer, SendAnswer::WalletRefused { .. }),
+        "{answer:?}"
+    );
+    // A TVM error with no exit code says nothing about the wallet.
+    let answer = classify_send(Err(node_error("TVM_ERROR", None)));
+    assert!(matches!(answer, SendAnswer::InDoubt { .. }), "{answer:?}");
+}
+
+#[test]
+fn queue_overflow_is_not_taken() {
+    let answer = classify_send(Err(node_error("QUEUE_OVERFLOW", Some(0))));
+    assert!(
+        matches!(&answer, SendAnswer::NotTaken { reason } if reason.contains("QUEUE_OVERFLOW")),
+        "{answer:?}"
+    );
+}
+
+#[test]
+fn duplicate_message_and_message_expired_are_in_doubt() {
+    for code in ["DUPLICATE_MESSAGE", "MESSAGE_EXPIRED"] {
+        let answer = classify_send(Err(node_error(code, Some(0))));
+        assert!(
+            matches!(&answer, SendAnswer::InDoubt { reason } if reason.contains(code)),
+            "{code}: {answer:?}"
+        );
+    }
+}
+
+/// The codes the node's source shows do not prove the message will not run
+/// stay in doubt, and so does one nobody has looked at.
+#[test]
+fn a_node_code_nobody_classified_is_in_doubt() {
+    for code in [
+        "SOMETHING_NEW",
+        "TOO_MANY_REQUESTS_IN_QUEUE",
+        "WRONG_PRODUCER",
+        "NOT_BLOCK_PRODUCER",
+        "THREAD_MISMATCH",
+        "COMPUTE_SKIPPED",
+        "INTERNAL_ERROR",
+        "WRONG_DAPP_ID",
+        "UNSIGNED_MINER_MESSAGE",
+        "TOKEN_EXPIRED",
+    ] {
+        let answer = classify_send(Err(node_error(code, Some(2))));
+        assert!(
+            matches!(&answer, SendAnswer::InDoubt { reason } if reason.contains(code)),
+            "{code}: {answer:?}"
+        );
+    }
+}
+
+#[test]
+fn a_timeout_is_in_doubt() {
+    for e in [
+        ClientError::with_code_message(603, "WaitFor failed: timeout".into()),
+        ClientError::with_code_message(612, "Fetch failed: connection reset".into()),
+    ] {
+        let answer = classify_send(Err(e));
+        assert!(matches!(answer, SendAnswer::InDoubt { .. }), "{answer:?}");
+    }
+}
+
+#[test]
+fn a_taken_message_is_accepted_by_its_transaction_and_one_without_it_is_in_doubt() {
+    let hash = "CD".repeat(32);
+    assert_eq!(
+        classify_send(Ok(result(Some(false), Some(0), Some(&hash)))),
+        SendAnswer::Accepted {
+            tx_hash: "cd".repeat(32)
+        }
+    );
+    for tx_hash in [None, Some("None"), Some("abcd")] {
+        let answer = classify_send(Ok(result(Some(false), Some(0), tx_hash)));
+        assert!(
+            matches!(answer, SendAnswer::InDoubt { .. }),
+            "{tx_hash:?}: {answer:?}"
+        );
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Signing and the message's length
+// ─────────────────────────────────────────────────────────────────────
+
+fn io_with(
+    client: &Arc<FakeClient>,
+    node: &Arc<FakeNode>,
+    account: &str,
+    keys: KeyPair,
+) -> SdkWalletIo<FakeClient> {
+    SdkWalletIo::new(reader(client), wallet_address(account), keys)
+        .unwrap()
+        .with_node(node.clone())
+}
+
+fn io(client: &Arc<FakeClient>, node: &Arc<FakeNode>) -> SdkWalletIo<FakeClient> {
+    io_with(
+        client,
+        node,
+        &"dd".repeat(32),
+        generate_random_sign_keys(ctx()).unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn the_wallet_call_is_encoded_by_the_v2_abi_with_a_dapp_id() {
+    let (client, node) = (
+        Arc::new(FakeClient::default()),
+        Arc::new(FakeNode::default()),
+    );
+    let io = io(&client, &node);
+    let (_, witness) = event(2, 600);
+    let before = unix_now_secs();
+    let msg = io.sign(&witness, 1_234_000).await.unwrap();
+    assert_eq!(msg.value, 1_234_000);
+    let decoded = decode_message(ctx(), ParamsOfDecodeMessage {
+        abi: wallet_abi(),
+        message: msg.boc_base64.clone(),
+        allow_partial: false,
+        function_name: None,
+        data_layout: None,
+    })
+    .unwrap();
+    assert_eq!(decoded.name, "sendTransaction");
+    let input = decoded.value.unwrap();
+    let mut names: Vec<&str> = input
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, [
+        "bounce", "cc", "dapp_id", "dest", "flags", "payload", "value"
+    ]);
+    assert_eq!(input["dest"], format!("0:{BRIDGE}"));
+    assert_eq!(input["value"], "1234000");
+    assert_eq!(input["cc"], json!({}));
+    assert_eq!(input["bounce"], true);
+    assert_eq!(input["flags"], "1");
+    assert_eq!(input["dapp_id"], format!("0x{BRIDGE_DAPP}"));
+    assert_eq!(
+        input["payload"],
+        finalize_body(&ctx(), &bridge_abi(), &witness)
+            .await
+            .unwrap()
+    );
+    // The id and the expiry are the signed message's own.
+    let header = decoded.header.unwrap();
+    assert_eq!(u64::from(header.expire.unwrap()), msg.expire_unix);
+    assert!((before + WALLET_MESSAGE_LIFETIME_SECS
+        ..=unix_now_secs() + WALLET_MESSAGE_LIFETIME_SECS)
+        .contains(&msg.expire_unix));
+    let hash = get_boc_hash(ctx(), ParamsOfGetBocHash {
+        boc: msg.boc_base64.clone(),
+    })
+    .unwrap()
+    .hash;
+    assert_eq!(msg.message_id, hash);
+    // The payload is finalizeDeposit with the witness's arguments.
+    let body = decode_message_body(ctx(), ParamsOfDecodeMessageBody {
+        abi: bridge_abi(),
+        body: input["payload"].as_str().unwrap().to_owned(),
+        is_internal: true,
+        allow_partial: false,
+        function_name: None,
+        data_layout: None,
+    })
+    .unwrap();
+    assert_eq!(body.name, "finalizeDeposit");
+    let args = body.value.unwrap();
+    assert_eq!(args["logIndex"], "2");
+    assert_eq!(args["header"], hex::encode(&witness.header));
+    assert!(
+        node.sent.lock().unwrap().is_empty(),
+        "signing sends nothing"
+    );
+}
+
+/// What is measured is the signed wallet message itself, not the witness: a
+/// payload over 45,000 bytes still fits when its message does.
+#[tokio::test]
+async fn an_encoded_wallet_message_is_judged_by_its_real_length() {
+    let (client, node) = (
+        Arc::new(FakeClient::default()),
+        Arc::new(FakeNode::default()),
+    );
+    let io = io(&client, &node);
+    let (_, fits) = event(2, 45_200);
+    assert!(fits.payload_len() > 45_000);
+    let msg = io.sign(&fits, 1_000_000_000).await.unwrap();
+    assert!(
+        msg.boc_base64.len() <= deposit_receipt::MAX_MESSAGE_BASE64,
+        "{}",
+        msg.boc_base64.len()
+    );
+    check_message_size(msg.boc_base64.len()).unwrap();
+    let (_, too_long) = event(2, 48_000);
+    let msg = io.sign(&too_long, 1_000_000_000).await.unwrap();
+    assert!(msg.boc_base64.len() > deposit_receipt::MAX_MESSAGE_BASE64);
+    assert!(check_message_size(msg.boc_base64.len()).is_err());
+}
+
+/// The node config the local runs execute under is the one the gas limits of
+/// the relayer were drawn from: the credit of an external message, the limit
+/// of a transaction, the price of gas, and the bridge among the special
+/// accounts.
+#[test]
+fn the_node_config_has_the_limits_the_relayer_assumes() {
+    let config: Value = serde_json::from_str(NODE_BLOCKCHAIN_CONFIG_JSON).unwrap();
+    let basechain = &config["p21"];
+    let number = |v: &Value| v.as_str().unwrap().parse::<u64>().unwrap();
+    assert_eq!(
+        number(&basechain["gas_credit"]),
+        deposit_receipt::AN_GAS_CREDIT
+    );
+    assert_eq!(
+        number(&basechain["gas_limit"]),
+        deposit_receipt::AN_TX_GAS_LIMIT
+    );
+    assert_eq!(
+        number(&basechain["gas_price"]) >> 16,
+        deposit_receipt::AN_NANO_PER_GAS
+    );
+    assert!(config["p31"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a == BRIDGE));
+    assert!(!node_blockchain_config().unwrap().is_empty());
+}
+
+#[test]
+fn the_paid_path_never_calls_process_message() {
+    let src = include_str!("sdk.rs");
+    assert!(!src.contains(concat!("process_", "message(")));
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// The reader
+// ─────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_reader_is_built_without_a_wallet_or_keys() {
+    let client = Arc::new(FakeClient::default());
+    client.script().accounts.insert(
+        VOUCHER.to_owned(),
+        Ok(AccountInfo {
+            active: true,
+            code_hash: None,
+            data: None,
+        }),
+    );
+    let read = with_voucher_code(reader(&client));
+    assert!(read.voucher_active(&shellnet_identity()).await.unwrap());
+    assert_eq!(client.calls(), [format!("get_account_info {VOUCHER}")]);
+    // A bridge ABI the paid path cannot work with is refused at once.
+    let abi = Abi::Json(r#"{"ABI version": 2, "functions": [], "fields": []}"#.to_owned());
+    assert!(SdkWalletRead::new(client, ctx(), bridge(), abi).is_err());
+}
+
+#[tokio::test]
+async fn a_voucher_read_that_fails_is_an_error_not_no_voucher() {
+    let client = Arc::new(FakeClient::default());
+    let read = with_voucher_code(reader(&client));
+    assert!(
+        !read.voucher_active(&shellnet_identity()).await.unwrap(),
+        "no account"
+    );
+    client
+        .script()
+        .accounts
+        .insert(VOUCHER.to_owned(), Err("connection reset".into()));
+    assert!(read.voucher_active(&shellnet_identity()).await.is_err());
+    // Without the voucher code no voucher is looked for at all.
+    let read = reader(&client);
+    assert!(read.voucher_active(&shellnet_identity()).await.is_err());
+}
+
+async fn confirm_body(name: &str, evm_token: Option<&str>) -> String {
+    let mut input = json!({
+        "depositId": "1",
+        "contractAddr": "0x32b9e87acaa1ad7d61a81f93dd9d525f64ff4f38",
+        "dappId": "0",
+        "chainId": "11155111",
+        "amount": "2500000",
+        "anAccount": format!("0x{}", "77".repeat(32)),
+    });
+    if let Some(token) = evm_token {
+        input["evmToken"] = json!(token);
+    }
+    encode_message_body(ctx(), ParamsOfEncodeMessageBody {
+        abi: bridge_abi(),
+        call_set: CallSet {
+            function_name: name.to_owned(),
+            header: None,
+            input: Some(input),
+        },
+        is_internal: true,
+        signer: Signer::None,
+        processing_try_index: None,
+        address: None,
+        signature_id: None,
+    })
+    .await
+    .unwrap()
+    .body
+}
+
+/// The voucher's history: a transfer to its address before the deploy
+/// (aborted), then the deploy, whose message to the bridge is `body`; the
+/// bridge's transaction ended with `outcome`.
+fn voucher_chain(client: &FakeClient, body: String, outcome: Option<ChildOutcome>) {
+    let account_tx = |n: u8, aborted: bool| AccountTransaction {
+        tx_hash: tx(n),
+        now: 1_000 + u64::from(n),
+        aborted,
+        in_message_id: Some(format!("{n:02x}").repeat(32)),
+        out_message_ids: vec!["ee".repeat(32)],
+    };
+    let mut s = client.script();
+    s.histories.insert(
+        VOUCHER.to_owned(),
+        Ok(AccountHistory {
+            transactions: vec![account_tx(1, true), account_tx(2, false)],
+            index_time_unix_min: 2_000,
+        }),
+    );
+    s.children = Some(HashMap::from([(tx(2), vec![ChildTransaction {
+        message_id: "ca".repeat(32),
+        dst: format!("0:{BRIDGE}"),
+        outcome,
+    }])]));
+    s.messages.insert(
+        "ca".repeat(32),
+        Ok(Some(MessageInfo {
+            message_id: "ca".repeat(32),
+            src: format!("0:{VOUCHER}"),
+            dst: format!("0:{BRIDGE}"),
+            body_base64: Some(body),
+            dst_transaction: None,
+        })),
+    );
+}
+
+#[tokio::test]
+async fn the_callback_details_come_from_the_callback_message() {
+    let client = Arc::new(FakeClient::default());
+    let token = format!("0x{}", "55".repeat(20));
+    voucher_chain(
+        &client,
+        confirm_body("confirmTokenDeposit", Some(&token)).await,
+        Some(ChildOutcome {
+            tx_hash: tx(3),
+            exit_code: Some(241),
+            aborted: true,
+        }),
+    );
+    let read = with_voucher_code(reader(&client));
+    let callback = read
+        .voucher_callback(&shellnet_identity())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(callback, Callback {
+        success: false,
+        details: RecoveryDetails {
+            chain_id: 11_155_111,
+            evm_bridge: "0x32b9e87acaa1ad7d61a81f93dd9d525f64ff4f38"
+                .parse()
+                .unwrap(),
+            deposit_id: 1,
+            recipient: format!("0:{}", "77".repeat(32)),
+            amount: 2_500_000,
+            evm_token: Address::repeat_byte(0x55),
+            usdc: true,
+            callback_tx: Some(hex::encode(tx(3))),
+            callback_exit_code: Some(241),
+        },
+    });
+    // Followed from the voucher's own account, the aborted transfer skipped.
+    assert_eq!(client.calls(), [
+        format!("account_transactions {VOUCHER} 0 {}", u64::MAX),
+        format!("get_internal_children {}", hex::encode(tx(2))),
+        format!("get_message {}", "ca".repeat(32)),
+    ]);
+}
+
+#[tokio::test]
+async fn a_callback_is_judged_only_once_its_transaction_is_found() {
+    let client = Arc::new(FakeClient::default());
+    let body = confirm_body(
+        "confirmTokenDeposit",
+        Some(&format!("0x{}", "55".repeat(20))),
+    )
+    .await;
+    voucher_chain(&client, body.clone(), None);
+    let read = with_voucher_code(reader(&client));
+    assert_eq!(
+        read.voucher_callback(&shellnet_identity()).await.unwrap(),
+        None
+    );
+    voucher_chain(
+        &client,
+        body,
+        Some(ChildOutcome {
+            tx_hash: tx(3),
+            exit_code: Some(0),
+            aborted: false,
+        }),
+    );
+    let callback = read
+        .voucher_callback(&shellnet_identity())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(callback.success);
+    // An earlier voucher's confirmDeposit names no token: the bridge's
+    // registered USDC is read for the chain.
+    voucher_chain(
+        &client,
+        confirm_body("confirmDeposit", None).await,
+        Some(ChildOutcome {
+            tx_hash: tx(3),
+            exit_code: Some(0),
+            aborted: false,
+        }),
+    );
+    client.script().getter =
+        Some(json!({ "listed": true, "evmToken": format!("0x{}", "66".repeat(20)) }));
+    let callback = read
+        .voucher_callback(&shellnet_identity())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(callback.details.evm_token, Address::repeat_byte(0x66));
+    // A voucher whose history cannot be read is an error.
+    client.script().histories.clear();
+    assert!(read.voucher_callback(&shellnet_identity()).await.is_err());
+}
+
+#[tokio::test]
+async fn a_wallet_transaction_is_found_in_its_history_when_the_message_is_not() {
+    let client = Arc::new(FakeClient::default());
+    let wallet = wallet_address(&"dd".repeat(32));
+    let id = "ab".repeat(32);
+    client.script().histories.insert(
+        "dd".repeat(32),
+        Ok(AccountHistory {
+            transactions: vec![
+                AccountTransaction {
+                    tx_hash: tx(1),
+                    now: 100,
+                    aborted: false,
+                    in_message_id: Some("ef".repeat(32)),
+                    out_message_ids: vec![],
+                },
+                AccountTransaction {
+                    tx_hash: tx(2),
+                    now: 101,
+                    aborted: false,
+                    in_message_id: Some(id.to_ascii_uppercase()),
+                    out_message_ids: vec![],
+                },
+            ],
+            index_time_unix_min: 200,
+        }),
+    );
+    let read = reader(&client);
+    assert_eq!(
+        read.wallet_tx(&wallet.to_string(), &id).await.unwrap(),
+        Some(tx(2))
+    );
+    assert_eq!(client.calls(), [
+        format!("get_message {id}"),
+        format!("account_transactions {} 0 {}", "dd".repeat(32), u64::MAX),
+    ]);
+    // Not there either: not visible, which proves nothing.
+    assert_eq!(
+        read.wallet_tx(&wallet.to_string(), &"01".repeat(32))
+            .await
+            .unwrap(),
+        None
+    );
+    // A history that cannot be read is an error.
+    let other = wallet_address(&"ee".repeat(32));
+    assert!(read.wallet_tx(&other.to_string(), &id).await.is_err());
+}
+
+#[tokio::test]
+async fn a_message_found_by_its_id_counts_only_if_it_went_to_the_wallet() {
+    let client = Arc::new(FakeClient::default());
+    let id = "ab".repeat(32);
+    let message = |dst: String| MessageInfo {
+        message_id: id.clone(),
+        src: String::new(),
+        dst,
+        body_base64: None,
+        dst_transaction: Some(ChildOutcome {
+            tx_hash: tx(9),
+            exit_code: Some(0),
+            aborted: false,
+        }),
+    };
+    client.script().messages.insert(
+        id.clone(),
+        Ok(Some(message(format!("0:{}", "dd".repeat(32))))),
+    );
+    let read = reader(&client);
+    let wallet = wallet_address(&"dd".repeat(32)).to_string();
+    assert_eq!(read.wallet_tx(&wallet, &id).await.unwrap(), Some(tx(9)));
+    client.script().messages.insert(
+        id.clone(),
+        Ok(Some(message(format!("0:{}", "ee".repeat(32))))),
+    );
+    assert!(read.wallet_tx(&wallet, &id).await.is_err());
+}
+
+#[tokio::test]
+async fn the_bridge_transaction_is_the_one_that_took_the_wallets_message() {
+    let client = Arc::new(FakeClient::default());
+    let read = reader(&client);
+    client.script().children = Some(HashMap::from([
+        (tx(1), vec![ChildTransaction {
+            message_id: "aa".repeat(32),
+            dst: format!("0:{BRIDGE}"),
+            outcome: Some(ChildOutcome {
+                tx_hash: tx(2),
+                exit_code: Some(231),
+                aborted: true,
+            }),
+        }]),
+        (tx(3), vec![ChildTransaction {
+            message_id: "bb".repeat(32),
+            dst: format!("0:{BRIDGE}"),
+            outcome: None,
+        }]),
+        (tx(4), vec![ChildTransaction {
+            message_id: "cc".repeat(32),
+            dst: format!("0:{}", "99".repeat(32)),
+            outcome: None,
+        }]),
+    ]));
+    assert_eq!(
+        read.bridge_tx(&tx(1)).await.unwrap(),
+        Some(BridgeTx {
+            hash: tx(2),
+            aborted: true,
+            exit_code: Some(231),
+        })
+    );
+    assert_eq!(
+        read.bridge_tx(&tx(3)).await.unwrap(),
+        None,
+        "not visible yet"
+    );
+    // A wallet transaction that sent nothing to the bridge is not this
+    // attempt's.
+    assert!(read.bridge_tx(&tx(4)).await.is_err());
+    assert!(read.bridge_tx(&tx(5)).await.is_err());
+    client.script().children = None;
+    assert!(read.bridge_tx(&tx(1)).await.is_err());
+}
+
+#[tokio::test]
+async fn settle_tells_a_failed_callback_from_a_failed_deploy_and_cannot_settle_without_reads() {
+    let client = Arc::new(FakeClient::default());
+    let read = reader(&client);
+    let child = |n: u8, dst: &str, code: Option<i32>| ChildTransaction {
+        message_id: format!("{n:02x}").repeat(32),
+        dst: dst.to_owned(),
+        outcome: code.map(|c| ChildOutcome {
+            tx_hash: tx(n),
+            exit_code: Some(c),
+            aborted: c != 0,
+        }),
+    };
+    let chain = |deploy: Option<i32>, confirm: Option<i32>| {
+        HashMap::from([
+            (tx(1), vec![child(2, "0:voucher", deploy)]),
+            (tx(2), vec![child(3, "0:bridge", confirm)]),
+        ])
+    };
+    for (deploy, confirm, settled) in [
+        (Some(0), Some(0), Some(Settled::Credited)),
+        (Some(0), Some(241), Some(Settled::CallbackFailed)),
+        (Some(51), None, Some(Settled::VoucherExisted)),
+        (Some(0), None, None),
+        (None, None, None),
+    ] {
+        client.script().children = Some(chain(deploy, confirm));
+        assert_eq!(
+            read.settle(&tx(1)).await.unwrap(),
+            settled,
+            "{deploy:?} {confirm:?}"
+        );
+    }
+    client.script().children = Some(chain(Some(9), None));
+    assert!(matches!(
+        read.settle(&tx(1)).await.unwrap(),
+        Some(Settled::VoucherNotDeployed { reason }) if reason.contains("nothing was minted")
+    ));
+    client.script().children = None;
+    assert!(read.settle(&tx(1)).await.is_err());
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// absence_confirmed
+// ─────────────────────────────────────────────────────────────────────
+
+const EXPIRE: u64 = 1_800_000_000;
+const RESERVED: u64 = EXPIRE - 120;
+
+fn attempt() -> WalletAttempt {
+    WalletAttempt {
+        deposit_id: 3,
+        message_id: "ab".repeat(32),
+        expire_unix: EXPIRE,
+        wallet: wallet_address(&"dd".repeat(32)).to_string(),
+        reserved_unix: RESERVED,
+        sent: true,
+    }
+}
+
+fn history(index_time_min: u64, in_messages: &[&str]) -> AccountHistory {
+    AccountHistory {
+        transactions: in_messages
+            .iter()
+            .enumerate()
+            .map(|(i, m)| AccountTransaction {
+                tx_hash: tx(i as u8),
+                now: RESERVED + i as u64,
+                aborted: false,
+                in_message_id: Some((*m).to_owned()),
+                out_message_ids: vec![],
+            })
+            .collect(),
+        index_time_unix_min: index_time_min,
+    }
+}
+
+fn absence_client(index_time: Answer<u64>, history: Answer<AccountHistory>) -> Arc<FakeClient> {
+    let client = Arc::new(FakeClient::default());
+    {
+        let mut s = client.script();
+        s.index_time = Some(index_time);
+        s.histories.insert("dd".repeat(32), history);
+    }
+    client
+}
+
+fn window() -> String {
+    format!(
+        "account_transactions {} {} {}",
+        "dd".repeat(32),
+        RESERVED - 3600,
+        EXPIRE + 60
+    )
+}
+
+#[tokio::test]
+async fn absence_is_not_confirmed_before_the_index_passes_expire() {
+    for index_time in [EXPIRE + 10, EXPIRE + 60] {
+        let client = absence_client(Ok(index_time), Ok(history(EXPIRE + 600, &[])));
+        assert!(!reader(&client).absence_confirmed(&attempt()).await.unwrap());
+        assert_eq!(client.calls(), ["index_time_unix"], "history not read");
+    }
+}
+
+#[tokio::test]
+async fn the_index_time_is_read_before_the_history() {
+    let client = absence_client(Ok(EXPIRE + 120), Ok(history(EXPIRE + 120, &[])));
+    assert!(reader(&client).absence_confirmed(&attempt()).await.unwrap());
+    assert_eq!(client.calls(), ["index_time_unix".to_owned(), window()]);
+}
+
+#[tokio::test]
+async fn a_history_page_from_a_lagging_node_does_not_confirm_absence() {
+    let client = absence_client(Ok(EXPIRE + 120), Ok(history(EXPIRE - 5, &[])));
+    assert!(!reader(&client).absence_confirmed(&attempt()).await.unwrap());
+    let client = absence_client(Ok(EXPIRE + 120), Ok(history(EXPIRE + 60, &[])));
+    assert!(!reader(&client).absence_confirmed(&attempt()).await.unwrap());
+}
+
+#[tokio::test]
+async fn absence_is_confirmed_when_the_index_is_past_expire_and_the_history_has_no_such_message() {
+    let other = "ef".repeat(32);
+    let client = absence_client(Ok(EXPIRE + 120), Ok(history(EXPIRE + 90, &[&other])));
+    assert!(reader(&client).absence_confirmed(&attempt()).await.unwrap());
+    let ours = "AB".repeat(32);
+    let client = absence_client(Ok(EXPIRE + 120), Ok(history(EXPIRE + 90, &[&other, &ours])));
+    assert!(!reader(&client).absence_confirmed(&attempt()).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_read_that_fails_does_not_confirm_absence() {
+    let client = absence_client(Err("down".into()), Ok(history(EXPIRE + 600, &[])));
+    assert!(!reader(&client).absence_confirmed(&attempt()).await.unwrap());
+    let client = absence_client(Ok(EXPIRE + 600), Err("page failed".into()));
+    assert!(!reader(&client).absence_confirmed(&attempt()).await.unwrap());
+    let client = Arc::new(FakeClient::default());
+    assert!(
+        !reader(&client).absence_confirmed(&attempt()).await.unwrap(),
+        "not implemented"
+    );
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Sending and awaiting
+// ─────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn send_hands_the_node_exactly_the_signed_message_once() {
+    let (client, node) = (
+        Arc::new(FakeClient::default()),
+        Arc::new(FakeNode::default()),
+    );
+    let io = io(&client, &node);
+    let msg = io.sign(&event(2, 600).1, 1_000).await.unwrap();
+    *node.send_answer.lock().unwrap() = Some(Err(node_error("QUEUE_OVERFLOW", Some(0))));
+    assert!(matches!(io.send(&msg).await, SendAnswer::NotTaken { .. }));
+    assert_eq!(*node.sent.lock().unwrap(), [(
+        msg.boc_base64.clone(),
+        WALLET_DAPP.to_owned()
+    )]);
+}
+
+#[tokio::test]
+async fn await_sent_passes_the_signed_message_and_the_answers_tx_hash() {
+    let (client, node) = (
+        Arc::new(FakeClient::default()),
+        Arc::new(FakeNode::default()),
+    );
+    let io = io(&client, &node);
+    let msg = io.sign(&event(2, 600).1, 1_000).await.unwrap();
+    let tx_hash = "cd".repeat(32);
+    let found = |id: &str, in_msg: &str| ResultOfProcessMessage {
+        transaction: json!({ "id": id, "in_msg": in_msg, "aborted": false }),
+        ..Default::default()
+    };
+    *node.wait_answer.lock().unwrap() = Some(Ok(found(&tx_hash, &msg.message_id)));
+    assert_eq!(
+        io.await_sent(&msg, &tx_hash).await.unwrap(),
+        Some([0xcd; 32])
+    );
+    assert_eq!(*node.waited.lock().unwrap(), [(
+        msg.boc_base64.clone(),
+        Some(tx_hash.clone())
+    )]);
+    // Not shown in time: unknown.
+    *node.wait_answer.lock().unwrap() = Some(Err(ClientError::with_code_message(
+        507,
+        "Message expired".into(),
+    )));
+    assert_eq!(io.await_sent(&msg, &tx_hash).await.unwrap(), None);
+    // Another transaction, or one of another message, is not this one.
+    *node.wait_answer.lock().unwrap() = Some(Ok(found(&"ef".repeat(32), &msg.message_id)));
+    assert!(io.await_sent(&msg, &tx_hash).await.is_err());
+    *node.wait_answer.lock().unwrap() = Some(Ok(found(&tx_hash, &"01".repeat(32))));
+    assert!(io.await_sent(&msg, &tx_hash).await.is_err());
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// The wallet's state: check_wallet and its local run
+// ─────────────────────────────────────────────────────────────────────
+
+const WALLET_TVC: &[u8] =
+    include_bytes!("../../tests/fixtures/UpdateCustodianMultisigWallet_v2.tvc");
+const BRIDGE_TVC: &[u8] =
+    include_bytes!("../../../../contracts/an/0.80.1_compiled/exchange/eccBridge.tvc");
+
+/// A v2 wallet deployed with `owners` as custodians and `grams` of balance:
+/// its account id and its state.
+async fn deployed_wallet(deployer: &KeyPair, owners: &[&KeyPair], grams: u64) -> (String, String) {
+    let input = json!({
+        "owners_pubkey": owners.iter().map(|k| format!("0x{}", k.public)).collect::<Vec<_>>(),
+        "owners_address": [],
+        "reqConfirms": 1,
+        "reqConfirmsData": 1,
+        "value": 0,
+        "minBalance": "0",
+        "targetBalance": "0",
+    });
+    deployed(WALLET_TVC, wallet_abi(), input, deployer, grams).await
+}
+
+/// `tvc` deployed by its constructor with `input`, then given `grams` of
+/// balance: its account id and its state.
+async fn deployed(
+    tvc: &[u8],
+    abi: Abi,
+    input: Value,
+    deployer: &KeyPair,
+    grams: u64,
+) -> (String, String) {
+    let ctx = ctx();
+    let encoded = encode_message(ctx.clone(), ParamsOfEncodeMessage {
+        abi,
+        deploy_set: Some(DeploySet {
+            tvc: Some(tvm_types::base64_encode(tvc)),
+            initial_data: Some(json!({ "_pubkey": format!("0x{}", deployer.public) })),
+            ..Default::default()
+        }),
+        call_set: CallSet::some_with_function_and_input("constructor", input),
+        signer: Signer::Keys {
+            keys: deployer.clone(),
+        },
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let deployed = run_executor(ctx, ParamsOfRunExecutor {
+        message: encoded.message,
+        account: AccountForExecutor::Uninit,
+        execution_options: Some(node_options().unwrap()),
+        return_updated_account: Some(true),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let mut account = tvm_block::Account::construct_from_base64(&deployed.account).unwrap();
+    account.set_balance(CurrencyCollection::with_grams(grams));
+    let id = encoded.address.split_once(':').unwrap().1.to_owned();
+    (
+        id,
+        tvm_types::base64_encode(account.write_to_bytes().unwrap()),
+    )
+}
+
+fn active(client: &FakeClient, account: &str, active: bool) {
+    client.script().accounts.insert(
+        account.to_owned(),
+        Ok(AccountInfo {
+            active,
+            code_hash: None,
+            data: None,
+        }),
+    );
+}
+
+#[tokio::test]
+async fn a_wallet_that_is_not_active_is_reported_at_start() {
+    let (client, node) = (
+        Arc::new(FakeClient::default()),
+        Arc::new(FakeNode::default()),
+    );
+    let keys = generate_random_sign_keys(ctx()).unwrap();
+    let account = "dd".repeat(32);
+    let io = io_with(&client, &node, &account, keys);
+    let err = io.check_wallet().await.unwrap_err().to_string();
+    assert!(
+        err.contains(&account) && err.contains("no such account"),
+        "{err}"
+    );
+    active(&client, &account, false);
+    let err = io.check_wallet().await.unwrap_err().to_string();
+    assert!(
+        err.contains(&account) && err.contains("not active"),
+        "{err}"
+    );
+    assert!(
+        node.reads.lock().unwrap().is_empty(),
+        "no state read for an inactive account"
+    );
+}
+
+#[tokio::test]
+async fn a_wallet_with_two_custodians_is_reported_at_start() {
+    let (client, node) = (
+        Arc::new(FakeClient::default()),
+        Arc::new(FakeNode::default()),
+    );
+    let (ours, theirs) = (
+        generate_random_sign_keys(ctx()).unwrap(),
+        generate_random_sign_keys(ctx()).unwrap(),
+    );
+    let (account, boc) = deployed_wallet(&ours, &[&ours, &theirs], 1_000_000_000).await;
+    active(&client, &account, true);
+    node.bocs.lock().unwrap().insert(account.clone(), boc);
+    let err = io_with(&client, &node, &account, ours)
+        .check_wallet()
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(&account) && err.contains("2 custodians"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn a_v2_wallet_of_one_custodian_passes_the_check_only_with_its_key() {
+    let (client, node) = (
+        Arc::new(FakeClient::default()),
+        Arc::new(FakeNode::default()),
+    );
+    let (ours, theirs) = (
+        generate_random_sign_keys(ctx()).unwrap(),
+        generate_random_sign_keys(ctx()).unwrap(),
+    );
+    let (account, boc) = deployed_wallet(&ours, &[&ours], 1_000_000_000).await;
+    active(&client, &account, true);
+    node.bocs.lock().unwrap().insert(account.clone(), boc);
+    io_with(&client, &node, &account, ours.clone())
+        .check_wallet()
+        .await
+        .unwrap();
+    let err = io_with(&client, &node, &account, theirs.clone())
+        .check_wallet()
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(&account) && err.contains(&theirs.public),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn an_account_that_is_not_a_v2_wallet_is_reported_at_start() {
+    let (client, node) = (
+        Arc::new(FakeClient::default()),
+        Arc::new(FakeNode::default()),
+    );
+    let keys = generate_random_sign_keys(ctx()).unwrap();
+    // The bridge's code has a getVersion of the same signature, which names
+    // the bridge.
+    let input = json!({
+        "pubkey": format!("0x{}", keys.public),
+        "usdcWallet": format!("0:{}", "00".repeat(32)),
+    });
+    let (account, boc) = deployed(BRIDGE_TVC, bridge_abi(), input, &keys, 1_000_000_000).await;
+    active(&client, &account, true);
+    node.bocs.lock().unwrap().insert(account.clone(), boc);
+    let err = io_with(&client, &node, &account, keys)
+        .check_wallet()
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(&account)
+            && err.contains("not an UpdateCustodianMultisigWallet_v2")
+            && err.contains("\"eccBridge\""),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn the_wallets_local_run_reads_its_current_state_and_includes_the_fees() {
+    let (client, node) = (
+        Arc::new(FakeClient::default()),
+        Arc::new(FakeNode::default()),
+    );
+    let keys = generate_random_sign_keys(ctx()).unwrap();
+    let (_, witness) = event(2, 600);
+    let value = 1_000_000_000;
+    let (account, rich) = deployed_wallet(&keys, &[&keys], 10 * value).await;
+    let (_, exact) = deployed_wallet(&keys, &[&keys], value).await;
+    let io = io_with(&client, &node, &account, keys);
+    let msg = io.sign(&witness, value).await.unwrap();
+    node.bocs.lock().unwrap().insert(account.clone(), rich);
+    assert_eq!(io.dry_run_wallet(&msg).await.unwrap(), LocalRun {
+        ok: true,
+        exit_code: Some(0)
+    });
+    // The same message on a balance of exactly the value: the forwarding
+    // fee and the wallet's own gas do not fit, its action phase fails.
+    let mut account_state = tvm_block::Account::construct_from_base64(&exact).unwrap();
+    account_state.set_addr(format!("0:{account}").parse().unwrap());
+    node.bocs.lock().unwrap().insert(
+        account.clone(),
+        tvm_types::base64_encode(account_state.write_to_bytes().unwrap()),
+    );
+    let run = io.dry_run_wallet(&msg).await.unwrap();
+    assert!(!run.ok, "{run:?}");
+    assert_eq!(*node.reads.lock().unwrap(), [account.clone(), account]);
+    // No state is an error, not a run.
+    node.bocs.lock().unwrap().clear();
+    assert!(io.dry_run_wallet(&msg).await.is_err());
+}

@@ -609,14 +609,27 @@ fn classify_call_error(msg: &str) -> SubmitOutcome {
     }
 }
 
-/// Verdict on a `finalizeDeposit` that exited 0, from the two transactions
-/// it sets off: the `DepositVoucher` deploy, then the voucher's
-/// `confirmDeposit` call back into the bridge, which is where the mint
-/// happens. `None` while either is not yet visible.
-async fn settle_finalize<C: IAckiNacki>(
+/// What the two transactions a `finalizeDeposit` that exited 0 sets off
+/// show: the `DepositVoucher` deploy, then the voucher's callback into the
+/// bridge, which is where the mint happens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FinalizeVerdict {
+    /// The voucher was deployed and its callback's transaction succeeded.
+    Credited,
+    /// The voucher's constructor had run before (exit 51).
+    VoucherExisted,
+    /// The voucher deploy failed otherwise; nothing was minted.
+    VoucherNotDeployed { reason: String },
+    /// The voucher was deployed and its callback's transaction failed.
+    CallbackFailed { reason: String },
+}
+
+/// The [`FinalizeVerdict`] on the `finalizeDeposit` transaction `root`;
+/// `None` while the voucher deploy or the callback is not yet visible.
+pub(crate) async fn finalize_verdict<C: IAckiNacki + ?Sized>(
     client: &C,
     root: &TxHash,
-) -> Result<Option<SubmitOutcome>, AckiNackiError> {
+) -> Result<Option<FinalizeVerdict>, AckiNackiError> {
     let children = client.get_internal_children(root).await?;
     let Some(voucher) = children.first() else {
         // Empty is also "transaction not indexed yet": GraphQL returns
@@ -628,10 +641,10 @@ async fn settle_finalize<C: IAckiNacki>(
         return Ok(None);
     };
     if deploy.exit_code == Some(EXIT_CONSTRUCTOR_ALREADY_CALLED) {
-        return Ok(Some(SubmitOutcome::AlreadyFinalized));
+        return Ok(Some(FinalizeVerdict::VoucherExisted));
     }
     if !deploy.is_success() {
-        return Ok(Some(SubmitOutcome::Rejected {
+        return Ok(Some(FinalizeVerdict::VoucherNotDeployed {
             reason: format!(
                 "{} (voucher {}, exit_code={:?}, aborted={}); nothing was minted",
                 describe_voucher_exit(deploy.exit_code),
@@ -648,10 +661,8 @@ async fn settle_finalize<C: IAckiNacki>(
     };
     match &confirm.outcome {
         None => Ok(None),
-        Some(c) if c.is_success() => Ok(Some(SubmitOutcome::Finalized {
-            tx_hash: Some(*root),
-        })),
-        Some(c) => Ok(Some(SubmitOutcome::Rejected {
+        Some(c) if c.is_success() => Ok(Some(FinalizeVerdict::Credited)),
+        Some(c) => Ok(Some(FinalizeVerdict::CallbackFailed {
             reason: format!(
                 "confirmDeposit failed (exit_code={:?}, aborted={}) after voucher {} was \
                  deployed; nothing was minted and the voucher now makes every resubmission report \
@@ -660,6 +671,32 @@ async fn settle_finalize<C: IAckiNacki>(
             ),
         })),
     }
+}
+
+/// Verdict on a `finalizeDeposit` that exited 0, for the external path: a
+/// failed voucher deploy and a failed callback are both rejections, an
+/// existing voucher is a finalized deposit. `None` while either transaction
+/// is not yet visible.
+async fn settle_finalize<C: IAckiNacki>(
+    client: &C,
+    root: &TxHash,
+) -> Result<Option<SubmitOutcome>, AckiNackiError> {
+    Ok(finalize_verdict(client, root)
+        .await?
+        .map(|verdict| match verdict {
+            FinalizeVerdict::Credited => SubmitOutcome::Finalized {
+                tx_hash: Some(*root),
+            },
+            FinalizeVerdict::VoucherExisted => SubmitOutcome::AlreadyFinalized,
+            FinalizeVerdict::VoucherNotDeployed {
+                reason,
+            }
+            | FinalizeVerdict::CallbackFailed {
+                reason,
+            } => SubmitOutcome::Rejected {
+                reason,
+            },
+        }))
 }
 
 /// Interval between looks at the voucher and `confirmDeposit` transactions.
@@ -968,6 +1005,65 @@ mod tests {
         assert_eq!(client.inner.transaction_count(), 0);
     }
 
+    /// The length judged before an external send is that of the message the
+    /// live client encodes: a signed `finalizeDeposit` carrying the witness's
+    /// arguments. The interface crate cannot build its `tvm-sdk` client in the
+    /// root workspace; this crate can.
+    #[tokio::test]
+    async fn the_live_client_measures_the_finalize_deposit_it_encodes() {
+        use acki_nacki_interface::{TvmAckiNacki, TvmClientConfig};
+        use tvm_client::abi::{decode_message, ParamsOfDecodeMessage};
+
+        let ctx = voucher::offline_context().unwrap();
+        let client = Arc::new(
+            TvmAckiNacki::connect(TvmClientConfig {
+                graphql_endpoints: vec!["http://127.0.0.1:1/graphql".to_owned()],
+                keys: tvm_client::crypto::generate_random_sign_keys(ctx.clone()).unwrap(),
+                bridge_abi: crate::an_config::bridge_abi(),
+            })
+            .unwrap(),
+        );
+        let dapp = "1a".repeat(32);
+        let sub = AnInterfaceSubmitter::new(client.clone(), AnSubmitConfig {
+            from: format!("{dapp}::{}", "ff".repeat(32)),
+            token_bridge: format!("{dapp}::{dapp}"),
+            confirm_timeout_secs: 1,
+        });
+        let w = witness(&DepositEvent {
+            log_index: 7,
+            ..event(5)
+        });
+        let len = sub.finalize_message_len(&w).await.unwrap();
+        let message = client
+            .encode_call(&sub.finalize_call(&w).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(message.len(), len);
+        deposit_receipt::check_message_size(len).unwrap();
+        let decoded = decode_message(ctx, ParamsOfDecodeMessage {
+            abi: crate::an_config::bridge_abi(),
+            message,
+            allow_partial: false,
+            function_name: None,
+            data_layout: None,
+        })
+        .unwrap();
+        assert_eq!(decoded.name, "finalizeDeposit");
+        let input = decoded.value.unwrap();
+        assert_eq!(input["header"], hex::encode(&w.header));
+        assert_eq!(
+            input["receiptProof"],
+            json!(w.receipt_proof.iter().map(hex::encode).collect::<Vec<_>>())
+        );
+        assert_eq!(input["txIndex"], w.tx_index.to_string());
+        assert_eq!(input["logIndex"], "7");
+        assert_eq!(
+            input["chainId"].as_str().unwrap().parse::<U256>().unwrap(),
+            U256::from(w.chain_id)
+        );
+        assert!(decoded.header.unwrap().expire.is_some());
+    }
+
     const VOUCHER_TX: TxHash = [0x11; 32];
     const CONFIRM_TX: TxHash = [0x22; 32];
 
@@ -1054,6 +1150,42 @@ mod tests {
             } => assert!(reason.contains("confirmDeposit failed"), "{reason}"),
             other => panic!("expected Rejected, got {other:?}"),
         }
+    }
+
+    /// The external path reports a failed voucher deploy and a failed
+    /// callback as the same kind of rejection, each with its own text, and an
+    /// existing voucher as a finalized deposit.
+    #[tokio::test]
+    async fn the_external_path_keeps_its_outcomes_and_texts() {
+        let reason = |outcome: SubmitOutcome| match outcome {
+            SubmitOutcome::Rejected {
+                reason,
+            } => reason,
+            other => panic!("expected Rejected, got {other:?}"),
+        };
+        assert_eq!(
+            reason(submit_with_chain(Some(9), None).await),
+            "cell underflow in the voucher constructor — the bridge's _depositVoucherCode does \
+             not match the DepositVoucher constructor it calls; compare \
+             getDepositVoucherCodeHash() with the compiled DepositVoucher and redeploy the pair \
+             (voucher 0:voucher, exit_code=Some(9), aborted=true); nothing was minted"
+        );
+        assert_eq!(
+            reason(submit_with_chain(Some(0), Some(214)).await),
+            "confirmDeposit failed (exit_code=Some(214), aborted=true) after voucher 0:voucher \
+             was deployed; nothing was minted and the voucher now makes every resubmission report \
+             already-finalized, so this deposit needs the bridge owner"
+        );
+        assert!(matches!(
+            submit_with_chain(Some(51), None).await,
+            SubmitOutcome::AlreadyFinalized
+        ));
+        assert!(matches!(
+            submit_with_chain(Some(0), Some(0)).await,
+            SubmitOutcome::Finalized {
+                tx_hash: Some(hash),
+            } if hash == acki_nacki_interface::MockAckiNacki::CALL_TX_HASH
+        ));
     }
 
     #[tokio::test]

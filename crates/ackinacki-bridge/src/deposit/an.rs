@@ -779,6 +779,16 @@ async fn encode_finalize(
     .map_err(|e| FinalizeSend::NotSent {
         message: format!("encode finalizeDeposit: {}", e.message()),
     })
+    .and_then(|(message, expires)| {
+        // A node refuses a request body over its limit, and the gas estimate
+        // no longer bounds the witness's size.
+        crate::deposit::limits::check_message_size(message.len()).map_err(|e| {
+            FinalizeSend::TooLarge {
+                message: e.to_string(),
+            }
+        })?;
+        Ok((message, expires))
+    })
 }
 
 impl LiveAn {
@@ -1331,6 +1341,41 @@ mod tests {
         )
         .await;
         assert!(ok.is_ok(), "{ok:?}");
+    }
+
+    #[tokio::test]
+    async fn a_message_too_long_for_one_request_is_not_sent() {
+        let ctx = crate::deposit::identity::offline_context();
+        let encode = |nodes: usize| {
+            // Bytes that differ from cell to cell: a BOC stores equal cells once.
+            let node: Vec<u8> = (0..nodes)
+                .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+                .collect();
+            let w = deposit_receipt::DepositWitness {
+                chain_id: 1,
+                block_number: 1,
+                block_hash: Default::default(),
+                header: vec![0; 600].into(),
+                tx_index: 0,
+                receipt_proof: vec![node.into()],
+                log_index: 1,
+            };
+            let params = w.finalize_params().to_string();
+            let ctx = ctx.clone();
+            async move {
+                encode_finalize(ctx, crate::deposit::identity::BRIDGE_ABI, [1; 32], &params).await
+            }
+        };
+        // Base64 is 4 characters per 3 bytes: 40 000 bytes fit, 50 000 do not.
+        let fits = encode(40_000).await;
+        assert!(fits.is_ok(), "{fits:?}");
+        let long = encode(50_000).await;
+        match long {
+            Err(FinalizeSend::TooLarge {
+                message,
+            }) => assert!(message.contains("base64"), "{message}"),
+            other => panic!("expected TooLarge, got {other:?}"),
+        }
     }
 
     #[test]

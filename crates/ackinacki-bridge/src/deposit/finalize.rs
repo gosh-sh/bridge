@@ -394,6 +394,20 @@ async fn attempts(
                     format!("finalizeDeposit could not be sent: {message}"),
                 ));
             },
+            // Nothing left the process and the same deposit never gets shorter.
+            Reaction::TooLarge {
+                message,
+            } => {
+                return Err(CliError::deposit(
+                    ExitCode::DepositUnprovable,
+                    Stage::Finalize,
+                    Some(&op),
+                    format!(
+                        "the deposit is on chain but the Acki Nacki bridge cannot finalize it \
+                         from its receipt: {message}. The deposit is in the EVM bridge"
+                    ),
+                ));
+            },
             // No verdict: it may have executed, so it stays in doubt.
             Reaction::Retry => {
                 ui.retry(

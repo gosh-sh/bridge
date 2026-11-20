@@ -65,6 +65,13 @@ pub enum FinalizeSend {
         /// The error text.
         message: String,
     },
+    /// The encoded external message is longer than one request can carry:
+    /// nothing left the process, and the same deposit encodes to the same
+    /// length every time.
+    TooLarge {
+        /// The reason, as [`crate::deposit::limits::Unfinalizable`] states it.
+        message: String,
+    },
 }
 
 /// What the driver does after a send outcome.
@@ -91,6 +98,11 @@ pub enum Reaction {
     /// treated as a send in doubt.
     NotSent {
         /// The error text.
+        message: String,
+    },
+    /// The message cannot be sent at its size, now or later; terminal.
+    TooLarge {
+        /// The reason, as [`crate::deposit::limits::Unfinalizable`] states it.
         message: String,
     },
 }
@@ -157,6 +169,11 @@ pub fn react(s: &FinalizeSend) -> Reaction {
         FinalizeSend::NotSent {
             message,
         } => Reaction::NotSent {
+            message: message.clone(),
+        },
+        FinalizeSend::TooLarge {
+            message,
+        } => Reaction::TooLarge {
             message: message.clone(),
         },
         FinalizeSend::Executed {

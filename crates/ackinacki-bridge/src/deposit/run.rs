@@ -2970,7 +2970,11 @@ mod tests {
             .unwrap()
             .get_mut(&h)
             .unwrap()
-            .receipt_proof = vec![Bytes::from(vec![0u8; 48 * 1024])];
+            .receipt_proof = vec![Bytes::from(vec![0u8; 100 * 1024])];
+        assert_eq!(
+            w.evm.witnesses.lock().unwrap()[&h].gas_path(),
+            deposit_receipt::GasPath::Wallet
+        );
         let a = w.approve_hash();
         w.wallet.send_results.extend([Ok(a), Ok(h)]);
         w.anchor_after(0);
@@ -2979,6 +2983,9 @@ mod tests {
         assert_eq!(e.exit_code(), ExitCode::DepositUnprovable, "{e}");
         let m = e.to_string();
         assert!(m.contains("before the bridge accepts it"), "{m}");
+        assert!(m.contains("deposit-relayer prove-one"), "{m}");
+        assert!(m.contains("finalize-one --an-wallet"), "{m}");
+        assert!(!m.contains("mint"), "{m}");
         assert!(m.contains("Give the bridge operator:"), "{m}");
         assert!(!m.contains("--resume"), "{m}");
         assert_eq!(*w.an.sent.lock().unwrap(), 0, "nothing was finalized");
@@ -2993,6 +3000,38 @@ mod tests {
         let again = resume(&p, &d, &target, None).await.unwrap_err();
         assert_eq!(again.exit_code(), ExitCode::DepositUnprovable, "{again}");
         assert_eq!(w.witness_builds(), 1, "not built again");
+    }
+
+    #[tokio::test]
+    async fn an_external_message_too_long_for_one_request_closes_at_exit_35() {
+        let mut w = World::healthy();
+        let h = w.mined_deposit(7);
+        // Within the gas credit, so the proof is built and sent; the node
+        // would refuse the encoded message.
+        assert_eq!(
+            w.evm.witnesses.lock().unwrap()[&h].gas_path(),
+            deposit_receipt::GasPath::External
+        );
+        w.an.sends
+            .lock()
+            .unwrap()
+            .push_back(crate::deposit::refusals::FinalizeSend::TooLarge {
+                message: limits::Unfinalizable::TooLarge {
+                    reason: "the message is 70000 characters in base64".into(),
+                }
+                .to_string(),
+            });
+        let a = w.approve_hash();
+        w.wallet.send_results.extend([Ok(a), Ok(h)]);
+        w.anchor_after(0);
+        let (p, d) = on_the_real_clock(&w);
+        let e = run_with(&p, &d, &mut w.wallet).await.unwrap_err();
+        assert_eq!(e.exit_code(), ExitCode::DepositUnprovable, "{e}");
+        let m = e.to_string();
+        assert!(m.contains("no message can finalize it"), "{m}");
+        assert!(m.contains("in base64"), "{m}");
+        assert!(!m.contains("mint"), "{m}");
+        assert_eq!(*w.an.sent.lock().unwrap(), 1, "the one attempt");
     }
 
     #[tokio::test]

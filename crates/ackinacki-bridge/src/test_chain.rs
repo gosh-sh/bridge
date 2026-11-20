@@ -1350,7 +1350,7 @@ mod tests {
         .account;
         assert_eq!(
             getter(boc.clone(), "getVersion", json!({})).await["value0"],
-            "1.18.0"
+            "1.19.0"
         );
         assert_eq!(
             getter(
@@ -1478,11 +1478,11 @@ mod tests {
             .get_code_hash()
             .expect("an Active bridge has a code hash")
             .as_hex_string();
-        // sold 0.80.1 build of eccBridge 1.18.0, against EthBeaconLightClient
+        // sold 0.80.1 build of eccBridge 1.19.0, against EthBeaconLightClient
         // 1.8.0, whose state layout the bridge builds the client's data from.
         assert_eq!(
             &hash[..8],
-            "2c2296a5",
+            "4a5dc2f0",
             "full code hash {hash} — put the first eight hex digits in CHANGELOG"
         );
     }

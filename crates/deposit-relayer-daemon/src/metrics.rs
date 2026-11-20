@@ -19,7 +19,7 @@
 //! | `deposit_relayer_target_deposit_id` | gauge | | The `depositId` the loop is working on |
 //! | `deposit_relayer_last_finalized_deposit_id` | gauge | | Highest `depositId` finalized (or found finalized) on AN; seeded from `state.json` `last_finalized_deposit_id` on start (parked/unprovable ids are not in that field) and never moves backwards when a lower outstanding id completes |
 //! | `deposit_relayer_attempts_since_progress` | gauge | | Attempt count of the last failed outstanding id (`state.json`); reset when any id finalizes. Waiting for a deposit nobody made yet is not an attempt |
-//! | `deposit_relayer_parked_deposits` | gauge | | Deposits parked by `--skip-after-attempts` that still need `finalize-one` (`state.json` → `parked_deposit_ids`) |
+//! | `deposit_relayer_parked_deposits` | gauge | | Deposits the relayer stopped retrying (`state.json` → `parked_deposit_ids`): after `--skip-after-attempts` or two sends from the wallet without a credit, which need `finalize-one`; or because their voucher's callback failed, which needs the bridge owner (`finalize-one` cannot help) |
 //! | `deposit_relayer_unprovable_deposits` | gauge | | Deposits that cannot be finalized from their receipt (failed transaction, a log the AN bridge does not read, over the message limit) (`state.json` → `unprovable_deposit_ids`) |
 //! | `deposit_relayer_outstanding_deposits` | gauge | | Deposits still to retry, including anchor waits (`state.json` → `outstanding_deposits`, less the entries of deposits in `wallet_deposit_ids`) |
 //! | `deposit_relayer_wallet_deposits` | gauge | | Deposits that need a send from a wallet while none is configured or sending is off (`state.json` → `wallet_deposit_ids`); a start with a wallet puts them back in the queue |
@@ -119,7 +119,9 @@ pub fn describe() {
     );
     describe_gauge!(
         PARKED_DEPOSITS,
-        "Deposits parked by --skip-after-attempts that still need finalize-one."
+        "Deposits the relayer stopped retrying: after --skip-after-attempts or two wallet sends \
+         without a credit (finalize-one), or because their voucher's callback failed (the bridge \
+         owner)."
     );
     describe_gauge!(
         UNPROVABLE_DEPOSITS,

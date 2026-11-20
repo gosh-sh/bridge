@@ -369,7 +369,10 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
                     summary.wallet_waiting += 1;
                     debug!(deposit_id, reason = %reason, "daemon: wallet-path deposit waits");
                     // Like a repeated anchor wait: not a failure, and an
-                    // active failure backoff is held, not reset.
+                    // active failure backoff is held, not reset. The deposit's
+                    // own retry deadline holds it (a minute and more after a
+                    // send was given back, five minutes at the daily cap), so
+                    // the next tick serves the other deposits.
                     let reset = !failure_backoff_active;
                     hold_backoff = !reset;
                     (reset, LastOutcome::WalletWaiting {
@@ -766,5 +769,49 @@ mod tests {
         );
         assert_eq!(metrics.snapshot().tick_errors, 0);
         assert_eq!(relayer.state().wallet_deposit_ids, vec![0]);
+    }
+
+    /// The daemon's own short delay after a wallet wait does not bring a
+    /// given-back send back early: the deposit's own deadline holds it, and
+    /// other deposits are served meanwhile.
+    #[tokio::test(start_paused = true)]
+    async fn daemon_holds_a_released_wallet_send_for_its_delay_and_serves_others_meanwhile() {
+        use crate::wallet::{fake::FakeWalletIo, SendAnswer};
+
+        let dir = tempdir().unwrap();
+        let source = Arc::new(InMemoryDepositSource::new());
+        source.insert(DepositEvent {
+            log_index: 250,
+            ..deposit(0)
+        });
+        let io = Arc::new(FakeWalletIo::new("0:aa::bb"));
+        // The node takes nothing: every send is given back.
+        io.answer_send(SendAnswer::NotTaken {
+            reason: "QUEUE_OVERFLOW".to_owned(),
+        });
+        let started = tokio::time::Instant::now();
+        let mut relayer = make_relayer(
+            source.clone(),
+            Arc::new(MockAnSubmitter::accepting()),
+            dir.path().join("state.json"),
+        )
+        .with_clock(move || 1_800_000_000 + started.elapsed().as_secs())
+        .with_wallet(io.clone(), 20);
+        let summary = relayer
+            .run_until_shutdown(fast_backoff(), None, async {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                source.insert(deposit(1));
+                tokio::time::sleep(Duration::from_secs(49)).await;
+                assert_eq!(
+                    io.sent_message_ids().len(),
+                    1,
+                    "sent again within the minute"
+                );
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            })
+            .await
+            .unwrap();
+        assert_eq!(io.sent_message_ids().len(), 2);
+        assert_eq!(summary.finalized, 1, "{summary:?}");
     }
 }

@@ -103,6 +103,12 @@ pub struct OutstandingDeposit {
     /// Why the last wallet send for this deposit was closed without a mint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wallet_last_refusal: Option<String>,
+    /// Wallet sends for this deposit given back in a row: the node did not
+    /// take the message, or it was confirmed never to have run. The wait
+    /// before the next send grows with it. A send that ends any other way
+    /// starts it over.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub wallet_releases: u32,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -204,9 +210,12 @@ pub struct RelayerState {
     /// that block). `None` = scan from `--from-block`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan_done_through_block: Option<u64>,
-    /// Deposit ids the daemon abandoned after `--skip-after-attempts`.
-    /// Operators must finalise these manually via `finalize-one`. Parked ids
-    /// stay parked across restarts; they are not loaded back as outstanding.
+    /// Deposit ids the daemon stopped retrying, for the operator: after
+    /// `--skip-after-attempts`, or after two sends from the wallet that ended
+    /// without a credit, which `finalize-one` can finalize by hand; or because
+    /// the deposit's voucher exists and its callback failed, which only the
+    /// bridge owner can pay out (`finalize-one` cannot help). Parked ids stay
+    /// parked across restarts; they are not loaded back as outstanding.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parked_deposit_ids: Vec<u64>,
     /// Deposit ids that cannot be finalized from their receipt, advanced past
@@ -431,7 +440,9 @@ impl RelayerState {
     }
 
     /// Close the open attempt. `release` gives back the deposit's attempt; the
-    /// daily one always stays counted. `reason` is kept on the deposit.
+    /// daily one always stays counted. `reason` is kept on the deposit. A
+    /// release adds one to the deposit's run of releases
+    /// ([`OutstandingDeposit::wallet_releases`]); any other close ends the run.
     ///
     /// Fails, changing nothing, if the deposit has no open attempt, so that a
     /// repeated or misplaced close cannot lower the per-deposit count.
@@ -454,12 +465,36 @@ impl RelayerState {
         {
             if release {
                 o.wallet_sends = o.wallet_sends.saturating_sub(1);
+                o.wallet_releases = o.wallet_releases.saturating_add(1);
+            } else {
+                o.wallet_releases = 0;
             }
             if reason.is_some() {
                 o.wallet_last_refusal = reason;
             }
         }
         Ok(())
+    }
+
+    /// Wallet sends for `deposit_id` given back in a row. Zero for a deposit
+    /// that is not outstanding.
+    pub fn wallet_releases_for(&self, deposit_id: u64) -> u32 {
+        self.outstanding(deposit_id)
+            .map(|o| o.wallet_releases)
+            .unwrap_or(0)
+    }
+
+    /// Keep an outstanding deposit from being retried before `until_unix`.
+    /// A later deadline it already has stays; a deposit that is not
+    /// outstanding is left alone.
+    pub fn hold_outstanding_until(&mut self, deposit_id: u64, until_unix: u64) {
+        if let Some(o) = self
+            .outstanding_deposits
+            .iter_mut()
+            .find(|o| o.deposit_id == deposit_id)
+        {
+            o.retry_after_unix = o.retry_after_unix.max(until_unix);
+        }
     }
 
     /// Drop the reservation of a message that never left the process and give
@@ -785,6 +820,7 @@ impl RelayerState {
             log_index: log.map(|l| l.log_index),
             wallet_sends: 0,
             wallet_last_refusal: None,
+            wallet_releases: 0,
         });
         self.outstanding_deposits.sort_by_key(|o| o.deposit_id);
     }
@@ -1540,6 +1576,67 @@ mod tests {
         assert_eq!(o.log_index, Some(3));
         assert_eq!(o.wallet_sends, 0);
         assert_eq!(o.wallet_last_refusal, None);
+        assert_eq!(o.wallet_releases, 0);
+    }
+
+    #[test]
+    fn a_release_is_counted_in_a_row_and_any_other_close_starts_the_count_over() {
+        let mut s = RelayerState::default();
+        for n in 1..=2 {
+            s.reserve_wallet_attempt(attempt(4), 1_000_000).unwrap();
+            s.mark_wallet_attempt_sent(4).unwrap();
+            s.close_wallet_attempt(4, None, true).unwrap();
+            assert_eq!(s.wallet_releases_for(4), n);
+        }
+        // A cancelled reservation never left the process: the run goes on.
+        s.reserve_wallet_attempt(attempt(4), 1_000_000).unwrap();
+        s.cancel_unsent_wallet_attempt(4).unwrap();
+        assert_eq!(s.wallet_releases_for(4), 2);
+        s.reserve_wallet_attempt(attempt(4), 1_000_000).unwrap();
+        s.close_wallet_attempt(4, Some("refused".to_owned()), false)
+            .unwrap();
+        assert_eq!(s.wallet_releases_for(4), 0);
+        assert_eq!(s.wallet_releases_for(9), 0);
+    }
+
+    #[test]
+    fn a_run_of_releases_survives_save_and_load_and_is_not_written_when_zero() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let entry = |path: &Path| -> serde_json::Value {
+            let raw: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            raw["outstanding_deposits"][0].clone()
+        };
+        let mut s = RelayerState::default();
+        s.reserve_wallet_attempt(attempt(4), 1_000_000).unwrap();
+        s.close_wallet_attempt(4, None, true).unwrap();
+        s.save_durable(&path).unwrap();
+        assert_eq!(entry(&path)["wallet_releases"], 1);
+        assert_eq!(
+            RelayerState::load(&path)
+                .unwrap()
+                .unwrap()
+                .wallet_releases_for(4),
+            1
+        );
+        s.reserve_wallet_attempt(attempt(4), 1_000_000).unwrap();
+        s.close_wallet_attempt(4, None, false).unwrap();
+        s.save_durable(&path).unwrap();
+        assert!(entry(&path).get("wallet_releases").is_none());
+    }
+
+    #[test]
+    fn a_hold_only_ever_moves_a_retry_later() {
+        let mut s = RelayerState::default();
+        s.record_pending(3, 1_000, 0, None);
+        s.hold_outstanding_until(3, 1_060);
+        assert_eq!(s.outstanding(3).unwrap().retry_after_unix, 1_060);
+        s.hold_outstanding_until(3, 1_010);
+        assert_eq!(s.outstanding(3).unwrap().retry_after_unix, 1_060);
+        assert_eq!(s.ready_outstanding(1_059), None);
+        assert_eq!(s.ready_outstanding(1_060), Some(3));
+        s.hold_outstanding_until(8, 5_000);
+        assert!(s.outstanding(8).is_none());
     }
 
     #[test]

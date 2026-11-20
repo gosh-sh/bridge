@@ -160,8 +160,11 @@ pub enum TickOutcome {
     /// The id stays outstanding with backoff so later deposits are not held
     /// behind it; it does not count toward `--skip-after-attempts`.
     AnPending { deposit_id: u64, reason: String },
-    /// The deposit was parked after `--skip-after-attempts` and is no longer
-    /// retried. Operator must run `finalize-one` manually.
+    /// The deposit was parked in `parked_deposit_ids` and is no longer
+    /// retried: after `--skip-after-attempts`, or after two sends from the
+    /// wallet that ended without a credit. Operator must run `finalize-one`
+    /// manually. A deposit parked because its voucher's callback failed is
+    /// [`TickOutcome::NeedsOwner`] instead.
     Skipped { deposit_id: u64, reason: String },
     /// The deposit cannot be finalized: its transaction failed, its log is
     /// not a `Deposit` the AN bridge reads, the bridge's check of its receipt
@@ -182,7 +185,8 @@ pub enum TickOutcome {
     WalletNeeded { deposit_id: u64 },
     /// The deposit's voucher exists and its callback failed: nothing was
     /// minted, and no new `finalizeDeposit` can mint. Recorded in
-    /// `parked_deposit_ids`; `reason` is the message for the bridge owner.
+    /// `parked_deposit_ids`; `finalize-one` cannot help. `reason` is the
+    /// message for the bridge owner.
     NeedsOwner { deposit_id: u64, reason: String },
 }
 
@@ -630,13 +634,7 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
         reason: String,
     ) -> Result<TickOutcome, RelayerError> {
         let target = event.deposit_id;
-        let now = self.now();
-        self.state.record_pending(
-            target,
-            now,
-            self.config.outstanding_backoff_secs,
-            Some(deposit_log_ref(event)),
-        );
+        self.defer(event, 0);
         self.persist_state()?;
         info!(
             deposit_id = target,
@@ -647,6 +645,22 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
             deposit_id: target,
             reason,
         })
+    }
+
+    /// Keeps the deposit outstanding with its log, due again after the usual
+    /// backoff or after `at_least_secs`, whichever is later; no failure is
+    /// counted. In memory: the caller saves.
+    fn defer(&mut self, event: &DepositEvent, at_least_secs: u64) {
+        let id = event.deposit_id;
+        let now = self.now();
+        self.state.record_pending(
+            id,
+            now,
+            self.config.outstanding_backoff_secs,
+            Some(deposit_log_ref(event)),
+        );
+        self.state
+            .hold_outstanding_until(id, now.saturating_add(at_least_secs));
     }
 
     /// The deposit's voucher exists and nothing else is asked of it: counted

@@ -25,7 +25,7 @@ use alloy::primitives::U256;
 use deposit_receipt::GasPath;
 use tracing::{error, info, warn};
 
-use super::{deposit_log_ref, Relayer, TickOutcome, NOT_SENT_NO_PAYOUT, WALLET_SENDS_PER_DEPOSIT};
+use super::{Relayer, TickOutcome, NOT_SENT_NO_PAYOUT, WALLET_SENDS_PER_DEPOSIT};
 use crate::{
     error::RelayerError,
     metrics::{self as prom, StageTimer},
@@ -35,12 +35,35 @@ use crate::{
     types::DepositEvent,
     voucher::DepositIdentity,
     wallet::{flow, AttemptFate, Prepared, SignedSend, VoucherOutcome, WalletIo, WalletRead},
-    witness::{DepositWitness, WitnessBuilder},
+    witness::{check_witness_matches, DepositWitness, WitnessBuilder},
 };
 
 /// A recorded message with less time than this before it expires is not
 /// handed to the node: one signed anew takes its place.
 const MIN_SECS_BEFORE_EXPIRY: u64 = 30;
+
+/// After a send was given back (the node did not take the message, or it was
+/// confirmed never to have run), the deposit's next send waits at least this
+/// long, doubled for each further release in a row: a node that stays
+/// overloaded costs one send a period, not one a tick, and the daily cap
+/// stays for the other deposits.
+const RELEASED_SEND_WAIT_SECS: u64 = 60;
+/// The longest wait after a release.
+const RELEASED_SEND_MAX_WAIT_SECS: u64 = 15 * 60;
+/// A deposit held by the daily cap is looked at again no sooner than this:
+/// the cap lasts hours, and each look builds a witness and reads Acki Nacki.
+const DAILY_CAP_WAIT_SECS: u64 = 5 * 60;
+/// A deposit whose wallet could not pay for its send is looked at again no
+/// sooner than this.
+const WALLET_SHORT_WAIT_SECS: u64 = 60;
+
+/// The wait before the next send after `releases` sends given back in a row.
+fn wait_after_releases(releases: u32) -> u64 {
+    let doublings = releases.saturating_sub(1).min(16);
+    RELEASED_SEND_WAIT_SECS
+        .saturating_mul(1u64 << doublings)
+        .min(RELEASED_SEND_MAX_WAIT_SECS)
+}
 
 /// Why a relayer without a reader leaves a recorded send as it is.
 const NO_READER: &str = "no access to Acki Nacki in this mode";
@@ -131,7 +154,7 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
             )));
         };
         let Some(reader) = self.wallet_reader() else {
-            return self.wallet_wait(event, NO_READER.to_owned());
+            return self.wallet_wait(event, NO_READER.to_owned(), 0);
         };
         match flow::resolve(reader.as_ref(), &deposit_identity(event), &attempt).await {
             Ok(fate) => self.apply_fate(event, fate),
@@ -199,25 +222,41 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
                     Some(format!("the node did not take the message: {reason}")),
                     true,
                 )?;
-                self.wallet_wait(
+                self.after_release(
                     event,
                     format!(
                         "the node did not take the wallet's message ({reason}); the deposit's \
-                         send is given back and a new message goes out after the delay"
+                         send is given back"
                     ),
                 )
             },
             AttemptFate::AbsenceConfirmed => {
                 let reason = "the recorded message was confirmed never to have run; the deposit's \
-                              send is given back and a new message goes out after the delay";
+                              send is given back";
                 self.state
                     .close_wallet_attempt(id, Some(reason.to_owned()), true)?;
-                self.wallet_wait(event, reason.to_owned())
+                self.after_release(event, reason.to_owned())
             },
             AttemptFate::InDoubt {
                 reason,
-            } => self.wallet_wait(event, reason),
+            } => self.wallet_wait(event, reason, 0),
         }
+    }
+
+    /// A send was given back: the deposit's next send waits out the run of
+    /// releases it is in, so that a node that keeps refusing costs one send a
+    /// period and not one a tick.
+    fn after_release(
+        &mut self,
+        event: &DepositEvent,
+        reason: String,
+    ) -> Result<TickOutcome, RelayerError> {
+        let wait = wait_after_releases(self.state.wallet_releases_for(event.deposit_id));
+        self.wallet_wait(
+            event,
+            format!("{reason}; the next send goes out in {wait} seconds at the earliest"),
+            wait,
+        )
     }
 
     /// A send that reached the network and ended without a credit: it stays
@@ -306,9 +345,14 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
                 "the voucher pre-check finds the deposit's voucher active and the wallet reader \
                  finds none; nothing is sent until the two agree"
                     .to_owned(),
+                0,
             ),
             Ok(outcome) => self.voucher_verdict(event, outcome),
-            Err(e) => self.wallet_wait(event, format!("reading the deposit's voucher failed: {e}")),
+            Err(e) => self.wallet_wait(
+                event,
+                format!("reading the deposit's voucher failed: {e}"),
+                0,
+            ),
         }
     }
 
@@ -360,6 +404,7 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
                 "the deposit's voucher exists, but its callback is not found yet; nothing is sent \
                  and the voucher is read again later"
                     .to_owned(),
+                0,
             ),
         }
     }
@@ -375,16 +420,14 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
         witness: &DepositWitness,
     ) -> Result<TickOutcome, RelayerError> {
         let id = event.deposit_id;
+        // The external path's submit makes the same check: nothing is decided
+        // or signed on the witness of another deposit.
+        check_witness_matches(event, witness)?;
         let Some((io, max_sends_per_day)) = self.wallet_sender() else {
             return self.wallet_needed(event);
         };
         if self.state.wallet_sends_for(id) >= WALLET_SENDS_PER_DEPOSIT {
-            let last = self
-                .state
-                .outstanding(id)
-                .and_then(|o| o.wallet_last_refusal.clone())
-                .unwrap_or_else(|| "not recorded".to_owned());
-            return self.park_after_wallet_sends(event, &last);
+            return self.at_send_cap(event, io.as_ref()).await;
         }
         let now = self.now();
         let sent_today = self.state.wallet_sends_last_day(now);
@@ -393,9 +436,10 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
                 event,
                 format!(
                     "the wallet made {sent_today} sends in the last 24 hours, as many as \
-                     --wallet-max-sends-per-day allows ({max_sends_per_day}); the deposit is sent \
-                     once that count drops"
+                     --wallet-max-sends-per-day allows ({max_sends_per_day}); the deposit is \
+                     looked at again in {DAILY_CAP_WAIT_SECS} seconds"
                 ),
+                DAILY_CAP_WAIT_SECS,
             );
         }
         let msg = match flow::prepare(io.as_ref(), &deposit_identity(event), witness).await {
@@ -405,6 +449,7 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
                 return self.wallet_wait(
                     event,
                     format!("the checks before a send from the wallet could not run: {e}"),
+                    0,
                 )
             },
         };
@@ -413,6 +458,38 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
             .await;
         self.warn_if_attempt_open(id, &result);
         result
+    }
+
+    /// The deposit's sends from the wallet are used up. A send that met an
+    /// existing voucher is spent too, and that voucher may have credited the
+    /// deposit, while the pre-check reads a failed read as no voucher: the
+    /// voucher is read strictly first. Only a voucher read and found absent
+    /// parks the deposit; one that exists decides by its callback, and a read
+    /// that fails leaves the deposit waiting.
+    async fn at_send_cap(
+        &mut self,
+        event: &DepositEvent,
+        io: &dyn WalletIo,
+    ) -> Result<TickOutcome, RelayerError> {
+        match flow::voucher_outcome(io, &deposit_identity(event)).await {
+            Ok(VoucherOutcome::Absent) => {
+                let last = self
+                    .state
+                    .outstanding(event.deposit_id)
+                    .and_then(|o| o.wallet_last_refusal.clone())
+                    .unwrap_or_else(|| "not recorded".to_owned());
+                self.park_after_wallet_sends(event, &last)
+            },
+            Ok(outcome) => self.voucher_verdict(event, outcome),
+            Err(e) => self.wallet_wait(
+                event,
+                format!(
+                    "the deposit's sends from the wallet are used up and its voucher could not be \
+                     read: {e}"
+                ),
+                0,
+            ),
+        }
     }
 
     /// Where the checks before a send stopped. Nothing was sent, and nothing
@@ -443,7 +520,7 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
             } => self.unprovable(event.deposit_id, format!("{reason}; {NOT_SENT_NO_PAYOUT}")),
             Prepared::WalletShort {
                 reason,
-            } => self.wallet_wait(event, reason),
+            } => self.wallet_wait(event, reason, WALLET_SHORT_WAIT_SECS),
         }
     }
 
@@ -459,6 +536,9 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
         now: u64,
     ) -> Result<TickOutcome, RelayerError> {
         let id = event.deposit_id;
+        // The deposit's entry goes to disk with the attempt: it carries the
+        // deposit's log, so a restart finds the event by its transaction.
+        self.defer(event, 0);
         self.state.reserve_wallet_attempt(
             WalletAttempt {
                 deposit_id: id,
@@ -522,7 +602,7 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
                     "the wallet's message expires in {left} seconds even when signed anew; check \
                      the relayer's clock"
                 );
-                return self.wallet_wait(event, reason).map(ControlFlow::Break);
+                return self.wallet_wait(event, reason, 0).map(ControlFlow::Break);
             }
             let fresh = match flow::sign_checked(io, witness, msg.value).await {
                 Ok(Prepared::Ready(fresh)) => fresh,
@@ -533,7 +613,7 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
                 Err(e) => {
                     self.cancel_reservation(id)?;
                     let reason = format!("signing the wallet's message anew failed: {e}");
-                    return self.wallet_wait(event, reason).map(ControlFlow::Break);
+                    return self.wallet_wait(event, reason, 0).map(ControlFlow::Break);
                 },
             };
             self.state.replace_unsent_wallet_message(
@@ -579,21 +659,17 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
     }
 
     /// The deposit waits on the wallet path with nothing new sent: retried
-    /// after its delay and not counted as a failure. A recorded send it has
-    /// stays as it is.
+    /// after its delay, and no sooner than `at_least_secs`, without counting a
+    /// failure. A recorded send it has stays as it is. Its own deadline is
+    /// what holds it; the daemon's loop goes on serving other deposits.
     fn wallet_wait(
         &mut self,
         event: &DepositEvent,
         reason: String,
+        at_least_secs: u64,
     ) -> Result<TickOutcome, RelayerError> {
         let id = event.deposit_id;
-        let now = self.now();
-        self.state.record_pending(
-            id,
-            now,
-            self.config.outstanding_backoff_secs,
-            Some(deposit_log_ref(event)),
-        );
+        self.defer(event, at_least_secs);
         self.persist_state()?;
         if self.state.open_wallet_attempt(id).is_none() {
             warn!(deposit_id = id, reason = %reason, "wallet-path deposit waits; nothing was sent");
@@ -610,13 +686,7 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
     /// transaction.
     fn wallet_needed(&mut self, event: &DepositEvent) -> Result<TickOutcome, RelayerError> {
         let id = event.deposit_id;
-        let now = self.now();
-        self.state.record_pending(
-            id,
-            now,
-            self.config.outstanding_backoff_secs,
-            Some(deposit_log_ref(event)),
-        );
+        self.defer(event, 0);
         self.state.record_wallet_needed(id);
         self.persist_state()?;
         warn!(
@@ -637,13 +707,7 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
     /// reads keep failing does not take every retry turn. A recorded send
     /// stays open.
     fn back_off(&mut self, event: &DepositEvent, e: RelayerError) -> RelayerError {
-        let now = self.now();
-        self.state.record_pending(
-            event.deposit_id,
-            now,
-            self.config.outstanding_backoff_secs,
-            Some(deposit_log_ref(event)),
-        );
+        self.defer(event, 0);
         e
     }
 

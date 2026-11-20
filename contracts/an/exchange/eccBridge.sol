@@ -8,6 +8,7 @@ import "./DepositVoucher.sol";
 import "./EthBeaconLightClient.sol";
 import "./ArbitrumBlockVerifierDeploy.sol";
 import "./EthTrie.sol";
+import "./EthTrieFast.sol";
 import "../token/interface/ISubscriber.sol";
 
 interface IShellAccumulator {
@@ -54,7 +55,7 @@ interface IShellAccumulator {
 ///
 ///         Deployed at fixed address in zerostate.
 contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
-    string constant version = "1.18.0";
+    string constant version = "1.19.0";
 
     uint128 constant MAX_TRANSFER_AMOUNT = 50_000_000;
     uint128 constant MAX_BRIDGE_TVL = 10_000_000_000;
@@ -953,9 +954,9 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
         // credit, so a refused deposit costs the bridge nothing. A deposit
         // already finalized is not refused here: it passes every check, is
         // accepted and paid for by the bridge, and ends at its existing
-        // voucher without a second mint. A deposit whose proof walk exceeds
-        // the credit cannot be finalized; the CLI and deposit-relayer refuse
-        // to send one.
+        // voucher without a second mint. A deposit whose check does not fit the
+        // credit is not finalized by an external message; it is finalized by an
+        // internal message from a wallet, whose attached value pays for the check.
         require(!_paused, ERR_PAUSED);
         uint256 blockHash = gosh.keccak256(header);
         require(_acceptedBlockHash[chainId][blockHash], ERR_UNKNOWN_BLOCK);
@@ -1238,8 +1239,8 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
                             bytes[] receiptProof, uint16 logIndex) private pure returns (DepositPI f) {
         (, uint256 receiptsRoot) = EthTrie.roots(header);
         (uint256 key, uint nibbles) = EthTrie.receiptKey(txIndex);
-        (TvmSlice receipt, uint len) = EthTrie.prove(receiptsRoot, key, nibbles, receiptProof);
-        TvmSlice log = EthTrie.receiptLog(receipt, len, logIndex);
+        (TvmSlice receipt, uint len) = EthTrieFast.prove(receiptsRoot, key, nibbles, receiptProof);
+        TvmSlice log = EthTrieFast.receiptLog(receipt, len, logIndex);
 
         uint256 v;
         (v, log) = EthTrie._uint(log, 2);

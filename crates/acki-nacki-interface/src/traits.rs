@@ -74,8 +74,10 @@ pub trait IAckiNacki: Send + Sync {
         Err(AckiNackiError::NotImplemented)
     }
 
-    /// A message by its hash; `None` when the node answered and has no such
-    /// message.
+    /// A message by its hash (hex, any case); `None` when the node answered and
+    /// has no such message. Neither `Ok(None)` nor `dst_transaction: None` is
+    /// evidence that a message was never executed: a node that does not keep
+    /// inbound external messages answers `Ok(None)` for one that ran.
     async fn get_message(&self, _message_id: &str) -> Result<Option<MessageInfo>> {
         Err(AckiNackiError::NotImplemented)
     }
@@ -85,8 +87,12 @@ pub trait IAckiNacki: Send + Sync {
         Err(AckiNackiError::NotImplemented)
     }
 
-    /// The signed external message of a call, base64, without sending it: the
-    /// message `call_contract` would send, so its length can be measured first.
+    /// A signed external message of a call, base64, without sending it: of
+    /// the same shape and length as the one `call_contract` sends, so the
+    /// length can be measured first. It is not the message that will be sent
+    /// (`call_contract` encodes again, so `time`, `expire`, the signature and
+    /// the message id differ); its id must not be recorded as the id of a sent
+    /// message.
     async fn encode_call(&self, _call: &ContractCallRequest) -> Result<String> {
         Err(AckiNackiError::NotImplemented)
     }

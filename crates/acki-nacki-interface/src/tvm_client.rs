@@ -22,7 +22,9 @@ use tvm_client::{
 };
 
 use crate::{
-    account_reads::{parse_history_page, parse_index_time, parse_message, HistoryReader},
+    account_reads::{
+        normalize_message_id, parse_history_page, parse_index_time, parse_message, HistoryReader,
+    },
     address::ExtendedAddress,
     children::{parse_internal_children, parse_message_dst_transaction},
     error::{AckiNackiError, Result},
@@ -336,7 +338,16 @@ impl IAckiNacki for TvmAckiNacki {
         from_unix: u64,
         to_unix: u64,
     ) -> Result<AccountHistory> {
-        let mut reader = HistoryReader::new(from_unix, to_unix);
+        if from_unix > to_unix {
+            return Err(AckiNackiError::InvalidTransaction(format!(
+                "the window is inverted: {from_unix} > {to_unix}"
+            )));
+        }
+        // Read before the first page, as a request of its own: whatever the
+        // node saw when it answered the pages is at least this fresh, so the
+        // minimum is a lower bound even for a history of a single page.
+        let index_time_before = self.index_time_unix().await?;
+        let mut reader = HistoryReader::new(from_unix, to_unix, index_time_before)?;
         while !reader.is_finished() {
             let after = reader
                 .next_cursor()
@@ -344,9 +355,9 @@ impl IAckiNacki for TvmAckiNacki {
                 .unwrap_or_default();
             let gql = format!(
                 "{{ info {{ lastBlockTime }} blockchain {{ account(account_id:\"{}\", \
-                 dapp_id:\"{}\") {{ transactions(first: 50, archive: true{after}) {{ edges {{ \
-                 node {{ id now aborted in_msg out_msgs }} }} pageInfo {{ hasNextPage endCursor \
-                 }} }} }} }} }}",
+                 dapp_id:\"{}\") {{ info {{ acc_type }} transactions(first: 50, archive: \
+                 true{after}) {{ edges {{ node {{ id now aborted in_msg out_msgs }} }} pageInfo \
+                 {{ hasNextPage endCursor }} }} }} }} }}",
                 address.account_id(),
                 address.dapp_id()
             );
@@ -357,11 +368,7 @@ impl IAckiNacki for TvmAckiNacki {
     }
 
     async fn get_message(&self, message_id: &str) -> Result<Option<MessageInfo>> {
-        if message_id.is_empty() || !message_id.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(AckiNackiError::InvalidTransaction(format!(
-                "message id {message_id:?} is not a hex hash"
-            )));
-        }
+        let message_id = &normalize_message_id(message_id)?;
         let gql = format!(
             "{{ blockchain {{ message(hash:\"{message_id}\") {{ id src dst body dst_transaction \
              {{ id aborted compute {{ exit_code }} }} }} }} }}"

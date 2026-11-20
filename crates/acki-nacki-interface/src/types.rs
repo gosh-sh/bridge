@@ -220,8 +220,9 @@ pub struct MessageInfo {
     /// Body as a base64 BOC, when the node returns one.
     pub body_base64: Option<String>,
     /// The transaction that took the message at its destination: its hash,
-    /// whether it was aborted and its compute exit code. `None` when the node
-    /// knows the message but no transaction executed it.
+    /// whether it was aborted and its compute exit code. `None` when this node
+    /// has not indexed a transaction for the message (yet); that is not
+    /// evidence that none ran.
     pub dst_transaction: Option<ChildOutcome>,
 }
 
@@ -231,9 +232,11 @@ pub struct MessageInfo {
 pub struct AccountHistory {
     /// Oldest first; every page up to the last one was read.
     pub transactions: Vec<AccountTransaction>,
-    /// The smallest index time (unix seconds) among the requests that read
-    /// the pages: each page request asks the node for it together with the
-    /// transactions, so both come from the same node.
+    /// The smallest of the index time (unix seconds) read before the first
+    /// page, as a request of its own, and the index times read with each page
+    /// (in the same document as the transactions, so from the node that served
+    /// them). The first bounds from below what any later page saw; the others
+    /// tie each page to its node.
     pub index_time_unix_min: u64,
 }
 

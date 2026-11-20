@@ -17,12 +17,14 @@
 //! - a message with too little time left is signed anew before it is sent,
 //!   never after (`message_to_send`);
 //! - what a send led to updates the record, both counters and the deposit's
-//!   place in the lists (`apply_fate`).
+//!   place in the lists (`apply_fate`); a message the node refused or did not
+//!   take may still run until it expires, so the deposit's next send waits that
+//!   out.
 
 use std::{ops::ControlFlow, sync::Arc};
 
 use alloy::primitives::U256;
-use deposit_receipt::GasPath;
+use deposit_receipt::{check_message_size, GasPath};
 use tracing::{error, info, warn};
 
 use super::{Relayer, TickOutcome, NOT_SENT_NO_PAYOUT, WALLET_SENDS_PER_DEPOSIT};
@@ -56,6 +58,9 @@ const DAILY_CAP_WAIT_SECS: u64 = 5 * 60;
 /// A deposit whose wallet could not pay for its send is looked at again no
 /// sooner than this.
 const WALLET_SHORT_WAIT_SECS: u64 = 60;
+/// A message is taken to be past running this long after its expiry: the
+/// margin the confirmation of a message's absence uses too.
+const PAST_EXPIRY_SECS: u64 = 60;
 
 /// The wait before the next send after `releases` sends given back in a row.
 fn wait_after_releases(releases: u32) -> u64 {
@@ -193,10 +198,18 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
             },
             AttemptFate::WalletRefused {
                 reason,
-            } => self.spent_attempt(
-                event,
-                Refusal::Failed(format!("the wallet refused its call: {reason}")),
-            ),
+            } => {
+                // A node that gives a block up hands its messages back to the
+                // queue, refused ones too: the message may run until it
+                // expires, and the next send waits that out. By then whatever
+                // it did shows in the voucher, read before any send.
+                let until = self.message_runs_until(id);
+                self.spent_attempt_until(
+                    event,
+                    Refusal::Failed(format!("the wallet refused its call: {reason}")),
+                    until,
+                )
+            },
             AttemptFate::BridgeRefused {
                 exit_code,
                 reason,
@@ -217,6 +230,10 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
             AttemptFate::NotTaken {
                 reason,
             } => {
+                // The SDK posts the same message again after a transport
+                // error, and an earlier delivery may have run: the next send
+                // waits out the message's expiry, as after a refusal.
+                let until = self.message_runs_until(id);
                 self.state.close_wallet_attempt(
                     id,
                     Some(format!("the node did not take the message: {reason}")),
@@ -228,14 +245,16 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
                         "the node did not take the wallet's message ({reason}); the deposit's \
                          send is given back"
                     ),
+                    until,
                 )
             },
             AttemptFate::AbsenceConfirmed => {
+                // Confirmed only once the index is past the message's expiry.
                 let reason = "the recorded message was confirmed never to have run; the deposit's \
                               send is given back";
                 self.state
                     .close_wallet_attempt(id, Some(reason.to_owned()), true)?;
-                self.after_release(event, reason.to_owned())
+                self.after_release(event, reason.to_owned(), 0)
             },
             AttemptFate::InDoubt {
                 reason,
@@ -243,15 +262,26 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
         }
     }
 
+    /// When the deposit's recorded message can no longer run: a minute past
+    /// its expiry. Read before the attempt is closed.
+    fn message_runs_until(&self, id: u64) -> u64 {
+        self.state
+            .open_wallet_attempt(id)
+            .map(|a| a.expire_unix.saturating_add(PAST_EXPIRY_SECS))
+            .unwrap_or(0)
+    }
+
     /// A send was given back: the deposit's next send waits out the run of
     /// releases it is in, so that a node that keeps refusing costs one send a
-    /// period and not one a tick.
+    /// period and not one a tick, and no sooner than `not_before_unix`.
     fn after_release(
         &mut self,
         event: &DepositEvent,
         reason: String,
+        not_before_unix: u64,
     ) -> Result<TickOutcome, RelayerError> {
-        let wait = wait_after_releases(self.state.wallet_releases_for(event.deposit_id));
+        let wait = wait_after_releases(self.state.wallet_releases_for(event.deposit_id))
+            .max(not_before_unix.saturating_sub(self.now()));
         self.wallet_wait(
             event,
             format!("{reason}; the next send goes out in {wait} seconds at the earliest"),
@@ -268,6 +298,17 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
         event: &DepositEvent,
         refusal: Refusal,
     ) -> Result<TickOutcome, RelayerError> {
+        self.spent_attempt_until(event, refusal, 0)
+    }
+
+    /// [`Self::spent_attempt`], and a deposit not parked is not retried
+    /// before `not_before_unix`.
+    fn spent_attempt_until(
+        &mut self,
+        event: &DepositEvent,
+        refusal: Refusal,
+        not_before_unix: u64,
+    ) -> Result<TickOutcome, RelayerError> {
         let id = event.deposit_id;
         let reason = match &refusal {
             Refusal::Failed(reason) | Refusal::Waits(reason) => reason.clone(),
@@ -277,7 +318,7 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
         if self.state.wallet_sends_for(id) >= WALLET_SENDS_PER_DEPOSIT {
             return self.park_after_wallet_sends(event, &reason);
         }
-        self.refused(event, refusal)
+        self.refused_until(event, refusal, not_before_unix)
     }
 
     fn refused(
@@ -285,9 +326,18 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
         event: &DepositEvent,
         refusal: Refusal,
     ) -> Result<TickOutcome, RelayerError> {
+        self.refused_until(event, refusal, 0)
+    }
+
+    fn refused_until(
+        &mut self,
+        event: &DepositEvent,
+        refusal: Refusal,
+        not_before_unix: u64,
+    ) -> Result<TickOutcome, RelayerError> {
         match refusal {
-            Refusal::Failed(reason) => self.an_rejected(event, reason),
-            Refusal::Waits(reason) => self.an_pending(event, reason),
+            Refusal::Failed(reason) => self.an_rejected_until(event, reason, not_before_unix),
+            Refusal::Waits(reason) => self.an_pending_until(event, reason, not_before_unix),
         }
     }
 
@@ -441,6 +491,14 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
                 ),
                 DAILY_CAP_WAIT_SECS,
             );
+        }
+        // The wallet's message carries the external one's arguments and more:
+        // one whose external message does not fit a request cannot be sent at
+        // all. Settled before anything is run or signed, as on the external
+        // path; a length that cannot be measured is the tick's error there too.
+        let len = self.submitter.finalize_message_len(witness).await?;
+        if let Err(reason) = check_message_size(len) {
+            return self.unprovable(id, format!("{reason}; {NOT_SENT_NO_PAYOUT}"));
         }
         let msg = match flow::prepare(io.as_ref(), &deposit_identity(event), witness).await {
             Ok(Prepared::Ready(msg)) => msg,

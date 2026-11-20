@@ -5,7 +5,14 @@
 //! credits nor releases anything. Every call is recorded with its arguments.
 //! Nothing here models the chain.
 
-use std::{collections::VecDeque, ops::Deref, sync::Mutex};
+use std::{
+    collections::VecDeque,
+    ops::Deref,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+};
 
 use acki_nacki_interface::types::TxHash;
 use async_trait::async_trait;
@@ -220,6 +227,9 @@ struct IoScripts {
     dry_run_wallet: Script<Answer<LocalRun>>,
     send: Script<SendAnswer>,
     await_sent: Script<Answer<Option<TxHash>>>,
+    /// With a clock, a message `sign` makes expires this many seconds after
+    /// the clock's time of signing; without one, at [`FAKE_EXPIRE_UNIX`].
+    lifetime: Option<(Arc<AtomicU64>, u64)>,
 }
 
 /// Runs inside [`FakeWalletIo::send`], before it answers: a test sees there
@@ -259,9 +269,17 @@ impl FakeWalletIo {
                     reason: "the fake wallet has no scripted answer to send".to_owned(),
                 }),
                 await_sent: Script::new(Ok(None)),
+                lifetime: None,
             }),
             on_send: Mutex::new(None),
         }
+    }
+
+    /// The messages `sign` makes from now on expire `secs` after `clock`'s
+    /// time of signing.
+    pub(crate) fn expire_after(&self, clock: Arc<AtomicU64>, secs: u64) -> &Self {
+        self.with(|s| s.lifetime = Some((clock, secs)));
+        self
     }
 
     /// Call `f` with each message handed to `send`, at the moment it is
@@ -368,16 +386,22 @@ impl WalletIo for FakeWalletIo {
     async fn sign(&self, witness: &DepositWitness, value: u64) -> Result<SignedSend, RelayerError> {
         self.read
             .record("sign", format!("{value} {}", witness_arg(witness)));
-        let scripted = self.with(|s| {
+        let (scripted, expire_unix) = self.with(|s| {
             s.signed += 1;
-            s.sign.next().ok_or(s.signed)
+            let expire_unix = s
+                .lifetime
+                .as_ref()
+                .map_or(FAKE_EXPIRE_UNIX, |(clock, secs)| {
+                    clock.load(Ordering::SeqCst) + secs
+                });
+            (s.sign.next().ok_or(s.signed), expire_unix)
         });
         match scripted {
             Ok(answer) => reply(answer),
             Err(n) => Ok(SignedSend {
                 boc_base64: "A".repeat(1_000),
                 message_id: format!("{n:064x}"),
-                expire_unix: FAKE_EXPIRE_UNIX,
+                expire_unix,
                 value,
             }),
         }

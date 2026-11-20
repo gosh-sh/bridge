@@ -776,36 +776,49 @@ mod tests {
     /// other deposits are served meanwhile.
     #[tokio::test(start_paused = true)]
     async fn daemon_holds_a_released_wallet_send_for_its_delay_and_serves_others_meanwhile() {
-        use crate::wallet::{fake::FakeWalletIo, SendAnswer};
+        use crate::wallet::{fake::FakeWalletIo, SendAnswer, SignedSend};
 
+        const START: u64 = 1_800_000_000;
         let dir = tempdir().unwrap();
         let source = Arc::new(InMemoryDepositSource::new());
-        source.insert(DepositEvent {
+        let wallet_deposit = DepositEvent {
             log_index: 250,
             ..deposit(0)
-        });
+        };
+        source.insert(wallet_deposit.clone());
         let io = Arc::new(FakeWalletIo::new("0:aa::bb"));
-        // The node takes nothing: every send is given back.
-        io.answer_send(SendAnswer::NotTaken {
-            reason: "QUEUE_OVERFLOW".to_owned(),
-        });
+        let message = |n: u64, expire_unix: u64| SignedSend {
+            boc_base64: "A".repeat(1_000),
+            message_id: format!("{n:064x}"),
+            expire_unix,
+            value: MockWitnessBuilder::new()
+                .witness_for(&wallet_deposit)
+                .wallet_value(),
+        };
+        // The node takes nothing: every send is given back. The first message
+        // lives 30 seconds, so it is past running 90 seconds in.
+        io.answer_sign(Ok(message(1, START + 30)))
+            .answer_sign(Ok(message(2, START + 600)))
+            .answer_send(SendAnswer::NotTaken {
+                reason: "QUEUE_OVERFLOW".to_owned(),
+            });
         let started = tokio::time::Instant::now();
         let mut relayer = make_relayer(
             source.clone(),
             Arc::new(MockAnSubmitter::accepting()),
             dir.path().join("state.json"),
         )
-        .with_clock(move || 1_800_000_000 + started.elapsed().as_secs())
+        .with_clock(move || START + started.elapsed().as_secs())
         .with_wallet(io.clone(), 20);
         let summary = relayer
             .run_until_shutdown(fast_backoff(), None, async {
                 tokio::time::sleep(Duration::from_secs(10)).await;
                 source.insert(deposit(1));
-                tokio::time::sleep(Duration::from_secs(49)).await;
+                tokio::time::sleep(Duration::from_secs(79)).await;
                 assert_eq!(
                     io.sent_message_ids().len(),
                     1,
-                    "sent again within the minute"
+                    "sent again before the message was past running"
                 );
                 tokio::time::sleep(Duration::from_secs(2)).await;
             })

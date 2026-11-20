@@ -608,10 +608,24 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
         event: &DepositEvent,
         reason: String,
     ) -> Result<TickOutcome, RelayerError> {
+        self.an_rejected_until(event, reason, 0)
+    }
+
+    /// [`Self::an_rejected`], and the deposit is not retried before
+    /// `not_before_unix`, a hold saved with the failure.
+    fn an_rejected_until(
+        &mut self,
+        event: &DepositEvent,
+        reason: String,
+        not_before_unix: u64,
+    ) -> Result<TickOutcome, RelayerError> {
         let target = event.deposit_id;
-        if let Some(outcome) =
-            self.record_failure(target, &format!("AN rejected: {reason}"), Some(event))?
-        {
+        if let Some(outcome) = self.record_failure_until(
+            target,
+            &format!("AN rejected: {reason}"),
+            Some(event),
+            not_before_unix,
+        )? {
             return Ok(outcome);
         }
         warn!(
@@ -633,8 +647,20 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
         event: &DepositEvent,
         reason: String,
     ) -> Result<TickOutcome, RelayerError> {
+        self.an_pending_until(event, reason, 0)
+    }
+
+    /// [`Self::an_pending`], and the deposit is not retried before
+    /// `not_before_unix`.
+    fn an_pending_until(
+        &mut self,
+        event: &DepositEvent,
+        reason: String,
+        not_before_unix: u64,
+    ) -> Result<TickOutcome, RelayerError> {
         let target = event.deposit_id;
-        self.defer(event, 0);
+        let now = self.now();
+        self.defer(event, not_before_unix.saturating_sub(now));
         self.persist_state()?;
         info!(
             deposit_id = target,
@@ -819,10 +845,24 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
         reason: &str,
         event: Option<&crate::types::DepositEvent>,
     ) -> Result<Option<TickOutcome>, RelayerError> {
+        self.record_failure_until(deposit_id, reason, event, 0)
+    }
+
+    /// [`Self::record_failure`] with the deposit held until
+    /// `not_before_unix` at least, in the same save.
+    fn record_failure_until(
+        &mut self,
+        deposit_id: u64,
+        reason: &str,
+        event: Option<&crate::types::DepositEvent>,
+        not_before_unix: u64,
+    ) -> Result<Option<TickOutcome>, RelayerError> {
         let log = event.map(deposit_log_ref);
         let now = self.now();
         self.state
             .record_attempt_at(deposit_id, now, self.config.outstanding_backoff_secs, log);
+        self.state
+            .hold_outstanding_until(deposit_id, not_before_unix);
         if let Some(limit) = self.config.skip_after_attempts {
             if limit > 0 && self.state.outstanding_attempts(deposit_id) >= limit {
                 self.state.record_skip(deposit_id);

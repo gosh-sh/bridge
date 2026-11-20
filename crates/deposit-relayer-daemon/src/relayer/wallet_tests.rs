@@ -420,10 +420,11 @@ async fn a_wallet_path_deposit_is_sent_from_the_wallet_and_credited() {
         "settle"
     ]);
     assert_eq!(io.sent_message_ids(), [message_id(1)]);
-    // Nothing went out as an external message.
+    // Nothing went out as an external message; its length was measured.
     assert_eq!(stand.submitter.calls(), [
         "is_finalized",
-        "is_block_accepted"
+        "is_block_accepted",
+        "finalize_message_len"
     ]);
     let s = stand.on_disk();
     assert!(s.wallet_attempts.is_empty());
@@ -984,7 +985,9 @@ async fn a_reconciliation_that_errs_blocks_further_sends_for_that_deposit_only()
 async fn a_queue_overflow_twice_does_not_park_the_deposit() {
     let stand = Stand::with_deposits([deposit(0, WALLET_LOG)]);
     let io = Arc::new(FakeWalletIo::new(WALLET_A));
-    io.answer_send(not_taken()).answer_send(not_taken());
+    io.expire_after(stand.clock.clone(), 30)
+        .answer_send(not_taken())
+        .answer_send(not_taken());
     credits(&io);
     let mut r = stand.sending(&io, CAP);
     assert!(matches!(
@@ -994,8 +997,10 @@ async fn a_queue_overflow_twice_does_not_park_the_deposit() {
             ..
         }
     ));
-    // Each send given back waits before the next: a minute, then two.
-    for (sends, wait) in [(1, 60), (2, 120)] {
+    // Each send given back waits before the next: until its message, of 30
+    // seconds here, is a minute past its expiry, and a minute, then two, at
+    // least.
+    for (sends, wait) in [(1, 90), (2, 120)] {
         let s = r.state();
         assert!(s.open_wallet_attempt(0).is_none());
         assert_eq!(s.wallet_sends_for(0), 0);
@@ -1020,14 +1025,17 @@ async fn a_queue_overflow_twice_does_not_park_the_deposit() {
 }
 
 #[tokio::test]
-async fn a_released_send_waits_a_minute_and_the_wait_doubles_with_each_release_up_to_15_minutes() {
+async fn a_released_send_waits_out_its_message_and_a_minute_doubling_with_each_release_up_to_15_minutes(
+) {
     let stand = Stand::with_deposits([deposit(0, WALLET_LOG)]);
-    // The node takes nothing: every send is given back.
+    // The node takes nothing: every send is given back. Its messages live 30
+    // seconds, so each is past running 90 seconds after it was signed.
     let io = Arc::new(FakeWalletIo::new(WALLET_A));
-    io.answer_send(not_taken());
+    io.expire_after(stand.clock.clone(), 30)
+        .answer_send(not_taken());
     let mut r = stand.sending(&io, CAP);
     r.tick().await.unwrap();
-    for (sends, wait) in [(1, 60), (2, 120), (3, 240), (4, 480), (5, 900), (6, 900)] {
+    for (sends, wait) in [(1, 90), (2, 120), (3, 240), (4, 480), (5, 900), (6, 900)] {
         stand.advance(wait - 1);
         tick_until_sent(&mut r, &io, sends + 1, 3).await;
         assert_eq!(io.sent_message_ids().len(), sends, "before {wait} s");
@@ -1043,7 +1051,9 @@ async fn a_released_send_waits_a_minute_and_the_wait_doubles_with_each_release_u
 async fn a_refused_send_starts_the_run_of_releases_over() {
     let stand = Stand::with_deposits([deposit(0, WALLET_LOG)]);
     let io = Arc::new(FakeWalletIo::new(WALLET_A));
-    io.answer_send(not_taken())
+    // Messages of 30 seconds: each is past running 90 seconds after signing.
+    io.expire_after(stand.clock.clone(), 30)
+        .answer_send(not_taken())
         .answer_send(not_taken())
         .answer_send(SendAnswer::WalletRefused {
             reason: "aborted".to_owned(),
@@ -1051,17 +1061,21 @@ async fn a_refused_send_starts_the_run_of_releases_over() {
         .answer_send(not_taken());
     let mut r = stand.sending(&io, CAP);
     r.tick().await.unwrap();
-    stand.advance(60);
+    stand.advance(90);
     tick_until_sent(&mut r, &io, 2, 2).await;
     stand.advance(120);
     tick_until_sent(&mut r, &io, 3, 2).await;
     assert_eq!(io.sent_message_ids().len(), 3);
     assert_eq!(r.state().wallet_sends_for(0), 1, "the refused send counts");
-    // The refused send is retried at the usual delay; the release after it
-    // waits a minute again, not four.
+    // The refused message is waited out; the release after it waits as the
+    // first one did, not four minutes.
+    stand.advance(89);
+    tick_until_sent(&mut r, &io, 4, 3).await;
+    assert_eq!(io.sent_message_ids().len(), 3);
+    stand.advance(1);
     tick_until_sent(&mut r, &io, 4, 2).await;
     assert_eq!(io.sent_message_ids().len(), 4);
-    stand.advance(59);
+    stand.advance(89);
     tick_until_sent(&mut r, &io, 5, 3).await;
     assert_eq!(io.sent_message_ids().len(), 4);
     stand.advance(1);
@@ -1153,18 +1167,21 @@ async fn a_short_wallet_is_looked_at_again_only_after_a_minute() {
 async fn two_refused_sends_park_the_deposit() {
     let stand = Stand::with_deposits([deposit(0, WALLET_LOG)]);
     let io = Arc::new(FakeWalletIo::new(WALLET_A));
-    // The wallet refuses the first; the bridge refuses the second.
-    io.answer_send(SendAnswer::WalletRefused {
-        reason: "aborted".to_owned(),
-    })
-    .answer_send(accepted())
-    .answer_await_sent(Ok(Some(WALLET_TX)))
-    .answer_bridge_tx(Ok(Some(bridge_tx(244))));
+    // The wallet refuses the first; the bridge refuses the second. Messages
+    // of 30 seconds: the refused one is past running 90 seconds on.
+    io.expire_after(stand.clock.clone(), 30)
+        .answer_send(SendAnswer::WalletRefused {
+            reason: "aborted".to_owned(),
+        })
+        .answer_send(accepted())
+        .answer_await_sent(Ok(Some(WALLET_TX)))
+        .answer_bridge_tx(Ok(Some(bridge_tx(244))));
     let mut r = stand.sending(&io, CAP);
     assert!(matches!(r.tick().await.unwrap(), TickOutcome::AnRejected {
         deposit_id: 0,
         ..
     }));
+    stand.advance(90);
     let s = r.state();
     assert!(s.open_wallet_attempt(0).is_none());
     assert_eq!(s.wallet_sends_for(0), 1);
@@ -1863,4 +1880,119 @@ async fn a_witness_of_another_deposit_is_refused_before_anything_is_signed() {
     assert!(io.calls().is_empty());
     assert!(r.state().wallet_attempts.is_empty());
     assert_eq!(r.state().wallet_sends_last_day(NOW), 0);
+}
+
+/// The node can run a refused message again until it expires (a block it
+/// gives up hands its messages back to the queue): the deposit's next send
+/// waits until the refused message is a minute past its expiry. Nothing is
+/// read, prepared or sent for the deposit before that; other deposits are
+/// served; the wait is the deposit's stored retry time and outlives a
+/// restart.
+#[tokio::test]
+async fn after_a_wallet_refusal_the_next_send_waits_until_the_refused_message_expired() {
+    let d = deposit(0, WALLET_LOG);
+    let stand = Stand::with_deposits([d.clone(), deposit(1, 0)]);
+    let io = Arc::new(FakeWalletIo::new(WALLET_A));
+    io.answer_sign(Ok(signed(&d, &message_id(1), NOW + 120)))
+        .answer_sign(Ok(signed(&d, &message_id(2), NOW + 600)))
+        .answer_send(SendAnswer::WalletRefused {
+            reason: "aborted".to_owned(),
+        });
+    credits(&io);
+    let mut r = stand.sending(&io, CAP);
+    assert!(matches!(r.tick().await.unwrap(), TickOutcome::AnRejected {
+        deposit_id: 0,
+        ..
+    }));
+    let s = stand.on_disk();
+    assert!(s.open_wallet_attempt(0).is_none());
+    assert_eq!(s.wallet_sends_for(0), 1, "the refusal counts");
+    assert!(
+        s.outstanding(0).unwrap().retry_after_unix >= NOW + 180,
+        "{:?}",
+        s.outstanding(0)
+    );
+    let calls = io.calls().len();
+    stand.advance(179);
+    let mut finalized = Vec::new();
+    for _ in 0..4 {
+        if let TickOutcome::Finalized {
+            deposit_id, ..
+        } = r.tick().await.unwrap()
+        {
+            finalized.push(deposit_id);
+        }
+    }
+    assert_eq!(finalized, [1], "the other deposit is served");
+    assert_eq!(io.calls().len(), calls, "{:?}", io.calls());
+    // A restart keeps the wait.
+    drop(r);
+    let mut r = stand.sending(&io, CAP);
+    for _ in 0..3 {
+        r.tick().await.unwrap();
+    }
+    assert_eq!(io.calls().len(), calls, "{:?}", io.calls());
+    assert_eq!(io.sent_message_ids(), [message_id(1)]);
+    stand.advance(1);
+    tick_until_sent(&mut r, &io, 2, 3).await;
+    assert_eq!(io.sent_message_ids(), [message_id(1), message_id(2)]);
+}
+
+/// The SDK posts the same message again after a transport error, so a
+/// first delivery may have run when a later one is refused for a full
+/// queue: the next send waits until the message is a minute past its
+/// expiry, as after a refusal, and longer if the run of releases asks for it.
+#[tokio::test]
+async fn after_a_send_the_node_did_not_take_the_next_waits_until_the_message_expired() {
+    let d = deposit(0, WALLET_LOG);
+    let stand = Stand::with_deposits([d.clone()]);
+    let io = Arc::new(FakeWalletIo::new(WALLET_A));
+    io.answer_sign(Ok(signed(&d, &message_id(1), NOW + 120)))
+        .answer_sign(Ok(signed(&d, &message_id(2), NOW + 600)))
+        .answer_send(not_taken());
+    credits(&io);
+    let mut r = stand.sending(&io, CAP);
+    assert!(matches!(
+        r.tick().await.unwrap(),
+        TickOutcome::WalletWaiting {
+            deposit_id: 0,
+            ..
+        }
+    ));
+    assert_eq!(r.state().wallet_sends_for(0), 0, "given back");
+    stand.advance(179);
+    tick_until_sent(&mut r, &io, 2, 3).await;
+    assert_eq!(io.sent_message_ids(), [message_id(1)]);
+    stand.advance(1);
+    tick_until_sent(&mut r, &io, 2, 3).await;
+    assert_eq!(io.sent_message_ids(), [message_id(1), message_id(2)]);
+    assert_eq!(stand.on_disk().last_finalized_deposit_id, Some(0));
+}
+
+/// A wallet's message is longer than the external one: a deposit whose
+/// external message is already over the limit is unprovable, as on the
+/// external path, and nothing is run or signed for it.
+#[tokio::test]
+async fn a_wallet_path_deposit_whose_external_message_is_too_long_is_unprovable_and_nothing_is_run()
+{
+    let stand = Stand::with_deposits([deposit(0, WALLET_LOG)]);
+    stand.submitter.set_message_len(MAX_MESSAGE_BASE64 + 1);
+    let io = Arc::new(FakeWalletIo::new(WALLET_A));
+    credits(&io);
+    let mut r = stand.sending(&io, CAP);
+    match r.tick().await.unwrap() {
+        TickOutcome::Unprovable {
+            deposit_id: 0,
+            reason,
+        } => {
+            assert!(reason.contains("64001 characters"), "{reason}");
+            assert!(!reason.contains("mintAndSend"), "{reason}");
+        },
+        other => panic!("expected Unprovable(0), got {other:?}"),
+    }
+    assert!(io.calls().is_empty(), "{:?}", io.calls());
+    let s = stand.on_disk();
+    assert_eq!(s.unprovable_deposit_ids, [0]);
+    assert!(s.parked_deposit_ids.is_empty());
+    assert_eq!(s.wallet_sends_last_day(NOW), 0);
 }

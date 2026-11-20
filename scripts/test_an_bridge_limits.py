@@ -477,7 +477,7 @@ class BridgeLimits(unittest.TestCase):
     def test_a_deposit_over_the_gas_credit_is_finalized_from_a_wallet(self):
         # 250 transfers before the deposit in its receipt: checking it takes more gas than an
         # external message may spend before accept, so a node refuses the external message.
-        # The user's wallet sends the same arguments as an internal message, whose value pays
+        # A wallet sends the same arguments as an internal message, whose value pays
         # for the check.
         logs = [TRANSFER_LOG] * 250 + [vectors.deposit_log(42, 8, 1, 43, USDC_TOKEN)]
         v = vectors.synthetic(vectors.receipt(logs))

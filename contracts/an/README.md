@@ -4,7 +4,7 @@ The TVM side of the bridge, deployed on Acki Nacki. These are the contracts in
 `exchange/` — `eccBridge` at version 1.19.0, `DepositVoucher` at 1.5.0,
 `EthBeaconLightClient` at 1.8.0 and `ArbitrumBlockVerifier` at 1.0.0:
 
-- `eccBridge`, with the `EthTrie` library — premined into the zerostate. Mints USDC on a proven
+- `eccBridge`, which walks receipts with the `EthTrieFast` library (CI checks it against the `EthTrie` reference) — premined into the zerostate. Mints USDC on a proven
   Ethereum deposit (`finalizeDeposit`, confirmed back by the voucher through
   `confirmDeposit`) once the deposit's block is in its anchor set, and burns
   USDC on `initiateWithdrawal`. A withdrawal without enough bridged or destination-chain inventory
@@ -43,7 +43,7 @@ permissionless — the receipt is the authorization. It hashes the RLP block
 `header` with `KECCAK256` and requires that hash in the anchor set of `chainId`
 (224 otherwise): the receipt places the event in a block, but cannot show that
 the block is canonical, and the anchor set is per chain, so a block of one chain
-does not prove a deposit on another. It then proves, with `EthTrie`, the receipt of transaction `txIndex` against the header's
+does not prove a deposit on another. It then proves, with `EthTrieFast`, the receipt of transaction `txIndex` against the header's
 `receiptsRoot` (`receiptProof` is the receipts-trie path, root first; errors
 300–305). The transaction must have succeeded (308). The deposit is read from
 log `logIndex` of that receipt — counted within the receipt, not the block-wide

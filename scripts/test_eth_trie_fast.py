@@ -84,12 +84,6 @@ def harness():
     anchor = "    function testSeed(TvmCell voucherCode"
     assert src.count(anchor) == 1
     src = src.replace(anchor, HOOKS + anchor)
-    read = "        source = bridge.read_text()\n"
-    assert src.count(read) == 1
-    src = src.replace(read, read + (
-        "        assert source.count('import \"./EthTrie.sol\";') == 1\n"
-        "        source = source.replace('import \"./EthTrie.sol\";', "
-        "'import \"./EthTrie.sol\";\\nimport \"./EthTrieFast.sol\";')\n"))
     mod = types.ModuleType("limits_with_hooks")
     mod.__file__ = str(path)
     exec(compile(src, str(path), "exec"), mod.__dict__)

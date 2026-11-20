@@ -950,8 +950,9 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
     /// @param logIndex      — index of the `Deposit` log within that receipt.
     function finalizeDeposit(uint256 chainId, bytes header, uint16 txIndex,
                              bytes[] receiptProof, uint16 logIndex) public {
-        // Every check runs before accept, within the external message's gas
-        // credit, so a refused deposit costs the bridge nothing. A deposit
+        // Every check runs before accept, so a refused deposit costs the bridge
+        // nothing: on an external message the checks run on the gas credit, on
+        // an internal one on the attached value. A deposit
         // already finalized is not refused here: it passes every check, is
         // accepted and paid for by the bridge, and ends at its existing
         // voucher without a second mint. A deposit whose check does not fit the

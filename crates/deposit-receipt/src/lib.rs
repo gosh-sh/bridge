@@ -227,20 +227,45 @@ impl DepositWitness {
     }
 
     /// An upper bound on the gas `finalizeDeposit` spends before it accepts
-    /// the message: every proof node is hashed and parsed, and every log
-    /// before `logIndex` is skipped. Fitted to eccBridge's `finalizeDeposit` in
-    /// tvm-debugger, it exceeds the measured gas by 4.7–9.3% from 3 to 7 proof
-    /// nodes and 0 to 150 logs of 0.2–1 KiB before the deposit.
+    /// the message: every proof node is hashed and parsed, every byte of the
+    /// receipt is walked, and every log before `logIndex` is skipped. Fitted
+    /// to eccBridge 1.19.0 in tvm-debugger (`scripts/measure_finalize_gas.py`),
+    /// it exceeds the measured gas by 4.3–19% from 3 to 7 proof nodes, 0 to 250
+    /// logs before the deposit and up to 44 KiB of header and nodes.
     pub fn estimated_gas(&self) -> u64 {
-        30_000
-            + 22_000 * self.receipt_proof.len() as u64
-            + 11 * self.payload_len() as u64
-            + 2_600 * u64::from(self.log_index)
+        50_500
+            + 13_250 * self.receipt_proof.len() as u64
+            + 5 * self.payload_len() as u64
+            + 1_875 * u64::from(self.log_index)
     }
 
-    /// Refuses a deposit the bridge could not accept: its check would run
-    /// out of [`AN_GAS_CREDIT`] first. That also keeps the message far below
-    /// the 64 KiB a block manager takes.
+    /// Where the deposit can be sent, by the gas its check takes.
+    pub fn gas_path(&self) -> GasPath {
+        let gas = self.estimated_gas();
+        if gas <= AN_GAS_CREDIT {
+            GasPath::External
+        } else if gas <= AN_TX_GAS_LIMIT {
+            GasPath::Wallet
+        } else {
+            GasPath::TooMuch
+        }
+    }
+
+    /// The deposit is too expensive for an external message but fits a
+    /// transaction: a wallet has to send it.
+    pub fn needs_wallet(&self) -> bool {
+        self.gas_path() == GasPath::Wallet
+    }
+
+    /// The value, in nano-shell, a wallet attaches to pay for the check: the
+    /// estimate and a quarter more, at [`AN_NANO_PER_GAS`] a gas.
+    pub fn wallet_value(&self) -> u64 {
+        let gas = self.estimated_gas();
+        (gas + gas / 4) * AN_NANO_PER_GAS
+    }
+
+    /// Refuses a deposit the bridge could not accept as an external message:
+    /// its check would run out of [`AN_GAS_CREDIT`] first.
     pub fn check_gas(&self) -> Result<(), String> {
         let gas = self.estimated_gas();
         if gas > AN_GAS_CREDIT {
@@ -255,12 +280,65 @@ impl DepositWitness {
         }
         Ok(())
     }
+
+    /// Refuses a deposit the bridge could not accept even from a wallet:
+    /// its check would run out of [`AN_TX_GAS_LIMIT`], the most a transaction
+    /// may spend.
+    pub fn check_wallet(&self) -> Result<(), String> {
+        let gas = self.estimated_gas();
+        if gas > AN_TX_GAS_LIMIT {
+            return Err(format!(
+                "checking its receipt proof ({} bytes, {} nodes, log {} of its receipt) takes up \
+                 to {gas} gas, over the {AN_TX_GAS_LIMIT} a transaction may spend",
+                self.payload_len(),
+                self.receipt_proof.len(),
+                self.log_index
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// How a deposit can reach the bridge, by the gas of its receipt check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GasPath {
+    /// Within [`AN_GAS_CREDIT`]: an external message.
+    External,
+    /// Over the credit but within [`AN_TX_GAS_LIMIT`]: an internal message
+    /// from a wallet, paid by its attached value.
+    Wallet,
+    /// Over [`AN_TX_GAS_LIMIT`]: the bridge cannot check it.
+    TooMuch,
+}
+
+/// Refuses an encoded `finalizeDeposit` message a block manager would not
+/// take: its base64 form, `base64_len` characters, is over
+/// [`MAX_MESSAGE_BASE64`].
+pub fn check_message_size(base64_len: usize) -> Result<(), String> {
+    if base64_len > MAX_MESSAGE_BASE64 {
+        return Err(format!(
+            "the message is {base64_len} characters in base64, over the {MAX_MESSAGE_BASE64} a \
+             node accepts"
+        ));
+    }
+    Ok(())
 }
 
 /// The gas an external message may spend before the contract accepts it
 /// (`gas_credit` in the Acki Nacki blockchain config). `finalizeDeposit`
 /// checks the whole deposit within it.
 pub const AN_GAS_CREDIT: u64 = 500_000;
+
+/// The most gas a transaction may spend (an internal message from a wallet).
+pub const AN_TX_GAS_LIMIT: u64 = 10_000_000;
+
+/// Nano-shell the network charges for a unit of gas.
+pub const AN_NANO_PER_GAS: u64 = 1_000;
+
+/// The longest `finalizeDeposit` message, in base64 characters, a node takes:
+/// its 64 KiB request body less room for the other fields and the block
+/// manager's token.
+pub const MAX_MESSAGE_BASE64: usize = 64_000;
 
 async fn rpc<N, P, R>(
     provider: &P,

@@ -93,20 +93,29 @@ fn witness(nodes: usize, node_len: usize, header_len: usize, log_index: u16) -> 
     }
 }
 
-/// Gas measured in tvm-debugger up to `tvm.accept()` of eccBridge's
-/// `finalizeDeposit`: (proof nodes, header plus proof bytes, logIndex, gas).
-const MEASURED: [(usize, usize, u16, u64); 11] = [
-    (3, 1_825, 0, 107_910),
-    (3, 4_966, 20, 185_366),
-    (3, 11_246, 60, 357_619),
-    (3, 17_526, 100, 510_667),
-    (3, 25_376, 150, 730_985),
-    (3, 13_016, 10, 249_961),
-    (3, 29_801, 25, 462_266),
-    (3, 46_586, 40, 674_231),
-    (7, 3_040, 0, 202_312),
-    (7, 12_461, 60, 452_021),
-    (7, 12_926, 60, 453_527),
+/// Gas measured in tvm-debugger up to `tvm.accept()` of eccBridge 1.19.0's
+/// `finalizeDeposit` (`scripts/measure_finalize_gas.py`): (proof nodes, header
+/// plus proof bytes, logIndex, gas).
+const MEASURED: [(usize, usize, u16, u64); 19] = [
+    (3, 1825, 0, 93029),     // deposit alone, block 40, transaction 17
+    (3, 4966, 20, 139130),   // 20 transfers, block 40, transaction 17
+    (3, 11246, 60, 247338),  // 60 transfers, block 40, transaction 17
+    (3, 17526, 100, 336516), // 100 transfers, block 40, transaction 17
+    (3, 25376, 150, 476748), // 150 transfers, block 40, transaction 17
+    (3, 41076, 250, 732888), // 250 transfers, block 40, transaction 17
+    (3, 1986, 0, 93198),     // deposit alone, block 3000, transaction 17
+    (3, 5127, 20, 139099),   // 20 transfers, block 3000, transaction 17
+    (3, 11407, 60, 247407),  // 60 transfers, block 3000, transaction 17
+    (3, 17687, 100, 336285), // 100 transfers, block 3000, transaction 17
+    (3, 25537, 150, 476948), // 150 transfers, block 3000, transaction 17
+    (3, 41237, 250, 733288), // 250 transfers, block 3000, transaction 17
+    (3, 31887, 1, 210563),   // one 30 KiB log, block 40, transaction 17
+    (3, 12436, 10, 154993),  // 10 logs of 1 KiB, block 40, transaction 17
+    (3, 28351, 25, 248013),  // 25 logs of 1 KiB, block 40, transaction 17
+    (3, 44266, 40, 340594),  // 40 logs of 1 KiB, block 40, transaction 17
+    (7, 2656, 0, 148369),    // deposit alone, block 3000, transaction 2999
+    (7, 12077, 60, 302203),  // 60 transfers, block 3000, transaction 2999
+    (7, 18357, 100, 391581), // 100 transfers, block 3000, transaction 2999
 ];
 
 #[test]
@@ -124,17 +133,55 @@ fn the_gas_estimate_stays_above_every_measurement_and_refuses_none_that_fits() {
                 "{nodes} nodes, {bytes} bytes, log {log_index}: refused at {estimate}, takes {gas}"
             );
         }
+        if gas > AN_GAS_CREDIT {
+            assert_eq!(w.gas_path(), GasPath::Wallet, "{estimate} vs {gas}");
+            assert!(
+                w.wallet_value() >= gas * AN_NANO_PER_GAS,
+                "{nodes} nodes, {bytes} bytes, log {log_index}: {} vs {gas}",
+                w.wallet_value()
+            );
+        }
     }
 }
 
 #[test]
-fn a_deposit_over_the_gas_credit_is_refused_and_stays_below_the_message_limit() {
+fn a_deposit_over_the_gas_credit_is_not_an_external_message() {
     assert!(witness(3, 500, 600, 60).check_gas().is_ok());
-    assert!(witness(3, 500, 600, 160).check_gas().is_err());
-    let largest = (AN_GAS_CREDIT - 30_000 - 22_000) / 11;
+    assert!(witness(3, 500, 600, 240).check_gas().is_err());
+    let largest = (AN_GAS_CREDIT - 50_500 - 13_250) / 5;
     assert!(witness(1, 0, largest as usize, 0).check_gas().is_ok());
     assert!(witness(1, 0, largest as usize + 1, 0).check_gas().is_err());
-    assert!(largest < 48 * 1024);
+}
+
+#[test]
+fn the_gas_path_has_three_outcomes() {
+    assert_eq!(witness(3, 500, 600, 100).gas_path(), GasPath::External);
+    assert_eq!(witness(3, 500, 600, 250).gas_path(), GasPath::Wallet);
+    assert!(witness(3, 500, 600, 250).needs_wallet());
+    assert_eq!(witness(3, 500, 600, 10_000).gas_path(), GasPath::TooMuch);
+    assert!(witness(3, 500, 600, 10_000).check_wallet().is_err());
+    assert!(witness(3, 500, 600, 250).check_wallet().is_ok());
+}
+
+#[test]
+fn the_wallet_value_is_the_estimate_and_a_quarter_at_a_thousand_nano_a_gas() {
+    let w = witness(3, 500, 600, 250);
+    let gas = w.estimated_gas();
+    assert_eq!(w.wallet_value(), (gas + gas / 4) * 1_000);
+}
+
+#[test]
+fn a_large_witness_is_not_refused_by_its_size_alone() {
+    let w = witness(1, 0, 50_000, 0);
+    assert!(w.payload_len() > 45_000);
+    assert!(w.check_wallet().is_ok());
+    assert_eq!(w.gas_path(), GasPath::External);
+}
+
+#[test]
+fn only_an_encoded_message_is_judged_by_size() {
+    assert!(check_message_size(64_000).is_ok());
+    assert!(check_message_size(64_001).is_err());
 }
 
 #[test]

@@ -24,8 +24,18 @@ from make_synthetic import Trie, hex_prefix, ib, nibbles, rlp  # noqa: E402
 import vectors  # noqa: E402
 
 # Both hooks answer with a digest of everything the walk selected: the whole value of a proof, the
-# whole log of a receipt (header included).
+# whole log of a receipt (header included). A log the receipt does not hold whole is refused with
+# CUT_LOG, a code of its own that neither library uses, so that it cannot pass for a refusal of the
+# walk, and a walk that returns a position past the end of the data cannot hide behind it.
+CUT_LOG = 777
 HOOKS = """
+    function _remaining(TvmSlice s) private pure returns (uint total) {
+        while (true) {
+            total += s.bits() / 8;
+            if (s.refs() == 0) return total;
+            s = s.loadRef().toSlice();
+        }
+    }
     function _digest(TvmSlice s, uint n) private pure returns (uint256 h) {
         while (n > 0) {
             uint m = math.min(n, 32);
@@ -61,6 +71,7 @@ HOOKS = """
         TvmSlice rest;
         (kind, n, hdr, rest) = EthTrie._hdr(r);
         size = hdr + n;
+        require(size <= _remaining(r), 777);
         digest = _digest(r, size);
     }
 """
@@ -171,6 +182,18 @@ def synthetic_cases(rng):
             root, proof = trie.proof(items[i][0])
             cases.append((f"inline/{width}/{count}/{size}/{i}", root, items[i][0], proof,
                           [k for k, _ in items]))
+    # a trie whose extension leads to an inline branch, and nodes that are not canonical
+    for shared in (1, 2, 3, 4, 5):
+        base = nibbles(keccak256(bytes([shared, 9])))[:shared]
+        items = [(base + [a], bytes([5 + a])) for a in (0, 1)]
+        trie = InlineTrie(items)
+        for k, _ in items:
+            root, proof = trie.proof(k)
+            cases.append((f"extension to inline/{shared}", root, k, proof, [x for x, _ in items]))
+    for width in (4, 64):
+        key = nibbles(keccak256(bytes([width])))[:width]
+        node = rlp([hex_prefix(key, True), [rng.randbytes(40)]])
+        cases.append((f"leaf with a list value/{width}", keccak256(node), key, [node], [key]))
     return cases
 
 
@@ -206,10 +229,21 @@ def log_cases(rng):
                 value = vectors.receipt(logs, tx_type=tx_type, status=status)
                 for index in sorted(set(range(min(len(logs), 6) + 2)) | {len(logs) - 1, len(logs), len(logs) + 1}):
                     if index >= 0:
-                        yield value, len(value), index
-                yield value, len(value) - 1, 0
-                yield value, len(value) + 1, 0
-                yield value[:-3], len(value), max(len(logs) - 1, 0)
+                        yield value, len(value), index, None
+                yield value, len(value) - 1, 0, None
+                yield value, len(value) + 1, 0, None
+                yield value[:-3], len(value), max(len(logs) - 1, 0), None
+                if logs and status == 1:
+                    # Cut inside the last log, asked at the index past the last: the walk steps
+                    # over the cut log and must refuse it itself.
+                    yield value[:-3], len(value), len(logs), 300
+                if len(logs) > 1 and status == 1:
+                    # Cut inside the first log, asked at each later index.
+                    first = len(rlp(list(logs[0])))
+                    start = len(value) - sum(len(rlp(list(x))) for x in logs)
+                    cut = value[:start + max(first // 2, 1)]
+                    for index in (1, 2, len(logs) - 1, len(logs)):
+                        yield cut, len(value), index, 300
 
 
 class EthTrieFastMatchesEthTrie(limits.BridgeLimits):
@@ -225,19 +259,22 @@ class EthTrieFastMatchesEthTrie(limits.BridgeLimits):
         return answers
 
     def compare(self, function, inputs):
-        """Run every (name, args) through both walks; the exit codes of the reference walk, counted,
-        and the inputs on which the two differ."""
+        """Run every (name, args[, exit code the walk itself must refuse with]) through both walks;
+        the exit codes of the reference walk, counted, and the inputs on which the two differ or on
+        which the reference does not refuse as required."""
         outcomes, mismatches = {}, []
-        for name, args in inputs:
+        for name, args, *required in inputs:
             reference, fast = self.hook(function, args)
             outcomes[reference[0]] = outcomes.get(reference[0], 0) + 1
             if reference != fast:
                 mismatches.append((name, reference, fast))
+            elif required and required[0] is not None and reference[0] != required[0]:
+                mismatches.append((name, "required", required[0], reference))
         print(f"\n{function}: {sum(outcomes.values())} inputs, EthTrie exit codes {dict(sorted(outcomes.items()))}")
         return outcomes, mismatches
 
     def test_prove_gives_the_same_answer_and_refusal(self):
-        rng = random.Random(155)
+        rng = random.Random(20260)
         inputs = []
         for case in synthetic_cases(rng):
             for name, root, key, count, proof in variants(rng, *case):
@@ -247,16 +284,16 @@ class EthTrieFastMatchesEthTrie(limits.BridgeLimits):
         outcomes, mismatches = self.compare("testProve", inputs)
         self.assertEqual(mismatches, [])
         self.assertGreater(outcomes.get(0, 0), 0)
-        for code in (302, 303, 304, 305):
+        for code in (301, 302, 303, 304, 305):
             self.assertGreater(outcomes.get(code, 0), 0, f"no input refused with {code}")
 
     def test_receipt_log_gives_the_same_answer_and_refusal(self):
         inputs = [(f"receipt of {len(value)} bytes, length {length}, log {index}",
-                   {"receipt": value.hex(), "len": str(length), "index": str(index)})
-                  for value, length, index in log_cases(random.Random(155))]
+                   {"receipt": value.hex(), "len": str(length), "index": str(index)}, required)
+                  for value, length, index, required in log_cases(random.Random(20260))]
         outcomes, mismatches = self.compare("testLog", inputs)
         self.assertEqual(mismatches, [])
-        for code in (0, 300, 301, 307, 308):
+        for code in (0, 300, 301, 307, 308, CUT_LOG):
             self.assertGreater(outcomes.get(code, 0), 0, f"no input ended with {code}")
 
     def test_two_logs_of_one_length_from_one_emitter_are_told_apart(self):

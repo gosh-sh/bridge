@@ -16,9 +16,17 @@ import "./EthTrie.sol";
 /// bytes) or an inline node (a list under 32 bytes), or a leaf or extension of
 /// two items whose first is a hex-prefix path of 1 to 33 bytes.
 ///
-/// The arithmetic in the two loops is unchecked: every length there is read
-/// from a node of at most a few hundred bytes or is bounded by `nibbles`, at
-/// most 64.
+/// The answers match `EthTrie`'s when `root` is the root of a trie built by an
+/// Ethereum node, such as the transactions or receipts root of a verified
+/// header: the hash checks carry that trust down from the root. Under a forged
+/// root a node that Ethereum never builds can be read differently by the two
+/// libraries, and `nibbles` above 64 is refused with `ERR_PATH` before any
+/// hash is checked. The caller must therefore pass a trusted `root` and a
+/// `nibbles` of its own choosing, not one taken from the proof.
+///
+/// The arithmetic in the two loops is unchecked: a length is read from an RLP
+/// header and takes at most 8 bytes, so the sums stay far below 2^256, and the
+/// nibble counts are bounded by `nibbles`, at most 64.
 library EthTrieFast {
     uint16 constant ERR_SHORT = 300;
     uint16 constant ERR_RLP = 301;

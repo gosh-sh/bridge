@@ -5,6 +5,7 @@
     { "from": "contracts/an/exchange/EthBeaconLightClient.sol", "to": "contracts/exchange/EthBeaconLightClient.sol" },
     { "from": "contracts/an/exchange/EthKeccak.sol", "to": "contracts/exchange/EthKeccak.sol" },
     { "from": "contracts/an/exchange/EthTrie.sol", "to": "contracts/exchange/EthTrie.sol" },
+    { "from": "contracts/an/exchange/EthTrieFast.sol", "to": "contracts/exchange/EthTrieFast.sol" },
     { "from": "contracts/an/exchange/ArbitrumBlockVerifier.sol", "to": "contracts/exchange/ArbitrumBlockVerifier.sol" },
     { "from": "contracts/an/exchange/ArbitrumBlockVerifierDeploy.sol", "to": "contracts/exchange/ArbitrumBlockVerifierDeploy.sol" },
     { "from": "contracts/an/exchange/modifiers/replayprotection.sol", "to": "contracts/exchange/modifiers/replayprotection.sol" },

@@ -352,6 +352,16 @@ fn classify_result(answer: ResultOfSendMessage) -> SendAnswer {
         .clone()
         .unwrap_or_else(|| "?".to_owned());
     let tx = answer.tx_hash.clone().unwrap_or_else(|| "?".to_owned());
+    // The replay and expiry codes first: a compute phase that throws always
+    // aborts, so an answer with one of them carries `aborted` too.
+    if let Some(code) = answer.exit_code.filter(|c| REPLAY_OR_EXPIRY.contains(c)) {
+        return SendAnswer::InDoubt {
+            reason: format!(
+                "the wallet's replay or expiry check answered for message {message} (exit code \
+                 {code}): it, or a later message of the wallet, may have run"
+            ),
+        };
+    }
     // A result is answered only for a transaction whose compute phase exited
     // 0 and that has no error, and it carries the transaction's `aborted`
     // (`From<ExtMsgFeedback> for ExtMsgResponse`). An aborted transaction of
@@ -368,14 +378,6 @@ fn classify_result(answer: ResultOfSendMessage) -> SendAnswer {
         };
     }
     if let Some(code) = answer.exit_code.filter(|c| *c != 0) {
-        if REPLAY_OR_EXPIRY.contains(&code) {
-            return SendAnswer::InDoubt {
-                reason: format!(
-                    "the wallet's replay or expiry check answered for message {message} (exit \
-                     code {code}): it, or a later message of the wallet, may have run"
-                ),
-            };
-        }
         return SendAnswer::WalletRefused {
             reason: format!("the wallet refused its message {message} with exit code {code}"),
         };
@@ -946,7 +948,14 @@ impl<C: IAckiNacki + 'static> WalletRead for SdkWalletRead<C> {
                 None => None,
                 Some(FinalizeVerdict::Credited {
                     callback,
-                }) => judged(&callback).map(|_| Settled::Credited),
+                }) => match judged(&callback) {
+                    Some(true) => Some(Settled::Credited),
+                    // `finalize_verdict` hands over only a callback that passed
+                    // its own success check, so this is not reached today; a
+                    // callback judged failed must never be reported credited.
+                    Some(false) => Some(Settled::CallbackFailed),
+                    None => None,
+                },
                 Some(FinalizeVerdict::VoucherExisted) => Some(Settled::VoucherExisted),
                 Some(FinalizeVerdict::VoucherNotDeployed {
                     reason,

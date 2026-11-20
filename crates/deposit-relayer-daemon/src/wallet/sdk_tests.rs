@@ -420,6 +420,21 @@ fn a_replayed_or_expired_wallet_message_is_in_doubt() {
             matches!(answer, SendAnswer::InDoubt { .. }),
             "{code}: {answer:?}"
         );
+        // A compute phase that throws always aborts: the shape a real answer
+        // with these codes has.
+        let answer = classify_send(Ok(result(Some(true), Some(code), Some(&"cd".repeat(32)))));
+        assert!(
+            matches!(answer, SendAnswer::InDoubt { .. }),
+            "{code}: {answer:?}"
+        );
+    }
+    // An aborted answer with any other exit code, or with none, is a refusal.
+    for exit_code in [Some(100), None] {
+        let answer = classify_send(Ok(result(Some(true), exit_code, Some(&"cd".repeat(32)))));
+        assert!(
+            matches!(answer, SendAnswer::WalletRefused { .. }),
+            "{exit_code:?}: {answer:?}"
+        );
     }
 }
 
@@ -617,6 +632,51 @@ async fn an_encoded_wallet_message_is_judged_by_its_real_length() {
     let msg = io.sign(&too_long, 1_000_000_000).await.unwrap();
     assert!(msg.boc_base64.len() > deposit_receipt::MAX_MESSAGE_BASE64);
     assert!(check_message_size(msg.boc_base64.len()).is_err());
+}
+
+/// The wallet path refuses a deposit whose external message is already too
+/// long without looking at the wallet's: that is sound only while the signed
+/// wallet message, which carries the same arguments in its payload plus its
+/// own header, signature and call, is the longer one.
+#[tokio::test]
+async fn the_signed_wallet_message_is_longer_than_the_external_one() {
+    use acki_nacki_interface::{TvmAckiNacki, TvmClientConfig};
+
+    use crate::submitter::{AnInterfaceSubmitter, AnSubmitConfig, AnSubmitter};
+
+    let (client, node) = (
+        Arc::new(FakeClient::default()),
+        Arc::new(FakeNode::default()),
+    );
+    let io = io(&client, &node);
+    let live = Arc::new(
+        TvmAckiNacki::connect(TvmClientConfig {
+            graphql_endpoints: vec!["http://127.0.0.1:1/graphql".to_owned()],
+            keys: generate_random_sign_keys(ctx()).unwrap(),
+            bridge_abi: bridge_abi(),
+        })
+        .unwrap(),
+    );
+    let dapp = "1a".repeat(32);
+    let submitter = AnInterfaceSubmitter::new(live, AnSubmitConfig {
+        from: format!("{dapp}::{}", "ff".repeat(32)),
+        token_bridge: format!("{dapp}::{dapp}"),
+        confirm_timeout_secs: 1,
+    });
+    for header_len in [600, 20_000] {
+        let (_, witness) = event(2, header_len);
+        let external = submitter.finalize_message_len(&witness).await.unwrap();
+        let wallet = io
+            .sign(&witness, 1_000_000_000)
+            .await
+            .unwrap()
+            .boc_base64
+            .len();
+        assert!(
+            wallet > external,
+            "header {header_len}: wallet {wallet}, external {external}"
+        );
+    }
 }
 
 /// The node config the local runs execute under is the one the gas limits of

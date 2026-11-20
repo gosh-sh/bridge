@@ -50,6 +50,7 @@ pub mod error;
 #[cfg(test)]
 mod fake_rpc;
 pub mod manual;
+pub mod measuring;
 pub mod metrics;
 pub mod redact;
 pub mod relayer;

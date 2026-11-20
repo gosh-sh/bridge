@@ -378,29 +378,23 @@ impl<C: IAckiNacki> AnInterfaceSubmitter<C> {
         chain_id: u64,
         block_hash: B256,
     ) -> Result<bool, RelayerError> {
-        let output = self
-            .client
-            .run_getter(
-                &self.config.token_bridge,
-                "isAcceptedBlockHash",
-                accepted_block_hash_params(chain_id, block_hash),
-            )
-            .await?;
-        output
-            .get("value0")
-            .and_then(serde_json::Value::as_bool)
-            .ok_or_else(|| RelayerError::other("isAcceptedBlockHash: expected a boolean value0"))
+        accepted_block_hash(
+            self.client.as_ref(),
+            &self.config.token_bridge,
+            chain_id,
+            block_hash,
+        )
+        .await
     }
 
     /// The `finalizeDeposit` call for `witness`: what [`Self::submit_witness`]
     /// sends and what [`AnSubmitter::finalize_message_len`] measures.
     fn finalize_call(&self, witness: &DepositWitness) -> Result<ContractCallRequest, RelayerError> {
-        Ok(ContractCallRequest {
-            from: ExtendedAddress::parse(&self.config.from).map_err(RelayerError::from)?,
-            to: ExtendedAddress::parse(&self.config.token_bridge).map_err(RelayerError::from)?,
-            function: "finalizeDeposit".to_string(),
-            params: witness.finalize_params(),
-        })
+        Ok(finalize_call(
+            ExtendedAddress::parse(&self.config.from).map_err(RelayerError::from)?,
+            ExtendedAddress::parse(&self.config.token_bridge).map_err(RelayerError::from)?,
+            witness,
+        ))
     }
 
     /// Waits up to `confirm_timeout_secs` for [`settle_finalize`] to reach a
@@ -768,6 +762,43 @@ fn parse_exit_code_loose(msg: &str) -> Option<i32> {
         }
     }
     None
+}
+
+/// The external `finalizeDeposit` call of `witness` from `from` to the bridge
+/// `to`: what a signer sends and what is measured before it does.
+pub(crate) fn finalize_call(
+    from: ExtendedAddress,
+    to: ExtendedAddress,
+    witness: &DepositWitness,
+) -> ContractCallRequest {
+    ContractCallRequest {
+        from,
+        to,
+        function: "finalizeDeposit".to_string(),
+        params: witness.finalize_params(),
+    }
+}
+
+/// The bridge `bridge`'s `isAcceptedBlockHash(chainId, blockHash)`, read
+/// through `client`. A read that fails, or an answer that is not a boolean,
+/// is an `Err`.
+pub(crate) async fn accepted_block_hash<C: IAckiNacki + ?Sized>(
+    client: &C,
+    bridge: &str,
+    chain_id: u64,
+    block_hash: B256,
+) -> Result<bool, RelayerError> {
+    let output = client
+        .run_getter(
+            bridge,
+            "isAcceptedBlockHash",
+            accepted_block_hash_params(chain_id, block_hash),
+        )
+        .await?;
+    output
+        .get("value0")
+        .and_then(serde_json::Value::as_bool)
+        .ok_or_else(|| RelayerError::other("isAcceptedBlockHash: expected a boolean value0"))
 }
 
 fn accepted_block_hash_params(chain_id: u64, block_hash: B256) -> serde_json::Value {

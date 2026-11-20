@@ -148,6 +148,21 @@ fn wallet_witness(deposit_id: u64) -> DepositWitness {
     w
 }
 
+/// Deposit `deposit_id`, after 6,000 empty logs in its receipt: its check
+/// takes more gas than a transaction may spend.
+fn too_much_witness(deposit_id: u64) -> DepositWitness {
+    let empty = RpcLog {
+        address: Address::repeat_byte(0x7a),
+        topics: vec![],
+        data: Default::default(),
+    };
+    let mut logs = vec![empty; 6_000];
+    logs.push(deposit_log(deposit_id, AMOUNT, RECIPIENT));
+    let w = block_witness(logs, 6_000, 9_000_000);
+    assert_eq!(w.gas_path(), GasPath::TooMuch, "{}", w.estimated_gas());
+    w
+}
+
 /// How the fakes record deposit `deposit_id` of [`EVM_BRIDGE`].
 fn deposit_arg(deposit_id: u64) -> String {
     identity_arg(&DepositIdentity {
@@ -252,12 +267,24 @@ impl FakeExternal {
 }
 
 #[async_trait]
-impl ExternalFinalize for FakeExternal {
+impl BridgeChecks for FakeExternal {
     async fn encoded_len(&self, witness: &DepositWitness) -> Result<usize, RelayerError> {
         self.record(format!("encoded_len {}", witness_arg(witness)));
         Ok(*self.len.lock().unwrap())
     }
 
+    async fn is_block_accepted(
+        &self,
+        chain_id: u64,
+        block_hash: B256,
+    ) -> Result<bool, RelayerError> {
+        self.record(format!("is_block_accepted {chain_id} {block_hash}"));
+        (*self.accepted.lock().unwrap()).map_err(|e| RelayerError::AckiNacki(e.to_owned()))
+    }
+}
+
+#[async_trait]
+impl ExternalFinalize for FakeExternal {
     async fn submit(&self, witness: &DepositWitness) -> Result<SubmitOutcome, RelayerError> {
         self.record(format!("submit {}", witness_arg(witness)));
         let mut queue = self.submits.lock().unwrap();
@@ -270,15 +297,34 @@ impl ExternalFinalize for FakeExternal {
         };
         answer.map_err(|e| RelayerError::AckiNacki(e.to_owned()))
     }
+}
 
-    async fn is_block_accepted(
-        &self,
-        chain_id: u64,
-        block_hash: B256,
-    ) -> Result<bool, RelayerError> {
-        self.record(format!("is_block_accepted {chain_id} {block_hash}"));
-        (*self.accepted.lock().unwrap()).map_err(|e| RelayerError::AckiNacki(e.to_owned()))
-    }
+/// What the clock of `finalize-one` reads in these tests: two minutes before
+/// the fake wallet's messages expire.
+const NOW: u64 = FAKE_EXPIRE_UNIX - 120;
+
+fn now() -> u64 {
+    NOW
+}
+
+/// `finalize-one` with a signer of its own, `external`.
+async fn run(
+    witness: &DepositWitness,
+    read: &dyn WalletRead,
+    wallet: Option<&dyn WalletIo>,
+    external: &FakeExternal,
+) -> Result<FinalizeOneOutcome, RelayerError> {
+    finalize_one(witness, read, wallet, External::Sender(external), now).await
+}
+
+/// `finalize-one` without a signer: `checks` only reads and measures.
+async fn run_unsigned(
+    witness: &DepositWitness,
+    read: &dyn WalletRead,
+    wallet: Option<&dyn WalletIo>,
+    checks: &FakeExternal,
+) -> Result<FinalizeOneOutcome, RelayerError> {
+    finalize_one(witness, read, wallet, External::ChecksOnly(checks), now).await
 }
 
 fn credited() -> SubmitOutcome {
@@ -358,7 +404,9 @@ async fn prove_one_writes_a_wallet_path_witness_and_names_the_value() {
     let value = expected.wallet_value();
     assert!(hint.contains(&format!("{value} nano-shell")), "{hint}");
     assert!(
-        hint.contains("finalize-one --an-wallet") && hint.contains("--an-wallet-keys"),
+        hint.contains(&format!("finalize-one --bundle-dir {}", out.display()))
+            && hint.contains("--an-wallet <dapp_id::account_id> --an-wallet-keys <keys.json>")
+            && hint.contains("needs no --an-keys-path or --an-sender"),
         "{hint}"
     );
     assert!(hint.contains("whoever sends it"), "{hint}");
@@ -419,7 +467,7 @@ async fn finalize_one_refuses_a_wallet_path_witness_without_the_wallet_flags() {
     let w = wallet_witness(8);
     let read = FakeWalletRead::new();
     let external = FakeExternal::new();
-    let err = finalize_one(&w, &read, None, &external).await.unwrap_err();
+    let err = run(&w, &read, None, &external).await.unwrap_err();
     assert!(matches!(err, RelayerError::NeedsWallet(_)), "{err:?}");
     let t = text(&err);
     assert!(
@@ -441,7 +489,7 @@ async fn finalize_one_sends_from_the_wallet_after_the_same_checks() {
     let io = FakeWalletIo::new(WALLET);
     wallet_send_credits(&io);
     let external = FakeExternal::new();
-    let outcome = finalize_one(&w, &io, Some(&io), &external).await.unwrap();
+    let outcome = run(&w, &io, Some(&io), &external).await.unwrap();
     assert_eq!(outcome, FinalizeOneOutcome::Credited {
         tx: Some(BRIDGE_TX)
     });
@@ -477,9 +525,7 @@ async fn finalize_one_sends_from_the_wallet_after_the_same_checks() {
         exit_code: Some(224),
     }));
     let external = FakeExternal::new();
-    let err = finalize_one(&w, &io, Some(&io), &external)
-        .await
-        .unwrap_err();
+    let err = run(&w, &io, Some(&io), &external).await.unwrap_err();
     assert!(matches!(err, RelayerError::AnRejected(_)), "{err:?}");
     assert!(text(&err).contains("ERR_UNKNOWN_BLOCK"), "{err}");
     sent_nothing(&external, Some(&io));
@@ -491,9 +537,7 @@ async fn on_the_wallet_path_an_unreadable_voucher_stops_the_command() {
     let io = FakeWalletIo::new(WALLET);
     io.answer_voucher_active(Err("the node does not answer"));
     let external = FakeExternal::new();
-    let err = finalize_one(&w, &io, Some(&io), &external)
-        .await
-        .unwrap_err();
+    let err = run(&w, &io, Some(&io), &external).await.unwrap_err();
     let t = text(&err);
     assert!(
         t.contains("could not be read") && t.contains("the node does not answer"),
@@ -542,9 +586,7 @@ async fn a_wallet_send_refused_not_taken_or_in_doubt_says_when_finalize_one_may_
             io.answer_await_sent(a);
         }
         let external = FakeExternal::new();
-        let err = finalize_one(&w, &io, Some(&io), &external)
-            .await
-            .unwrap_err();
+        let err = run(&w, &io, Some(&io), &external).await.unwrap_err();
         let t = text(&err);
         let id = &io.sent_message_ids()[0];
         assert_eq!(io.sent_message_ids().len(), 1, "{name}");
@@ -552,6 +594,16 @@ async fn a_wallet_send_refused_not_taken_or_in_doubt_says_when_finalize_one_may_
         assert!(
             t.contains(&FAKE_EXPIRE_UNIX.to_string())
                 && t.contains(&(FAKE_EXPIRE_UNIX + 60).to_string()),
+            "{name}: {t}"
+        );
+        // The clock reads two minutes before the message expires.
+        assert!(
+            t.contains(&format!(
+                "unix time {FAKE_EXPIRE_UNIX}, in about 120 seconds"
+            )) && t.contains(&format!(
+                "unix time {}, in about 180 seconds",
+                FAKE_EXPIRE_UNIX + 60
+            )),
             "{name}: {t}"
         );
         assert!(
@@ -578,7 +630,7 @@ async fn a_second_finalize_one_after_the_credit_succeeds_without_sending() {
     voucher_found(&read, 7, true);
     let external = FakeExternal::new().block_accepted(Ok(true));
     assert_eq!(
-        finalize_one(&w, &read, None, &external).await.unwrap(),
+        run(&w, &read, None, &external).await.unwrap(),
         FinalizeOneOutcome::AlreadyCredited
     );
     assert_eq!(external.calls(), [format!(
@@ -593,7 +645,7 @@ async fn a_second_finalize_one_after_the_credit_succeeds_without_sending() {
     voucher_found(&io, 8, true);
     let external = FakeExternal::new().block_accepted(Ok(true));
     assert_eq!(
-        finalize_one(&w, &io, Some(&io), &external).await.unwrap(),
+        run(&w, &io, Some(&io), &external).await.unwrap(),
         FinalizeOneOutcome::AlreadyCredited
     );
     assert_eq!(io.calls(), ["voucher_active", "voucher_callback"]);
@@ -603,7 +655,7 @@ async fn a_second_finalize_one_after_the_credit_succeeds_without_sending() {
     voucher_found(&read, 8, true);
     let external = FakeExternal::new().block_accepted(Ok(true));
     assert_eq!(
-        finalize_one(&w, &read, None, &external).await.unwrap(),
+        run(&w, &read, None, &external).await.unwrap(),
         FinalizeOneOutcome::AlreadyCredited
     );
     sent_nothing(&external, None);
@@ -615,7 +667,7 @@ async fn finalize_one_after_a_failed_callback_neither_sends_nor_succeeds() {
     let read = FakeWalletRead::new();
     voucher_found(&read, 7, false);
     let external = FakeExternal::new().block_accepted(Ok(true));
-    let err = finalize_one(&w, &read, None, &external).await.unwrap_err();
+    let err = run(&w, &read, None, &external).await.unwrap_err();
     assert!(needs_owner(&err, 7), "{err:?}");
     sent_nothing(&external, None);
 
@@ -623,9 +675,7 @@ async fn finalize_one_after_a_failed_callback_neither_sends_nor_succeeds() {
     let io = FakeWalletIo::new(WALLET);
     voucher_found(&io, 8, false);
     let external = FakeExternal::new().block_accepted(Ok(true));
-    let err = finalize_one(&w, &io, Some(&io), &external)
-        .await
-        .unwrap_err();
+    let err = run(&w, &io, Some(&io), &external).await.unwrap_err();
     assert!(needs_owner(&err, 8), "{err:?}");
     assert_eq!(io.calls(), ["voucher_active", "voucher_callback"]);
     sent_nothing(&external, Some(&io));
@@ -637,8 +687,8 @@ async fn finalize_one_repeats_the_same_message_for_a_failed_callback() {
     let read = FakeWalletRead::new();
     voucher_found(&read, 7, false);
     let external = FakeExternal::new();
-    let first = finalize_one(&w, &read, None, &external).await.unwrap_err();
-    let second = finalize_one(&w, &read, None, &external).await.unwrap_err();
+    let first = run(&w, &read, None, &external).await.unwrap_err();
+    let second = run(&w, &read, None, &external).await.unwrap_err();
     assert_eq!(text(&first), text(&second));
     assert!(needs_owner(&second, 7), "{second:?}");
     // A recovery mint does not record the deposit: the text cannot tell a
@@ -659,18 +709,26 @@ async fn a_credited_voucher_with_an_unaccepted_block_is_an_error() {
     let read = FakeWalletRead::new();
     voucher_found(&read, 7, true);
     let external = FakeExternal::new().block_accepted(Ok(false));
-    let err = finalize_one(&w, &read, None, &external).await.unwrap_err();
+    let err = run(&w, &read, None, &external).await.unwrap_err();
     let t = text(&err);
     assert!(
         t.contains("does not accept the witness's block") && t.contains(&w.block_hash.to_string()),
         "{t}"
     );
     assert!(!t.contains("is credited"), "{t}");
+    // A witness made again does not help a deposit whose block the bridge no
+    // longer accepts: the text says so, and where the credit shows instead.
+    assert!(
+        t.contains("may no longer accept the block of an old deposit")
+            && t.contains("cannot confirm the credit from a file")
+            && t.contains("the voucher's callback, which succeeded, is what shows it"),
+        "{t}"
+    );
     sent_nothing(&external, None);
 
     // A block whose acceptance cannot be read confirms nothing either.
     let external = FakeExternal::new().block_accepted(Err("the getter failed"));
-    let err = finalize_one(&w, &read, None, &external).await.unwrap_err();
+    let err = run(&w, &read, None, &external).await.unwrap_err();
     assert!(text(&err).contains("the getter failed"), "{err}");
     sent_nothing(&external, None);
 }
@@ -690,9 +748,7 @@ fn refused_unread(w: &DepositWitness, what: &str) -> impl std::future::Future<Ou
         voucher_found(&io, 7, true);
         let external = FakeExternal::new().block_accepted(Ok(true));
         for wallet in [None, Some(&io as &dyn WalletIo)] {
-            let err = finalize_one(&w, &read, wallet, &external)
-                .await
-                .unwrap_err();
+            let err = run(&w, &read, wallet, &external).await.unwrap_err();
             assert!(
                 text(&err).contains("does not prove a deposit"),
                 "{what}: {err}"
@@ -716,7 +772,7 @@ async fn a_changed_tx_index_in_a_credited_file_is_an_error_and_sends_nothing() {
     voucher_found(&read, 7, true);
     let external = FakeExternal::new().block_accepted(Ok(true));
     assert_eq!(
-        finalize_one(&w, &read, None, &external).await.unwrap(),
+        run(&w, &read, None, &external).await.unwrap(),
         FinalizeOneOutcome::AlreadyCredited
     );
 
@@ -782,7 +838,7 @@ async fn a_changed_log_index_to_the_receipts_second_deposit_works_on_that_deposi
     let read = FakeWalletRead::new();
     let external = FakeExternal::new().answer_submit(Ok(credited()));
     assert_eq!(
-        finalize_one(&second, &read, None, &external).await.unwrap(),
+        run(&second, &read, None, &external).await.unwrap(),
         FinalizeOneOutcome::Credited {
             tx: Some(BRIDGE_TX)
         }
@@ -815,9 +871,7 @@ async fn a_forged_file_with_a_real_deposit_id_gets_the_callbacks_details_not_its
     let read = FakeWalletRead::new();
     voucher_found(&read, 7, false);
     let external = FakeExternal::new().block_accepted(Ok(false));
-    let err = finalize_one(&forged, &read, None, &external)
-        .await
-        .unwrap_err();
+    let err = run(&forged, &read, None, &external).await.unwrap_err();
     assert!(needs_owner(&err, 7), "{err:?}");
     let t = text(&err);
     assert!(
@@ -843,7 +897,7 @@ async fn the_external_path_of_finalize_one_needs_no_wallet_settings() {
     let read = FakeWalletRead::new();
     let external = FakeExternal::new().answer_submit(Ok(credited()));
     assert_eq!(
-        finalize_one(&w, &read, None, &external).await.unwrap(),
+        run(&w, &read, None, &external).await.unwrap(),
         FinalizeOneOutcome::Credited {
             tx: Some(BRIDGE_TX)
         }
@@ -854,7 +908,7 @@ async fn the_external_path_of_finalize_one_needs_no_wallet_settings() {
     // A wallet given for a deposit an external message carries is not used.
     let io = FakeWalletIo::new(WALLET);
     let external = FakeExternal::new().answer_submit(Ok(credited()));
-    finalize_one(&w, &io, Some(&io), &external).await.unwrap();
+    run(&w, &io, Some(&io), &external).await.unwrap();
     assert_eq!(io.calls(), ["voucher_active"]);
     assert_eq!(external.names(), ["encoded_len", "submit"]);
 }
@@ -873,7 +927,7 @@ async fn an_external_send_that_meets_exit_51_after_a_failed_callback_is_an_error
     let external = FakeExternal::new()
         .answer_submit(Ok(SubmitOutcome::AlreadyFinalized))
         .block_accepted(Ok(true));
-    let err = finalize_one(&w, &read, None, &external).await.unwrap_err();
+    let err = run(&w, &read, None, &external).await.unwrap_err();
     assert!(needs_owner(&err, 7), "{err:?}");
     assert_eq!(read.calls(), [
         "voucher_active",
@@ -906,7 +960,7 @@ async fn an_external_send_after_an_unreadable_voucher_does_not_report_success_on
         let external = FakeExternal::new()
             .answer_submit(Ok(SubmitOutcome::AlreadyFinalized))
             .block_accepted(Ok(true));
-        let err = finalize_one(&w, &read, None, &external).await.unwrap_err();
+        let err = run(&w, &read, None, &external).await.unwrap_err();
         let t = text(&err);
         assert!(t.contains("not confirmed"), "{name}: {t}");
         assert!(!t.contains("is credited"), "{name}: {t}");
@@ -924,7 +978,7 @@ async fn an_external_refusal_is_an_error_and_one_whose_own_callback_failed_gives
         reason: "ERR_UNKNOWN_BLOCK — the deposit's block is not in the canonical-chain anchor set"
             .to_owned(),
     }));
-    let err = finalize_one(&w, &read, None, &external).await.unwrap_err();
+    let err = run(&w, &read, None, &external).await.unwrap_err();
     assert!(matches!(err, RelayerError::AnRejected(_)), "{err:?}");
     assert!(text(&err).contains("ERR_UNKNOWN_BLOCK"), "{err}");
 
@@ -936,8 +990,26 @@ async fn an_external_refusal_is_an_error_and_one_whose_own_callback_failed_gives
     let external = FakeExternal::new().answer_submit(Ok(SubmitOutcome::Rejected {
         reason: "confirmDeposit failed (exit_code=Some(235), aborted=true)".to_owned(),
     }));
-    let err = finalize_one(&w, &read, None, &external).await.unwrap_err();
+    let err = run(&w, &read, None, &external).await.unwrap_err();
     assert!(needs_owner(&err, 7), "{err:?}");
+
+    // The voucher cannot be read after the refusal: the refusal, and that a
+    // next run gives what the owner needs.
+    let read = FakeWalletRead::new();
+    read.answer_voucher_active(Ok(false))
+        .answer_voucher_active(Err("the node does not answer"));
+    let external = FakeExternal::new().answer_submit(Ok(SubmitOutcome::Rejected {
+        reason: "confirmDeposit failed (exit_code=Some(235), aborted=true)".to_owned(),
+    }));
+    let err = run(&w, &read, None, &external).await.unwrap_err();
+    assert!(matches!(err, RelayerError::AnRejected(_)), "{err:?}");
+    let t = text(&err);
+    assert!(
+        t.contains("confirmDeposit failed")
+            && t.contains("the node does not answer")
+            && t.contains("prints what the bridge owner needs"),
+        "{t}"
+    );
 }
 
 #[tokio::test]
@@ -948,7 +1020,7 @@ async fn finalize_one_refuses_an_external_message_too_long_for_one_request() {
     let external = FakeExternal::new()
         .message_len(too_long)
         .answer_submit(Ok(credited()));
-    let err = finalize_one(&w, &read, None, &external).await.unwrap_err();
+    let err = run(&w, &read, None, &external).await.unwrap_err();
     assert!(matches!(err, RelayerError::Unprovable(_)), "{err:?}");
     let t = text(&err);
     assert!(t.contains(&format!("over the {MAX_MESSAGE_BASE64}")), "{t}");
@@ -961,7 +1033,7 @@ async fn finalize_one_refuses_an_external_message_too_long_for_one_request() {
     // A voucher that could not be read is not said to be unspent.
     let read = FakeWalletRead::new();
     read.answer_voucher_active(Err("the node does not answer"));
-    let err = finalize_one(&w, &read, None, &external).await.unwrap_err();
+    let err = run(&w, &read, None, &external).await.unwrap_err();
     let t = text(&err);
     assert!(
         t.contains(&format!("over the {MAX_MESSAGE_BASE64}")) && !t.contains("is unspent"),
@@ -975,9 +1047,7 @@ async fn finalize_one_refuses_an_external_message_too_long_for_one_request() {
     let w = wallet_witness(8);
     let io = FakeWalletIo::new(WALLET);
     let external = FakeExternal::new().message_len(too_long);
-    let err = finalize_one(&w, &io, Some(&io), &external)
-        .await
-        .unwrap_err();
+    let err = run(&w, &io, Some(&io), &external).await.unwrap_err();
     assert!(matches!(err, RelayerError::Unprovable(_)), "{err:?}");
     assert!(
         text(&err).contains(crate::relayer::NOT_SENT_NO_PAYOUT),
@@ -985,6 +1055,215 @@ async fn finalize_one_refuses_an_external_message_too_long_for_one_request() {
     );
     assert_eq!(io.calls(), ["voucher_active"]);
     sent_nothing(&external, Some(&io));
+}
+
+#[tokio::test]
+async fn finalize_one_refuses_what_one_transaction_cannot_check() {
+    let w = too_much_witness(8);
+    let read = FakeWalletRead::new();
+    let io = FakeWalletIo::new(WALLET);
+    let external = FakeExternal::new();
+    for (read, wallet) in [
+        (&read as &dyn WalletRead, None),
+        (&io as &dyn WalletRead, Some(&io as &dyn WalletIo)),
+    ] {
+        let err = run(&w, read, wallet, &external).await.unwrap_err();
+        assert!(matches!(err, RelayerError::Unprovable(_)), "{err:?}");
+        let t = text(&err);
+        assert!(
+            t.contains("a transaction may spend") && t.contains(crate::relayer::NOT_SENT_NO_PAYOUT),
+            "{t}"
+        );
+    }
+    // The voucher read, and nothing measured, run, signed or sent.
+    assert_eq!(read.calls(), ["voucher_active"]);
+    assert_eq!(io.calls(), ["voucher_active"]);
+    assert!(external.calls().is_empty(), "{:?}", external.calls());
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// finalize-one: more ends of a send
+// ─────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn an_external_send_that_is_pending_or_fails_is_not_a_credit() {
+    let w = external_witness(7);
+    let read = FakeWalletRead::new();
+    let external = FakeExternal::new().answer_submit(Ok(SubmitOutcome::Pending {
+        reason: "ERR_PAUSED — the bridge lane is paused (setPaused); retrying until it resumes"
+            .to_owned(),
+    }));
+    let err = run(&w, &read, None, &external).await.unwrap_err();
+    let t = text(&err);
+    assert!(
+        t.contains("the credit is not confirmed: ERR_PAUSED")
+            && t.contains("finalize-one does not retry by itself"),
+        "{t}"
+    );
+
+    let external = FakeExternal::new().answer_submit(Err("connection reset"));
+    let err = run(&w, &read, None, &external).await.unwrap_err();
+    let t = text(&err);
+    assert!(
+        t.contains("sending finalizeDeposit failed, or what it led to is not known")
+            && t.contains("connection reset")
+            && t.contains("The credit is not confirmed"),
+        "{t}"
+    );
+}
+
+#[tokio::test]
+async fn an_unreadable_voucher_then_a_failed_callback_on_the_external_path_gives_the_callbacks_details(
+) {
+    let w = external_witness(7);
+    let read = FakeWalletRead::new();
+    read.answer_voucher_active(Err("the node does not answer"))
+        .answer_voucher_active(Ok(true))
+        .answer_voucher_callback(Ok(Some(callback(7, false))));
+    let external = FakeExternal::new()
+        .answer_submit(Ok(SubmitOutcome::AlreadyFinalized))
+        .block_accepted(Ok(true));
+    let err = run(&w, &read, None, &external).await.unwrap_err();
+    assert!(needs_owner(&err, 7), "{err:?}");
+    assert_eq!(external.names(), ["encoded_len", "submit"]);
+}
+
+/// The node takes the wallet's message, and the wallet's and the bridge's
+/// transactions show; the bridge transaction is `bridge`.
+fn wallet_send_reaches_the_bridge(io: &FakeWalletIo, bridge: BridgeTx) {
+    io.answer_send(SendAnswer::Accepted {
+        tx_hash: "ee".repeat(32),
+    })
+    .answer_await_sent(Ok(Some(WALLET_TX)))
+    .answer_bridge_tx(Ok(Some(bridge)));
+}
+
+fn bridge_exited(exit_code: i32) -> BridgeTx {
+    BridgeTx {
+        hash: BRIDGE_TX,
+        aborted: exit_code != 0,
+        exit_code: Some(exit_code),
+    }
+}
+
+#[tokio::test]
+async fn a_wallet_send_that_meets_exit_51_is_judged_by_the_voucher() {
+    let w = wallet_witness(8);
+    for (name, success, accepted) in [
+        ("callback failed", false, true),
+        ("credited, block not accepted", true, false),
+        ("credited", true, true),
+    ] {
+        let io = FakeWalletIo::new(WALLET);
+        wallet_send_reaches_the_bridge(&io, bridge_exited(0));
+        // Absent when it is checked, twice, and there once the message ran:
+        // the voucher's constructor had run before (exit 51).
+        io.answer_settle(Ok(Some(Settled::VoucherExisted)))
+            .answer_voucher_active(Ok(false))
+            .answer_voucher_active(Ok(false))
+            .answer_voucher_active(Ok(true))
+            .answer_voucher_callback(Ok(Some(callback(8, success))));
+        let external = FakeExternal::new().block_accepted(Ok(accepted));
+        let result = run(&w, &io, Some(&io), &external).await;
+        assert_eq!(io.sent_message_ids().len(), 1, "{name}");
+        match name {
+            "callback failed" => {
+                assert!(needs_owner(result.as_ref().unwrap_err(), 8), "{result:?}")
+            },
+            "credited, block not accepted" => {
+                let t = text(result.as_ref().unwrap_err());
+                assert!(
+                    t.contains("does not accept the witness's block")
+                        && t.contains("This run sent its message"),
+                    "{t}"
+                );
+            },
+            _ => assert_eq!(result.unwrap(), FinalizeOneOutcome::AlreadyCredited),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_wallet_send_the_bridge_refuses_or_whose_voucher_is_not_deployed_is_an_error() {
+    let w = wallet_witness(8);
+    let io = FakeWalletIo::new(WALLET);
+    wallet_send_reaches_the_bridge(&io, bridge_exited(224));
+    let err = run(&w, &io, Some(&io), &FakeExternal::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, RelayerError::AnRejected(_)), "{err:?}");
+    assert!(
+        text(&err).contains("ERR_UNKNOWN_BLOCK") && text(&err).contains("exit_code=224"),
+        "{err}"
+    );
+    assert!(!io.calls().contains(&"settle"), "{:?}", io.calls());
+
+    let io = FakeWalletIo::new(WALLET);
+    wallet_send_reaches_the_bridge(&io, bridge_exited(0));
+    io.answer_settle(Ok(Some(Settled::VoucherNotDeployed {
+        reason: "DepositVoucher deploy failed; nothing was minted".to_owned(),
+    })));
+    let err = run(&w, &io, Some(&io), &FakeExternal::new())
+        .await
+        .unwrap_err();
+    let t = text(&err);
+    assert!(
+        t.contains("its voucher was not deployed: DepositVoucher deploy failed")
+            && t.contains("Nothing was credited"),
+        "{t}"
+    );
+    assert_eq!(io.sent_message_ids().len(), 1);
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// finalize-one without a signer of its own
+// ─────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn the_wallet_path_runs_to_a_send_without_a_signer() {
+    let w = wallet_witness(8);
+    let io = FakeWalletIo::new(WALLET);
+    wallet_send_credits(&io);
+    let checks = FakeExternal::new();
+    assert_eq!(
+        run_unsigned(&w, &io, Some(&io), &checks).await.unwrap(),
+        FinalizeOneOutcome::Credited {
+            tx: Some(BRIDGE_TX)
+        }
+    );
+    assert_eq!(io.sent_message_ids().len(), 1);
+    // The external message measured, as with a signer.
+    assert_eq!(checks.names(), ["encoded_len"]);
+}
+
+#[tokio::test]
+async fn an_external_path_witness_without_a_signer_is_refused_and_nothing_is_sent() {
+    let w = external_witness(7);
+    let io = FakeWalletIo::new(WALLET);
+    let checks = FakeExternal::new().answer_submit(Ok(credited()));
+    for (read, wallet) in [
+        (&FakeWalletRead::new() as &dyn WalletRead, None),
+        (&io as &dyn WalletRead, Some(&io as &dyn WalletIo)),
+    ] {
+        let err = run_unsigned(&w, read, wallet, &checks).await.unwrap_err();
+        let t = text(&err);
+        assert!(
+            t.contains("an external message carries this deposit")
+                && t.contains("--an-keys-path <keys.json> --an-sender <dapp_id::account_id>")
+                && t.contains("Nothing was sent"),
+            "{t}"
+        );
+    }
+    assert_eq!(checks.names(), ["encoded_len", "encoded_len"]);
+    sent_nothing(&checks, Some(&io));
+    // An existing voucher is judged without a signer as with one.
+    let read = FakeWalletRead::new();
+    voucher_found(&read, 7, true);
+    let checks = FakeExternal::new().block_accepted(Ok(true));
+    assert_eq!(
+        run_unsigned(&w, &read, None, &checks).await.unwrap(),
+        FinalizeOneOutcome::AlreadyCredited
+    );
 }
 
 // ─────────────────────────────────────────────────────────────────────

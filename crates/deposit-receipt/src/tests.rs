@@ -81,6 +81,64 @@ fn a_live_mantle_block_whose_deposit_receipt_has_no_version_rebuilds_its_root() 
     assert_eq!(types, [0, OP_DEPOSIT_TX_TYPE as u64].into());
 }
 
+#[test]
+fn the_walk_reaches_every_receipt_of_the_live_blocks_including_the_typed_ones() {
+    // Every receipt of a real block, whatever its type (legacy, 0x2, the OP
+    // Stack deposit 0x7e, the Arbitrum 0x6a), is reached from the real
+    // `receiptsRoot`: log 0 is the fixture's own, the receipt has none, or it
+    // failed.
+    let mut walked = std::collections::BTreeSet::new();
+    for (block, receipts) in [
+        (BLOCK, RECEIPTS),
+        (
+            include_str!("fixtures/base_sepolia_55363630_block.json"),
+            include_str!("fixtures/base_sepolia_55363630_receipts.json"),
+        ),
+        (
+            include_str!("fixtures/mantle_102932123_block.json"),
+            include_str!("fixtures/mantle_102932123_receipts.json"),
+        ),
+    ] {
+        let header: Header = serde_json::from_str(block).unwrap();
+        let mut receipts: Vec<RpcReceipt> = serde_json::from_str(receipts).unwrap();
+        receipts.sort_by_key(|r| r.transaction_index);
+        let values: Vec<Vec<u8>> = receipts.iter().map(RpcReceipt::trie_value).collect();
+        for (index, receipt) in receipts.iter().enumerate() {
+            let (root, receipt_proof) = receipt_proof(&values, index);
+            assert_eq!(root, header.inner.receipts_root);
+            let w = DepositWitness {
+                chain_id: 1,
+                block_number: header.inner.number,
+                block_hash: header.hash,
+                header: alloy::rlp::encode(&header.inner).into(),
+                tx_index: index.try_into().unwrap(),
+                receipt_proof,
+                log_index: 0,
+            };
+            match receipt.logs.first() {
+                _ if !receipt.succeeded() => assert_eq!(
+                    w.proven_log().unwrap_err(),
+                    "the transaction failed: the bridge proves only a successful receipt",
+                    "receipt {index}"
+                ),
+                Some(expected) => {
+                    let log = w.proven_log().unwrap();
+                    assert_eq!(log.address, expected.address, "receipt {index}");
+                    assert_eq!(log.topics, expected.topics, "receipt {index}");
+                    assert_eq!(log.data, expected.data, "receipt {index}");
+                },
+                None => assert_eq!(
+                    w.proven_log().unwrap_err(),
+                    "log 0 is past the end of the receipt's 0 logs",
+                    "receipt {index}"
+                ),
+            }
+            walked.insert(receipt.ty.map_or(0, |t| t.to::<u64>()));
+        }
+    }
+    assert_eq!(walked, [0, 2, 0x6a, u64::from(OP_DEPOSIT_TX_TYPE)].into());
+}
+
 fn witness(nodes: usize, node_len: usize, header_len: usize, log_index: u16) -> DepositWitness {
     DepositWitness {
         chain_id: 1,
@@ -930,11 +988,13 @@ fn a_deposit_the_bridge_cannot_mint_is_refused() {
         verify(with_word(0, word(u64::MAX))),
         Ok(identity(bridge(), 7))
     );
-    // An amount over the bridge's uint64, no amount, no recipient, no emitter.
+    // An amount over the bridge's uint64, no amount, no recipient, no emitter,
+    // no token.
     let over = B256::left_padding_from(&[1, 0, 0, 0, 0, 0, 0, 0, 0]);
     assert!(verify(with_word(0, over)).is_err());
     assert!(verify(with_word(0, B256::ZERO)).is_err());
     assert!(verify(with_word(1, B256::ZERO)).is_err());
+    assert!(verify(with_word(3, B256::ZERO)).is_err());
     assert!(verify(deposit_log(Address::ZERO, 7)).is_err());
 }
 

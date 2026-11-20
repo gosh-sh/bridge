@@ -342,8 +342,8 @@ impl DepositWitness {
     /// node the one its parent refers to. The receipt in the leaf must be a
     /// success, and its log `log_index` a `Deposit` of the one shape the
     /// bridge reads, checked as [`check_deposit_log`] checks it, with an
-    /// amount the bridge can mint (above zero, within `uint64`), a recipient
-    /// and an emitter.
+    /// amount the bridge can mint (above zero, within `uint64`), a recipient,
+    /// a token and an emitter.
     ///
     /// Left to the caller: whether `block_hash` is an accepted block of
     /// `chain_id`, and what depends on the bridge's state: whether it is
@@ -377,6 +377,9 @@ impl DepositWitness {
         }
         if log.data[32..64].iter().all(|b| *b == 0) {
             return Err(refuse("it names no recipient".into()));
+        }
+        if log.data[96..128].iter().all(|b| *b == 0) {
+            return Err(refuse("it names no token".into()));
         }
         if log.address == Address::ZERO {
             return Err(refuse("its emitter is the zero address".into()));

@@ -233,15 +233,19 @@ impl DepositWitness {
     /// Fitted to eccBridge 1.19.0 in tvm-debugger
     /// (`scripts/measure_finalize_gas.py`) on proofs of 3 and 7 nodes, up to
     /// 250 logs before the deposit, logs from 24 to 1,061 bytes and one of
-    /// 30 KiB. It is at least 4% above every measured shape, and a deposit
-    /// that measures 5% under [`AN_GAS_CREDIT`] or less is never sent through
-    /// a wallet. The gas of a log steps with the alignment of its cells, not
-    /// smoothly with its size, so a linear estimate carries that slack, and
-    /// the shapes it exceeds most are the cheap ones.
+    /// 30 KiB. It is at least 4% above every measured shape. Of the measured
+    /// shapes whose logs average 60 bytes or more, none that measures 5% under
+    /// [`AN_GAS_CREDIT`] or less is sent through a wallet. Cheaper logs are:
+    /// 190 to 230 logs of 24 bytes, measured 437,000 to 442,000 gas, 12–13%
+    /// under the credit, are estimated over it. The gas of a log
+    /// steps with the alignment of its cells, not smoothly with its size, so
+    /// a linear estimate carries that slack, and the shapes it exceeds most
+    /// are the cheap ones.
     ///
-    /// The measurements were taken on a bridge with few accepted blocks;
-    /// 1,000 more add about 100 gas, and each level of the dictionary of a
-    /// larger set costs one cell load, which the margin also covers.
+    /// The measurements were taken on a bridge with few accepted blocks. The
+    /// lookup of the block hash costs more in a larger set: about 1,000 gas
+    /// at 1,000 accepted blocks and about 100 more for each doubling, so about
+    /// 2,000 at a million. The margin also covers that.
     pub fn estimated_gas(&self) -> u64 {
         55_600
             + 14_000 * self.receipt_proof.len() as u64

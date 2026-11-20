@@ -23,6 +23,7 @@ Set SOLD_0_80_1, SOLD_0_81 and TVM_DEBUGGER as for test_an_bridge_limits.py
 
     python3 scripts/measure_finalize_gas.py
 """
+import random
 import unittest
 
 import test_an_bridge_limits as limits
@@ -37,13 +38,16 @@ DEEP_TRANSFER_COUNTS = (0, 60, 100, 150, 250)
 DATA_LOG_COUNTS = (10, 25, 40)
 # One topic and `size - 59` bytes of data make a log of `size` bytes once encoded.
 TIGHT_LOG_SIZES = (123, 127, 131, 135, 139)
-# The estimate is near 495,000 gas at these counts: 20 + 32 + data bytes, plus encoding.
-BOUNDARY_GAS = 495_000
-SMALL_BASE_GAS = 99_375
-DEEP_BASE_GAS = 156_530
-GAS_PER_LOG = 1_875
-GAS_PER_BYTE = 5
-ACCEPTED_BLOCKS = 1000
+# Targets for picking how many logs to put before the deposit so that a shape lands just under the
+# 500,000-gas credit: a rough cost of the empty deposit receipt (3 nodes, 7 nodes), and of a log and a
+# byte. They only choose the counts and need not track the formula `estimated_gas` is fitted to.
+TARGET_GAS = 495_000
+TARGET_BASE_GAS_SMALL = 99_375
+TARGET_BASE_GAS_DEEP = 156_530
+TARGET_GAS_PER_LOG = 1_875
+TARGET_GAS_PER_BYTE = 5
+# Sizes of the set of accepted block hashes the effect of its size is measured at.
+ACCEPTED_BLOCK_SIZES = (1000, 3000, 7000)
 
 EMITTER = b"\x66" * 20
 TOPIC = b"\x55" * 32
@@ -63,7 +67,7 @@ def encoded_len(log):
 
 
 def count_near_boundary(log, base_gas):
-    return (BOUNDARY_GAS - base_gas) // (GAS_PER_LOG + GAS_PER_BYTE * encoded_len(log))
+    return (TARGET_GAS - base_gas) // (TARGET_GAS_PER_LOG + TARGET_GAS_PER_BYTE * encoded_len(log))
 
 
 def shapes():
@@ -84,16 +88,20 @@ def shapes():
     for size in TIGHT_LOG_SIZES:
         log = data_log(size - 59)
         assert encoded_len(log) == size
-        n = count_near_boundary(log, SMALL_BASE_GAS)
+        n = count_near_boundary(log, TARGET_BASE_GAS_SMALL)
         yield f"{n} logs of {size} B", [log] * n, SMALL_BLOCK, 17
     for size in TIGHT_LOG_SIZES:
         log = data_log(size - 59)
-        n = count_near_boundary(log, DEEP_BASE_GAS)
+        n = count_near_boundary(log, TARGET_BASE_GAS_DEEP)
         yield f"{n} logs of {size} B", [log] * n, LARGE_BLOCK, DEEP_TRANSACTION
     for what, log, n in (("no topic, no data", (EMITTER, [], b""), 200),
                          ("one topic, no data", (EMITTER, [TOPIC], b""), 150),
                          ("four topics, no data", (EMITTER, [TOPIC] * 4, b""), 150)):
         yield f"{n} logs of {encoded_len(log)} B ({what})", [log] * n, SMALL_BLOCK, 17
+    # Cheap logs under the credit that the estimate still sends to a wallet.
+    log = (EMITTER, [], b"")
+    yield f"230 logs of {encoded_len(log)} B (no topic, no data)", [log] * 230, SMALL_BLOCK, 17
+    yield f"190 logs of {encoded_len(log)} B (no topic, no data)", [log] * 190, LARGE_BLOCK, DEEP_TRANSACTION
 
 
 class Measure(limits.BridgeLimits):
@@ -115,15 +123,25 @@ class Measure(limits.BridgeLimits):
             print(f"    ({nodes}, {size}, {len(before)}, {gas}), // {what}, block {txs}, transaction {tx_index}")
 
     def test_many_accepted_blocks(self):
-        """The same shape on a bridge with few accepted block hashes and with many."""
+        """One vector, submitted again after the set of accepted block hashes has grown. The keys
+        are spread over all 256 bits, as the hashes of real blocks are."""
         self.call("testStopAtAccept")
-        before = [limits.TRANSFER_LOG] * 150
-        few = self.measure(500_001, before, SMALL_BLOCK, 17)[2]
-        for i in range(ACCEPTED_BLOCKS):
-            self.call("testAnchor", {"chainId": "1", "blockHash": str(2**200 + i * 7919)})
-        many = self.measure(500_002, before, SMALL_BLOCK, 17)[2]
-        print(f"\n# 150 transfers: {few} gas with a few accepted blocks, {many} with {ACCEPTED_BLOCKS} more "
-              f"({many - few:+d})")
+        v = vectors.synthetic(vectors.receipt([limits.TRANSFER_LOG] * 150 + [deposit_log(500_001)]))
+        self.anchor(v)
+
+        def gas():
+            return self.submit(v, log_index=150, expect=limits.ACCEPT_REACHED)["gas_used"]
+
+        few = gas()
+        print(f"\n# 150 transfers, one vector: {gas()} again; {few} gas with a few accepted blocks")
+        rng = random.Random(1)
+        total = 0
+        for size in ACCEPTED_BLOCK_SIZES:
+            while total < size:
+                self.call("testAnchor", {"chainId": "1", "blockHash": str(rng.getrandbits(256))})
+                total += 1
+            now = gas()
+            print(f"# {total} accepted blocks more: {now} gas ({now - few:+d})", flush=True)
 
 
 # The bridge tests of the base class are test_an_bridge_limits.py's own.

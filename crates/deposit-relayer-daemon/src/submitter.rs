@@ -804,7 +804,7 @@ mod tests {
             confirm_timeout_secs: 1,
         });
         let ev = event(4);
-        let big = MockWitnessBuilder::with_header_len(48 * 1024).witness_for(&ev);
+        let big = MockWitnessBuilder::with_header_len(100_000).witness_for(&ev);
         assert!(matches!(
             sub.submit(&ev, &big).await,
             Err(RelayerError::Unprovable(_))

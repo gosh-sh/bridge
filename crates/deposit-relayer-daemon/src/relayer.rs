@@ -1859,7 +1859,7 @@ mod tests {
         let submitter = Arc::new(MockAnSubmitter::accepting());
         let mut relayer = make_relayer(
             source,
-            Arc::new(MockWitnessBuilder::with_header_len(48 * 1024)),
+            Arc::new(MockWitnessBuilder::with_header_len(100_000)),
             submitter.clone(),
             dir.path().join("state.json"),
         );

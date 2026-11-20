@@ -75,7 +75,7 @@ pub fn pre_send(
 }
 
 /// Where the run goes after step 8.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FinalizeExit {
     /// Step 9; with `via_events` only the bridge's events can confirm it.
     ToCredit {
@@ -84,6 +84,12 @@ pub enum FinalizeExit {
     },
     /// The bridge does not know the anchored block: back to step 6.
     BackToAnchor,
+    /// The external message is longer than one request can carry. Nothing
+    /// was sent, and the record is as it was before the attempt.
+    TooLarge {
+        /// What is over which limit.
+        reason: String,
+    },
 }
 
 /// What step 8 needs to know about the deposit and the bridge.
@@ -330,6 +336,9 @@ async fn attempts(
                  will be confirmed by the bridge's DepositFinalized event",
             );
         }
+        // What the record says before this attempt, for a message that turns
+        // out too long to send.
+        let before = (rec.stage, rec.finalize.clone());
         if rec.stage != OpStage::Finalizing {
             rec.stage = OpStage::Finalizing;
             rec.finalize = Some(FinalizeInfo {
@@ -394,19 +403,25 @@ async fn attempts(
                     format!("finalizeDeposit could not be sent: {message}"),
                 ));
             },
-            // Nothing left the process and the same deposit never gets shorter.
+            // Nothing left the process and the same deposit never gets
+            // shorter: take back the record of this attempt, so that it does
+            // not claim a send, and let the caller close the operation.
             Reaction::TooLarge {
-                message,
+                reason,
             } => {
-                return Err(CliError::deposit(
-                    ExitCode::DepositUnprovable,
-                    Stage::Finalize,
-                    Some(&op),
-                    format!(
-                        "the deposit is on chain but the Acki Nacki bridge cannot finalize it \
-                         from its receipt: {message}. The deposit is in the EVM bridge"
-                    ),
-                ));
+                in_doubt.store(earlier, Ordering::SeqCst);
+                rec.stage = before.0;
+                rec.finalize = before.1;
+                store.write(rec).map_err(|e| {
+                    not_sent(
+                        &op,
+                        earlier,
+                        format!("cannot take back the record of the finalize attempt: {e}"),
+                    )
+                })?;
+                return Ok(FinalizeExit::TooLarge {
+                    reason,
+                });
             },
             // No verdict: it may have executed, so it stays in doubt.
             Reaction::Retry => {

@@ -782,9 +782,9 @@ async fn encode_finalize(
     .and_then(|(message, expires)| {
         // A node refuses a request body over its limit, and the gas estimate
         // no longer bounds the witness's size.
-        crate::deposit::limits::check_message_size(message.len()).map_err(|e| {
+        deposit_receipt::check_message_size(message.len()).map_err(|reason| {
             FinalizeSend::TooLarge {
-                message: e.to_string(),
+                reason,
             }
         })?;
         Ok((message, expires))
@@ -1372,8 +1372,8 @@ mod tests {
         let long = encode(50_000).await;
         match long {
             Err(FinalizeSend::TooLarge {
-                message,
-            }) => assert!(message.contains("base64"), "{message}"),
+                reason,
+            }) => assert!(reason.contains("base64"), "{reason}"),
             other => panic!("expected TooLarge, got {other:?}"),
         }
     }

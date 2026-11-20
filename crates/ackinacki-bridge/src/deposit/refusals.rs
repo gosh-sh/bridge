@@ -69,8 +69,8 @@ pub enum FinalizeSend {
     /// nothing left the process, and the same deposit encodes to the same
     /// length every time.
     TooLarge {
-        /// The reason, as [`crate::deposit::limits::Unfinalizable`] states it.
-        message: String,
+        /// What is over which limit.
+        reason: String,
     },
 }
 
@@ -102,8 +102,8 @@ pub enum Reaction {
     },
     /// The message cannot be sent at its size, now or later; terminal.
     TooLarge {
-        /// The reason, as [`crate::deposit::limits::Unfinalizable`] states it.
-        message: String,
+        /// What is over which limit.
+        reason: String,
     },
 }
 
@@ -172,9 +172,9 @@ pub fn react(s: &FinalizeSend) -> Reaction {
             message: message.clone(),
         },
         FinalizeSend::TooLarge {
-            message,
+            reason,
         } => Reaction::TooLarge {
-            message: message.clone(),
+            reason: reason.clone(),
         },
         FinalizeSend::Executed {
             aborted: false,

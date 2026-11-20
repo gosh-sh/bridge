@@ -1536,6 +1536,14 @@ async fn walk(
                                     via_events,
                                 }
                             },
+                            FinalizeExit::TooLarge {
+                                reason,
+                            } => {
+                                let n = Negative::Unprovable(limits::Unfinalizable::TooLarge {
+                                    reason,
+                                });
+                                return Err(negative(d, store, rec, n).await);
+                            },
                             FinalizeExit::BackToAnchor => {
                                 ui.warn(&format!(
                                     "the bridge no longer accepts the deposit's block (224); \
@@ -3016,10 +3024,7 @@ mod tests {
             .lock()
             .unwrap()
             .push_back(crate::deposit::refusals::FinalizeSend::TooLarge {
-                message: limits::Unfinalizable::TooLarge {
-                    reason: "the message is 70000 characters in base64".into(),
-                }
-                .to_string(),
+                reason: "the message is 70000 characters in base64".into(),
             });
         let a = w.approve_hash();
         w.wallet.send_results.extend([Ok(a), Ok(h)]);
@@ -3030,8 +3035,28 @@ mod tests {
         let m = e.to_string();
         assert!(m.contains("no message can finalize it"), "{m}");
         assert!(m.contains("in base64"), "{m}");
+        assert!(m.contains("Give the bridge operator:"), "{m}");
         assert!(!m.contains("mint"), "{m}");
         assert_eq!(*w.an.sent.lock().unwrap(), 1, "the one attempt");
+        // Nothing left the process: the record is closed and counts no send.
+        let op = e.op_id().unwrap().to_string();
+        let rec = Store::open(&p.state_dir).unwrap().load(&op).unwrap();
+        assert_eq!(rec.stage, OpStage::Failed);
+        assert!(rec.finalize.is_none(), "{:?}", rec.finalize);
+        // A later failure of the operation is not a send that may have
+        // executed.
+        let later = in_doubt(
+            &rec,
+            err(ExitCode::AnWaitTimeout, Stage::Anchor, &op, "late"),
+        );
+        assert_eq!(later.exit_code(), ExitCode::AnWaitTimeout, "{later}");
+        // A resume answers from the record: nothing built, encoded or sent.
+        let target = OpRef::Op(op);
+        let (p, d) = resuming_on_the_real_clock(&w, &target);
+        let again = resume(&p, &d, &target, None).await.unwrap_err();
+        assert_eq!(again.exit_code(), ExitCode::DepositUnprovable, "{again}");
+        assert_eq!(w.witness_builds(), 1, "not built again");
+        assert_eq!(*w.an.sent.lock().unwrap(), 1, "not sent again");
     }
 
     #[tokio::test]

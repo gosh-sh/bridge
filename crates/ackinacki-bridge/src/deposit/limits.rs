@@ -105,14 +105,6 @@ pub fn check_gas(witness: &deposit_receipt::DepositWitness) -> Result<(), Unfina
     }
 }
 
-/// Refuses an encoded external `finalizeDeposit` message longer than one
-/// request can carry; `base64_len` is its length in base64 characters.
-pub fn check_message_size(base64_len: usize) -> Result<(), Unfinalizable> {
-    deposit_receipt::check_message_size(base64_len).map_err(|reason| Unfinalizable::TooLarge {
-        reason,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,13 +164,16 @@ mod tests {
     }
 
     #[test]
-    fn a_message_over_one_request_cannot_be_finalized() {
-        assert_eq!(
-            check_message_size(deposit_receipt::MAX_MESSAGE_BASE64),
-            Ok(())
+    fn a_message_over_one_request_is_a_proof_no_message_can_carry() {
+        let reason = deposit_receipt::check_message_size(deposit_receipt::MAX_MESSAGE_BASE64 + 1)
+            .unwrap_err();
+        let e = Unfinalizable::TooLarge {
+            reason,
+        };
+        assert!(
+            e.to_string().starts_with("no message can finalize it"),
+            "{e}"
         );
-        let e = check_message_size(deposit_receipt::MAX_MESSAGE_BASE64 + 1).unwrap_err();
-        assert!(matches!(e, Unfinalizable::TooLarge { .. }), "{e}");
         assert!(e.to_string().contains("base64"), "{e}");
     }
 }

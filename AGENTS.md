@@ -261,6 +261,11 @@ run one on its own:
   `eth-light-client-prover`, `deposit-relayer-daemon`, `eth-light-client-relayer`,
   `bridge-snark-utils`, `frontend`.
 
+The tests of `crates/acki-nacki-interface` behind its `tvm-sdk` feature (`src/tvm_client.rs`) are run
+by no command of the root workspace: the root workspace builds that crate without the feature, and with
+it the root graph does not build (the note on `make lint` in the `Makefile`). The code they cover is
+exercised through `crates/deposit-relayer-daemon`'s suite, which builds the crate with the feature.
+
 `crates/bridge-circuits` is different: `bridge-circuits.yaml` runs its fast + heavy `#[test]`
 suites automatically on every PR and every push to `main`, so that sub-workspace is *not* in the
 uncovered set above. What still needs a manual run is the `#[ignore]`d `test_real_prover_*` tests

@@ -46,6 +46,9 @@ assigns it when the release is tagged.
   gas: 149 ERC-20 transfers of 157 bytes before the `Deposit`, 126 when it sits at the end of a large
   block (the size of the other logs decides, not only their number). A larger one needs a message from
   a wallet, up to 10,000,000 gas and 64,000 base64 characters; beyond that no message finalizes it.
+  `deposit-relayer` records a deposit whose header and proof exceed 48,000 bytes as unprovable, and
+  `ackinacki-bridge` refuses it, before encoding anything; `deposit-relayer` retries, as `proof_failed`, a
+  deposit whose message it cannot encode to measure.
 - `ackinacki-bridge deposit` exit 35 for a receipt check over 500,000 gas now says the operator's
   `deposit-relayer` wallet finalizes it (or anyone with `prove-one` and `finalize-one --an-wallet`); a
   deposit no message can finalize (a check over 10,000,000 gas, or an external message over 64,000
@@ -54,13 +57,17 @@ assigns it when the release is tagged.
   (`AN_WALLET_KEYS`) sends such a deposit from an `UpdateCustodianMultisigWallet_v2` of one custodian,
   paid from the wallet's balance: keep it funded. `--wallet-max-sends-per-day`
   (`WALLET_MAX_SENDS_PER_DAY`, default 20, `0` = off) and two sends per deposit cap the spending. Without a
-  wallet such a deposit waits in `wallet_deposit_ids` until the daemon starts with one.
-- `deposit-relayer` `state.json` gains `wallet_deposit_ids`, `wallet_attempts` and
-  `wallet_send_times_unix`: do not downgrade the relayer while a wallet attempt is open or a deposit
-  waits for a wallet.
+  wallet such a deposit waits in `wallet_deposit_ids` until the daemon starts with one. Such a deposit is
+  looked at again no sooner than 30 seconds while its send is in doubt, and 60 seconds while its voucher has
+  no callback found or a read or check before its send fails (the other waits: operator runbook §10).
+- `deposit-relayer` `state.json` gains `wallet_deposit_ids`, `wallet_attempts`,
+  `wallet_send_times_unix` and, in each entry of `outstanding_deposits`, `wallet_sends`,
+  `wallet_last_refusal` and `wallet_releases`: do not downgrade the relayer while a wallet attempt is
+  open or a deposit waits for a wallet.
 - `deposit-relayer finalize-one --an-wallet <addr> --an-wallet-keys <file>` (command line only) sends
-  from any `UpdateCustodianMultisigWallet_v2` of one custodian; `prove-one` writes the witness of such
-  a deposit and prints the value the wallet attaches.
+  from any `UpdateCustodianMultisigWallet_v2` of one custodian, and waits up to 60 seconds for what the
+  wallet's message led to; a non-zero exit after a send says when to run it again (operator runbook
+  §10). `prove-one` writes the witness of such a deposit and prints the value the wallet attaches.
 - `deposit-relayer` metrics `deposit_relayer_wallet_deposits`, `deposit_relayer_wallet_attempts_open`,
   `deposit_relayer_wallet_sends_total` and the `deposit_relayer_ticks_total` outcomes `wallet_waiting`,
   `wallet_needed` and `needs_owner`; `deposit_relayer_parked_deposits` also counts deposits whose voucher
@@ -84,7 +91,7 @@ assigns it when the release is tagged.
 ### Fixes
 
 - `deposit-relayer finalize-one` checks the witness and the deposit's voucher before it sends, and
-  exits 0 only for a confirmed credit.
+  exits 0 only for a credit the voucher's callback confirms, after an external send too.
 - `eth-lc-relayer daemon` records a checkpoint already on chain after a refused `submitUpdate`
   instead of resending it for ever.
 - Acki Nacki call errors carry the contract's `exit_code=N`: `deposit-relayer` waits out

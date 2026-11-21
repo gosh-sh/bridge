@@ -8,11 +8,12 @@ a Halo2 proof) throughout. After merge, replace this stamp with the merge commit
 section 1 and sections 5, 6 and 8 retain their original verification against
 `6f5de05c5f21e9938fae00b99ec925e2b4e81087` rather than a fresh verification.
 
-Sections 10 and 11 (the wallet path and the recovery mint) are checked against `f87371db`:
+Sections 10 and 11 (the wallet path and the recovery mint) are checked against base commit
+`f55659c89417680fb37e03f6142a329cbaaf3c06` plus this change, pending a merge-commit stamp after merge:
 `crates/deposit-relayer-daemon/src/`, `crates/deposit-receipt/src/lib.rs` and
 `contracts/an/exchange/eccBridge.sol`.
 
-covers: `crates/deposit-relayer-daemon/src/`, `scripts/ursus/deposit-relayer.{service,env.example}`
+covers: `crates/deposit-relayer-daemon/src/`, `scripts/ursus/deposit-relayer.{service,env.example}`, `crates/deposit-receipt/src/lib.rs`, `contracts/an/exchange/eccBridge.sol`, `docker/compose.wallet.yaml`
 
 How to run the EVM → Acki Nacki deposit relayer so that it does not get stuck, does not
 skip anyone, and gets back on its feet after a crash, a redeploy or a lost host. It
@@ -314,7 +315,7 @@ recommendations, not tested values.
 | `deposit_relayer_attempts_since_progress >= 3` | the last failed outstanding id's attempt count; it resets when *any* later id finalizes, so it is not a stuck-queue signal on its own |
 | `deposit_relayer_parked_deposits > 0` | manual finish needed (§3), or the bridge owner (§11) when the log says the voucher's callback failed |
 | `deposit_relayer_wallet_deposits > 0` | deposits wait for a wallet: set `AN_WALLET` and restart, or finish them by hand (§10) |
-| `deposit_relayer_wallet_attempts_open > 0` for longer than 120 s (a wallet message's lifetime) plus the index's delay, a few minutes in all | a send from the wallet is not settled and nothing new is sent for that deposit; each retry of that deposit warns with the message id, the wallet and the age (§10) |
+| `deposit_relayer_wallet_attempts_open > 0` for longer than 120 s (a wallet message's lifetime) plus 60 s plus the index's delay, a few minutes in all | a send from the wallet is not settled and nothing new is sent for that deposit; each retry of that deposit warns with the message id, the wallet and the age (§10) |
 | `increase(deposit_relayer_wallet_sends_total[24h])` close to `WALLET_MAX_SENDS_PER_DAY` | the wallet is spending at its cap; each send is paid for |
 | `increase(deposit_relayer_ticks_total{outcome="an_pending"}[30m]) > 10` | AN slow, unreachable, or the lane paused |
 | `increase(deposit_relayer_eth_get_logs_total{outcome="error"}[15m]) > 0` | the Ethereum RPC is refusing log queries |
@@ -420,8 +421,9 @@ SHELL reserve it tops itself up from (`minBalance` and `targetBalance` of the v2
 value above plus fees. Set `AN_WALLET` and `AN_WALLET_KEYS` (§2; with Docker, `docker/compose.wallet.yaml`
 mounts the key file). The daemon checks the wallet before its first tick and exits with the reason if it
 fails. A wallet that fails the check, or a key file that cannot be read, stops the whole daemon, not only the
-wallet path, and it does so with `WALLET_MAX_SENDS_PER_DAY=0` too: leave `AN_WALLET` unset to run without a
-wallet. The deposit's own send is judged by a local run on the wallet's current state first; one that would fail
+wallet path, and it does so with `WALLET_MAX_SENDS_PER_DAY=0` too. To run without a wallet, unset both `AN_WALLET` and
+`AN_WALLET_KEYS`; with Docker, also drop `compose.wallet.yaml` (from the `-f` options or from `COMPOSE_FILE`),
+because it sets `AN_WALLET_KEYS`, and `AN_WALLET_KEYS` without `AN_WALLET` is refused. The deposit's own send is judged by a local run on the wallet's current state first; one that would fail
 (the wallet is short) is not sent and waits 60 seconds.
 
 **Caps.** At most `WALLET_MAX_SENDS_PER_DAY` sends in any 24 hours (default 20), and at most 2 per deposit.
@@ -448,7 +450,7 @@ finalization.
 `message_id`, `expire_unix`, `wallet`, `reserved_unix`, `sent`), nothing new is sent for that deposit, other
 deposits go on, each retry of that deposit warns with the message id, the wallet and the age, and
 `deposit_relayer_wallet_attempts_open` is above 0. A wallet message lives 120 seconds
-(`WALLET_MESSAGE_LIFETIME_SECS`); an attempt normally closes within that lifetime plus the index's delay. The relayer settles it from the wallet and the message id
+(`WALLET_MESSAGE_LIFETIME_SECS`); an attempt normally closes after that lifetime, then 60 seconds, then the index's delay. The relayer settles it from the wallet and the message id
 recorded with it, so it can be settled after a restart, and with another wallet configured.
 
 **Without a wallet.** The deposit goes to `wallet_deposit_ids` (`wallet_needed`, `deposit_relayer_wallet_deposits`),

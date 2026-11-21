@@ -67,7 +67,7 @@ assigns it when the release is tagged.
   callback failed (they need the bridge owner, `crates/deposit-relayer-daemon/docs/operator_runbook.md`).
   `deposit_relayer_outstanding_deposits` no longer counts deposits waiting for a wallet: adjust alerts on it.
 - `deposit-relayer daemon`: a wallet that fails the start check, or an unreadable `AN_WALLET_KEYS` file, stops
-  the whole daemon, also with `WALLET_MAX_SENDS_PER_DAY=0`; leave `AN_WALLET` unset to run without a wallet.
+  the whole daemon, also with `WALLET_MAX_SENDS_PER_DAY=0`; to run without a wallet, unset both `AN_WALLET` and `AN_WALLET_KEYS` (with Docker, also drop `compose.wallet.yaml`, which sets `AN_WALLET_KEYS`).
 - `deposit-relayer daemon` builds the witness of a deposit whose voucher is already active before judging it:
   catching up over finalized deposits needs the EVM RPC to still serve their receipts, else they show as
   `proof_failed`.

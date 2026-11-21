@@ -200,7 +200,7 @@ from the operator's wallet, paid for by the wallet. Without a wallet the deposit
    so make it that user's own, mode `0600`, like the other keys. A file that user cannot read
    passes `docker compose config` and stops the daemon at start.
 3. Set `AN_WALLET=<dapp_id>::<account_id>` in `$BRIDGE_OPT/env/deposit-relayer.env`, and
-   optionally `WALLET_MAX_SENDS_PER_DAY` (default 20, `0` turns the wallet path off). The override
+   optionally `WALLET_MAX_SENDS_PER_DAY` (default 20; `0` turns sending off, the wallet is still checked at start). The override
    sets `AN_WALLET_KEYS`.
 4. Start the service with both files, from this directory:
 
@@ -212,8 +212,13 @@ from the operator's wallet, paid for by the wallet. Without a wallet the deposit
    require each other, so the daemon refuses to start and `restart: unless-stopped` restarts it in a loop,
    and no deposit is finalized. To make every command pick the override up, the Upgrade steps included,
    put `COMPOSE_FILE=compose.yaml:compose.wallet.yaml` in `docker/.env` and run `docker compose`
-   from this directory without `-f`. `COMPOSE_FILE` is ignored when `-f` is given, and it is not read
-   when the command runs from another directory with `--project-directory`.
+   from this directory without `-f`. `COMPOSE_FILE` is ignored when `-f` is given, and it is read from the
+   project directory's `.env` when the command runs from another directory with `--project-directory`, but
+   its paths then resolve against the working directory and the command fails (`compose file "compose.yaml" set
+   by COMPOSE_FILE environment variable is invalid: stat …/compose.yaml: no such file or directory`): run
+   `docker compose` from this directory. To run the service without the wallet again, remove
+   `compose.wallet.yaml` from `COMPOSE_FILE` and from the `-f` options, and unset `AN_WALLET` in the env
+   file: `AN_WALLET_KEYS` without `AN_WALLET` is refused.
 
 The daemon checks the wallet at start (active, version 2, one custodian, the key given) and exits
 with the reason if it fails. The runbook has the caps, the waits and what to do with a deposit that

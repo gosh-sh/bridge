@@ -10,19 +10,27 @@
 //! sent; and the command reports a credit only for a voucher callback found
 //! and successful.
 
-use std::path::{Path, PathBuf};
+use std::{
+    ops::ControlFlow,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
-use acki_nacki_interface::IAckiNacki;
+use acki_nacki_interface::{types::TxHash, IAckiNacki};
 use alloy::primitives::{B256, U256};
 use async_trait::async_trait;
 use deposit_receipt::{check_message_size, GasPath, WitnessIdentity, AN_GAS_CREDIT};
+use tokio::time::Instant;
 use tracing::{info, warn};
 
 use crate::{
     dirs::prepare_dir,
     error::RelayerError,
     relayer::NOT_SENT_NO_PAYOUT,
-    submitter::{classify_exit, AnInterfaceSubmitter, AnSubmitter, SubmitOutcome},
+    submitter::{
+        classify_exit, settle_timeout, AnInterfaceSubmitter, AnSubmitter, SubmitOutcome,
+        SETTLE_POLL,
+    },
     supported_chains::supported_deposit_chain_name,
     types::DepositEvent,
     voucher::DepositIdentity,
@@ -264,8 +272,10 @@ fn deposit_name(found: &WitnessIdentity) -> String {
 /// needed on both paths. `wallet` only when `--an-wallet` and
 /// `--an-wallet-keys` are given; `None` for the external path. `external`
 /// sends only when the command has a signer of its own. `now`: the clock, in
-/// unix seconds. Nothing here keeps state: there is no attempt record and no
-/// cap.
+/// unix seconds. `confirm_timeout_secs`: how long the outcome of a send from
+/// the wallet is looked for once the wallet's transaction shows, as
+/// [`AnSubmitConfig::confirm_timeout_secs`] is for the external path's send.
+/// Nothing here keeps state: there is no attempt record and no cap.
 ///
 /// In this order:
 ///
@@ -280,15 +290,20 @@ fn deposit_name(found: &WitnessIdentity) -> String {
 ///    external message is measured, then sent; a deposit only a wallet can send
 ///    has its external message measured first (the wallet's is longer still),
 ///    and is sent from `wallet` after the daemon's checks ([`flow::prepare`]),
-///    without a cap.
+///    without a cap. A message too long by its header and proof alone is
+///    refused before anything is encoded.
 ///
-/// After a send, an existing voucher (exit 51) is judged as in step 2.
+/// After a send, an existing voucher (exit 51) is judged as in step 2, and a
+/// credit by the external send is confirmed by the voucher's strict reads.
+///
+/// [`AnSubmitConfig::confirm_timeout_secs`]: crate::submitter::AnSubmitConfig::confirm_timeout_secs
 pub async fn finalize_one(
     witness: &DepositWitness,
     read: &dyn WalletRead,
     wallet: Option<&dyn WalletIo>,
     external: External<'_>,
     now: fn() -> u64,
+    confirm_timeout_secs: u64,
 ) -> Result<FinalizeOneOutcome, RelayerError> {
     let deposit = Deposit::of(witness)?;
     let checks = external.checks();
@@ -356,7 +371,9 @@ pub async fn finalize_one(
                     witness.wallet_value()
                 )));
             };
-            deposit.send_from_wallet(io, checks, now).await
+            deposit
+                .send_from_wallet(io, checks, now, settle_timeout(confirm_timeout_secs))
+                .await
         },
     }
 }
@@ -476,7 +493,8 @@ impl<'a> Deposit<'a> {
         }
     }
 
-    /// The external message, sent once. Exit 51 is never a credit by
+    /// The external message, sent once. Its settling is a credit only once the
+    /// voucher's strict reads confirm it. Exit 51 is never a credit by
     /// itself: another sender may have deployed the voucher between the
     /// check and the run, and the check may not have read at all.
     async fn send_external(
@@ -494,9 +512,31 @@ impl<'a> Deposit<'a> {
         match outcome {
             SubmitOutcome::Finalized {
                 tx_hash,
-            } => Ok(FinalizeOneOutcome::Credited {
-                tx: tx_hash,
-            }),
+            } => {
+                // The external path's settling reads leniently: a missing abort
+                // flag as "not aborted", a missing exit code as success. The
+                // credit is confirmed by the voucher's strict reads.
+                let why = match flow::voucher_outcome(read, &self.id).await {
+                    Ok(VoucherOutcome::Credited) => {
+                        return Ok(FinalizeOneOutcome::Credited {
+                            tx: tx_hash,
+                        })
+                    },
+                    Ok(VoucherOutcome::Absent) => "the voucher reads as absent".to_owned(),
+                    Ok(VoucherOutcome::Unconfirmed) => {
+                        "the voucher's callback is not found yet".to_owned()
+                    },
+                    Ok(VoucherOutcome::CallbackFailed(_)) => {
+                        "the voucher's callback reads as failed".to_owned()
+                    },
+                    Err(e) => format!("the voucher could not be read: {e}"),
+                };
+                Err(RelayerError::other(format!(
+                    "{deposit}: the message this run sent was followed to a successful callback, \
+                     but the deposit's voucher does not confirm it: {why}. The credit is not \
+                     confirmed. Run finalize-one again later: {RUN_AGAIN}"
+                )))
+            },
             SubmitOutcome::AlreadyFinalized => match flow::voucher_outcome(read, &self.id).await {
                 Ok(VoucherOutcome::Absent) => Err(RelayerError::other(format!(
                     "{deposit}: the message this run sent met an existing voucher (exit 51), but \
@@ -540,8 +580,30 @@ impl<'a> Deposit<'a> {
         }
     }
 
+    /// What the wallet's transaction `wallet_tx` led to. While that is in
+    /// doubt it is looked at again every [`SETTLE_POLL`] until `settle` is
+    /// over, as the external path waits for the outcome of its own send; then
+    /// the last answer stands. A read that fails ends the looking.
+    async fn follow_wallet_tx(
+        &self,
+        read: &dyn WalletRead,
+        wallet_tx: &TxHash,
+        settle: Duration,
+    ) -> Result<AttemptFate, RelayerError> {
+        let deadline = Instant::now() + settle;
+        loop {
+            let fate = flow::after_wallet_tx(read, &self.id, wallet_tx).await?;
+            if !matches!(fate, AttemptFate::InDoubt { .. }) || Instant::now() >= deadline {
+                return Ok(fate);
+            }
+            tokio::time::sleep(SETTLE_POLL).await;
+        }
+    }
+
     /// The daemon's checks before a send from the wallet, the send, and what
-    /// it led to. No attempt is recorded and no cap applies. A message the
+    /// it led to. No attempt is recorded and no cap applies, and nothing is
+    /// sent twice. Once the wallet's transaction shows, what it led to is
+    /// waited for up to `settle` ([`Self::follow_wallet_tx`]). A message the
     /// node may still run is not followed by another: the error says when a
     /// next run may send.
     async fn send_from_wallet(
@@ -549,6 +611,7 @@ impl<'a> Deposit<'a> {
         io: &dyn WalletIo,
         checks: &dyn BridgeChecks,
         now: fn() -> u64,
+        settle: Duration,
     ) -> Result<FinalizeOneOutcome, RelayerError> {
         let msg = match flow::prepare(io, &self.id, self.witness).await {
             Ok(Prepared::Ready(msg)) => msg,
@@ -590,16 +653,23 @@ impl<'a> Deposit<'a> {
             answer = ?answer,
             "handed finalizeDeposit from the wallet to the node",
         );
-        let fate = match flow::after_send(io, &self.id, &msg, answer).await {
-            Ok(fate) => fate,
-            Err(e) => {
-                return Err(may_still_run(
-                    io,
-                    &msg,
-                    now,
-                    format!("what the wallet's message led to could not be read: {e}"),
-                ))
+        let unread = |e: RelayerError| {
+            may_still_run(
+                io,
+                &msg,
+                now,
+                format!("what the wallet's message led to could not be read: {e}"),
+            )
+        };
+        let (fate, wallet_tx) = match flow::wallet_tx_of_send(io, &msg, answer).await {
+            Ok(ControlFlow::Break(fate)) => (fate, None),
+            Ok(ControlFlow::Continue(wallet_tx)) => {
+                match self.follow_wallet_tx(io, &wallet_tx, settle).await {
+                    Ok(fate) => (fate, Some(wallet_tx)),
+                    Err(e) => return Err(unread(e)),
+                }
             },
+            Err(e) => return Err(unread(e)),
         };
         match fate {
             AttemptFate::Credited {
@@ -637,12 +707,25 @@ impl<'a> Deposit<'a> {
             )),
             AttemptFate::InDoubt {
                 reason,
-            } => Err(may_still_run(
-                io,
-                &msg,
-                now,
-                format!("what the wallet's message led to is not known: {reason}"),
-            )),
+            } => Err(match wallet_tx {
+                // The message ran in the wallet, and what it led to stayed out
+                // of sight for the whole settle time.
+                Some(wallet_tx) => RelayerError::other(format!(
+                    "{}: the wallet sent message {} in its transaction {}, and what it led to is \
+                     not visible yet, {} seconds on: {reason}. The credit is not confirmed. Run \
+                     finalize-one again later: {RUN_AGAIN}",
+                    self.name(),
+                    msg.message_id,
+                    hex::encode(wallet_tx),
+                    settle.as_secs(),
+                )),
+                None => may_still_run(
+                    io,
+                    &msg,
+                    now,
+                    format!("what the wallet's message led to is not known: {reason}"),
+                ),
+            }),
             AttemptFate::AbsenceConfirmed => Err(RelayerError::other(format!(
                 "message {} of wallet {} was confirmed never to have run; nothing was credited. \
                  Run finalize-one again: {RUN_AGAIN}",

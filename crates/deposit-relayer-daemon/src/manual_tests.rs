@@ -307,6 +307,10 @@ fn now() -> u64 {
     NOW
 }
 
+/// How long `finalize-one` looks for the outcome of a send in these tests:
+/// what the command is given by default, as the external path is.
+const CONFIRM_TIMEOUT_SECS: u64 = 60;
+
 /// `finalize-one` with a signer of its own, `external`.
 async fn run(
     witness: &DepositWitness,
@@ -314,7 +318,15 @@ async fn run(
     wallet: Option<&dyn WalletIo>,
     external: &FakeExternal,
 ) -> Result<FinalizeOneOutcome, RelayerError> {
-    finalize_one(witness, read, wallet, External::Sender(external), now).await
+    finalize_one(
+        witness,
+        read,
+        wallet,
+        External::Sender(external),
+        now,
+        CONFIRM_TIMEOUT_SECS,
+    )
+    .await
 }
 
 /// `finalize-one` without a signer: `checks` only reads and measures.
@@ -324,13 +336,29 @@ async fn run_unsigned(
     wallet: Option<&dyn WalletIo>,
     checks: &FakeExternal,
 ) -> Result<FinalizeOneOutcome, RelayerError> {
-    finalize_one(witness, read, wallet, External::ChecksOnly(checks), now).await
+    finalize_one(
+        witness,
+        read,
+        wallet,
+        External::ChecksOnly(checks),
+        now,
+        CONFIRM_TIMEOUT_SECS,
+    )
+    .await
 }
 
 fn credited() -> SubmitOutcome {
     SubmitOutcome::Finalized {
         tx_hash: Some(BRIDGE_TX),
     }
+}
+
+/// No voucher when it is checked; after this run's external send, the
+/// deposit's voucher with its callback found and successful.
+fn voucher_credited_after_the_send(read: &FakeWalletRead, deposit_id: u64) {
+    read.answer_voucher_active(Ok(false))
+        .answer_voucher_active(Ok(true))
+        .answer_voucher_callback(Ok(Some(callback(deposit_id, true))));
 }
 
 fn text(e: &RelayerError) -> String {
@@ -618,6 +646,112 @@ async fn a_wallet_send_refused_not_taken_or_in_doubt_says_when_finalize_one_may_
     }
 }
 
+/// The node took the message and the wallet's transaction showed: what it led
+/// to is looked at again every [`SETTLE_POLL`] while it is in doubt, as the
+/// external path follows its own send, and the first answer not in doubt is
+/// the command's.
+#[tokio::test(start_paused = true)]
+async fn a_wallet_send_whose_outcome_shows_late_is_waited_for() {
+    let w = wallet_witness(8);
+    let io = FakeWalletIo::new(WALLET);
+    io.answer_send(SendAnswer::Accepted {
+        tx_hash: "ee".repeat(32),
+    })
+    .answer_await_sent(Ok(Some(WALLET_TX)))
+    .answer_bridge_tx(Ok(None))
+    .answer_bridge_tx(Ok(None))
+    .answer_bridge_tx(Ok(Some(bridge_exited(0))))
+    .answer_settle(Ok(Some(Settled::Credited)));
+    let started = tokio::time::Instant::now();
+    let outcome = run(&w, &io, Some(&io), &FakeExternal::new()).await;
+    assert_eq!(outcome.unwrap(), FinalizeOneOutcome::Credited {
+        tx: Some(BRIDGE_TX)
+    });
+    assert_eq!(io.args("bridge_tx").len(), 3);
+    assert_eq!(started.elapsed(), 2 * SETTLE_POLL);
+    assert_eq!(io.sent_message_ids().len(), 1);
+}
+
+/// What the wallet's message led to stays out of sight for the whole settle
+/// time: the command ends non-zero, says the wallet sent the message and to run
+/// it again later, and sends nothing more.
+#[tokio::test(start_paused = true)]
+async fn a_wallet_send_whose_outcome_stays_out_of_sight_ends_after_the_settle_time() {
+    let w = wallet_witness(8);
+    let io = FakeWalletIo::new(WALLET);
+    io.answer_send(SendAnswer::Accepted {
+        tx_hash: "ee".repeat(32),
+    })
+    .answer_await_sent(Ok(Some(WALLET_TX)));
+    let started = tokio::time::Instant::now();
+    let err = run(&w, &io, Some(&io), &FakeExternal::new())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        started.elapsed(),
+        std::time::Duration::from_secs(CONFIRM_TIMEOUT_SECS)
+    );
+    let looks = CONFIRM_TIMEOUT_SECS / SETTLE_POLL.as_secs() + 1;
+    assert_eq!(io.args("bridge_tx").len() as u64, looks);
+    let t = text(&err);
+    let id = &io.sent_message_ids()[0];
+    assert!(
+        t.contains(&format!("the wallet sent message {id}"))
+            && t.contains(&hex::encode(WALLET_TX))
+            && t.contains("not visible yet"),
+        "{t}"
+    );
+    assert!(
+        t.contains("The credit is not confirmed")
+            && t.contains("Run finalize-one again later")
+            && t.contains("reads the deposit's voucher before it sends anything"),
+        "{t}"
+    );
+    assert!(!t.contains("do not run finalize-one"), "{t}");
+    assert!(!t.contains("is credited"), "{t}");
+    assert_eq!(io.sent_message_ids().len(), 1);
+}
+
+/// A wallet's transaction that did not show is not waited for: the message may
+/// still run until it expires, and the command says when it may run again.
+#[tokio::test(start_paused = true)]
+async fn a_wallet_send_whose_own_transaction_did_not_show_is_not_waited_for() {
+    let w = wallet_witness(8);
+    for (name, answer, await_sent) in [
+        (
+            "not shown",
+            SendAnswer::Accepted {
+                tx_hash: "ee".repeat(32),
+            },
+            Some(Ok(None)),
+        ),
+        (
+            "in doubt",
+            SendAnswer::InDoubt {
+                reason: "MESSAGE_EXPIRED".to_owned(),
+            },
+            None,
+        ),
+    ] {
+        let io = FakeWalletIo::new(WALLET);
+        io.answer_send(answer);
+        if let Some(a) = await_sent {
+            io.answer_await_sent(a);
+        }
+        let started = tokio::time::Instant::now();
+        let err = run(&w, &io, Some(&io), &FakeExternal::new())
+            .await
+            .unwrap_err();
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO, "{name}");
+        assert!(io.args("bridge_tx").is_empty(), "{name}: {:?}", io.calls());
+        assert!(
+            text(&err).contains("do not run finalize-one for this deposit again before"),
+            "{name}: {err}"
+        );
+        assert_eq!(io.sent_message_ids().len(), 1, "{name}");
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────
 // finalize-one: an existing voucher
 // ─────────────────────────────────────────────────────────────────────
@@ -836,6 +970,7 @@ async fn a_changed_log_index_to_the_receipts_second_deposit_works_on_that_deposi
         ..first.clone()
     };
     let read = FakeWalletRead::new();
+    voucher_credited_after_the_send(&read, 9);
     let external = FakeExternal::new().answer_submit(Ok(credited()));
     assert_eq!(
         run(&second, &read, None, &external).await.unwrap(),
@@ -845,7 +980,10 @@ async fn a_changed_log_index_to_the_receipts_second_deposit_works_on_that_deposi
     );
     // Its voucher is the second deposit's, and the message sent carries the
     // second deposit's log.
-    assert_eq!(read.args("voucher_active"), [deposit_arg(9)]);
+    assert_eq!(read.args("voucher_active"), [
+        deposit_arg(9),
+        deposit_arg(9)
+    ]);
     assert_eq!(external.calls(), [
         format!("encoded_len {}", witness_arg(&second)),
         format!("submit {}", witness_arg(&second)),
@@ -895,6 +1033,7 @@ async fn a_forged_file_with_a_real_deposit_id_gets_the_callbacks_details_not_its
 async fn the_external_path_of_finalize_one_needs_no_wallet_settings() {
     let w = external_witness(7);
     let read = FakeWalletRead::new();
+    voucher_credited_after_the_send(&read, 7);
     let external = FakeExternal::new().answer_submit(Ok(credited()));
     assert_eq!(
         run(&w, &read, None, &external).await.unwrap(),
@@ -902,15 +1041,68 @@ async fn the_external_path_of_finalize_one_needs_no_wallet_settings() {
             tx: Some(BRIDGE_TX)
         }
     );
-    assert_eq!(read.calls(), ["voucher_active"]);
+    assert_eq!(read.calls(), [
+        "voucher_active",
+        "voucher_active",
+        "voucher_callback"
+    ]);
     assert_eq!(external.names(), ["encoded_len", "submit"]);
 
-    // A wallet given for a deposit an external message carries is not used.
+    // A wallet given for a deposit an external message carries is not used:
+    // only its reader is.
     let io = FakeWalletIo::new(WALLET);
+    voucher_credited_after_the_send(&io, 7);
     let external = FakeExternal::new().answer_submit(Ok(credited()));
     run(&w, &io, Some(&io), &external).await.unwrap();
-    assert_eq!(io.calls(), ["voucher_active"]);
+    assert_eq!(io.calls(), [
+        "voucher_active",
+        "voucher_active",
+        "voucher_callback"
+    ]);
     assert_eq!(external.names(), ["encoded_len", "submit"]);
+}
+
+/// The external path's settling reads a missing abort flag as "not aborted"
+/// and a missing exit code as success: a credit by this run's own send is
+/// confirmed by the voucher's strict reads, and anything else is a credit not
+/// confirmed.
+#[tokio::test]
+async fn an_external_send_settled_as_finalized_is_a_credit_only_when_its_voucher_confirms_it() {
+    let w = external_witness(7);
+    type After = fn(&FakeWalletRead);
+    let cases: [(&str, After); 4] = [
+        ("callback not found", |r| {
+            r.answer_voucher_active(Ok(true))
+                .answer_voucher_callback(Ok(None));
+        }),
+        ("no voucher", |r| {
+            r.answer_voucher_active(Ok(false));
+        }),
+        ("callback failed", |r| {
+            r.answer_voucher_active(Ok(true))
+                .answer_voucher_callback(Ok(Some(callback(7, false))));
+        }),
+        ("unreadable", |r| {
+            r.answer_voucher_active(Err("the node does not answer"));
+        }),
+    ];
+    for (name, after) in cases {
+        let read = FakeWalletRead::new();
+        // No voucher when it is checked; after the send, as the case says.
+        read.answer_voucher_active(Ok(false));
+        after(&read);
+        let external = FakeExternal::new().answer_submit(Ok(credited()));
+        let err = run(&w, &read, None, &external).await.unwrap_err();
+        let t = text(&err);
+        assert!(
+            t.contains("The credit is not confirmed")
+                && t.contains("Run finalize-one again later")
+                && t.contains("reads the deposit's voucher before it sends anything"),
+            "{name}: {t}"
+        );
+        assert!(!t.contains("is credited"), "{name}: {t}");
+        assert_eq!(external.names(), ["encoded_len", "submit"], "{name}");
+    }
 }
 
 #[tokio::test]

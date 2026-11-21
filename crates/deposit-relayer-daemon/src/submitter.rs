@@ -400,8 +400,7 @@ impl<C: IAckiNacki> AnInterfaceSubmitter<C> {
     /// Waits up to `confirm_timeout_secs` for [`settle_finalize`] to reach a
     /// verdict.
     async fn settle(&self, root: &TxHash) -> Result<SubmitOutcome, RelayerError> {
-        let deadline =
-            Instant::now() + Duration::from_secs(self.config.confirm_timeout_secs.max(1));
+        let deadline = Instant::now() + settle_timeout(self.config.confirm_timeout_secs);
         let mut last_error = None;
         loop {
             match settle_finalize(self.client.as_ref(), root).await {
@@ -744,7 +743,14 @@ async fn settle_finalize<C: IAckiNacki>(
 }
 
 /// Interval between looks at the voucher and `confirmDeposit` transactions.
-const SETTLE_POLL: Duration = Duration::from_secs(2);
+pub(crate) const SETTLE_POLL: Duration = Duration::from_secs(2);
+
+/// How long the outcome of a sent `finalizeDeposit` is looked for:
+/// `confirm_timeout_secs` ([`AnSubmitConfig::confirm_timeout_secs`]), and at
+/// least a second.
+pub(crate) fn settle_timeout(confirm_timeout_secs: u64) -> Duration {
+    Duration::from_secs(confirm_timeout_secs.max(1))
+}
 
 fn parse_exit_code_loose(msg: &str) -> Option<i32> {
     if let Some(c) = acki_nacki_interface::parse_exit_code_from_message(msg) {

@@ -624,6 +624,7 @@ async fn send_one<C: IAckiNacki + 'static>(
         io.as_ref().map(|io| io as &dyn WalletIo),
         external,
         unix_now_secs,
+        an_cfg.confirm_timeout_secs,
     )
     .await?)
 }
@@ -1616,6 +1617,7 @@ mod tests {
             io.as_ref().map(|io| io as &dyn WalletIo),
             manual::External::Sender(&external),
             unix_now_secs,
+            cfg.confirm_timeout_secs,
         )
         .await
         .unwrap_err();

@@ -6,6 +6,8 @@
 //! never frees an attempt and never reports a credit: the caller keeps an open
 //! attempt open, as for [`AttemptFate::InDoubt`], and sends nothing.
 
+use std::ops::ControlFlow;
+
 use acki_nacki_interface::types::TxHash;
 use alloy::primitives::U256;
 use deposit_receipt::check_message_size;
@@ -122,53 +124,68 @@ pub async fn sign_checked(
     Ok(Prepared::Ready(msg))
 }
 
-/// What a send led to, from the node's answer to `msg`. A refusal, a message
-/// the node did not take and an answer in doubt end here, with no wait for a
-/// transaction. An accepted message is followed to the wallet's transaction,
-/// awaited by `msg` and the answer's `tx_hash`, and on to
-/// [`after_wallet_tx`].
+/// What a send led to, from the node's answer to `msg`: [`wallet_tx_of_send`],
+/// then, once the wallet's transaction showed, [`after_wallet_tx`].
 pub async fn after_send(
     io: &dyn WalletIo,
     id: &DepositIdentity,
     msg: &SignedSend,
     answer: SendAnswer,
 ) -> Result<AttemptFate, RelayerError> {
+    match wallet_tx_of_send(io, msg, answer).await? {
+        ControlFlow::Continue(wallet_tx) => after_wallet_tx(io, id, &wallet_tx).await,
+        ControlFlow::Break(fate) => Ok(fate),
+    }
+}
+
+/// The first half of [`after_send`]: the node's answer to `msg`, followed as
+/// far as the wallet's transaction. A refusal, a message the node did not take
+/// and an answer in doubt end here, with no wait for a transaction, and so
+/// does an accepted message whose transaction did not show: `Break` with the
+/// send's fate. An accepted message is followed to the wallet's transaction,
+/// awaited by `msg` and the answer's `tx_hash`: `Continue` with it, the
+/// message having run in the wallet.
+pub async fn wallet_tx_of_send(
+    io: &dyn WalletIo,
+    msg: &SignedSend,
+    answer: SendAnswer,
+) -> Result<ControlFlow<AttemptFate, TxHash>, RelayerError> {
     let tx_hash = match answer {
         SendAnswer::WalletRefused {
             reason,
         } => {
-            return Ok(AttemptFate::WalletRefused {
+            return Ok(ControlFlow::Break(AttemptFate::WalletRefused {
                 reason,
-            })
+            }))
         },
         SendAnswer::NotTaken {
             reason,
         } => {
-            return Ok(AttemptFate::NotTaken {
+            return Ok(ControlFlow::Break(AttemptFate::NotTaken {
                 reason,
-            })
+            }))
         },
         SendAnswer::InDoubt {
             reason,
         } => {
-            return Ok(AttemptFate::InDoubt {
+            return Ok(ControlFlow::Break(AttemptFate::InDoubt {
                 reason,
-            })
+            }))
         },
         SendAnswer::Accepted {
             tx_hash,
         } => tx_hash,
     };
-    match io.await_sent(msg, &tx_hash).await? {
-        Some(wallet_tx) => after_wallet_tx(io, id, &wallet_tx).await,
-        None => Ok(AttemptFate::InDoubt {
+    Ok(match io.await_sent(msg, &tx_hash).await? {
+        Some(wallet_tx) => ControlFlow::Continue(wallet_tx),
+        None => ControlFlow::Break(AttemptFate::InDoubt {
             reason: format!(
                 "the node took message {} (transaction {tx_hash}), but the wallet's transaction \
                  did not show in time",
                 msg.message_id
             ),
         }),
-    }
+    })
 }
 
 /// The part both paths share: from the wallet's transaction to a verdict.

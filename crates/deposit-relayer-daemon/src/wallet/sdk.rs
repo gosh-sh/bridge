@@ -43,7 +43,7 @@ use tvm_client::{
 
 use super::{
     BridgeTx, Callback, LocalRun, RecoveryDetails, SendAnswer, Settled, SignedSend, WalletIo,
-    WalletRead,
+    WalletRead, PAST_EXPIRY_SECS,
 };
 use crate::{
     error::RelayerError,
@@ -970,7 +970,7 @@ impl<C: IAckiNacki + 'static> WalletRead for SdkWalletRead<C> {
     }
 
     async fn absence_confirmed(&self, attempt: &WalletAttempt) -> Result<bool, RelayerError> {
-        let past = attempt.expire_unix.saturating_add(60);
+        let past = attempt.expire_unix.saturating_add(PAST_EXPIRY_SECS);
         // 1. The index time, read first, and before any history.
         let index_time = match self.client.index_time_unix().await {
             Ok(t) => t,

@@ -30,6 +30,14 @@ pub(crate) mod fake;
 pub mod flow;
 pub mod sdk;
 
+/// A message is taken to be past running this many seconds after its expiry.
+/// The one margin of three rules that must not drift apart: a message's
+/// absence is confirmed only from an index this far past its expiry
+/// ([`WalletRead::absence_confirmed`]), the daemon holds the deposit's next
+/// send until then after a send that may still run, and `finalize-one` names
+/// that time as the earliest for a next run.
+pub const PAST_EXPIRY_SECS: u64 = 60;
+
 /// A signed wallet call, ready to be handed to the node.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedSend {
@@ -135,9 +143,11 @@ pub enum AttemptFate {
     /// minted.
     VoucherNotDeployed { reason: String },
     /// The voucher existed already (exit 51) or its callback failed after our
-    /// send: the voucher's own callback decides. Never
-    /// [`VoucherOutcome::Absent`]: a voucher the transactions show and the
-    /// account state does not is [`AttemptFate::InDoubt`].
+    /// send: the voucher's own callback decides. Also how a saved attempt
+    /// that would stay in doubt ends when the voucher's own callback credited
+    /// the deposit ([`flow::resolve`]). Never [`VoucherOutcome::Absent`]: a
+    /// voucher the transactions show and the account state does not is
+    /// [`AttemptFate::InDoubt`].
     Voucher(VoucherOutcome),
     /// The node did not take the message; the deposit's attempt is released.
     NotTaken { reason: String },
@@ -282,13 +292,14 @@ pub trait WalletRead: Send + Sync {
     /// `true` only when it is confirmed that `attempt`'s message never
     /// executed, by these steps in this order:
     ///
-    /// 1. the index time, read first, is more than 60 seconds past
+    /// 1. the index time, read first, is more than [`PAST_EXPIRY_SECS`] past
     ///    `attempt.expire_unix`;
     /// 2. then the whole transaction history of `attempt.wallet` (the wallet
     ///    saved with the attempt, whatever wallet is configured now) is read
     ///    over the window from `reserved_unix - 3600` (saturating at zero) to
-    ///    `expire_unix + 60`, both ends inclusive, and the index time that
-    ///    history was read at is also more than 60 seconds past `expire_unix`;
+    ///    `expire_unix + PAST_EXPIRY_SECS`, both ends inclusive, and the index
+    ///    time that history was read at is also more than [`PAST_EXPIRY_SECS`]
+    ///    past `expire_unix`;
     /// 3. it has no transaction for `attempt.message_id`.
     ///
     /// The other order is wrong: the index can catch up between the two

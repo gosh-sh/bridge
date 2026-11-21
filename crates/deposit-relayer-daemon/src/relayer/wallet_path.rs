@@ -36,7 +36,10 @@ use crate::{
     submitter::{classify_exit, AnSubmitter, SubmitOutcome},
     types::DepositEvent,
     voucher::DepositIdentity,
-    wallet::{flow, AttemptFate, Prepared, SignedSend, VoucherOutcome, WalletIo, WalletRead},
+    wallet::{
+        flow, AttemptFate, Prepared, SignedSend, VoucherOutcome, WalletIo, WalletRead,
+        PAST_EXPIRY_SECS,
+    },
     witness::{check_witness_matches, DepositWitness, WitnessBuilder},
 };
 
@@ -58,9 +61,15 @@ const DAILY_CAP_WAIT_SECS: u64 = 5 * 60;
 /// A deposit whose wallet could not pay for its send is looked at again no
 /// sooner than this.
 const WALLET_SHORT_WAIT_SECS: u64 = 60;
-/// A message is taken to be past running this long after its expiry: the
-/// margin the confirmation of a message's absence uses too.
-const PAST_EXPIRY_SECS: u64 = 60;
+/// A deposit whose recorded send is still in doubt, or whose reconciliation
+/// failed, is looked at again no sooner than this: each look reads the
+/// wallet's history, up to twice, and warns.
+const IN_DOUBT_WAIT_SECS: u64 = 30;
+/// A deposit whose voucher exists with no callback found, whose voucher
+/// could not be read, or whose checks before a send could not run, is looked
+/// at again no sooner than this: each look builds a witness or reads Acki
+/// Nacki.
+const NO_VERDICT_WAIT_SECS: u64 = 60;
 
 /// The wait before the next send after `releases` sends given back in a row.
 fn wait_after_releases(releases: u32) -> u64 {
@@ -159,7 +168,7 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
             )));
         };
         let Some(reader) = self.wallet_reader() else {
-            return self.wallet_wait(event, NO_READER.to_owned(), 0);
+            return self.wallet_wait(event, NO_READER.to_owned(), IN_DOUBT_WAIT_SECS);
         };
         match flow::resolve(reader.as_ref(), &deposit_identity(event), &attempt).await {
             Ok(fate) => self.apply_fate(event, fate),
@@ -258,7 +267,7 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
             },
             AttemptFate::InDoubt {
                 reason,
-            } => self.wallet_wait(event, reason, 0),
+            } => self.wallet_wait(event, reason, IN_DOUBT_WAIT_SECS),
         }
     }
 
@@ -395,13 +404,13 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
                 "the voucher pre-check finds the deposit's voucher active and the wallet reader \
                  finds none; nothing is sent until the two agree"
                     .to_owned(),
-                0,
+                NO_VERDICT_WAIT_SECS,
             ),
             Ok(outcome) => self.voucher_verdict(event, outcome),
             Err(e) => self.wallet_wait(
                 event,
                 format!("reading the deposit's voucher failed: {e}"),
-                0,
+                NO_VERDICT_WAIT_SECS,
             ),
         }
     }
@@ -454,7 +463,7 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
                 "the deposit's voucher exists, but its callback is not found yet; nothing is sent \
                  and the voucher is read again later"
                     .to_owned(),
-                0,
+                NO_VERDICT_WAIT_SECS,
             ),
         }
     }
@@ -507,7 +516,7 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
                 return self.wallet_wait(
                     event,
                     format!("the checks before a send from the wallet could not run: {e}"),
-                    0,
+                    NO_VERDICT_WAIT_SECS,
                 )
             },
         };
@@ -545,7 +554,7 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
                     "the deposit's sends from the wallet are used up and its voucher could not be \
                      read: {e}"
                 ),
-                0,
+                NO_VERDICT_WAIT_SECS,
             ),
         }
     }
@@ -660,7 +669,9 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
                     "the wallet's message expires in {left} seconds even when signed anew; check \
                      the relayer's clock"
                 );
-                return self.wallet_wait(event, reason, 0).map(ControlFlow::Break);
+                return self
+                    .wallet_wait(event, reason, NO_VERDICT_WAIT_SECS)
+                    .map(ControlFlow::Break);
             }
             let fresh = match flow::sign_checked(io, witness, msg.value).await {
                 Ok(Prepared::Ready(fresh)) => fresh,
@@ -671,7 +682,9 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
                 Err(e) => {
                     self.cancel_reservation(id)?;
                     let reason = format!("signing the wallet's message anew failed: {e}");
-                    return self.wallet_wait(event, reason, 0).map(ControlFlow::Break);
+                    return self
+                        .wallet_wait(event, reason, NO_VERDICT_WAIT_SECS)
+                        .map(ControlFlow::Break);
                 },
             };
             self.state.replace_unsent_wallet_message(
@@ -760,12 +773,12 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
         })
     }
 
-    /// A read of the paid path failed: the error ends the tick, and the
-    /// deposit is put back by its delay in memory, so that a deposit whose
-    /// reads keep failing does not take every retry turn. A recorded send
-    /// stays open.
+    /// A read of what a recorded send led to failed: the error ends the tick,
+    /// and the deposit is put back in memory by its delay, and no sooner than
+    /// [`IN_DOUBT_WAIT_SECS`], so that a deposit whose reads keep failing does
+    /// not take every retry turn. The recorded send stays open.
     fn back_off(&mut self, event: &DepositEvent, e: RelayerError) -> RelayerError {
-        self.defer(event, 0);
+        self.defer(event, IN_DOUBT_WAIT_SECS);
         e
     }
 

@@ -3,7 +3,10 @@
 //! of the wallet path. In a test binary of its own, so that the log capture
 //! and the global metrics recorder see every callsite.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
+};
 
 use acki_nacki_interface::types::TxHash;
 use alloy::primitives::{Address, B256, U256};
@@ -190,6 +193,8 @@ async fn an_unsettled_wallet_send_is_logged_every_tick_and_counted_in_the_gauges
             ..RelayerConfig::new(&path)
         };
         let wallet = Arc::new(UnsettledWallet);
+        let clock = Arc::new(AtomicU64::new(NOW));
+        let now = clock.clone();
         let mut r = Relayer::new(
             cfg.clone(),
             source.clone(),
@@ -197,8 +202,9 @@ async fn an_unsettled_wallet_send_is_logged_every_tick_and_counted_in_the_gauges
             Arc::new(MockAnSubmitter::accepting()),
         )
         .unwrap()
-        .with_clock(|| NOW)
+        .with_clock(move || now.load(Ordering::SeqCst))
         .with_wallet_reader(wallet.clone());
+        // A send in doubt is looked at again 30 seconds later at the earliest.
         for _ in 0..2 {
             assert!(matches!(
                 r.tick().await.unwrap(),
@@ -207,6 +213,7 @@ async fn an_unsettled_wallet_send_is_logged_every_tick_and_counted_in_the_gauges
                     ..
                 }
             ));
+            clock.fetch_add(30, Ordering::SeqCst);
         }
         let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
         let warnings: Vec<&str> = output
@@ -214,13 +221,13 @@ async fn an_unsettled_wallet_send_is_logged_every_tick_and_counted_in_the_gauges
             .filter(|line| line.contains("is not settled"))
             .collect();
         assert_eq!(warnings.len(), 2, "one warning a tick:\n{output}");
-        for warning in warnings {
+        for (warning, age) in warnings.into_iter().zip([120, 150]) {
             assert!(warning.contains("WARN"), "{warning}");
             for field in [
                 "deposit_id=0".to_owned(),
                 format!("message_id={}", "ab".repeat(32)),
                 format!("wallet={WALLET}"),
-                "age_secs=120".to_owned(),
+                format!("age_secs={age}"),
                 "is not in this node's index".to_owned(),
             ] {
                 assert!(warning.contains(&field), "missing {field}: {warning}");

@@ -11,6 +11,7 @@ use std::ops::ControlFlow;
 use acki_nacki_interface::types::TxHash;
 use alloy::primitives::U256;
 use deposit_receipt::check_message_size;
+use tracing::debug;
 
 use super::{
     AttemptFate, Prepared, RecoveryDetails, SendAnswer, Settled, SignedSend, VoucherOutcome,
@@ -201,19 +202,41 @@ pub async fn after_wallet_tx(
     id: &DepositIdentity,
     wallet_tx: &TxHash,
 ) -> Result<AttemptFate, RelayerError> {
+    Ok(match read_after_wallet_tx(io, id, wallet_tx).await? {
+        Followed::Fate(fate) => fate,
+        Followed::NotVisible(reason) => AttemptFate::InDoubt {
+            reason,
+        },
+    })
+}
+
+/// What [`read_after_wallet_tx`] found.
+enum Followed {
+    /// What the wallet's transaction led to, an [`AttemptFate::InDoubt`] for
+    /// reads that disagree among them.
+    Fate(AttemptFate),
+    /// A transaction that decides is not visible: in doubt, for this reason.
+    NotVisible(String),
+}
+
+/// [`after_wallet_tx`], telling a transaction that is not visible from the
+/// other ends.
+async fn read_after_wallet_tx(
+    io: &dyn WalletRead,
+    id: &DepositIdentity,
+    wallet_tx: &TxHash,
+) -> Result<Followed, RelayerError> {
     let Some(bridge) = io.bridge_tx(wallet_tx).await? else {
-        return Ok(AttemptFate::InDoubt {
-            reason: format!(
-                "the bridge transaction that takes the message of wallet transaction {} is not \
-                 visible yet",
-                hex::encode(wallet_tx)
-            ),
-        });
+        return Ok(Followed::NotVisible(format!(
+            "the bridge transaction that takes the message of wallet transaction {} is not \
+             visible yet",
+            hex::encode(wallet_tx)
+        )));
     };
     // The success rule of the bridge's child transactions on the external
     // path: neither aborted nor a non-zero exit code.
     if bridge.aborted || bridge.exit_code.unwrap_or(0) != 0 {
-        return Ok(AttemptFate::BridgeRefused {
+        return Ok(Followed::Fate(AttemptFate::BridgeRefused {
             exit_code: bridge.exit_code,
             reason: format!(
                 "the bridge refused the wallet's message in transaction {} (exit_code={:?}, \
@@ -222,29 +245,27 @@ pub async fn after_wallet_tx(
                 bridge.exit_code,
                 bridge.aborted
             ),
-        });
+        }));
     }
     let seen = match io.settle(&bridge.hash).await? {
         None => {
-            return Ok(AttemptFate::InDoubt {
-                reason: format!(
-                    "the bridge transaction {} exited 0, but its voucher deploy and callback are \
-                     not both visible yet",
-                    hex::encode(bridge.hash)
-                ),
-            })
+            return Ok(Followed::NotVisible(format!(
+                "the bridge transaction {} exited 0, but its voucher deploy and callback are not \
+                 both visible yet",
+                hex::encode(bridge.hash)
+            )))
         },
         Some(Settled::Credited) => {
-            return Ok(AttemptFate::Credited {
+            return Ok(Followed::Fate(AttemptFate::Credited {
                 bridge_tx: bridge.hash,
-            })
+            }))
         },
         Some(Settled::VoucherNotDeployed {
             reason,
         }) => {
-            return Ok(AttemptFate::VoucherNotDeployed {
+            return Ok(Followed::Fate(AttemptFate::VoucherNotDeployed {
                 reason,
-            })
+            }))
         },
         Some(Settled::CallbackFailed) => Seen::CallbackFailed,
         Some(Settled::VoucherExisted) => Seen::VoucherExisted,
@@ -255,18 +276,18 @@ pub async fn after_wallet_tx(
         (Seen::CallbackFailed, VoucherOutcome::Credited) => {
             "the voucher's callback reads as successful"
         },
-        (_, outcome) => return Ok(AttemptFate::Voucher(outcome)),
+        (_, outcome) => return Ok(Followed::Fate(AttemptFate::Voucher(outcome))),
     };
     let shows = match seen {
         Seen::CallbackFailed => "a voucher whose callback failed",
         Seen::VoucherExisted => "a voucher deployed before",
     };
-    Ok(AttemptFate::InDoubt {
+    Ok(Followed::Fate(AttemptFate::InDoubt {
         reason: format!(
             "the bridge transaction {} shows {shows}, but {contradiction}",
             hex::encode(bridge.hash)
         ),
-    })
+    }))
 }
 
 /// What `settle` saw that sends [`after_wallet_tx`] on to the voucher.
@@ -284,6 +305,15 @@ enum Seen {
 /// one the wallet completed. Not found, the attempt stays in doubt unless its
 /// absence is confirmed: the message's expiry alone proves nothing, since the
 /// wallet may have run it before then and the index may not show it yet.
+///
+/// The index can lack a transaction for good. Where the attempt would stay
+/// in doubt because the wallet's transaction, the bridge's, or the voucher's
+/// deploy and callback are not visible, the voucher is read last: its own
+/// callback, found and successful, closes the attempt as
+/// [`AttemptFate::Voucher`] with [`VoucherOutcome::Credited`], whoever's
+/// message deployed the voucher. Anything else it says, and a read of it that
+/// fails, leave the attempt in doubt. Reads that disagree stay in doubt
+/// without this look.
 pub async fn resolve(
     io: &dyn WalletRead,
     id: &DepositIdentity,
@@ -295,17 +325,33 @@ pub async fn resolve(
             attempt.deposit_id, id.deposit_id
         )));
     }
-    if let Some(wallet_tx) = io.wallet_tx(&attempt.wallet, &attempt.message_id).await? {
-        return after_wallet_tx(io, id, &wallet_tx).await;
-    }
-    if io.absence_confirmed(attempt).await? {
-        return Ok(AttemptFate::AbsenceConfirmed);
+    let not_visible = match io.wallet_tx(&attempt.wallet, &attempt.message_id).await? {
+        Some(wallet_tx) => match read_after_wallet_tx(io, id, &wallet_tx).await? {
+            Followed::Fate(fate) => return Ok(fate),
+            Followed::NotVisible(reason) => reason,
+        },
+        None => {
+            if io.absence_confirmed(attempt).await? {
+                return Ok(AttemptFate::AbsenceConfirmed);
+            }
+            format!(
+                "message {} of wallet {} is not in this node's index, and its absence is not \
+                 confirmed",
+                attempt.message_id, attempt.wallet
+            )
+        },
+    };
+    match voucher_outcome(io, id).await {
+        Ok(VoucherOutcome::Credited) => return Ok(AttemptFate::Voucher(VoucherOutcome::Credited)),
+        Ok(_) => {},
+        Err(e) => debug!(
+            deposit_id = attempt.deposit_id,
+            error = %e,
+            "the voucher of a send in doubt could not be read; the send stays in doubt",
+        ),
     }
     Ok(AttemptFate::InDoubt {
-        reason: format!(
-            "message {} of wallet {} is not in this node's index, and its absence is not confirmed",
-            attempt.message_id, attempt.wallet
-        ),
+        reason: not_visible,
     })
 }
 
@@ -339,13 +385,15 @@ pub fn recovery_message(d: &RecoveryDetails) -> String {
             ),
         )
     };
-    let why = match (&d.callback_tx, d.callback_exit_code) {
-        (Some(tx), Some(code)) => {
-            format!(" The callback ran in transaction {tx} and ended with exit code {code}.")
-        },
-        (Some(tx), None) => format!(" The callback ran in transaction {tx}."),
-        (None, Some(code)) => format!(" The callback ended with exit code {code}."),
-        (None, None) => String::new(),
+    // A failed callback's transaction was aborted; its exit code is named
+    // only when it is not zero.
+    let aborted = match d.callback_exit_code {
+        Some(code) if code != 0 => format!("was aborted with exit code {code}"),
+        _ => "was aborted".to_owned(),
+    };
+    let why = match &d.callback_tx {
+        Some(tx) => format!(" The callback's transaction {tx} {aborted}."),
+        None => format!(" The callback's transaction {aborted}."),
     };
     format!(
         "The voucher's callback failed. Before minting, check the record of recovery mints for an \

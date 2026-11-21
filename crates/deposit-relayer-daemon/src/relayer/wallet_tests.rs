@@ -744,6 +744,8 @@ async fn a_restart_after_the_send_resolves_the_saved_attempt_and_sends_nothing_n
     ));
     assert_eq!(r.state().wallet_sends_last_day(NOW), 1);
     assert_eq!(r.state().wallet_sends_for(0), 1);
+    // A send in doubt is looked at again 30 seconds later.
+    stand.advance(30);
     match r.tick().await.unwrap() {
         TickOutcome::Finalized {
             deposit_id: 0,
@@ -776,12 +778,20 @@ async fn an_open_attempt_is_resolved_before_the_voucher_is_looked_at() {
             ..
         }
     ));
-    assert_eq!(reader.calls(), ["wallet_tx", "absence_confirmed"]);
+    // The attempt in doubt reads the voucher last, and its callback is not
+    // found: the attempt stays open.
+    assert_eq!(reader.calls(), [
+        "wallet_tx",
+        "absence_confirmed",
+        "voucher_active",
+        "voucher_callback"
+    ]);
     assert!(stand.submitter.calls().is_empty());
     assert!(r.state().open_wallet_attempt(0).is_some());
 
     // Once the recorded message is found, its own outcome decides.
     found_and_credited(&reader);
+    stand.advance(30);
     match r.tick().await.unwrap() {
         TickOutcome::Finalized {
             deposit_id: 0,
@@ -790,7 +800,7 @@ async fn an_open_attempt_is_resolved_before_the_voucher_is_looked_at() {
         other => panic!("expected Finalized(0), got {other:?}"),
     }
     assert!(stand.submitter.calls().is_empty());
-    assert!(!reader.calls().contains(&"voucher_active"));
+    assert_eq!(&reader.calls()[4..], ["wallet_tx", "bridge_tx", "settle"]);
 }
 
 #[tokio::test]
@@ -814,8 +824,9 @@ async fn an_attempt_saved_with_wallet_a_is_resolved_by_wallet_a_after_the_wallet
     assert!(r.state().open_wallet_attempt(0).is_some());
 
     // Only the history of A can release the attempt; then B sends a message
-    // of its own.
+    // of its own. A send in doubt is looked at again 30 seconds later.
     io.answer_absence_confirmed(Ok(true));
+    stand.advance(30);
     assert!(matches!(
         r.tick().await.unwrap(),
         TickOutcome::WalletWaiting {
@@ -910,7 +921,8 @@ async fn a_sent_message_is_never_resigned() {
         .answer_send(in_doubt());
     let mut r = stand.sending(&io, CAP);
     r.tick().await.unwrap();
-    // Long past its expiry, the message is still only reconciled.
+    // Long past its expiry, the message is still only reconciled, at each
+    // look 30 seconds after the last.
     stand.advance(3_600);
     for _ in 0..3 {
         assert!(matches!(
@@ -920,6 +932,7 @@ async fn a_sent_message_is_never_resigned() {
                 ..
             }
         ));
+        stand.advance(30);
     }
     assert_eq!(io.args("sign").len(), 1);
     assert_eq!(io.sent_message_ids(), std::slice::from_ref(&id));
@@ -1003,14 +1016,20 @@ async fn an_attempt_found_unsent_on_disk_after_a_restart_is_reconciled_not_cance
             ..
         }
     ));
-    assert_eq!(io.calls(), ["wallet_tx", "absence_confirmed"]);
+    assert_eq!(io.calls(), [
+        "wallet_tx",
+        "absence_confirmed",
+        "voucher_active"
+    ]);
     let attempt = r.state().open_wallet_attempt(0).unwrap();
     assert_eq!(attempt.message_id, saved_message());
     assert_eq!(r.state().wallet_sends_last_day(NOW), 1);
     assert_eq!(r.state().wallet_sends_for(0), 1);
 
-    // The flag proved nothing: the message had run.
+    // The flag proved nothing: the message had run. A send in doubt is
+    // looked at again 30 seconds later.
     found_and_credited(&io);
+    stand.advance(30);
     assert!(matches!(r.tick().await.unwrap(), TickOutcome::Finalized {
         deposit_id: 0,
         ..
@@ -1036,6 +1055,8 @@ async fn an_in_doubt_answer_blocks_further_sends_for_that_deposit_only() {
         {
             finalized.push(deposit_id);
         }
+        // A send in doubt is looked at again 30 seconds later.
+        stand.advance(30);
     }
     assert_eq!(finalized, [1]);
     assert_eq!(io.sent_message_ids(), [message_id(1), message_id(2)]);
@@ -1073,6 +1094,8 @@ async fn a_reconciliation_that_errs_blocks_further_sends_for_that_deposit_only()
                 errors += 1;
             },
         }
+        // A reconciliation that failed is tried again 30 seconds later.
+        stand.advance(30);
     }
     assert_eq!(finalized, [1]);
     assert!(errors >= 2, "{errors}");
@@ -2099,6 +2122,168 @@ async fn a_wallet_path_deposit_whose_external_message_is_too_long_is_unprovable_
     assert_eq!(s.unprovable_deposit_ids, [0]);
     assert!(s.parked_deposit_ids.is_empty());
     assert_eq!(s.wallet_sends_last_day(NOW), 0);
+}
+
+/// A recorded send whose transactions the index never shows: the voucher,
+/// read last, shows the deposit credited by its own callback, so the send is
+/// closed as settled, nothing new is sent, and the queue moves on.
+#[tokio::test]
+async fn an_attempt_in_doubt_whose_voucher_credited_the_deposit_is_closed_and_the_queue_moves_on() {
+    let d = deposit(0, WALLET_LOG);
+    let stand = Stand::with_deposits([d.clone(), deposit(1, 0)]);
+    stand.save_open_attempt(&d, WALLET_A);
+    let io = Arc::new(FakeWalletIo::new(WALLET_A));
+    io.answer_voucher_active(Ok(true))
+        .answer_voucher_callback(Ok(Some(callback(&d, true))));
+    let mut r = stand.sending(&io, CAP);
+    let outcome = r.tick().await;
+    assert!(
+        matches!(
+            outcome,
+            Ok(TickOutcome::AlreadyFinalized {
+                deposit_id: 0
+            })
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(io.calls(), [
+        "wallet_tx",
+        "absence_confirmed",
+        "voucher_active",
+        "voucher_callback"
+    ]);
+    let s = stand.on_disk();
+    assert!(s.wallet_attempts.is_empty());
+    assert_eq!(s.last_finalized_deposit_id, Some(0));
+    assert!(s.outstanding(0).is_none());
+    assert!(s.parked_deposit_ids.is_empty());
+    // The send stays counted: it was made.
+    assert_eq!(s.wallet_sends_last_day(NOW), 1);
+
+    assert!(matches!(r.tick().await.unwrap(), TickOutcome::Finalized {
+        deposit_id: 1,
+        ..
+    }));
+    assert!(io.args("sign").is_empty());
+    assert!(io.sent_message_ids().is_empty());
+}
+
+/// The waits of the wallet path that have no deadline of their own are
+/// floors on the deposit's retry time: 30 seconds for a recorded send that is
+/// still in doubt or whose reconciliation failed, 60 for a voucher with no
+/// callback found, a voucher that could not be read and checks before a send
+/// that could not run. Nothing is read or built for the deposit before its
+/// floor has passed, the other deposit is served meanwhile, and the deposit is
+/// looked at again once its floor has passed.
+#[tokio::test]
+async fn a_wallet_path_deposit_with_no_verdict_is_not_looked_at_again_before_its_floor() {
+    type Script = fn(&Stand, &FakeWalletIo);
+    let cases: [(&str, Script, u64); 9] = [
+        (
+            "send in doubt",
+            |stand, _| stand.save_open_attempt(&deposit(0, WALLET_LOG), WALLET_A),
+            30,
+        ),
+        (
+            "reconciliation failed",
+            |stand, io| {
+                stand.save_open_attempt(&deposit(0, WALLET_LOG), WALLET_A);
+                io.answer_wallet_tx(Err("the index is down"));
+            },
+            30,
+        ),
+        (
+            "callback not found",
+            |stand, io| {
+                stand.submitter.seed_finalized(0);
+                io.answer_voucher_active(Ok(true));
+            },
+            60,
+        ),
+        (
+            "voucher unreadable",
+            |stand, io| {
+                stand.submitter.seed_finalized(0);
+                io.answer_voucher_active(Err("the account read failed"));
+            },
+            60,
+        ),
+        (
+            "two reads of the voucher disagree",
+            |stand, _| stand.submitter.seed_finalized(0),
+            60,
+        ),
+        (
+            "voucher unreadable at the send cap",
+            |stand, io| {
+                stand.save_two_spent_sends(&deposit(0, WALLET_LOG));
+                io.answer_voucher_active(Err("the account read failed"));
+            },
+            60,
+        ),
+        (
+            "checks before a send could not run",
+            |_, io| {
+                io.answer_dry_run_bridge(Err("the bridge account read failed"));
+            },
+            60,
+        ),
+        (
+            "signing anew failed",
+            |_, io| {
+                io.answer_sign(Ok(signed(
+                    &deposit(0, WALLET_LOG),
+                    &"0d".repeat(32),
+                    NOW + 10,
+                )))
+                .answer_sign(Err("the signing key is unreadable"));
+            },
+            60,
+        ),
+        (
+            "signed anew and still about to expire",
+            |_, io| {
+                io.answer_sign(Ok(signed(
+                    &deposit(0, WALLET_LOG),
+                    &"0d".repeat(32),
+                    NOW + 10,
+                )));
+            },
+            60,
+        ),
+    ];
+    for (name, script, floor) in cases {
+        let stand = Stand::with_deposits([deposit(0, WALLET_LOG), deposit(1, 0)]);
+        let io = Arc::new(FakeWalletIo::new(WALLET_A));
+        script(&stand, &io);
+        let mut r = stand.sending(&io, CAP);
+        // Deposit 0 is looked at and left waiting; deposit 1 is served.
+        let mut finalized = Vec::new();
+        for _ in 0..3 {
+            if let Ok(TickOutcome::Finalized {
+                deposit_id, ..
+            }) = r.tick().await
+            {
+                finalized.push(deposit_id);
+            }
+        }
+        assert_eq!(finalized, [1], "{name}");
+        let (reads, builds) = (io.calls().len(), stand.builder.builds());
+        assert!(reads > 0, "{name}");
+        assert!(io.sent_message_ids().is_empty(), "{name}");
+        stand.advance(floor - 1);
+        for _ in 0..3 {
+            let _ = r.tick().await;
+        }
+        assert_eq!(io.calls().len(), reads, "{name}: {:?}", io.calls());
+        assert_eq!(stand.builder.builds(), builds, "{name}");
+        stand.advance(1);
+        for _ in 0..2 {
+            let _ = r.tick().await;
+        }
+        assert!(io.calls().len() > reads, "{name}: looked at again");
+        assert!(io.sent_message_ids().is_empty(), "{name}");
+    }
 }
 
 /// A receipt of 300,000 bytes is within a wallet's gas and longer than any

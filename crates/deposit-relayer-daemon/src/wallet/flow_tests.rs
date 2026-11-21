@@ -558,6 +558,7 @@ async fn resolve_finds_a_transaction_that_was_indexed_after_expire() {
     assert_eq!(read.calls(), [
         "wallet_tx",
         "absence_confirmed",
+        "voucher_active",
         "wallet_tx",
         "bridge_tx",
         "settle"
@@ -579,6 +580,7 @@ async fn resolve_without_a_transaction_is_in_doubt_until_absence_is_confirmed() 
     assert_eq!(read.calls(), [
         "wallet_tx",
         "absence_confirmed",
+        "voucher_active",
         "wallet_tx",
         "absence_confirmed"
     ]);
@@ -592,6 +594,134 @@ async fn resolve_without_a_transaction_is_in_doubt_until_absence_is_confirmed() 
         .answer_absence_confirmed(Ok(true));
     assert!(resolve(&read, &id(), &saved).await.is_err());
     assert_eq!(read.calls(), ["wallet_tx"]);
+}
+
+/// An attempt that stays in doubt because the index does not show the
+/// wallet's transaction, the bridge's, or the voucher's deploy and callback,
+/// looks at the voucher last. Only the voucher's own callback, found and
+/// successful, closes it, as a credit; whatever else the voucher says, and a
+/// read of it that fails, leave the attempt in doubt.
+#[tokio::test]
+async fn resolve_in_doubt_closes_only_on_a_credited_voucher() {
+    type Script = fn(&FakeWalletRead);
+    let unseen: [(&str, Script, &[&str]); 3] = [
+        ("wallet transaction", |_| {}, &[
+            "wallet_tx",
+            "absence_confirmed",
+        ]),
+        (
+            "bridge transaction",
+            |r| {
+                r.answer_wallet_tx(Ok(Some(WALLET_TX)))
+                    .answer_bridge_tx(Ok(None));
+            },
+            &["wallet_tx", "bridge_tx"],
+        ),
+        (
+            "voucher deploy",
+            |r| {
+                r.answer_wallet_tx(Ok(Some(WALLET_TX)))
+                    .answer_bridge_tx(Ok(Some(bridge_tx(false, Some(0)))))
+                    .answer_settle(Ok(None));
+            },
+            &["wallet_tx", "bridge_tx", "settle"],
+        ),
+    ];
+    let vouchers: [(&str, Script, bool); 6] = [
+        (
+            "credited",
+            |r| {
+                r.answer_voucher_active(Ok(true))
+                    .answer_voucher_callback(Ok(Some(callback(true))));
+            },
+            true,
+        ),
+        (
+            "callback failed",
+            |r| {
+                r.answer_voucher_active(Ok(true))
+                    .answer_voucher_callback(Ok(Some(callback(false))));
+            },
+            false,
+        ),
+        (
+            "callback not found",
+            |r| {
+                r.answer_voucher_active(Ok(true))
+                    .answer_voucher_callback(Ok(None));
+            },
+            false,
+        ),
+        ("no voucher", |_| {}, false),
+        (
+            "voucher unreadable",
+            |r| {
+                r.answer_voucher_active(Err("unreadable"));
+            },
+            false,
+        ),
+        (
+            "callback unreadable",
+            |r| {
+                r.answer_voucher_active(Ok(true))
+                    .answer_voucher_callback(Err("unreadable"));
+            },
+            false,
+        ),
+    ];
+    for (missing, script, before) in unseen {
+        // Today's answer, with no voucher to look at.
+        let read = FakeWalletRead::new();
+        script(&read);
+        let today = resolve(&read, &id(), &attempt(WALLET_A)).await.unwrap();
+        assert!(matches!(today, AttemptFate::InDoubt { .. }), "{missing}");
+        for (voucher, answer, credited) in vouchers {
+            let read = FakeWalletRead::new();
+            script(&read);
+            answer(&read);
+            let fate = resolve(&read, &id(), &attempt(WALLET_A)).await.unwrap();
+            if credited {
+                assert_eq!(
+                    fate,
+                    AttemptFate::Voucher(VoucherOutcome::Credited),
+                    "{missing}, {voucher}"
+                );
+            } else {
+                assert_eq!(fate, today, "{missing}, {voucher}");
+            }
+            // The voucher is read last, once the rest has left the attempt in
+            // doubt.
+            let calls = read.calls();
+            assert_eq!(&calls[..before.len()], before, "{missing}, {voucher}");
+            assert_eq!(
+                calls[before.len()],
+                "voucher_active",
+                "{missing}, {voucher}"
+            );
+        }
+    }
+}
+
+/// Two reads that disagree decide nothing: an attempt whose transactions show
+/// a failed callback while the voucher reads as credited stays in doubt, and
+/// the voucher is not read a second time.
+#[tokio::test]
+async fn resolve_leaves_a_contradiction_in_doubt() {
+    let read = FakeWalletRead::new();
+    read.answer_wallet_tx(Ok(Some(WALLET_TX)))
+        .answer_bridge_tx(Ok(Some(bridge_tx(false, Some(0)))))
+        .answer_settle(Ok(Some(Settled::CallbackFailed)))
+        .answer_voucher_active(Ok(true))
+        .answer_voucher_callback(Ok(Some(callback(true))));
+    let fate = resolve(&read, &id(), &attempt(WALLET_A)).await.unwrap();
+    assert!(matches!(fate, AttemptFate::InDoubt { .. }), "{fate:?}");
+    assert_eq!(read.calls(), [
+        "wallet_tx",
+        "bridge_tx",
+        "settle",
+        "voucher_active",
+        "voucher_callback"
+    ]);
 }
 
 #[tokio::test]
@@ -746,10 +876,11 @@ fn the_recovery_message_names_the_function_by_token_and_asks_for_the_operators_r
             && m.contains("record the payout under the same three"),
         "{m}"
     );
-    // Why the callback failed, when the transaction that took it is known.
+    // Why the callback failed: its transaction was aborted, with its exit code
+    // when that is not zero, and the transaction when it is known.
     assert!(
         m.contains(&format!(
-            "The callback ran in transaction {} and ended with exit code 235.",
+            "The callback's transaction {} was aborted with exit code 235.",
             "cc".repeat(32)
         )),
         "{m}"
@@ -759,8 +890,8 @@ fn the_recovery_message_names_the_function_by_token_and_asks_for_the_operators_r
         ..usdc_details()
     });
     assert!(
-        code_only.contains("The callback ended with exit code 235.")
-            && !code_only.contains("ran in transaction"),
+        code_only.contains("The callback's transaction was aborted with exit code 235.")
+            && !code_only.contains("cc".repeat(32).as_str()),
         "{code_only}"
     );
     let tx_only = recovery_message(&RecoveryDetails {
@@ -769,10 +900,23 @@ fn the_recovery_message_names_the_function_by_token_and_asks_for_the_operators_r
     });
     assert!(
         tx_only.contains(&format!(
-            "The callback ran in transaction {}.",
+            "The callback's transaction {} was aborted.",
             "cc".repeat(32)
         )) && !tx_only.contains("exit code"),
         "{tx_only}"
+    );
+    // Aborted with exit code zero: not reported as an exit code beside
+    // "failed".
+    let aborted_at_zero = recovery_message(&RecoveryDetails {
+        callback_exit_code: Some(0),
+        ..usdc_details()
+    });
+    assert!(
+        aborted_at_zero.contains(&format!(
+            "The callback's transaction {} was aborted.",
+            "cc".repeat(32)
+        )) && !aborted_at_zero.contains("exit code"),
+        "{aborted_at_zero}"
     );
     let bare = recovery_message(&RecoveryDetails {
         callback_tx: None,
@@ -780,11 +924,15 @@ fn the_recovery_message_names_the_function_by_token_and_asks_for_the_operators_r
         ..usdc_details()
     });
     assert!(
-        !bare.contains("ran in transaction") && !bare.contains("exit code"),
+        bare.contains("The callback's transaction was aborted.") && !bare.contains("exit code"),
         "{bare}"
     );
-    for text in [&code_only, &tx_only, &bare] {
-        assert!(text.starts_with("The voucher's callback failed. Before minting,"));
+    for text in [&code_only, &tx_only, &aborted_at_zero, &bare] {
+        assert!(text.starts_with(
+            "The voucher's callback failed. Before minting, check the record of recovery mints \
+             for an earlier manual payout of this deposit."
+        ));
+        assert!(!text.to_lowercase().contains("event"), "{text}");
     }
     let other = recovery_message(&other_token_details());
     assert!(!other.to_lowercase().contains("event"), "{other}");

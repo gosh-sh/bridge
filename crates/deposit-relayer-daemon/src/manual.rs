@@ -34,17 +34,16 @@ use crate::{
     supported_chains::supported_deposit_chain_name,
     types::DepositEvent,
     voucher::DepositIdentity,
-    wallet::{flow, AttemptFate, Prepared, SignedSend, VoucherOutcome, WalletIo, WalletRead},
+    wallet::{
+        flow, AttemptFate, Prepared, SignedSend, VoucherOutcome, WalletIo, WalletRead,
+        PAST_EXPIRY_SECS,
+    },
     witness::{DepositWitness, WitnessBuilder},
 };
 
 /// What `prove-one` writes into its `--out-dir` and `finalize-one` reads from
 /// its `--bundle-dir`: the serialised [`DepositWitness`].
 pub const WITNESS_FILE_NAME: &str = "witness.json";
-
-/// A message is taken to be past running this long after its expiry: the
-/// margin the daemon waits out before it sends again for the same deposit.
-const PAST_EXPIRY_SECS: u64 = 60;
 
 /// Said of a deposit no message can carry when its voucher could not be read:
 /// [`NOT_SENT_NO_PAYOUT`] without the claim that the voucher is unspent.

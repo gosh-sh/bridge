@@ -781,7 +781,7 @@ async fn encode_finalize(
     })
     .and_then(|(message, expires)| {
         // A node refuses a request body over its limit, and the gas estimate
-        // no longer bounds the witness's size.
+        // does not bound the message's size: the encoded message is measured.
         deposit_receipt::check_message_size(message.len()).map_err(|reason| {
             FinalizeSend::TooLarge {
                 reason,
@@ -917,6 +917,13 @@ impl AnSend for LiveAn {
         bridge_dapp: [u8; 32],
         witness: &DepositWitness,
     ) -> FinalizeSend {
+        // The message holds the header and the proof as they are: one too
+        // long by those alone is refused before anything is encoded.
+        if let Err(reason) = witness.check_payload_size() {
+            return FinalizeSend::TooLarge {
+                reason,
+            };
+        }
         let request = FinalizeRequest::new(bridge, bridge_dapp, witness);
         let message = match self.prepare_finalize(&request).await {
             Ok(message) => message,
@@ -1376,6 +1383,33 @@ mod tests {
             }) => assert!(reason.contains("base64"), "{reason}"),
             other => panic!("expected TooLarge, got {other:?}"),
         }
+    }
+
+    /// A receipt of 300,000 bytes is too long for any message by its length
+    /// alone, and longer than the encoder can encode: refused as too large
+    /// before anything is encoded, with nothing kept to send again.
+    #[tokio::test]
+    async fn a_witness_too_long_for_any_message_is_refused_before_it_is_encoded() {
+        let an = LiveAn::connect("https://shellnet.ackinacki.org/graphql").unwrap();
+        let w = deposit_receipt::DepositWitness {
+            chain_id: 1,
+            block_number: 1,
+            block_hash: Default::default(),
+            header: vec![0; 600].into(),
+            tx_index: 0,
+            receipt_proof: vec![vec![0xab; 300_000].into()],
+            log_index: 1,
+        };
+        match an.send_finalize([1; 32], [2; 32], &w).await {
+            FinalizeSend::TooLarge {
+                reason,
+            } => assert!(
+                reason.contains("300600 bytes") && reason.contains("base64"),
+                "{reason}"
+            ),
+            other => panic!("expected TooLarge, got {other:?}"),
+        }
+        assert!(an.finalizations.lock().await.is_empty());
     }
 
     #[test]

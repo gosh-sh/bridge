@@ -65,9 +65,9 @@ pub enum FinalizeSend {
         /// The error text.
         message: String,
     },
-    /// The encoded external message is longer than one request can carry:
-    /// nothing left the process, and the same deposit encodes to the same
-    /// length every time.
+    /// The external message is longer than one request can carry, by the
+    /// deposit's header and proof alone or once encoded: nothing left the
+    /// process, and the same deposit gets the same answer every time.
     TooLarge {
         /// What is over which limit.
         reason: String,

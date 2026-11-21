@@ -396,26 +396,29 @@ impl<'a> Deposit<'a> {
     }
 
     /// Refuses a deposit whose external message is longer than a node takes:
-    /// no message can carry it. `voucher_read`: the voucher was read and
-    /// found absent before.
+    /// no message can carry it. Its header and proof alone decide first,
+    /// before anything is encoded; then the encoded message. `voucher_read`:
+    /// the voucher was read and found absent before.
     async fn measure(
         &self,
         checks: &dyn BridgeChecks,
         voucher_read: bool,
     ) -> Result<(), RelayerError> {
-        let len = checks.encoded_len(self.witness).await.map_err(|e| {
-            RelayerError::other(format!(
-                "the external finalizeDeposit message could not be encoded: {e}. Nothing was sent"
-            ))
-        })?;
-        check_message_size(len).map_err(|reason| {
+        let too_long = |reason: String| {
             let no_payout = if voucher_read {
                 NOT_SENT_NO_PAYOUT
             } else {
                 NOT_SENT_VOUCHER_UNREAD
             };
             RelayerError::Unprovable(format!("{reason}; {no_payout}"))
-        })
+        };
+        self.witness.check_payload_size().map_err(too_long)?;
+        let len = checks.encoded_len(self.witness).await.map_err(|e| {
+            RelayerError::other(format!(
+                "the external finalizeDeposit message could not be encoded: {e}. Nothing was sent"
+            ))
+        })?;
+        check_message_size(len).map_err(too_long)
     }
 
     /// What an existing voucher means: a credit only for a callback found and

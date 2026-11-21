@@ -11,8 +11,8 @@ use std::{
     time::Duration,
 };
 
-use acki_nacki_interface::types::TxHash;
-use alloy::primitives::{Address, B256, U256};
+use acki_nacki_interface::{types::TxHash, TvmAckiNacki, TvmClientConfig};
+use alloy::primitives::{Address, Bytes, B256, U256};
 use deposit_receipt::MAX_MESSAGE_BASE64;
 use tempfile::{tempdir, TempDir};
 
@@ -20,7 +20,7 @@ use super::*;
 use crate::{
     source::InMemoryDepositSource,
     state::{RealStateFs, StateFs, WalletAttempt},
-    submitter::MockAnSubmitter,
+    submitter::{AnInterfaceSubmitter, AnSubmitConfig, MockAnSubmitter},
     wallet::{
         fake::{FakeWalletIo, FakeWalletRead},
         BridgeTx, Callback, LocalRun, RecoveryDetails, SendAnswer, Settled, SignedSend,
@@ -70,6 +70,105 @@ impl WitnessBuilder for StandBuilder {
             witness.log_index += 1;
         }
         Ok(witness)
+    }
+}
+
+/// The mock's witness, with deposit 0's header and its one proof node of the
+/// lengths given.
+struct Oversized {
+    header_len: usize,
+    node_len: usize,
+}
+
+#[async_trait::async_trait]
+impl WitnessBuilder for Oversized {
+    async fn build(&self, event: &DepositEvent) -> Result<DepositWitness, RelayerError> {
+        let mut witness = MockWitnessBuilder::new().witness_for(event);
+        if event.deposit_id == 0 {
+            witness.header = Bytes::from(vec![0xf9; self.header_len]);
+            witness.receipt_proof = vec![Bytes::from(vec![0xf8; self.node_len])];
+        }
+        Ok(witness)
+    }
+}
+
+/// The mock's external path with its message measured otherwise: by the live
+/// client, which encodes offline, or by a measurement that fails for the
+/// deposits of one block. Every measurement is counted.
+struct Measured {
+    mock: MockAnSubmitter,
+    live: Option<AnInterfaceSubmitter<TvmAckiNacki>>,
+    fails_in_block: Option<u64>,
+    measured: AtomicUsize,
+}
+
+impl Measured {
+    fn live() -> Self {
+        let keys = tvm_client::crypto::generate_random_sign_keys(
+            crate::voucher::offline_context().unwrap(),
+        )
+        .unwrap();
+        let client = TvmAckiNacki::connect(TvmClientConfig {
+            graphql_endpoints: vec!["http://127.0.0.1:1/graphql".to_owned()],
+            keys,
+            bridge_abi: crate::an_config::bridge_abi(),
+        })
+        .unwrap();
+        let dapp = "1a".repeat(32);
+        Self {
+            live: Some(AnInterfaceSubmitter::new(
+                Arc::new(client),
+                AnSubmitConfig {
+                    from: format!("{dapp}::{}", "ff".repeat(32)),
+                    token_bridge: format!("{dapp}::{dapp}"),
+                    confirm_timeout_secs: 1,
+                },
+            )),
+            ..Self::failing_in_block(None)
+        }
+    }
+
+    fn failing_in_block(block_number: Option<u64>) -> Self {
+        Self {
+            mock: MockAnSubmitter::accepting(),
+            live: None,
+            fails_in_block: block_number,
+            measured: AtomicUsize::new(0),
+        }
+    }
+
+    fn measured(&self) -> usize {
+        self.measured.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl AnSubmitter for Measured {
+    async fn is_block_accepted(&self, event: &DepositEvent) -> Result<bool, RelayerError> {
+        self.mock.is_block_accepted(event).await
+    }
+
+    async fn is_finalized(&self, event: &DepositEvent) -> Result<bool, RelayerError> {
+        self.mock.is_finalized(event).await
+    }
+
+    async fn finalize_message_len(&self, witness: &DepositWitness) -> Result<usize, RelayerError> {
+        self.measured.fetch_add(1, Ordering::SeqCst);
+        if self.fails_in_block == Some(witness.block_number) {
+            return Err(RelayerError::AckiNacki("the encoder failed".to_owned()));
+        }
+        match &self.live {
+            Some(live) => live.finalize_message_len(witness).await,
+            None => self.mock.finalize_message_len(witness).await,
+        }
+    }
+
+    async fn submit(
+        &self,
+        event: &DepositEvent,
+        witness: &DepositWitness,
+    ) -> Result<SubmitOutcome, RelayerError> {
+        self.mock.submit(event, witness).await
     }
 }
 
@@ -233,20 +332,25 @@ impl Stand {
 
     /// Neither a reader nor a wallet, as in `--dry-run`.
     fn bare(&self) -> R {
+        self.with_parts(self.builder.clone(), self.submitter.clone())
+    }
+
+    /// [`Self::bare`] with a witness builder and an external path of the
+    /// test's own.
+    fn with_parts<W: WitnessBuilder, A: AnSubmitter>(
+        &self,
+        builder: Arc<W>,
+        submitter: Arc<A>,
+    ) -> Relayer<InMemoryDepositSource, W, A> {
         let cfg = RelayerConfig {
             outstanding_backoff_secs: 0,
             poll_interval: Duration::ZERO,
             ..RelayerConfig::new(&self.path)
         };
         let clock = self.clock.clone();
-        Relayer::new(
-            cfg,
-            self.source.clone(),
-            self.builder.clone(),
-            self.submitter.clone(),
-        )
-        .unwrap()
-        .with_clock(move || clock.load(Ordering::SeqCst))
+        Relayer::new(cfg, self.source.clone(), builder, submitter)
+            .unwrap()
+            .with_clock(move || clock.load(Ordering::SeqCst))
     }
 
     fn reading(&self, reader: Arc<dyn WalletRead>) -> R {
@@ -1995,4 +2099,132 @@ async fn a_wallet_path_deposit_whose_external_message_is_too_long_is_unprovable_
     assert_eq!(s.unprovable_deposit_ids, [0]);
     assert!(s.parked_deposit_ids.is_empty());
     assert_eq!(s.wallet_sends_last_day(NOW), 0);
+}
+
+/// A receipt of 300,000 bytes is within a wallet's gas and longer than any
+/// message a node takes; the live encoder cannot even encode it. It is
+/// unprovable by its length alone: nothing is encoded, run, signed or sent for
+/// it, and the next deposit is served.
+#[tokio::test]
+async fn a_wallet_path_receipt_too_long_for_any_message_is_unprovable_before_anything_is_encoded() {
+    let stand = Stand::with_deposits([deposit(0, 0), deposit(1, WALLET_LOG)]);
+    let builder = Arc::new(Oversized {
+        header_len: 600,
+        node_len: 300_000,
+    });
+    let witness = builder.build(&deposit(0, 0)).await.unwrap();
+    assert_eq!(witness.gas_path(), GasPath::Wallet);
+    let submitter = Arc::new(Measured::live());
+    let io = Arc::new(FakeWalletIo::new(WALLET_A));
+    credits(&io);
+    let mut r = stand
+        .with_parts(builder, submitter.clone())
+        .with_wallet_reader(io.clone())
+        .with_wallet(io.clone(), CAP);
+    match r.tick().await {
+        Ok(TickOutcome::Unprovable {
+            deposit_id: 0,
+            reason,
+        }) => {
+            assert!(
+                reason.contains("300600 bytes") && reason.contains("characters in base64"),
+                "{reason}"
+            );
+            assert!(reason.contains(NOT_SENT_NO_PAYOUT), "{reason}");
+        },
+        other => panic!("expected Unprovable(0), got {other:?}"),
+    }
+    assert_eq!(submitter.measured(), 0, "nothing is encoded");
+    assert!(io.calls().is_empty(), "{:?}", io.calls());
+    let s = stand.on_disk();
+    assert_eq!(s.unprovable_deposit_ids, [0]);
+    assert!(s.outstanding(0).is_none());
+    assert!(s.wallet_attempts.is_empty());
+
+    assert!(matches!(r.tick().await.unwrap(), TickOutcome::Finalized {
+        deposit_id: 1,
+        ..
+    }));
+    assert_eq!(submitter.measured(), 1);
+    assert_eq!(io.sent_message_ids().len(), 1);
+}
+
+/// The same on the external path: a header of 60,000 bytes is within the gas
+/// of an external message and longer than one request carries.
+#[tokio::test]
+async fn an_external_payload_too_long_for_any_message_is_unprovable_before_anything_is_encoded() {
+    let stand = Stand::with_deposits([deposit(0, 0), deposit(1, 0)]);
+    let builder = Arc::new(Oversized {
+        header_len: 60_000,
+        node_len: 100,
+    });
+    let witness = builder.build(&deposit(0, 0)).await.unwrap();
+    assert_eq!(witness.gas_path(), GasPath::External);
+    let submitter = Arc::new(Measured::live());
+    let mut r = stand.with_parts(builder, submitter.clone());
+    match r.tick().await {
+        Ok(TickOutcome::Unprovable {
+            deposit_id: 0,
+            reason,
+        }) => {
+            assert!(reason.contains("60100 bytes"), "{reason}");
+            assert!(reason.contains(NOT_SENT_NO_PAYOUT), "{reason}");
+        },
+        other => panic!("expected Unprovable(0), got {other:?}"),
+    }
+    assert_eq!(submitter.measured(), 0, "nothing is encoded");
+    assert_eq!(submitter.mock.calls(), [
+        "is_finalized",
+        "is_block_accepted"
+    ]);
+    assert_eq!(stand.on_disk().unprovable_deposit_ids, [0]);
+
+    assert!(matches!(r.tick().await.unwrap(), TickOutcome::Finalized {
+        deposit_id: 1,
+        ..
+    }));
+    assert_eq!(submitter.mock.finalized_log(), [1]);
+}
+
+/// A message that cannot be measured is a failed attempt of its deposit, on
+/// either path: the deposit is retried with its backoff, and the queue moves
+/// on to the next one.
+#[tokio::test]
+async fn a_message_that_cannot_be_measured_is_a_failed_attempt_and_the_next_deposit_is_served() {
+    for (path, log_index) in [("external", 0), ("wallet", WALLET_LOG)] {
+        let stand = Stand::with_deposits([deposit(0, log_index), deposit(1, log_index)]);
+        let submitter = Arc::new(Measured::failing_in_block(Some(deposit(0, 0).block_number)));
+        let io = Arc::new(FakeWalletIo::new(WALLET_A));
+        credits(&io);
+        let mut r = stand
+            .with_parts(stand.builder.clone(), submitter.clone())
+            .with_wallet_reader(io.clone())
+            .with_wallet(io.clone(), CAP);
+        match r.tick().await {
+            Ok(TickOutcome::ProofFailed {
+                deposit_id: 0,
+                reason,
+            }) => assert!(
+                reason.contains("could not be encoded") && reason.contains("the encoder failed"),
+                "{path}: {reason}"
+            ),
+            other => panic!("{path}: expected ProofFailed(0), got {other:?}"),
+        }
+        let s = stand.on_disk();
+        assert_eq!(s.outstanding_attempts(0), 1, "{path}");
+        assert!(s.unprovable_deposit_ids.is_empty(), "{path}");
+        assert!(io.calls().is_empty(), "{path}: {:?}", io.calls());
+
+        let mut finalized = Vec::new();
+        for _ in 0..3 {
+            if let TickOutcome::Finalized {
+                deposit_id, ..
+            } = r.tick().await.unwrap()
+            {
+                finalized.push(deposit_id);
+            }
+        }
+        assert_eq!(finalized, [1], "{path}");
+        assert!(r.state().outstanding(0).is_some(), "{path}");
+    }
 }

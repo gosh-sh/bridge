@@ -24,7 +24,7 @@
 use std::{ops::ControlFlow, sync::Arc};
 
 use alloy::primitives::U256;
-use deposit_receipt::{check_message_size, GasPath};
+use deposit_receipt::GasPath;
 use tracing::{error, info, warn};
 
 use super::{Relayer, TickOutcome, NOT_SENT_NO_PAYOUT, WALLET_SENDS_PER_DEPOSIT};
@@ -495,10 +495,10 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
         // The wallet's message carries the external one's arguments and more:
         // one whose external message does not fit a request cannot be sent at
         // all. Settled before anything is run or signed, as on the external
-        // path; a length that cannot be measured is the tick's error there too.
-        let len = self.submitter.finalize_message_len(witness).await?;
-        if let Err(reason) = check_message_size(len) {
-            return self.unprovable(id, format!("{reason}; {NOT_SENT_NO_PAYOUT}"));
+        // path, and a length that cannot be measured is a failed attempt there
+        // too.
+        if let ControlFlow::Break(outcome) = self.check_message_fits(event, witness).await? {
+            return Ok(outcome);
         }
         let msg = match flow::prepare(io.as_ref(), &deposit_identity(event), witness).await {
             Ok(Prepared::Ready(msg)) => msg,

@@ -26,6 +26,7 @@
 //! backoff + shutdown wrapper.
 
 use std::{
+    ops::ControlFlow,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -43,7 +44,7 @@ use crate::{
     submitter::{AnSubmitter, SubmitOutcome},
     types::DepositEvent,
     wallet::{WalletIo, WalletRead},
-    witness::WitnessBuilder,
+    witness::{DepositWitness, WitnessBuilder},
 };
 
 mod wallet_path;
@@ -150,7 +151,8 @@ pub enum TickOutcome {
     /// preserve active failure backoff.
     WaitingForAnchor { deposit_id: u64, first_wait: bool },
     /// Building the header and receipt proof failed (an RPC error, receipts
-    /// that do not rebuild the block's `receiptsRoot`). The relayer records
+    /// that do not rebuild the block's `receiptsRoot`), or the message that
+    /// carries them could not be encoded to be measured. The relayer records
     /// the attempt and retries later; persistent failures surface via the
     /// attempt counter / warning.
     ProofFailed { deposit_id: u64, reason: String },
@@ -555,9 +557,8 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
         }
         // The gas does not bound the message's length: measure it first. Too
         // long here is final, since a wallet's message would be longer still.
-        let len = self.submitter.finalize_message_len(&witness).await?;
-        if let Err(reason) = check_message_size(len) {
-            return self.unprovable(target, format!("{reason}; {NOT_SENT_NO_PAYOUT}"));
+        if let ControlFlow::Break(outcome) = self.check_message_fits(&event, &witness).await? {
+            return Ok(outcome);
         }
 
         // 6. Submit + finalise on AN.
@@ -720,6 +721,63 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
         Ok(TickOutcome::Unprovable {
             deposit_id: target,
             reason: format!("unprovable: {reason}"),
+        })
+    }
+
+    /// Whether a message can carry the deposit, judged by its length before
+    /// anything is run, signed or sent: first by the header and proof alone,
+    /// which every message holds as they are, then by the external message
+    /// encoded. A wallet's message carries the external one's arguments and
+    /// more, so a deposit too long here is unprovable on either path. `Break`
+    /// ends the tick with its outcome: the deposit is unprovable, or its
+    /// message could not be measured.
+    async fn check_message_fits(
+        &mut self,
+        event: &DepositEvent,
+        witness: &DepositWitness,
+    ) -> Result<ControlFlow<TickOutcome>, RelayerError> {
+        let target = event.deposit_id;
+        if let Err(reason) = witness.check_payload_size() {
+            return self
+                .unprovable(target, format!("{reason}; {NOT_SENT_NO_PAYOUT}"))
+                .map(ControlFlow::Break);
+        }
+        let len = match self.submitter.finalize_message_len(witness).await {
+            Ok(len) => len,
+            Err(e) => return self.message_unmeasured(event, e).map(ControlFlow::Break),
+        };
+        if let Err(reason) = check_message_size(len) {
+            return self
+                .unprovable(target, format!("{reason}; {NOT_SENT_NO_PAYOUT}"))
+                .map(ControlFlow::Break);
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+
+    /// The deposit's `finalizeDeposit` message could not be encoded to be
+    /// measured: a failed attempt, retried with backoff as a proof that could
+    /// not be built is, so that the queue moves on. Nothing was sent.
+    fn message_unmeasured(
+        &mut self,
+        event: &DepositEvent,
+        e: RelayerError,
+    ) -> Result<TickOutcome, RelayerError> {
+        let target = event.deposit_id;
+        let reason = format!(
+            "the finalizeDeposit message could not be encoded to be measured: {e}; nothing was \
+             sent"
+        );
+        if let Some(outcome) = self.record_failure(target, &reason, Some(event))? {
+            return Ok(outcome);
+        }
+        warn!(
+            deposit_id = target,
+            reason = %reason,
+            "measuring the finalizeDeposit message failed",
+        );
+        Ok(TickOutcome::ProofFailed {
+            deposit_id: target,
+            reason,
         })
     }
 

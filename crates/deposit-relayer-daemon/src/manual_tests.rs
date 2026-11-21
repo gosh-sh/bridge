@@ -219,7 +219,7 @@ fn wallet_send_credits(io: &FakeWalletIo) {
 /// characters long and the block not accepted until a test says otherwise.
 struct FakeExternal {
     calls: Mutex<Vec<String>>,
-    len: Mutex<usize>,
+    len: Mutex<Result<usize, &'static str>>,
     submits: Mutex<VecDeque<Result<SubmitOutcome, &'static str>>>,
     accepted: Mutex<Result<bool, &'static str>>,
 }
@@ -228,13 +228,13 @@ impl FakeExternal {
     fn new() -> Self {
         Self {
             calls: Mutex::new(Vec::new()),
-            len: Mutex::new(1_000),
+            len: Mutex::new(Ok(1_000)),
             submits: Mutex::new(VecDeque::new()),
             accepted: Mutex::new(Ok(false)),
         }
     }
 
-    fn message_len(self, len: usize) -> Self {
+    fn message_len(self, len: Result<usize, &'static str>) -> Self {
         *self.len.lock().unwrap() = len;
         self
     }
@@ -270,7 +270,7 @@ impl FakeExternal {
 impl BridgeChecks for FakeExternal {
     async fn encoded_len(&self, witness: &DepositWitness) -> Result<usize, RelayerError> {
         self.record(format!("encoded_len {}", witness_arg(witness)));
-        Ok(*self.len.lock().unwrap())
+        (*self.len.lock().unwrap()).map_err(|e| RelayerError::AckiNacki(e.to_owned()))
     }
 
     async fn is_block_accepted(
@@ -1018,7 +1018,7 @@ async fn finalize_one_refuses_an_external_message_too_long_for_one_request() {
     let w = external_witness(7);
     let read = FakeWalletRead::new();
     let external = FakeExternal::new()
-        .message_len(too_long)
+        .message_len(Ok(too_long))
         .answer_submit(Ok(credited()));
     let err = run(&w, &read, None, &external).await.unwrap_err();
     assert!(matches!(err, RelayerError::Unprovable(_)), "{err:?}");
@@ -1046,7 +1046,7 @@ async fn finalize_one_refuses_an_external_message_too_long_for_one_request() {
     // signed.
     let w = wallet_witness(8);
     let io = FakeWalletIo::new(WALLET);
-    let external = FakeExternal::new().message_len(too_long);
+    let external = FakeExternal::new().message_len(Ok(too_long));
     let err = run(&w, &io, Some(&io), &external).await.unwrap_err();
     assert!(matches!(err, RelayerError::Unprovable(_)), "{err:?}");
     assert!(
@@ -1055,6 +1055,81 @@ async fn finalize_one_refuses_an_external_message_too_long_for_one_request() {
     );
     assert_eq!(io.calls(), ["voucher_active"]);
     sent_nothing(&external, Some(&io));
+}
+
+/// A log of `len` bytes that is not the bridge's: it makes the receipt, and
+/// the proof's last node, that much longer.
+fn long_log(len: usize) -> RpcLog {
+    RpcLog {
+        address: Address::repeat_byte(0x7a),
+        topics: vec![],
+        data: vec![0xab; len].into(),
+    }
+}
+
+/// A receipt too long for any message by its length alone is refused before
+/// anything is encoded, on the external path and on the wallet's, whose
+/// receipt of 300,000 bytes the encoder could not even encode.
+#[tokio::test]
+async fn finalize_one_refuses_a_receipt_too_long_for_any_message_before_encoding_anything() {
+    let w = block_witness(
+        vec![long_log(50_000), deposit_log(7, AMOUNT, RECIPIENT)],
+        1,
+        9_000_000,
+    );
+    assert_eq!(w.gas_path(), GasPath::External);
+    let read = FakeWalletRead::new();
+    let external = FakeExternal::new().answer_submit(Ok(credited()));
+    let err = run(&w, &read, None, &external).await.unwrap_err();
+    assert!(matches!(err, RelayerError::Unprovable(_)), "{err:?}");
+    let t = text(&err);
+    assert!(
+        t.contains("characters in base64") && t.contains(&format!("over the {MAX_MESSAGE_BASE64}")),
+        "{t}"
+    );
+    assert!(t.contains(crate::relayer::NOT_SENT_NO_PAYOUT), "{t}");
+    assert!(external.calls().is_empty(), "{:?}", external.calls());
+
+    let w = block_witness(
+        vec![long_log(300_000), deposit_log(8, AMOUNT, RECIPIENT)],
+        1,
+        9_000_000,
+    );
+    assert_eq!(w.gas_path(), GasPath::Wallet);
+    let io = FakeWalletIo::new(WALLET);
+    let external = FakeExternal::new();
+    let err = run(&w, &io, Some(&io), &external).await.unwrap_err();
+    assert!(matches!(err, RelayerError::Unprovable(_)), "{err:?}");
+    assert!(
+        text(&err).contains(crate::relayer::NOT_SENT_NO_PAYOUT),
+        "{err}"
+    );
+    assert_eq!(io.calls(), ["voucher_active"]);
+    assert!(external.calls().is_empty(), "{:?}", external.calls());
+}
+
+/// A message that could not be encoded to be measured ends the command with
+/// an error that says so, and nothing is sent.
+#[tokio::test]
+async fn finalize_one_says_nothing_was_sent_when_the_message_cannot_be_encoded() {
+    for (w, wallet) in [(external_witness(7), false), (wallet_witness(8), true)] {
+        let io = FakeWalletIo::new(WALLET);
+        let external = FakeExternal::new()
+            .message_len(Err("the encoder failed"))
+            .answer_submit(Ok(credited()));
+        let err = run(&w, &io, wallet.then_some(&io as &dyn WalletIo), &external)
+            .await
+            .unwrap_err();
+        assert!(!matches!(err, RelayerError::Unprovable(_)), "{err:?}");
+        let t = text(&err);
+        assert!(
+            t.contains("could not be encoded")
+                && t.contains("the encoder failed")
+                && t.contains("Nothing was sent"),
+            "{t}"
+        );
+        sent_nothing(&external, Some(&io));
+    }
 }
 
 #[tokio::test]

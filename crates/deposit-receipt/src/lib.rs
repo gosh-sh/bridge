@@ -319,6 +319,27 @@ impl DepositWitness {
         }
         Ok(())
     }
+
+    /// Refuses a deposit whose `finalizeDeposit` message would be longer than
+    /// a node takes, judged by the header and the proof nodes alone, before
+    /// anything is encoded. Every message that carries the deposit, from an
+    /// external sender or from a wallet, holds those bytes as they are, so
+    /// their length in base64 is a lower bound of the message's: over
+    /// [`MAX_MESSAGE_BASE64`] no message can carry the deposit. Within it this
+    /// says nothing: the encoded message is still measured, by
+    /// [`check_message_size`].
+    pub fn check_payload_size(&self) -> Result<(), String> {
+        let at_least = self.payload_len().div_ceil(3) * 4;
+        if at_least > MAX_MESSAGE_BASE64 {
+            return Err(format!(
+                "its header and receipt proof are {} bytes, so a message that carries them is at \
+                 least {at_least} characters in base64, over the {MAX_MESSAGE_BASE64} a node \
+                 accepts",
+                self.payload_len()
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// The deposit a witness proves, read from it by [`DepositWitness::verify`].

@@ -279,7 +279,7 @@ fn the_wallet_value_is_the_estimate_and_a_quarter_at_a_thousand_nano_a_gas() {
 }
 
 #[test]
-fn a_large_witness_is_not_refused_by_its_size_alone() {
+fn the_gas_checks_do_not_refuse_a_large_witness() {
     let w = witness(1, 0, 50_000, 0);
     assert!(w.payload_len() > 45_000);
     assert!(w.check_wallet().is_ok());
@@ -287,9 +287,33 @@ fn a_large_witness_is_not_refused_by_its_size_alone() {
 }
 
 #[test]
-fn only_an_encoded_message_is_judged_by_size() {
+fn an_encoded_message_is_judged_by_its_length_in_base64() {
     assert!(check_message_size(64_000).is_ok());
     assert!(check_message_size(64_001).is_err());
+}
+
+/// 48,000 bytes are 64,000 characters in base64: a payload of that size may
+/// still fit, and one byte more cannot, whatever the rest of the message.
+#[test]
+fn a_payload_longer_in_base64_than_a_node_takes_is_refused_before_any_encoding() {
+    let at = witness(1, 100, 47_900, 0);
+    assert_eq!(at.payload_len(), 48_000);
+    assert_eq!(at.check_payload_size(), Ok(()));
+
+    let over = witness(1, 100, 47_901, 0);
+    assert_eq!(over.payload_len(), 48_001);
+    let reason = over.check_payload_size().unwrap_err();
+    assert!(
+        reason.contains("48001 bytes")
+            && reason.contains("64004 characters in base64")
+            && reason.contains(&format!("over the {MAX_MESSAGE_BASE64} a node accepts")),
+        "{reason}"
+    );
+
+    // A receipt of 300,000 bytes: a wallet's gas, and no message can carry it.
+    let receipt = witness(1, 300_000, 600, 0);
+    assert_eq!(receipt.gas_path(), GasPath::Wallet);
+    assert!(receipt.check_payload_size().is_err());
 }
 
 #[test]

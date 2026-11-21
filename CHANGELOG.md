@@ -33,9 +33,6 @@ assigns it when the release is tagged.
 - `eth-lc-relayer daemon` requires `EthBeaconLightClient` 1.8.0: upgrade the two together.
 - `ackinacki-bridge` requires `eccBridge` 1.19.0 and refuses 1.18.0 and older: upgrade the CLI with
   the bridge.
-- `ackinacki-bridge deposit` exit 35 has a second cause: a deposit whose receipt check takes more gas
-  than an external message may spend (500,000) is finalized by the operator's `deposit-relayer`
-  wallet, not by the CLI; hand it over with the details the CLI prints.
 - `docker compose up` also starts `withdraw-live`: give it its own funded EOA, `env/withdraw-live.env`,
   its directories and the Circuit 4 keys in `params/relayer/`, rerun `finalize-params.sh` and set the new
   `PARAMS_MANIFEST_SHA256` in `daemon-live.env` and `withdraw-live.env` (`docker/README.md`).
@@ -49,6 +46,10 @@ assigns it when the release is tagged.
   gas: 149 ERC-20 transfers of 157 bytes before the `Deposit`, 126 when it sits at the end of a large
   block (the size of the other logs decides, not only their number). A larger one needs a message from
   a wallet, up to 10,000,000 gas and 64,000 base64 characters; beyond that no message finalizes it.
+- `ackinacki-bridge deposit` exit 35 for a receipt check over 500,000 gas now says the operator's
+  `deposit-relayer` wallet finalizes it (or anyone with `prove-one` and `finalize-one --an-wallet`); a
+  deposit no message can finalize (a check over 10,000,000 gas, or an external message over 64,000
+  base64 characters) also ends at exit 35, and gets no mint.
 - `deposit-relayer daemon` `--an-wallet` (`AN_WALLET`, `dapp_id::account_id`) with `--an-wallet-keys`
   (`AN_WALLET_KEYS`) sends such a deposit from an `UpdateCustodianMultisigWallet_v2` of one custodian,
   paid from the wallet's balance: keep it funded. `--wallet-max-sends-per-day`
@@ -61,9 +62,18 @@ assigns it when the release is tagged.
   from any `UpdateCustodianMultisigWallet_v2` of one custodian; `prove-one` writes the witness of such
   a deposit and prints the value the wallet attaches.
 - `deposit-relayer` metrics `deposit_relayer_wallet_deposits`, `deposit_relayer_wallet_attempts_open`,
-  `deposit_relayer_wallet_sends_total` and the `ticks_total` outcomes `wallet_waiting`, `wallet_needed`
-  and `needs_owner`; `deposit_relayer_parked_deposits` also counts deposits whose voucher callback
-  failed (they need the bridge owner, `crates/deposit-relayer-daemon/docs/operator_runbook.md`).
+  `deposit_relayer_wallet_sends_total` and the `deposit_relayer_ticks_total` outcomes `wallet_waiting`,
+  `wallet_needed` and `needs_owner`; `deposit_relayer_parked_deposits` also counts deposits whose voucher
+  callback failed (they need the bridge owner, `crates/deposit-relayer-daemon/docs/operator_runbook.md`).
+  `deposit_relayer_outstanding_deposits` no longer counts deposits waiting for a wallet: adjust alerts on it.
+- `deposit-relayer daemon`: a wallet that fails the start check, or an unreadable `AN_WALLET_KEYS` file, stops
+  the whole daemon, also with `WALLET_MAX_SENDS_PER_DAY=0`; leave `AN_WALLET` unset to run without a wallet.
+- `deposit-relayer daemon` builds the witness of a deposit whose voucher is already active before judging it:
+  catching up over finalized deposits needs the EVM RPC to still serve their receipts, else they show as
+  `proof_failed`.
+- `deposit-relayer` upgrade: deposits the previous relayer put in `unprovable_deposit_ids` for the 500,000
+  gas credit alone are not revisited; finish them with `prove-one` and `finalize-one` (with `--an-wallet`
+  when the witness needs a wallet).
 - `eth-lc-relayer arbitrum-anchors` `--arbitrum-proof-rpc-url` (`ARBITRUM_PROOF_RPC_URL`) takes
   `eth_getProof` alone, and logs are read only when `depositCounter` moves: point it at the Alchemy
   node and `ARBITRUM_RPC_URL` at a public one.

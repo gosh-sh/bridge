@@ -1551,8 +1551,9 @@ record.
 - **Exit 35, no message can finalize it** — the check takes more gas than one
   transaction may spend (10 000 000), or the CLI's own external message is too
   long for one request (over 64 000 base64 characters). Nobody can finalize the
-  deposit by a message; the operator handles it by hand, and the USDC stays in
-  the EVM bridge.
+  deposit by a message. The operator makes no mint for it: its voucher is
+  unspent, and a message that later gets through would credit it a second time.
+  The USDC stays in the EVM bridge.
 - **Exit 35, not the deposit that was requested** — `the wallet broadcast a
   deposit that differs from the request`, with the actual amount and recipient
   next to the requested ones. You changed the amount in the wallet, the wallet

@@ -8,6 +8,10 @@ a Halo2 proof) throughout. After merge, replace this stamp with the merge commit
 section 1 and sections 5, 6 and 8 retain their original verification against
 `6f5de05c5f21e9938fae00b99ec925e2b4e81087` rather than a fresh verification.
 
+Sections 10 and 11 (the wallet path and the recovery mint) are checked against `f87371db`:
+`crates/deposit-relayer-daemon/src/`, `crates/deposit-receipt/src/lib.rs` and
+`contracts/an/exchange/eccBridge.sol`.
+
 covers: `crates/deposit-relayer-daemon/src/`, `scripts/ursus/deposit-relayer.{service,env.example}`
 
 How to run the EVM → Acki Nacki deposit relayer so that it does not get stuck, does not
@@ -55,6 +59,10 @@ download.
   send in the last 24 hours was made. A file written by the previous relayer loads as it is.
   **Do not go back to the previous relayer while `wallet_attempts` or `wallet_deposit_ids` hold
   anything:** it drops these fields on its next save, and a send in flight is forgotten.
+  **After the upgrade,** `unprovable_deposit_ids` may hold deposits the previous relayer set aside only
+  because their check was over the 500 000 gas credit. The relayer never revisits that list. Finish those by
+  hand: `prove-one`, then `finalize-one`, with `--an-wallet` and `--an-wallet-keys` for one whose witness needs
+  a wallet (§10).
 - **USDC never leaves Ethereum because of the relayer.** If the daemon is down, deposits
   wait; nobody loses funds, and they are delivered once a relayer runs again.
 
@@ -72,7 +80,7 @@ download.
 | `SKIP_AFTER_ATTEMPTS` | **recommendation:** a value that takes a few hours of backoff to reach (for example 64) | 0 (the default) never parks: a broken deposit stays in `outstanding_deposits` and later ids still go through. That queue also contains normal anchor waits; monitor failed attempts and prolonged waits as described in §7. |
 | `--backoff-initial-secs` / `-max-secs` / `-multiplier` | defaults 5 / 120 / 2 | A zero initial delay or a multiplier of 0 is rejected at start-up (`BackoffConfig::validate`); either would busy-loop. |
 | `AN_WALLET`, `AN_WALLET_KEYS` | optional, both or neither: the wallet's `dapp_id::account_id` and the path of its custodian's keys file | The operator's wallet for deposits an external message cannot carry (§10). Checked at start: the daemon exits with the reason if the wallet is not active, is not an `UpdateCustodianMultisigWallet_v2` or has other than one custodian, or if the key is not the custodian's. Without them such a deposit waits in `wallet_deposit_ids`. `--dry-run` ignores them, with a warning. |
-| `WALLET_MAX_SENDS_PER_DAY` | default 20; `0` turns sending off (the wallet is still checked at start) | At most this many sends from the wallet in any 24 hours, and at most 2 per deposit (§10). |
+| `WALLET_MAX_SENDS_PER_DAY` | default 20; `0` turns sending off; the wallet is still checked at start | At most this many sends from the wallet in any 24 hours, and at most 2 per deposit (§10). |
 | `DEPOSIT_RELAYER_METRICS_ADDR` | loopback or a monitoring-only interface | Prometheus `GET /metrics`; alerts in §7. |
 | systemd | `Restart=on-failure`, `TimeoutStopSec=180`, `KillMode=mixed` (as in `scripts/ursus/deposit-relayer.service`) | Shutdown is checked only between ticks; a tick waits up to 60 s for the AN confirmation. |
 | GraphQL endpoint | HTTPS, on a node that also serves `/v2/messages` | A gateway that only answers `/graphql` cannot submit. Plain HTTP needs `--allow-insecure-graphql`. |
@@ -161,10 +169,10 @@ interval. Per-deposit retry deadlines and age-based delays (§3) still apply.
 | `an_pending` | the outcome is not known yet | outstanding with backoff, no extra attempt; ready retries alternate with new work. On the next retry the voucher pre-check (`AnSubmitter::is_finalized`) answers before anything is sent again | **no** |
 | `proof_failed` | building the receipt proof failed: an RPC error, a node that does not serve `eth_getBlockReceipts` or no longer has the block, receipts that do not rebuild the block's `receiptsRoot`, or a deposit that moved to another block | retried | yes |
 | `an_rejected` | AN refused the deposit (exit code in the log) | retried with a freshly built proof | yes |
-| `unprovable` | the deposit cannot be finalized by any message: the transaction failed, the log is not a `Deposit` in the one shape the AN bridge reads (3 topics, 4 data words), the transaction or log index is over 65535, the AN bridge's check of the receipt takes more gas than one transaction may spend (`deposit_receipt::AN_TX_GAS_LIMIT`, 10 000 000), or the message is longer than one request to a node takes (`MAX_MESSAGE_BASE64`, 64 000 base64 characters; about 260 ERC-20 transfers of 157 bytes by calculation) | recorded in `unprovable_deposit_ids` and skipped at once; nothing is sent. `finalize-one` cannot help, and no recovery mint is offered: the voucher is unspent, so nothing was minted or lost to a failed callback (§11) | no |
+| `unprovable` | the deposit cannot be finalized by any message: the transaction failed, the log is not a `Deposit` in the one shape the AN bridge reads (3 topics, 4 data words), the transaction or log index is over 65535, the AN bridge's check of the receipt takes more gas than one transaction may spend (`deposit_receipt::AN_TX_GAS_LIMIT`, 10 000 000), or the message is longer than one request to a node takes (`MAX_MESSAGE_BASE64`, 64 000 base64 characters; about 260 ERC-20 transfers of 157 bytes by calculation) | recorded in `unprovable_deposit_ids` and skipped at once; nothing is sent. For a deposit over one transaction's gas or too long for one request no command helps, and **no mint is made for it**: its voucher is unspent, and a message that later gets through would credit it a second time (§11). An entry written by the previous relayer for the 500 000 gas credit alone is different: finish it by hand with `prove-one` and `finalize-one`, with `--an-wallet` when the witness needs a wallet (§10) | no |
 | `wallet_needed` | the deposit's check costs more than the 500 000 gas of an external message, and no wallet is set or sending is off (`WALLET_MAX_SENDS_PER_DAY=0`) | recorded in `wallet_deposit_ids` and the cursor moves on; a start with a wallet queues it again (§10) | no |
 | `wallet_waiting` | a deposit on the wallet path was not sent in this tick: the daily cap is reached, the wallet is short of funds, a send is not settled, a send was given back and waits, or its voucher exists and the callback is not found yet | retried after the deposit's own delay (§10); not a failure | no |
-| `needs_owner` | the deposit's voucher exists and its callback failed: nothing was minted, and no new `finalizeDeposit` can mint | recorded in `parked_deposit_ids`; the log carries the text for the bridge owner (§11). `finalize-one` cannot help | resets the count |
+| `needs_owner` | a deposit on the wallet path: its voucher exists and its callback failed, so nothing was minted and no new `finalizeDeposit` can mint. The daemon reads callbacks only on the wallet path; for a deposit an external message carries, an active voucher counts as `already_finalized` whatever its callback did (run `finalize-one` on it, which judges an existing voucher on either path) | recorded in `parked_deposit_ids`; the log carries the text for the bridge owner (§11). `finalize-one` cannot help | resets the count |
 | `skipped` | parked after N failures, or after two sends from the wallet that ended without a credit | next deposit; manual finish (§3) | resets the count |
 | `error` | the tick itself failed (RPC down, state file unwritable) | retried with backoff | no |
 
@@ -306,7 +314,7 @@ recommendations, not tested values.
 | `deposit_relayer_attempts_since_progress >= 3` | the last failed outstanding id's attempt count; it resets when *any* later id finalizes, so it is not a stuck-queue signal on its own |
 | `deposit_relayer_parked_deposits > 0` | manual finish needed (§3), or the bridge owner (§11) when the log says the voucher's callback failed |
 | `deposit_relayer_wallet_deposits > 0` | deposits wait for a wallet: set `AN_WALLET` and restart, or finish them by hand (§10) |
-| `deposit_relayer_wallet_attempts_open > 0` for longer than the message's lifetime plus a few minutes | a send from the wallet is not settled and nothing new is sent for that deposit; every tick warns with the message id, the wallet and the age (§10) |
+| `deposit_relayer_wallet_attempts_open > 0` for longer than 120 s (a wallet message's lifetime) plus the index's delay, a few minutes in all | a send from the wallet is not settled and nothing new is sent for that deposit; each retry of that deposit warns with the message id, the wallet and the age (§10) |
 | `increase(deposit_relayer_wallet_sends_total[24h])` close to `WALLET_MAX_SENDS_PER_DAY` | the wallet is spending at its cap; each send is paid for |
 | `increase(deposit_relayer_ticks_total{outcome="an_pending"}[30m]) > 10` | AN slow, unreachable, or the lane paused |
 | `increase(deposit_relayer_eth_get_logs_total{outcome="error"}[15m]) > 0` | the Ethereum RPC is refusing log queries |
@@ -387,18 +395,19 @@ that file.
 ## 10. Deposits that need the operator's wallet
 
 The bridge checks a deposit's receipt before it accepts the message. An external message may spend
-500 000 gas on that check (`AN_GAS_CREDIT`); the bridge pays for a refused one. `deposit-relayer` and the
+500 000 gas on that check (`AN_GAS_CREDIT`). A refused message costs nobody anything; the bridge pays for the
+one it accepts. `deposit-relayer` and the
 `deposit-receipt` library estimate the check from the proof (`DepositWitness::estimated_gas`:
 `55 600 + 14 000` per proof node `+ 5` per byte of header and proof `+ 1 840` per `logIndex`), and the
 estimate decides the way:
 
 | Estimate | Way |
 |---|---|
-| up to 500 000 gas | an external message, as before |
+| up to 500 000 gas | an external message |
 | over 500 000, up to 10 000 000 (`AN_TX_GAS_LIMIT`) | a message from the operator's wallet, which attaches `(gas + gas / 4) * 1 000` nano-shell and pays the fees on top |
 | over 10 000 000, or a message over 64 000 base64 characters | none: `unprovable` (§4) |
 
-As measured examples, by the estimate an external message carries a deposit with 149 ERC-20
+By the estimate, an external message carries a deposit with 149 ERC-20
 transfers of 157 bytes before the `Deposit` in its receipt, or 126 when the deposit sits at the end of a
 large block (a proof of 7 nodes). The size of the other logs decides, not only their number: receipts
 with hundreds of very small logs go to the wallet earlier than their real cost requires, because the
@@ -410,7 +419,9 @@ deposit ends at its exit 35, and the operator finishes it.
 SHELL reserve it tops itself up from (`minBalance` and `targetBalance` of the v2 wallet): every send costs the
 value above plus fees. Set `AN_WALLET` and `AN_WALLET_KEYS` (§2; with Docker, `docker/compose.wallet.yaml`
 mounts the key file). The daemon checks the wallet before its first tick and exits with the reason if it
-fails. The deposit's own send is judged by a local run on the wallet's current state first; one that would fail
+fails. A wallet that fails the check, or a key file that cannot be read, stops the whole daemon, not only the
+wallet path, and it does so with `WALLET_MAX_SENDS_PER_DAY=0` too: leave `AN_WALLET` unset to run without a
+wallet. The deposit's own send is judged by a local run on the wallet's current state first; one that would fail
 (the wallet is short) is not sent and waits 60 seconds.
 
 **Caps.** At most `WALLET_MAX_SENDS_PER_DAY` sends in any 24 hours (default 20), and at most 2 per deposit.
@@ -435,8 +446,9 @@ finalization.
 
 **An open send is visible.** While a send's outcome is unknown, `wallet_attempts` holds it (`deposit_id`,
 `message_id`, `expire_unix`, `wallet`, `reserved_unix`, `sent`), nothing new is sent for that deposit, other
-deposits go on, every tick warns with the message id, the wallet and the age, and
-`deposit_relayer_wallet_attempts_open` is above 0. The relayer settles it from the wallet and the message id
+deposits go on, each retry of that deposit warns with the message id, the wallet and the age, and
+`deposit_relayer_wallet_attempts_open` is above 0. A wallet message lives 120 seconds
+(`WALLET_MESSAGE_LIFETIME_SECS`); an attempt normally closes within that lifetime plus the index's delay. The relayer settles it from the wallet and the message id
 recorded with it, so it can be settled after a restart, and with another wallet configured.
 
 **Without a wallet.** The deposit goes to `wallet_deposit_ids` (`wallet_needed`, `deposit_relayer_wallet_deposits`),
@@ -473,7 +485,8 @@ otherwise).
 
 **Catching up reads receipts.** With a voucher already active, the daemon builds the witness before it
 reaches a verdict, so a catch-up over deposits that are already finalized reads their receipts from the EVM
-RPC.
+RPC. If the RPC no longer serves a receipt, that deposit comes out `proof_failed` instead of
+`already_finalized`, and is retried.
 
 **The local run.** The relayer runs the wallet's message locally before it sends, under a copy of the node's
 `blockchain.conf.json` kept in `crates/deposit-relayer-daemon/an/` (the node compiles its own in, as
@@ -487,7 +500,10 @@ A voucher whose callback failed has consumed the deposit's identity and minted n
 cannot mint for it. The relayer prints a text that starts "The voucher's callback failed." (`needs_owner` in the
 daemon, an error of `finalize-one`), built from the callback's own message: the recipient, the amount in the
 token's smallest unit, the EVM token, the chain, the EVM bridge address, the `depositId`, and the callback's
-transaction and exit code when they are known. It parks the deposit; `finalize-one` cannot help.
+transaction and exit code when they are known. It parks the deposit; `finalize-one` cannot help. The daemon
+reads a voucher's callback only for a deposit on the wallet path. For a deposit an external message carries,
+the daemon reports an active voucher as `already_finalized` even if its callback failed; `finalize-one` on that
+deposit, or the CLI's exit 37, shows the failure.
 
 **Only the bridge owner can mint.** The recovery mint is for a confirmed failed callback of a spent voucher,
 and for USDC only: `mintAndSendBridged(recipient, value, nonce, chainId)` with the callback's recipient and
@@ -504,5 +520,5 @@ treasury does not hold headroom for a duplicate.
 
 **A deposit that cannot be finalized by size is not this case.** A deposit in `unprovable_deposit_ids` because
 its check is over 10 000 000 gas, or its message over 64 000 base64 characters, has an unspent voucher: nothing was
-minted, nothing failed, and no mint is offered. It is a manual case: the USDC stays in the EVM bridge, which has
-no refund, and the owner decides what to do.
+minted and nothing failed. Do not mint for it: a message that later gets through would credit it a second time.
+It is a manual case with no mint; the USDC stays in the EVM bridge, which has no refund.

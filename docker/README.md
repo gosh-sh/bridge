@@ -208,8 +208,12 @@ from the operator's wallet, paid for by the wallet. Without a wallet the deposit
    docker compose -f compose.yaml -f compose.wallet.yaml up -d deposit-relayer
    ```
 
-   Give the same two `-f` options to every later `docker compose` command for that service
-   (`logs`, `restart`, `up`): without the override the service starts without the wallet.
+   Without the override the service has `AN_WALLET` from the env file but no `AN_WALLET_KEYS`; the two
+   require each other, so the daemon refuses to start and `restart: unless-stopped` restarts it in a loop,
+   and no deposit is finalized. To make every command pick the override up, the Upgrade steps included,
+   put `COMPOSE_FILE=compose.yaml:compose.wallet.yaml` in `docker/.env` and run `docker compose`
+   from this directory without `-f`. `COMPOSE_FILE` is ignored when `-f` is given, and it is not read
+   when the command runs from another directory with `--project-directory`.
 
 The daemon checks the wallet at start (active, version 2, one custodian, the key given) and exits
 with the reason if it fails. The runbook has the caps, the waits and what to do with a deposit that

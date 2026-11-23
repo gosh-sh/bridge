@@ -598,11 +598,13 @@ async fn resolve_without_a_transaction_is_in_doubt_until_absence_is_confirmed() 
 
 /// An attempt that stays in doubt because the index does not show the
 /// wallet's transaction, the bridge's, or the voucher's deploy and callback,
-/// looks at the voucher last. Only the voucher's own callback, found and
-/// successful, closes it, as a credit; whatever else the voucher says, and a
-/// read of it that fails, leave the attempt in doubt.
+/// looks at the voucher last. Only the voucher's own callback, found, closes
+/// it: as a credit when it succeeded, and with the details for the bridge
+/// owner when it failed, since no later send can mint for a voucher that is
+/// spent. A callback not found, no voucher, and a read that fails leave the
+/// attempt in doubt.
 #[tokio::test]
-async fn resolve_in_doubt_closes_only_on_a_credited_voucher() {
+async fn resolve_in_doubt_closes_only_on_the_voucher_s_own_callback() {
     type Script = fn(&FakeWalletRead);
     let unseen: [(&str, Script, &[&str]); 3] = [
         ("wallet transaction", |_| {}, &[
@@ -627,14 +629,15 @@ async fn resolve_in_doubt_closes_only_on_a_credited_voucher() {
             &["wallet_tx", "bridge_tx", "settle"],
         ),
     ];
-    let vouchers: [(&str, Script, bool); 6] = [
+    // The third field: what the voucher's own callback says, when it is found.
+    let vouchers: [(&str, Script, Option<bool>); 6] = [
         (
             "credited",
             |r| {
                 r.answer_voucher_active(Ok(true))
                     .answer_voucher_callback(Ok(Some(callback(true))));
             },
-            true,
+            Some(true),
         ),
         (
             "callback failed",
@@ -642,7 +645,7 @@ async fn resolve_in_doubt_closes_only_on_a_credited_voucher() {
                 r.answer_voucher_active(Ok(true))
                     .answer_voucher_callback(Ok(Some(callback(false))));
             },
-            false,
+            Some(false),
         ),
         (
             "callback not found",
@@ -650,15 +653,15 @@ async fn resolve_in_doubt_closes_only_on_a_credited_voucher() {
                 r.answer_voucher_active(Ok(true))
                     .answer_voucher_callback(Ok(None));
             },
-            false,
+            None,
         ),
-        ("no voucher", |_| {}, false),
+        ("no voucher", |_| {}, None),
         (
             "voucher unreadable",
             |r| {
                 r.answer_voucher_active(Err("unreadable"));
             },
-            false,
+            None,
         ),
         (
             "callback unreadable",
@@ -666,7 +669,7 @@ async fn resolve_in_doubt_closes_only_on_a_credited_voucher() {
                 r.answer_voucher_active(Ok(true))
                     .answer_voucher_callback(Err("unreadable"));
             },
-            false,
+            None,
         ),
     ];
     for (missing, script, before) in unseen {
@@ -675,19 +678,23 @@ async fn resolve_in_doubt_closes_only_on_a_credited_voucher() {
         script(&read);
         let today = resolve(&read, &id(), &attempt(WALLET_A)).await.unwrap();
         assert!(matches!(today, AttemptFate::InDoubt { .. }), "{missing}");
-        for (voucher, answer, credited) in vouchers {
+        for (voucher, answer, callback_says) in vouchers {
             let read = FakeWalletRead::new();
             script(&read);
             answer(&read);
             let fate = resolve(&read, &id(), &attempt(WALLET_A)).await.unwrap();
-            if credited {
-                assert_eq!(
+            match callback_says {
+                Some(true) => assert_eq!(
                     fate,
                     AttemptFate::Voucher(VoucherOutcome::Credited),
                     "{missing}, {voucher}"
-                );
-            } else {
-                assert_eq!(fate, today, "{missing}, {voucher}");
+                ),
+                Some(false) => assert_eq!(
+                    fate,
+                    AttemptFate::Voucher(VoucherOutcome::CallbackFailed(callback(false).details)),
+                    "{missing}, {voucher}"
+                ),
+                None => assert_eq!(fate, today, "{missing}, {voucher}"),
             }
             // The voucher is read last, once the rest has left the attempt in
             // doubt.

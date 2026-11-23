@@ -309,11 +309,13 @@ enum Seen {
 /// The index can lack a transaction for good. Where the attempt would stay
 /// in doubt because the wallet's transaction, the bridge's, or the voucher's
 /// deploy and callback are not visible, the voucher is read last: its own
-/// callback, found and successful, closes the attempt as
-/// [`AttemptFate::Voucher`] with [`VoucherOutcome::Credited`], whoever's
-/// message deployed the voucher. Anything else it says, and a read of it that
-/// fails, leave the attempt in doubt. Reads that disagree stay in doubt
-/// without this look.
+/// callback, found, closes the attempt as [`AttemptFate::Voucher`], whoever's
+/// message deployed the voucher: with [`VoucherOutcome::Credited`] when it
+/// succeeded, and with [`VoucherOutcome::CallbackFailed`] and its details when
+/// it failed, because the voucher is spent then and no later send can mint
+/// for the deposit; the bridge owner needs those details. A callback not
+/// found, no voucher, and a read of it that fails leave the attempt in doubt.
+/// Reads that disagree stay in doubt without this look.
 pub async fn resolve(
     io: &dyn WalletRead,
     id: &DepositIdentity,
@@ -342,8 +344,10 @@ pub async fn resolve(
         },
     };
     match voucher_outcome(io, id).await {
-        Ok(VoucherOutcome::Credited) => return Ok(AttemptFate::Voucher(VoucherOutcome::Credited)),
-        Ok(_) => {},
+        Ok(outcome @ (VoucherOutcome::Credited | VoucherOutcome::CallbackFailed(_))) => {
+            return Ok(AttemptFate::Voucher(outcome))
+        },
+        Ok(VoucherOutcome::Absent | VoucherOutcome::Unconfirmed) => {},
         Err(e) => debug!(
             deposit_id = attempt.deposit_id,
             error = %e,

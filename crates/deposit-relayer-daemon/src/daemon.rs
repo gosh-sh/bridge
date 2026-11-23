@@ -795,13 +795,15 @@ mod tests {
                 .witness_for(&wallet_deposit)
                 .wallet_value(),
         };
-        // The node takes nothing: every send is given back. The first message
-        // lives 30 seconds, so it is past running 90 seconds in.
-        io.answer_sign(Ok(message(1, START + 30)))
+        // The node takes nothing, and no message ever ran: every send is given
+        // back, the first one 30 seconds in, when it is looked at again; the
+        // next send waits a minute after that.
+        io.answer_sign(Ok(message(1, START + 600)))
             .answer_sign(Ok(message(2, START + 600)))
             .answer_send(SendAnswer::NotTaken {
                 reason: "QUEUE_OVERFLOW".to_owned(),
-            });
+            })
+            .answer_absence_confirmed(Ok(true));
         let started = tokio::time::Instant::now();
         let mut relayer = make_relayer(
             source.clone(),
@@ -818,7 +820,7 @@ mod tests {
                 assert_eq!(
                     io.sent_message_ids().len(),
                     1,
-                    "sent again before the message was past running"
+                    "sent again before the given-back send's delay was over"
                 );
                 tokio::time::sleep(Duration::from_secs(2)).await;
             })

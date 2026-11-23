@@ -76,9 +76,10 @@ pub enum SendAnswer {
     /// a timeout, a broken connection, or a code nobody has shown to mean
     /// otherwise.
     InDoubt { reason: String },
-    /// The node refused the message before the wallet ran it, by a code for
-    /// which the node's source shows the message will not execute
-    /// (`QUEUE_OVERFLOW`).
+    /// The node did not take this delivery of the message, by a code for
+    /// which the node's source shows that delivery will not execute
+    /// (`QUEUE_OVERFLOW`). An earlier delivery of the same message may have
+    /// run: the SDK posts a message again after a transport error.
     NotTaken { reason: String },
     /// The node took the message and the wallet did not abort; `tx_hash` is
     /// from the node's answer.
@@ -149,7 +150,10 @@ pub enum AttemptFate {
     /// voucher the transactions show and the account state does not is
     /// [`AttemptFate::InDoubt`].
     Voucher(VoucherOutcome),
-    /// The node did not take the message; the deposit's attempt is released.
+    /// The node did not take the last delivery of the message. An earlier
+    /// one may have run, so the daemon keeps the attempt and settles it by its
+    /// message id, as one in doubt; it is released only as
+    /// [`AttemptFate::AbsenceConfirmed`].
     NotTaken { reason: String },
     /// Unknown: the attempt stays taken and nothing new is sent for the
     /// deposit.

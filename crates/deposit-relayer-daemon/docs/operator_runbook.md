@@ -171,7 +171,7 @@ interval. Per-deposit retry deadlines and age-based delays (§3) still apply.
 | `proof_failed` | building the receipt proof failed: an RPC error, a node that does not serve `eth_getBlockReceipts` or no longer has the block, receipts that do not rebuild the block's `receiptsRoot`, or a deposit that moved to another block; or the `finalizeDeposit` message could not be encoded to be measured (nothing was sent) | retried | yes |
 | `an_rejected` | AN refused the deposit (exit code in the log) | retried with a freshly built proof | yes |
 | `unprovable` | the deposit cannot be finalized by any message: the transaction failed, the log is not a `Deposit` in the one shape the AN bridge reads (3 topics, 4 data words), the transaction or log index is over 65535, the AN bridge's check of the receipt takes more gas than one transaction may spend (`deposit_receipt::AN_TX_GAS_LIMIT`, 10 000 000), or the message is longer than one request to a node takes (`MAX_MESSAGE_BASE64`, 64 000 base64 characters; about 260 ERC-20 transfers of 157 bytes by calculation), judged first by the header and proof alone (`DepositWitness::check_payload_size`: over 48 000 bytes no message can carry them), before anything is encoded | recorded in `unprovable_deposit_ids` and skipped at once; nothing is sent. For a deposit over one transaction's gas or too long for one request no command helps, and **no mint is made for it**: its voucher is unspent, and a message that later gets through would credit it a second time (§11). An entry written by the previous relayer for the 500 000 gas credit alone is different: finish it by hand with `prove-one` and `finalize-one`, with `--an-wallet` when the witness needs a wallet (§10) | no |
-| `wallet_needed` | the deposit's check costs more than the 500 000 gas of an external message, and no wallet is set or sending is off (`WALLET_MAX_SENDS_PER_DAY=0`) | recorded in `wallet_deposit_ids` and the cursor moves on; a start with a wallet queues it again (§10) | no |
+| `wallet_needed` | the deposit's check costs more than the 500 000 gas of an external message, and no wallet is set or sending is off (`WALLET_MAX_SENDS_PER_DAY=0`); a deposit whose message is too long for any request is `unprovable` instead, wallet or not | recorded in `wallet_deposit_ids` and the cursor moves on; a start with a wallet queues it again (§10) | no |
 | `wallet_waiting` | a deposit on the wallet path was not sent in this tick: the daily cap is reached, the wallet is short of funds, a send is not settled, a send was given back and waits, its voucher exists and the callback is not found yet, or a read it needs failed | retried after the deposit's own delay, no sooner than its wait in §10; not a failure | no |
 | `needs_owner` | a deposit on the wallet path: its voucher exists and its callback failed, so nothing was minted and no new `finalizeDeposit` can mint. The daemon reads callbacks only on the wallet path; for a deposit an external message carries, an active voucher counts as `already_finalized` whatever its callback did (run `finalize-one` on it, which judges an existing voucher on either path) | recorded in `parked_deposit_ids`; the log carries the text for the bridge owner (§11). `finalize-one` cannot help | resets the count |
 | `skipped` | parked after N failures, or after two sends from the wallet that ended without a credit | next deposit; manual finish (§3) | resets the count |
@@ -430,13 +430,15 @@ because it sets `AN_WALLET_KEYS`, and `AN_WALLET_KEYS` without `AN_WALLET` is re
 At the daily cap a deposit is looked at again after 5 minutes. A deposit that has had two sends without a
 credit is parked (`parked_deposit_ids`) for `finalize-one`.
 
-**Waits.** A send the wallet refused counts against the deposit's two. A send the node did not take, or that is
-confirmed never to have run, is given back: it does not count against the deposit's two, but it stays in the
-daily count. After a refusal, and after a send the node did not take, the next send for the deposit waits for
-the message's expiry plus 60 seconds, because such a message can still run until it expires (the node can run
-it again, and the SDK may have delivered it more than once). After a send given back the wait is at least 60
-seconds, doubling for each give-back in a row, up to 15 minutes. `finalize-one` says when it is safe to run
-again.
+**Waits.** A send the wallet refused counts against the deposit's two. A send confirmed never to have run is
+given back: it does not count against the deposit's two, but it stays in the daily count. A send the node did
+not take is not given back on that answer: the SDK may have delivered the message more than once, and the
+answer is for the last delivery alone, so the send stays open and is looked up by its message id, like a send
+in doubt. It is given back once the message is confirmed never to have run, and it counts if an earlier
+delivery ran. After a refusal the next send for the deposit waits for the message's expiry plus 60 seconds,
+because such a message can still run until it expires (the node can run it again, and the SDK may have
+delivered it more than once). After a send given back the wait is at least 60 seconds, doubling for each
+give-back in a row, up to 15 minutes. `finalize-one` says when it is safe to run again.
 
 Every wait below is a floor on the deposit's own retry time: nothing is read or built for the deposit before
 it has passed, the other deposits are served meanwhile, and of the floor and any other deadline the deposit
@@ -447,8 +449,8 @@ has, the later one holds (`relayer/wallet_path.rs`).
 | at the daily cap | 5 minutes (`DAILY_CAP_WAIT_SECS`) |
 | the wallet is short: the local run of its message fails | 60 seconds (`WALLET_SHORT_WAIT_SECS`) |
 | its send was refused by the wallet | the message's expiry plus 60 seconds (`PAST_EXPIRY_SECS`) |
-| its send was given back: the node did not take it, or it was confirmed never to have run | 60 seconds, doubling for each give-back in a row, up to 15 minutes (`RELEASED_SEND_WAIT_SECS`, `RELEASED_SEND_MAX_WAIT_SECS`); after a send the node did not take, also not before the message's expiry plus 60 seconds |
-| its recorded send is still in doubt, or reading what it led to failed | 30 seconds (`IN_DOUBT_WAIT_SECS`) |
+| its send was given back: it was confirmed never to have run | 60 seconds, doubling for each give-back in a row, up to 15 minutes (`RELEASED_SEND_WAIT_SECS`, `RELEASED_SEND_MAX_WAIT_SECS`) |
+| its recorded send is still in doubt (a send the node did not take is one), or reading what it led to failed | 30 seconds (`IN_DOUBT_WAIT_SECS`) |
 | its voucher exists and the callback is not found, its voucher could not be read, or the checks before a send could not run (a read or the signing failed, or a message signed anew still expires too soon) | 60 seconds (`NO_VERDICT_WAIT_SECS`) |
 
 **What the node's answer means.** A node's answer to a send is not final until the message has expired.
@@ -466,9 +468,11 @@ deposits go on, each retry of that deposit warns with the message id, the wallet
 (`WALLET_MESSAGE_LIFETIME_SECS`); an attempt normally closes after that lifetime, then 60 seconds, then the index's delay. The relayer settles it from the wallet and the message id
 recorded with it, so it can be settled after a restart, and with another wallet configured. The index can lack
 a transaction for good: while a send stays in doubt because the wallet's transaction, the bridge's or the
-voucher's are not visible, each later look at it also reads the deposit's voucher, and a voucher whose own callback
-succeeded closes the send as settled (`already_finalized`), whoever's message deployed it. Anything else the
-voucher says, or a read of it that fails, leaves the send open.
+voucher's are not visible, each later look at it also reads the deposit's voucher, whoever's message deployed
+it. A voucher whose own callback succeeded closes the send as settled (`already_finalized`); one whose own
+callback failed closes it too and parks the deposit for the bridge owner (`needs_owner`, §11), because the
+voucher is spent and no later send can mint. A callback not found, no voucher, or a read of it that fails
+leaves the send open.
 
 **Without a wallet.** The deposit goes to `wallet_deposit_ids` (`wallet_needed`, `deposit_relayer_wallet_deposits`),
 the cursor moves on, and the next start with a wallet and a non-zero cap queues it again.

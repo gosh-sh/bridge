@@ -316,10 +316,13 @@ const REPLAY_OR_EXPIRY: [i32; 2] = [
 
 /// Classifies the node's answer to `send_message` of the wallet's message.
 ///
-/// Only an answer for which the node's own code shows the message cannot run
-/// frees the attempt ([`SendAnswer::NotTaken`]). The wallet's exit code (but
-/// its replay and expiry codes), or an answer with `aborted = true`, is the
-/// wallet refusing it. Everything else, known or unknown, is in doubt.
+/// No answer frees the attempt by itself. [`SendAnswer::NotTaken`] is an
+/// answer for which the node's own code shows that this delivery cannot run;
+/// an earlier delivery of the same message may have, so the daemon gives the
+/// send back only once the message is confirmed never to have run. The
+/// wallet's exit code (but its replay and expiry codes), or an answer with
+/// `aborted = true`, is the wallet refusing it. Everything else, known or
+/// unknown, is in doubt.
 ///
 /// Read against the acki-nacki node at `dev @ f574d3d1`; the functions named
 /// below are in `http-server/src/api/ext_messages/` (`mod.rs`, `v2.rs`),
@@ -442,8 +445,8 @@ fn classify_error(e: &ClientError) -> SendAnswer {
         // `node/libs/inbound-external-messages/src/state.rs` only collects it
         // as unused). That delivery will not run. The SDK's re-post after a
         // transport error cannot be switched off, so an earlier delivery may
-        // have run; the flow waits out the message's expiry before the next
-        // send.
+        // have run: the daemon keeps the send open and settles it by its
+        // message id.
         Some("QUEUE_OVERFLOW") => SendAnswer::NotTaken {
             reason: format!(
                 "the node's queue was full and it did not take the message: {}",

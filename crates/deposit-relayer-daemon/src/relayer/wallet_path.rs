@@ -47,11 +47,10 @@ use crate::{
 /// handed to the node: one signed anew takes its place.
 const MIN_SECS_BEFORE_EXPIRY: u64 = 30;
 
-/// After a send was given back (the node did not take the message, or it was
-/// confirmed never to have run), the deposit's next send waits at least this
-/// long, doubled for each further release in a row: a node that stays
-/// overloaded costs one send a period, not one a tick, and the daily cap
-/// stays for the other deposits.
+/// After a send was given back (its message was confirmed never to have
+/// run), the deposit's next send waits at least this long, doubled for each
+/// further release in a row: a node that stays overloaded costs one send a
+/// period, not one a tick, and the daily cap stays for the other deposits.
 const RELEASED_SEND_WAIT_SECS: u64 = 60;
 /// The longest wait after a release.
 const RELEASED_SEND_MAX_WAIT_SECS: u64 = 15 * 60;
@@ -239,22 +238,21 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
             AttemptFate::NotTaken {
                 reason,
             } => {
-                // The SDK posts the same message again after a transport
-                // error, and an earlier delivery may have run: the next send
-                // waits out the message's expiry, as after a refusal.
-                let until = self.message_runs_until(id);
-                self.state.close_wallet_attempt(
-                    id,
-                    Some(format!("the node did not take the message: {reason}")),
-                    true,
-                )?;
-                self.after_release(
+                // The node answers for the last delivery alone. The SDK posts
+                // the same message again after a transport error, and an
+                // earlier delivery may have run: the wallet may have paid and
+                // sent the bridge its message. So the send stays open and is
+                // settled by its message id, as one in doubt is; it is given
+                // back only once the message is confirmed never to have run
+                // ([`AttemptFate::AbsenceConfirmed`]).
+                self.wallet_wait(
                     event,
                     format!(
-                        "the node did not take the wallet's message ({reason}); the deposit's \
-                         send is given back"
+                        "the node did not take the wallet's message ({reason}); an earlier \
+                         delivery of it may have run, so the send stays open until the message \
+                         is found or confirmed never to have run"
                     ),
-                    until,
+                    IN_DOUBT_WAIT_SECS,
                 )
             },
             AttemptFate::AbsenceConfirmed => {

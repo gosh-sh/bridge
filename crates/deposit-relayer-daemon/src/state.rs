@@ -103,10 +103,9 @@ pub struct OutstandingDeposit {
     /// Why the last wallet send for this deposit was closed without a mint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wallet_last_refusal: Option<String>,
-    /// Wallet sends for this deposit given back in a row: the node did not
-    /// take the message, or it was confirmed never to have run. The wait
-    /// before the next send grows with it. A send that ends any other way
-    /// starts it over.
+    /// Wallet sends for this deposit given back in a row: each was confirmed
+    /// never to have run. The wait before the next send grows with it. A send
+    /// that ends any other way starts it over.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub wallet_releases: u32,
 }

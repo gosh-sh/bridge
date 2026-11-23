@@ -15,7 +15,7 @@ ARB_RPC=${ARB_RPC:-https://sepolia-rollup.arbitrum.io/rpc}
 # every receipt of the deposit's block.
 ARB_DEPOSIT_RPC=${ARB_DEPOSIT_RPC:-https://arbitrum-sepolia-rpc.publicnode.com}
 SEPOLIA_RPC=${SEPOLIA_RPC:-https://ethereum-sepolia-rpc.publicnode.com}
-ARB_USDC=0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d
+ARB_USDC=${ARB_USDC:-0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d}
 log() { printf '[%s] %s\n' "$(date -u +%T)" "$*"; }
 load() { set -a; . "$OUT/$1"; set +a; }   # an env file an earlier job wrote
 # KEY=VALUE lines, appended to an env file in /out that later jobs and the runner read.

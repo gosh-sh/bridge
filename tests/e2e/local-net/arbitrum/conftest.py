@@ -52,6 +52,38 @@ def kv(text):
     return dict(line.split("=", 1) for line in text.splitlines() if re.match(r"^[A-Z0-9_]+=", line))
 
 
+# ── a job's log and a receipt ───────────────────────────────────────────────
+
+# `Deposit(uint256 indexed depositId, address indexed sender, uint256 amount, bytes32 anAccount,
+# uint256 timestamp, address token)` of AckiNackiBridge.
+DEPOSIT_TOPIC = "0x" + keccak256(b"Deposit(uint256,address,uint256,bytes32,uint256,address)").hex()
+
+
+def plain(text):
+    """A job's log without the colour codes tracing prints around every field name and `=`."""
+    return re.sub(r"\x1b\[[0-9;]*m", "", text)
+
+
+def log_lines(text, message, deposit_id):
+    """The lines of a job's log that carry `message` for the deposit `deposit_id`, made plain."""
+    mine = re.compile(rf"(?<!\w)deposit_id={deposit_id}(?!\w)")
+    return [line for line in plain(text).splitlines() if message in line and mine.search(line)]
+
+
+def field(line, name):
+    """The value of `name=value` in a plain log line, or None."""
+    m = re.search(rf"(?<!\w){re.escape(name)}=(\S+)", line)
+    return m.group(1) if m else None
+
+
+def deposit_log(receipt, bridge):
+    """Where the bridge's Deposit log sits among the receipt's logs, and its depositId."""
+    for position, entry in enumerate(receipt["logs"]):
+        if entry["address"].lower() == bridge.lower() and entry["topics"][0].lower() == DEPOSIT_TOPIC:
+            return position, int(entry["topics"][1], 16)
+    raise AssertionError(f"no Deposit log of {bridge} in the receipt")
+
+
 # ── the prover host ─────────────────────────────────────────────────────────
 
 class ProverHost:
@@ -258,7 +290,8 @@ def run(ph, an, sha):
     threading.Thread(target=heartbeat, daemon=True).start()
     yield r
     stop.set()
-    for job in ("lc-prove", "lc-bootstrap", "lc-relayer", "relayer", "anchors", "deposit-relayer", "cli-deposit"):
+    for job in ("lc-prove", "lc-bootstrap", "lc-relayer", "relayer", "anchors", "deposit-relayer", "cli-deposit",
+                "burst-deposit"):
         text = r.log(job, 80)
         if text:
             print(f"\n----- {job} (last 80 lines)\n{text}")

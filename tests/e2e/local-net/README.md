@@ -83,8 +83,9 @@ After `run-test`, the pytest suite in `tests/e2e/local-net/arbitrum/` deploys a 
 out. Two more deposits of 0.01 USDC go through `EventBurst`
 (`contracts/ethereum/test/helpers/EventBurst.sol`), which emits a burst of logs before it
 deposits, so the receipt check on Acki Nacki costs more: behind 110 logs `deposit-relayer` still
-finalizes by an external message, behind 250 it sends `finalizeDeposit` from the operator's
-wallet. The withdrawal takes back all three deposits, 2.02 USDC. Each
+finalizes by an external message, behind 200 it sends `finalizeDeposit` from the operator's
+wallet. The withdrawal takes back all three deposits, 2.02 USDC, and the two deposits are checked
+only after it is paid, so a failure in them cannot leave the run's USDC in its bridge. Each
 test is one step and asserts what the step must have produced, from the chains or from the
 log of the job that did it; `-x` stops at the first failure, which names the step, what it
 waited for and the tail of the log.
@@ -95,13 +96,13 @@ waited for and the tail of the log.
 | `test_10`–`12` | The zerostate bridge is Active at 1.19.0; the commit is built on the prover host; GraphQL and every node are reachable through the tunnels |
 | `test_20`–`23` | Genesis at the network's start, seq_no 0 (L2 anchoring, as the live relayer runs; zero anchor, the BK set at 0 from GraphQL, which has to serve `blockchain.latestBkSet`); the bridge, oracle and four verifiers have code and the bridge's configuration; `deployL2Verifier` records the verifier; `setTrustedL1Bridge(421614, bridge)`, and the bridge holds the genesis anchor |
 | `test_30`–`32` | The keys of `daemon-live` and `daemon-withdraw-live` (derived from the deployer's) get gas; the operator's wallet, an `UpdateCustodianMultisigWallet_v2` of one custodian, is deployed and funded; `daemon-live` (from `BRIDGE_BOOTSTRAP_SEQNO=0`), `daemon-withdraw-live`, `arbitrum-anchors` and `deposit-relayer daemon` with that wallet log their start; two empty multisigs, one for the CLI's deposit and one for the two deposits behind a burst of logs |
-| `test_40`–`44` | `deposit`: sent, Deposit event, the bridge on the AAVE market of 421614 (`aavePool()`, `aUSDC()`) and part of the 2 USDC supplied to it (`suppliedPrincipal() > 0`) — as soon as the network is up; the two deposits through `EventBurst`, their Deposit logs behind 110 and 250 others; then `withdraw`, alongside them: a third multisig gets 2.02 USDC the owner mints with `mintAndSendBridged` for 421614, burn, WithdrawalInitiated |
+| `test_40`–`44` | `deposit`: sent, Deposit event, the bridge on the AAVE market of 421614 (`aavePool()`, `aUSDC()`) and part of the 2 USDC supplied to it (`suppliedPrincipal() > 0`) — as soon as the network is up; the two deposits through `EventBurst`, their Deposit logs behind 110 and 200 others; then `withdraw`, alongside them: a third multisig gets 2.02 USDC the owner mints with `mintAndSendBridged` for 421614, burn, WithdrawalInitiated |
 | `test_50`–`55` | While the deposit waits for its assertion: the light client's step proving key is generated once (`lc-keygen`) and its VK is `EthBeaconLightClient`'s `VK_BLOB`; `eth-lc-relayer prove-one` proves the latest Sepolia finality update; `deployLightClient` deployed the light client without a committee; the proven committee is set once (`set-gloas-fork-slot`, `set-committee`); the owner's anchors are off for 11155111 (`flip-owner`) and 421614, and the light client's owner rotation is off; `eth-lc-relayer daemon` gets its first checkpoint accepted |
 | `test_60`–`65` | The light client accepts a span (`submitAncestry`), the deposit block is anchored through the verifier, the receipt proof, `finalizeDeposit`, `confirmDeposit`, 2 USDC on the multisig |
-| `test_66`–`68` | The deposit behind 110 logs is finalized and not from the wallet; the one behind 250 by exactly one `finalizeDeposit` sent from the operator's wallet (both read from the `deposit-relayer` job's log by deposit id); 0.02 USDC on their multisig, and the relayer still up |
 | `test_70`–`73` | `verifyBlock` covering the burn (the first bundle, 16384), Circuit 4 proof, `withdrawByProof` paid out of what the deposits brought, pulling what it needs back from AAVE (`WithdrawnFromAave`, nothing left booked as supplied), 2.02 USDC back on the deployer |
 | `test_74` | How long each proof took on the prover host, printed from the relayer job's log: the bundle's Circuit 1A/1B and Circuit 2 proofs, every `aggregate-proof` run, the start and end of the withdrawal's proof |
-| `test_75` | The operator's wallet paid for its one send and nothing else: its balance is down by no more than twice the value the relayer attached |
+| `test_80`–`82` | The two deposits behind a burst of logs are minted, 0.02 USDC on their multisig (the wait ends at once if `deposit-relayer` exited or gave either up); the one behind 110 logs was never sent from the wallet; the one behind 200 took exactly one `finalizeDeposit` sent from the operator's wallet (read from the `deposit-relayer` job's log by deposit id) |
+| `test_83` | The operator's wallet paid for its one send and nothing else: its balance is down by no more than three times the value the relayer attached; the spend is printed |
 
 `test_00_helpers.py` runs first and needs no host: it checks the helpers that read a job's log
 (tracing prints colour codes around every field) and a receipt.

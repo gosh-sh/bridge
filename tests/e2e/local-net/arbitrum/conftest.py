@@ -76,6 +76,16 @@ def field(line, name):
     return m.group(1) if m else None
 
 
+# What deposit-relayer logs when it stops working on a deposit: no later tick finalizes it.
+GIVEN_UP = ("deposit parked", "deposit cannot be finalized from its receipt",
+            "deposit not credited: its voucher's callback failed", "deposit needs a send from a wallet")
+
+
+def given_up(text, deposit_id):
+    """The lines of the deposit relayer's log in which it gives the deposit up."""
+    return [line for message in GIVEN_UP for line in log_lines(text, message, deposit_id)]
+
+
 def deposit_log(receipt, bridge):
     """Where the bridge's Deposit log sits among the receipt's logs, and its depositId."""
     for position, entry in enumerate(receipt["logs"]):

@@ -4,7 +4,7 @@ second, and not hours into a run."""
 
 import pytest
 
-from conftest import DEPOSIT_TOPIC, deposit_log, field, log_lines, plain
+from conftest import DEPOSIT_TOPIC, deposit_log, field, given_up, log_lines, plain
 
 # A line as the deposit relayer prints it to a job's log: tracing's colour codes included.
 LINE = ("\x1b[2m2026-11-21T01:52:29.140484Z\x1b[0m \x1b[32m INFO\x1b[0m \x1b[2mdeposit_relayer_daemon\x1b[0m"
@@ -30,6 +30,27 @@ def test_field_reads_one_value():
     line = log_lines(LINE, HANDED, 2)[0]
     assert field(line, "value") == "966250000"
     assert field(line, "answer") is None
+
+
+def relayer_line(message, deposit_id):
+    return LINE.replace(HANDED, message).replace("=\x1b[0m2 ", f"=\x1b[0m{deposit_id} ")
+
+
+def test_given_up_finds_every_line_that_ends_a_deposit():
+    endings = ["deposit parked; check the wallet and the bridge, then run finalize-one manually",
+               "deposit parked after max attempts; run finalize-one manually",
+               "daemon: deposit cannot be finalized from its receipt; recorded in unprovable_deposit_ids",
+               "deposit not credited: its voucher's callback failed; parked for the bridge owner",
+               "deposit needs a send from a wallet: its receipt check takes more gas than an external message"]
+    for ending in endings:
+        text = relayer_line("daemon: finalized", 1) + relayer_line(ending, 2)
+        assert len(given_up(text, 2)) == 1, ending
+        assert given_up(text, 1) == [], ending
+
+
+def test_given_up_passes_a_deposit_that_only_waits():
+    waits = relayer_line("wallet-path deposit waits; nothing was sent", 2) + LINE
+    assert given_up(waits, 2) == []
 
 
 def test_the_deposit_topic_is_the_bridge_event():

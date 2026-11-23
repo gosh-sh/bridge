@@ -42,8 +42,8 @@ use tvm_client::{
 };
 
 use super::{
-    BridgeTx, Callback, LocalRun, RecoveryDetails, SendAnswer, Settled, SignedSend, WalletIo,
-    WalletRead, PAST_EXPIRY_SECS,
+    history_since, BridgeTx, Callback, LocalRun, RecoveryDetails, SendAnswer, Settled, SignedSend,
+    WalletIo, WalletRead, PAST_EXPIRY_SECS,
 };
 use crate::{
     error::RelayerError,
@@ -880,13 +880,14 @@ impl<C: IAckiNacki + 'static> WalletRead for SdkWalletRead<C> {
     }
 
     /// The message by its id first, accepted only when its destination is
-    /// `wallet`; then the wallet's whole history, by each transaction's
-    /// inbound message. The first lookup's "not found" or failure decides
-    /// nothing; the history read failing is an `Err`.
+    /// `wallet`; then the wallet's history back to `since_unix`, by each
+    /// transaction's inbound message. The first lookup's "not found" or
+    /// failure decides nothing; the history read failing is an `Err`.
     async fn wallet_tx(
         &self,
         wallet: &str,
         message_id: &str,
+        since_unix: u64,
     ) -> Result<Option<TxHash>, RelayerError> {
         let wallet = ExtendedAddress::parse(wallet)?;
         match self.client.get_message(message_id).await {
@@ -906,7 +907,7 @@ impl<C: IAckiNacki + 'static> WalletRead for SdkWalletRead<C> {
         }
         let history = self
             .client
-            .account_transactions(&wallet, 0, u64::MAX)
+            .account_transactions(&wallet, since_unix, u64::MAX)
             .await?;
         Ok(history
             .transactions
@@ -989,7 +990,7 @@ impl<C: IAckiNacki + 'static> WalletRead for SdkWalletRead<C> {
         let wallet = ExtendedAddress::parse(&attempt.wallet)?;
         let history = match self
             .client
-            .account_transactions(&wallet, attempt.reserved_unix.saturating_sub(3600), past)
+            .account_transactions(&wallet, history_since(attempt), past)
             .await
         {
             Ok(h) => h,
@@ -1189,8 +1190,9 @@ impl<C: IAckiNacki + 'static> WalletRead for SdkWalletIo<C> {
         &self,
         wallet: &str,
         message_id: &str,
+        since_unix: u64,
     ) -> Result<Option<TxHash>, RelayerError> {
-        self.read.wallet_tx(wallet, message_id).await
+        self.read.wallet_tx(wallet, message_id, since_unix).await
     }
 
     async fn bridge_tx(&self, wallet_tx: &TxHash) -> Result<Option<BridgeTx>, RelayerError> {

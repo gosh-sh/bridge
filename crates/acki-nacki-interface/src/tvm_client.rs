@@ -382,15 +382,17 @@ impl IAckiNacki for TvmAckiNacki {
         let index_time_before = self.index_time_unix().await?;
         let mut reader = HistoryReader::new(from_unix, to_unix, index_time_before)?;
         while !reader.is_finished() {
-            let after = reader
+            // Newest first: the reader stops at the first page that reaches
+            // below the window, so an old account is not read from its start.
+            let before = reader
                 .next_cursor()
-                .map(|c| format!(", after: {}", Value::String(c.to_owned())))
+                .map(|c| format!(", before: {}", Value::String(c.to_owned())))
                 .unwrap_or_default();
             let gql = format!(
                 "{{ info {{ lastBlockTime }} blockchain {{ account(account_id:\"{}\", \
-                 dapp_id:\"{}\") {{ info {{ acc_type }} transactions(first: 50, archive: \
-                 true{after}) {{ edges {{ node {{ id now aborted in_msg out_msgs }} }} pageInfo \
-                 {{ hasNextPage endCursor }} }} }} }} }}",
+                 dapp_id:\"{}\") {{ info {{ acc_type }} transactions(last: 50, archive: \
+                 true{before}) {{ edges {{ node {{ id now aborted in_msg out_msgs }} }} pageInfo \
+                 {{ hasPreviousPage startCursor }} }} }} }} }}",
                 address.account_id(),
                 address.dapp_id()
             );

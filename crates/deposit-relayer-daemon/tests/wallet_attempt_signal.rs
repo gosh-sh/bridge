@@ -40,7 +40,7 @@ impl WalletRead for UnsettledWallet {
         Ok(None)
     }
 
-    async fn wallet_tx(&self, _: &str, _: &str) -> Result<Option<TxHash>, RelayerError> {
+    async fn wallet_tx(&self, _: &str, _: &str, _: u64) -> Result<Option<TxHash>, RelayerError> {
         Ok(None)
     }
 

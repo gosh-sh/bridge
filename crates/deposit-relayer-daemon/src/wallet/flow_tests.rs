@@ -765,6 +765,17 @@ async fn two_deposits_of_one_receipt_are_told_apart_in_the_calls() {
     }
 }
 
+/// The message cannot have run before its send was recorded: the wallet's
+/// history is read back to an hour before that, not from its first
+/// transaction, so a wallet with a long past does not hold the daemon up.
+#[tokio::test]
+async fn resolve_reads_the_wallets_history_back_to_an_hour_before_the_send_was_recorded() {
+    let read = FakeWalletRead::new();
+    resolve(&read, &id(), &attempt(WALLET_A)).await.unwrap();
+    assert_eq!(read.wallet_tx_since(), [1_999_000 - 3_600]);
+    assert_eq!(history_since(&attempt(WALLET_A)), 1_999_000 - 3_600);
+}
+
 #[tokio::test]
 async fn resolve_refuses_an_attempt_of_another_deposit() {
     let read = FakeWalletRead::new();

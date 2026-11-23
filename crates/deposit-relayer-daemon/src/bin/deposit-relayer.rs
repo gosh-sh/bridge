@@ -1446,6 +1446,7 @@ mod tests {
             &self,
             _: &str,
             _: &str,
+            _: u64,
         ) -> Result<Option<TxHash>, deposit_relayer_daemon::RelayerError> {
             Err(deposit_relayer_daemon::RelayerError::other(
                 "not to be asked",

@@ -38,6 +38,18 @@ pub mod sdk;
 /// that time as the earliest for a next run.
 pub const PAST_EXPIRY_SECS: u64 = 60;
 
+/// How far before a send was recorded the wallet's history is read back to.
+/// `reserved_unix` is the relayer's clock, which may run ahead of the
+/// chain's; the message cannot have run before it was recorded.
+pub const HISTORY_MARGIN_SECS: u64 = 3_600;
+
+/// The time the wallet's history is read back to for `attempt`: its message
+/// cannot have run earlier. Every read of that history stops there, so a
+/// wallet with a long past costs the pages of this window alone.
+pub fn history_since(attempt: &WalletAttempt) -> u64 {
+    attempt.reserved_unix.saturating_sub(HISTORY_MARGIN_SECS)
+}
+
 /// A signed wallet call, ready to be handed to the node.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedSend {
@@ -260,11 +272,13 @@ pub trait WalletRead: Send + Sync {
     ///
     /// This is the path after a restart: only the address and the id saved
     /// with the attempt are at hand. `wallet` is that saved address, not the
-    /// configured wallet.
+    /// configured wallet. The history is read back to `since_unix`
+    /// ([`history_since`]), not from the wallet's first transaction.
     async fn wallet_tx(
         &self,
         wallet: &str,
         message_id: &str,
+        since_unix: u64,
     ) -> Result<Option<TxHash>, RelayerError>;
 
     /// The bridge transaction that took the internal message `wallet_tx` sent
@@ -300,7 +314,7 @@ pub trait WalletRead: Send + Sync {
     ///    `attempt.expire_unix`;
     /// 2. then the whole transaction history of `attempt.wallet` (the wallet
     ///    saved with the attempt, whatever wallet is configured now) is read
-    ///    over the window from `reserved_unix - 3600` (saturating at zero) to
+    ///    over the window from [`history_since`] (an hour before `reserved_unix`) to
     ///    `expire_unix + PAST_EXPIRY_SECS`, both ends inclusive, and the index
     ///    time that history was read at is also more than [`PAST_EXPIRY_SECS`]
     ///    past `expire_unix`;

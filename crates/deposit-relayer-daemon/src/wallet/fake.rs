@@ -78,6 +78,8 @@ struct ReadScripts {
     voucher_active: Script<Answer<bool>>,
     voucher_callback: Script<Answer<Option<Callback>>>,
     wallet_tx: Script<Answer<Option<TxHash>>>,
+    /// The `since_unix` of every `wallet_tx` call, in order.
+    wallet_tx_since: Vec<u64>,
     bridge_tx: Script<Answer<Option<BridgeTx>>>,
     settle: Script<Answer<Option<Settled>>>,
     absence_confirmed: Script<Answer<bool>>,
@@ -96,6 +98,7 @@ impl Default for FakeWalletRead {
                 voucher_active: Script::new(Ok(false)),
                 voucher_callback: Script::new(Ok(None)),
                 wallet_tx: Script::new(Ok(None)),
+                wallet_tx_since: Vec::new(),
                 bridge_tx: Script::new(Ok(None)),
                 settle: Script::new(Ok(None)),
                 absence_confirmed: Script::new(Ok(false)),
@@ -132,6 +135,11 @@ impl FakeWalletRead {
     /// - `dry_run_wallet`, `send`: the message id;
     /// - `await_sent`: `"<message id> <tx hash>"`;
     /// - `bridge_tx`, `settle`: the hash in hex.
+    /// The time each `wallet_tx` call was told to read the history back to.
+    pub(crate) fn wallet_tx_since(&self) -> Vec<u64> {
+        self.with(|s| s.wallet_tx_since.clone())
+    }
+
     pub(crate) fn args(&self, name: &str) -> Vec<String> {
         self.with(|s| {
             s.log
@@ -192,9 +200,13 @@ impl WalletRead for FakeWalletRead {
         &self,
         wallet: &str,
         message_id: &str,
+        since_unix: u64,
     ) -> Result<Option<TxHash>, RelayerError> {
         self.record("wallet_tx", format!("{wallet} {message_id}"));
-        reply(self.with(|s| s.wallet_tx.next()))
+        reply(self.with(|s| {
+            s.wallet_tx_since.push(since_unix);
+            s.wallet_tx.next()
+        }))
     }
 
     async fn bridge_tx(&self, wallet_tx: &TxHash) -> Result<Option<BridgeTx>, RelayerError> {
@@ -377,8 +389,9 @@ impl WalletRead for FakeWalletIo {
         &self,
         wallet: &str,
         message_id: &str,
+        since_unix: u64,
     ) -> Result<Option<TxHash>, RelayerError> {
-        self.read.wallet_tx(wallet, message_id).await
+        self.read.wallet_tx(wallet, message_id, since_unix).await
     }
 
     async fn bridge_tx(&self, wallet_tx: &TxHash) -> Result<Option<BridgeTx>, RelayerError> {

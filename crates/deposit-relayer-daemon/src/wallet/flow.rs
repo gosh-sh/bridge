@@ -14,8 +14,8 @@ use deposit_receipt::check_message_size;
 use tracing::debug;
 
 use super::{
-    AttemptFate, Prepared, RecoveryDetails, SendAnswer, Settled, SignedSend, VoucherOutcome,
-    WalletIo, WalletRead,
+    history_since, AttemptFate, Prepared, RecoveryDetails, SendAnswer, Settled, SignedSend,
+    VoucherOutcome, WalletIo, WalletRead,
 };
 use crate::{
     error::RelayerError, state::WalletAttempt, supported_chains::supported_deposit_chain_name,
@@ -327,7 +327,10 @@ pub async fn resolve(
             attempt.deposit_id, id.deposit_id
         )));
     }
-    let not_visible = match io.wallet_tx(&attempt.wallet, &attempt.message_id).await? {
+    let not_visible = match io
+        .wallet_tx(&attempt.wallet, &attempt.message_id, history_since(attempt))
+        .await?
+    {
         Some(wallet_tx) => match read_after_wallet_tx(io, id, &wallet_tx).await? {
             Followed::Fate(fate) => return Ok(fate),
             Followed::NotVisible(reason) => reason,

@@ -945,24 +945,28 @@ async fn a_wallet_transaction_is_found_in_its_history_when_the_message_is_not() 
         }),
     );
     let read = reader(&client);
+    // The history is read back to the bound it is given, not from the
+    // wallet's first transaction.
     assert_eq!(
-        read.wallet_tx(&wallet.to_string(), &id).await.unwrap(),
+        read.wallet_tx(&wallet.to_string(), &id, 1_000)
+            .await
+            .unwrap(),
         Some(tx(2))
     );
     assert_eq!(client.calls(), [
         format!("get_message {id}"),
-        format!("account_transactions {} 0 {}", "dd".repeat(32), u64::MAX),
+        format!("account_transactions {} 1000 {}", "dd".repeat(32), u64::MAX),
     ]);
     // Not there either: not visible, which proves nothing.
     assert_eq!(
-        read.wallet_tx(&wallet.to_string(), &"01".repeat(32))
+        read.wallet_tx(&wallet.to_string(), &"01".repeat(32), 1_000)
             .await
             .unwrap(),
         None
     );
     // A history that cannot be read is an error.
     let other = wallet_address(&"ee".repeat(32));
-    assert!(read.wallet_tx(&other.to_string(), &id).await.is_err());
+    assert!(read.wallet_tx(&other.to_string(), &id, 1_000).await.is_err());
 }
 
 #[tokio::test]
@@ -986,12 +990,12 @@ async fn a_message_found_by_its_id_counts_only_if_it_went_to_the_wallet() {
     );
     let read = reader(&client);
     let wallet = wallet_address(&"dd".repeat(32)).to_string();
-    assert_eq!(read.wallet_tx(&wallet, &id).await.unwrap(), Some(tx(9)));
+    assert_eq!(read.wallet_tx(&wallet, &id, 0).await.unwrap(), Some(tx(9)));
     client.script().messages.insert(
         id.clone(),
         Ok(Some(message(format!("0:{}", "ee".repeat(32))))),
     );
-    assert!(read.wallet_tx(&wallet, &id).await.is_err());
+    assert!(read.wallet_tx(&wallet, &id, 0).await.is_err());
 }
 
 #[tokio::test]

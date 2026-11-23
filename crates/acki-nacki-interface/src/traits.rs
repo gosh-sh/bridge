@@ -86,7 +86,9 @@ pub trait IAckiNacki: Send + Sync {
 
     /// Every transaction of `address` with `from_unix <= now <= to_unix`,
     /// oldest first, with the index time the pages were read at. A page that
-    /// cannot be read is an error, never a shorter history.
+    /// cannot be read is an error, never a shorter history. The pages are
+    /// asked for from the newest back, and none older than `from_unix` is
+    /// asked for: the cost is that of the window, not of the account's past.
     async fn account_transactions(
         &self,
         _address: &ExtendedAddress,

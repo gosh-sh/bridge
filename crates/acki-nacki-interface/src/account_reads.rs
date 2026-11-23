@@ -121,14 +121,16 @@ pub(crate) struct HistoryPage {
     pub transactions: Vec<AccountTransaction>,
     /// The node's index time in the same answer.
     pub index_time_unix: u64,
-    /// The cursor of the next page; `None` on the last page.
+    /// The cursor of the next page to read, the one of older transactions;
+    /// `None` on the page of the oldest ones.
     pub next_cursor: Option<String>,
 }
 
 /// A page from the `data` of a `{ info { lastBlockTime } blockchain { account
 /// { info { acc_type } transactions { edges { node } pageInfo } } } }` answer.
-/// `hasNextPage` must be present, and a page that has a successor must carry
-/// the cursor to it.
+/// The pages are asked for newest first (`last`, `before`), so the page to
+/// read next is the previous one: `hasPreviousPage` must be present, and a
+/// page that has an older one must carry the cursor to it (`startCursor`).
 pub(crate) fn parse_history_page(data: &Value, local_now_unix: u64) -> Result<HistoryPage> {
     let what = "account transactions page";
     let index_time_unix = parse_index_time(data, local_now_unix)?;
@@ -155,16 +157,16 @@ pub(crate) fn parse_history_page(data: &Value, local_now_unix: u64) -> Result<Hi
         .iter()
         .map(|edge| parse_account_transaction(edge.get("node").unwrap_or(&Value::Null)))
         .collect::<Result<Vec<_>>>()?;
-    let has_next = connection
-        .pointer("/pageInfo/hasNextPage")
+    let has_older = connection
+        .pointer("/pageInfo/hasPreviousPage")
         .and_then(Value::as_bool)
-        .ok_or_else(|| unreadable(what, "no pageInfo.hasNextPage"))?;
-    let next_cursor = if has_next {
+        .ok_or_else(|| unreadable(what, "no pageInfo.hasPreviousPage"))?;
+    let next_cursor = if has_older {
         let cursor = connection
-            .pointer("/pageInfo/endCursor")
+            .pointer("/pageInfo/startCursor")
             .and_then(Value::as_str)
             .filter(|c| !c.is_empty())
-            .ok_or_else(|| unreadable(what, "hasNextPage without an endCursor"))?;
+            .ok_or_else(|| unreadable(what, "hasPreviousPage without a startCursor"))?;
         Some(cursor.to_owned())
     } else {
         None
@@ -176,9 +178,13 @@ pub(crate) fn parse_history_page(data: &Value, local_now_unix: u64) -> Result<Hi
     })
 }
 
-/// Collects the pages of one history. The history is complete only when the
-/// last page (no next cursor) has been pushed; [`HistoryReader::finish`]
-/// refuses an unfinished one.
+/// Collects the pages of one history, read newest first. The node orders an
+/// account's transactions by the time of their blocks, so a page that holds a
+/// transaction older than the window ends the history: every page before it
+/// holds only older ones. The history is complete once such a page, or the
+/// page of the oldest transactions (no next cursor), has been pushed;
+/// [`HistoryReader::finish`] refuses an unfinished one. An account with a
+/// long past costs the pages of the window, not of its whole life.
 #[derive(Debug)]
 pub(crate) struct HistoryReader {
     from_unix: u64,
@@ -212,7 +218,7 @@ impl HistoryReader {
         })
     }
 
-    /// The cursor the next request must pass as `after`, or `None` when the
+    /// The cursor the next request must pass as `before`, or `None` when the
     /// next request is the first one or the history is complete.
     pub(crate) fn next_cursor(&self) -> Option<&str> {
         self.next_cursor.as_deref()
@@ -241,13 +247,14 @@ impl HistoryReader {
             self.index_time_min
                 .map_or(page.index_time_unix, |m| m.min(page.index_time_unix)),
         );
+        let below_the_window = page.transactions.iter().any(|t| t.now < self.from_unix);
         self.transactions.extend(
             page.transactions
                 .into_iter()
                 .filter(|t| self.from_unix <= t.now && t.now <= self.to_unix),
         );
-        self.finished = page.next_cursor.is_none();
-        self.next_cursor = page.next_cursor;
+        self.finished = page.next_cursor.is_none() || below_the_window;
+        self.next_cursor = page.next_cursor.filter(|_| !self.finished);
         Ok(())
     }
 
@@ -258,8 +265,8 @@ impl HistoryReader {
         let index_time_unix_min = self
             .index_time_min
             .ok_or_else(|| unreadable("account history", "no index time was read"))?;
-        // The node lists oldest first; a stable sort keeps the node's order
-        // among transactions of the same second.
+        // The pages came newest first; within a page the node lists oldest
+        // first. A stable sort by time puts the history in order.
         self.transactions.sort_by_key(|t| t.now);
         Ok(AccountHistory {
             transactions: self.transactions,
@@ -386,7 +393,7 @@ mod tests {
             "info": { "lastBlockTime": last_block_time },
             "blockchain": { "account": { "info": { "acc_type": 1 }, "transactions": {
                 "edges": edges,
-                "pageInfo": { "hasNextPage": next.is_some(), "endCursor": next },
+                "pageInfo": { "hasPreviousPage": next.is_some(), "startCursor": next },
             } } },
         })
     }
@@ -401,22 +408,23 @@ mod tests {
         reader.finish()
     }
 
+    /// The pages come newest first; the history is in the order of time.
     #[test]
     fn two_pages_are_one_history_with_the_smaller_index_time() {
-        let first = page(
+        let newest = page(
+            vec![tx_node(3, 1_790_999_200, false, json!(""))],
+            json!(1_791_000_150u64),
+            Some("c1"),
+        );
+        let older = page(
             vec![
                 tx_node(1, 1_790_999_000, false, json!("aa".repeat(32))),
                 tx_node(2, 1_790_999_100, true, json!("")),
             ],
             json!(1_791_000_200u64),
-            Some("c1"),
-        );
-        let second = page(
-            vec![tx_node(3, 1_790_999_200, false, json!(""))],
-            json!(1_791_000_150u64),
             None,
         );
-        let history = read(&[first, second], 0, u64::MAX).unwrap();
+        let history = read(&[newest, older], 0, u64::MAX).unwrap();
         assert_eq!(history.index_time_unix_min, 1_791_000_150);
         let nows: Vec<_> = history.transactions.iter().map(|t| t.now).collect();
         assert_eq!(nows, [1_790_999_000, 1_790_999_100, 1_790_999_200]);
@@ -459,6 +467,59 @@ mod tests {
         let history = read(&[p], 100, 200).unwrap();
         let nows: Vec<_> = history.transactions.iter().map(|t| t.now).collect();
         assert_eq!(nows, [100, 150, 200]);
+    }
+
+    /// A page that holds a transaction older than the window ends the
+    /// history: the pages before it hold only older ones, and are not asked
+    /// for. An account with a long past costs the pages of the window alone.
+    #[test]
+    fn a_page_that_reaches_below_the_window_ends_the_history() {
+        let mut reader = HistoryReader::new(100, u64::MAX, BEFORE).unwrap();
+        let newest = page(
+            vec![
+                tx_node(2, 150, false, json!("")),
+                tx_node(3, 500, false, json!("")),
+            ],
+            json!(1_791_000_000u64),
+            Some("c1"),
+        );
+        reader
+            .push(parse_history_page(&newest, LOCAL_NOW).unwrap())
+            .unwrap();
+        assert!(!reader.is_finished(), "wholly inside the window: older pages may hold more");
+        assert_eq!(reader.next_cursor(), Some("c1"));
+        let older = page(
+            vec![
+                tx_node(0, 90, false, json!("")),
+                tx_node(1, 100, false, json!("")),
+            ],
+            json!(1_791_000_000u64),
+            Some("c2"),
+        );
+        reader
+            .push(parse_history_page(&older, LOCAL_NOW).unwrap())
+            .unwrap();
+        assert!(reader.is_finished(), "a transaction of second 90 is below the window");
+        assert_eq!(reader.next_cursor(), None);
+        let nows: Vec<_> = reader
+            .finish()
+            .unwrap()
+            .transactions
+            .iter()
+            .map(|t| t.now)
+            .collect();
+        assert_eq!(nows, [100, 150, 500]);
+    }
+
+    /// A window that starts at 0 has no page below it: every page is read.
+    #[test]
+    fn a_window_from_the_beginning_reads_every_page() {
+        let mut reader = HistoryReader::new(0, u64::MAX, BEFORE).unwrap();
+        let p = page(vec![tx_node(1, 0, false, json!(""))], json!(1_791_000_000u64), Some("c1"));
+        reader
+            .push(parse_history_page(&p, LOCAL_NOW).unwrap())
+            .unwrap();
+        assert!(!reader.is_finished());
     }
 
     #[test]
@@ -523,7 +584,7 @@ mod tests {
         let p = page(vec![good()], time(), None);
         let mut p2 = p.clone();
         p2["blockchain"]["account"]["transactions"]["pageInfo"] =
-            json!({ "hasNextPage": true, "endCursor": null });
+            json!({ "hasPreviousPage": true, "startCursor": null });
         assert!(parse_history_page(&p2, LOCAL_NOW).is_err());
         // A transaction missing a field, or with a short hash.
         for field in ["id", "now", "aborted", "in_msg", "out_msgs"] {

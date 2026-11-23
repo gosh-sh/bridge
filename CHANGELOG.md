@@ -39,6 +39,10 @@ assigns it when the release is tagged.
 - `ackinacki-bridge withdraw` whose burn is already paid out (by a relayer, say) exits 0 with
   `submit.status` `already_paid` and `submit.nullifier`, not 13; found before proving, `proof` is
   `null` in the JSON output.
+- `ackinacki-bridge withdraw`, `relayer daemon-live` and `relayer daemon-withdraw-live` no longer take
+  `--bridge-deploy-block`, `--get-logs-chunk-blocks` and `--get-logs-pause-ms`: remove them from start
+  commands. These commands ignore `BRIDGE_DEPLOY_BLOCK`, `BRIDGE_GET_LOGS_CHUNK_BLOCKS` and
+  `BRIDGE_GET_LOGS_PAUSE_MS`; the deposit relayer and `eth-lc-relayer` still read `BRIDGE_DEPLOY_BLOCK`.
 
 ### New / Improvements
 
@@ -87,11 +91,20 @@ assigns it when the release is tagged.
 - `relayer daemon-withdraw-live` (service `withdraw-live`) pays every burn on the Acki Nacki bridge
   `AN_TOKEN_BRIDGE` to this bridge with `withdrawByProof` from its own `WITHDRAW_PRIVATE_KEY`, recording
   each in `withdraw-claims.json`.
+- `ackinacki-bridge withdraw`, `relayer daemon-live` and `relayer daemon-withdraw-live` no longer read
+  `LayerAnchorAppended` logs: their EVM requests per withdrawal and per start do not grow with the
+  bridge's age.
 
 ### Fixes
 
 - `deposit-relayer finalize-one` checks the witness and the deposit's voucher before it sends, and
   exits 0 only for a credit the voucher's callback confirms, after an external send too.
+- The `bridge-cli` image ships `BridgeWithdrawalAggregatorVerifier_calldata.bin`: `withdraw` from the
+  image no longer stops in preflight.
+- `eth-lc-relayer` proves a checkpoint with the committee of its signature slot: a checkpoint
+  finalized in one sync period and signed in the next no longer stops the light client. Before
+  upgrading, check `<state file>.steps/`: such an entry keeps the wrong `committee_json` and fails
+  with `live committee+bits+signature do not verify` until it is replaced by hand.
 - `eth-lc-relayer daemon` records a checkpoint already on chain after a refused `submitUpdate`
   instead of resending it for ever.
 - Acki Nacki call errors carry the contract's `exit_code=N`: `deposit-relayer` waits out

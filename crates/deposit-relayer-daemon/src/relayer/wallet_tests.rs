@@ -576,6 +576,65 @@ async fn without_a_wallet_it_goes_to_wallet_deposit_ids_and_the_cursor_moves_on(
     }
 }
 
+/// A deposit no message can carry is unprovable whether or not a wallet is
+/// configured: its length is known without one. Without a wallet, or with
+/// sends off, it is not set aside in `wallet_deposit_ids`, where it would wait
+/// for a wallet that could not send it either.
+#[tokio::test]
+async fn without_a_wallet_a_deposit_too_long_for_any_message_is_unprovable_not_set_aside() {
+    for max_sends_per_day in [None, Some(0)] {
+        let io = Arc::new(FakeWalletIo::new(WALLET_A));
+
+        // The external message, encoded, is over the limit.
+        let stand = Stand::with_deposits([deposit(0, WALLET_LOG)]);
+        stand.submitter.set_message_len(MAX_MESSAGE_BASE64 + 1);
+        let mut r = stand.reading(Arc::new(FakeWalletRead::new()));
+        if let Some(cap) = max_sends_per_day {
+            r = r.with_wallet(io.clone(), cap);
+        }
+        match r.tick().await.unwrap() {
+            TickOutcome::Unprovable {
+                deposit_id: 0,
+                reason,
+            } => assert!(reason.contains("64001 characters"), "{reason}"),
+            other => panic!("{max_sends_per_day:?}: expected Unprovable(0), got {other:?}"),
+        }
+        let s = stand.on_disk();
+        assert_eq!(s.unprovable_deposit_ids, [0], "{max_sends_per_day:?}");
+        assert!(s.wallet_deposit_ids.is_empty(), "{max_sends_per_day:?}");
+
+        // The header and the proof alone are over it: nothing is encoded.
+        let stand = Stand::with_deposits([deposit(0, 0)]);
+        let builder = Arc::new(Oversized {
+            header_len: 600,
+            node_len: 300_000,
+        });
+        assert_eq!(
+            builder.build(&deposit(0, 0)).await.unwrap().gas_path(),
+            GasPath::Wallet
+        );
+        let submitter = Arc::new(Measured::live());
+        let mut r = stand
+            .with_parts(builder, submitter.clone())
+            .with_wallet_reader(Arc::new(FakeWalletRead::new()));
+        if let Some(cap) = max_sends_per_day {
+            r = r.with_wallet(io.clone(), cap);
+        }
+        match r.tick().await.unwrap() {
+            TickOutcome::Unprovable {
+                deposit_id: 0,
+                reason,
+            } => assert!(reason.contains("300600 bytes"), "{reason}"),
+            other => panic!("{max_sends_per_day:?}: expected Unprovable(0), got {other:?}"),
+        }
+        assert_eq!(submitter.measured(), 0, "nothing is encoded");
+        let s = stand.on_disk();
+        assert_eq!(s.unprovable_deposit_ids, [0], "{max_sends_per_day:?}");
+        assert!(s.wallet_deposit_ids.is_empty(), "{max_sends_per_day:?}");
+        assert!(io.calls().is_empty(), "{:?}", io.calls());
+    }
+}
+
 #[tokio::test]
 async fn starting_with_a_wallet_requeues_wallet_deposit_ids() {
     let stand = Stand::with_deposits([deposit(0, WALLET_LOG)]);
@@ -1615,9 +1674,11 @@ async fn without_a_reader_a_wallet_path_deposit_goes_to_wallet_deposit_ids() {
         }
     ));
     assert_eq!(stand.on_disk().wallet_deposit_ids, [0]);
+    // Its message is measured first: one too long is not set aside for a wallet.
     assert_eq!(stand.submitter.calls(), [
         "is_finalized",
-        "is_block_accepted"
+        "is_block_accepted",
+        "finalize_message_len"
     ]);
 }
 

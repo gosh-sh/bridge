@@ -482,6 +482,15 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
         // The external path's submit makes the same check: nothing is decided
         // or signed on the witness of another deposit.
         check_witness_matches(event, witness)?;
+        // The wallet's message carries the external one's arguments and more:
+        // one whose external message does not fit a request cannot be sent at
+        // all. Settled before anything is run or signed, as on the external
+        // path, and a length that cannot be measured is a failed attempt there
+        // too. It needs no wallet, so it comes before a deposit is set aside
+        // for one: a wallet configured later could not send it either.
+        if let ControlFlow::Break(outcome) = self.check_message_fits(event, witness).await? {
+            return Ok(outcome);
+        }
         let Some((io, max_sends_per_day)) = self.wallet_sender() else {
             return self.wallet_needed(event);
         };
@@ -500,14 +509,6 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
                 ),
                 DAILY_CAP_WAIT_SECS,
             );
-        }
-        // The wallet's message carries the external one's arguments and more:
-        // one whose external message does not fit a request cannot be sent at
-        // all. Settled before anything is run or signed, as on the external
-        // path, and a length that cannot be measured is a failed attempt there
-        // too.
-        if let ControlFlow::Break(outcome) = self.check_message_fits(event, witness).await? {
-            return Ok(outcome);
         }
         let msg = match flow::prepare(io.as_ref(), &deposit_identity(event), witness).await {
             Ok(Prepared::Ready(msg)) => msg,

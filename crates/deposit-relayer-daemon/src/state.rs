@@ -398,14 +398,18 @@ impl RelayerState {
     }
 
     /// Re-sign before the first send: new id and expiry, counters unchanged.
-    /// Valid only in the run that made the reservation and has not yet handed
-    /// the message to the network; after a restart `sent == false` proves
-    /// nothing (see [`WalletAttempt::sent`]).
+    /// The send is counted from `now`, the time of the new signing: the
+    /// attempt's `reserved_unix` and its entry in the day's sends move to it,
+    /// so the day is not counted from a message that never left. Valid only in
+    /// the run that made the reservation and has not yet handed the message to
+    /// the network; after a restart `sent == false` proves nothing (see
+    /// [`WalletAttempt::sent`]).
     pub fn replace_unsent_wallet_message(
         &mut self,
         deposit_id: u64,
         message_id: String,
         expire_unix: u64,
+        now: u64,
     ) -> Result<(), RelayerError> {
         let attempt = self
             .wallet_attempts
@@ -422,6 +426,14 @@ impl RelayerState {
         }
         attempt.message_id = message_id;
         attempt.expire_unix = expire_unix;
+        let reserved = std::mem::replace(&mut attempt.reserved_unix, now);
+        if let Some(t) = self
+            .wallet_send_times_unix
+            .iter_mut()
+            .rfind(|t| **t == reserved)
+        {
+            *t = now;
+        }
         Ok(())
     }
 
@@ -1420,14 +1432,20 @@ mod tests {
     fn replacing_an_unsent_message_keeps_both_counters() {
         let mut s = RelayerState::default();
         s.reserve_wallet_attempt(attempt(7), 1_000_000).unwrap();
-        s.replace_unsent_wallet_message(7, "new".to_owned(), 3_000_000)
+        s.replace_unsent_wallet_message(7, "new".to_owned(), 3_000_000, 1_000_050)
             .unwrap();
         let open = s.open_wallet_attempt(7).unwrap();
         assert_eq!(open.message_id, "new");
         assert_eq!(open.expire_unix, 3_000_000);
         assert!(!open.sent);
-        assert_eq!(s.wallet_sends_last_day(1_000_000), 1);
+        assert_eq!(s.wallet_sends_last_day(1_000_050), 1);
         assert_eq!(s.wallet_sends_for(7), 1);
+        // The send is counted from the new signing, and a cancel still finds
+        // its entry in the day's sends.
+        assert_eq!(open.reserved_unix, 1_000_050);
+        assert_eq!(s.wallet_send_times_unix, [1_000_050]);
+        s.cancel_unsent_wallet_attempt(7).unwrap();
+        assert!(s.wallet_send_times_unix.is_empty());
     }
 
     #[test]
@@ -1436,14 +1454,14 @@ mod tests {
         s.reserve_wallet_attempt(attempt(7), 1_000_000).unwrap();
         s.mark_wallet_attempt_sent(7).unwrap();
         assert!(s
-            .replace_unsent_wallet_message(7, "new".to_owned(), 3_000_000)
+            .replace_unsent_wallet_message(7, "new".to_owned(), 3_000_000, 1_000_050)
             .is_err());
         assert_eq!(
             s.open_wallet_attempt(7).unwrap().message_id,
             attempt(7).message_id
         );
         assert!(s
-            .replace_unsent_wallet_message(9, "x".to_owned(), 1)
+            .replace_unsent_wallet_message(9, "x".to_owned(), 1, 1)
             .is_err());
     }
 

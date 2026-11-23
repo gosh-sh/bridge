@@ -521,9 +521,7 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
                 )
             },
         };
-        let result = self
-            .send_recorded(event, witness, io.as_ref(), msg, now)
-            .await;
+        let result = self.send_recorded(event, witness, io.as_ref(), msg).await;
         self.warn_if_attempt_open(id, &result);
         result
     }
@@ -594,16 +592,19 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
 
     /// Records the send in `state.json`, durably, and only then hands the
     /// node exactly the message whose id is recorded. Once it is handed over
-    /// nothing is signed again: what follows only settles it.
+    /// nothing is signed again: what follows only settles it. The send is
+    /// counted in the day's sends from the time it is recorded here, after the
+    /// checks before it, which can take a while; a message signed anew moves
+    /// that time to its signing.
     async fn send_recorded(
         &mut self,
         event: &DepositEvent,
         witness: &DepositWitness,
         io: &dyn WalletIo,
         msg: SignedSend,
-        now: u64,
     ) -> Result<TickOutcome, RelayerError> {
         let id = event.deposit_id;
+        let now = self.now();
         // The deposit's entry goes to disk with the attempt: it carries the
         // deposit's log, so a restart finds the event by its transaction.
         self.defer(event, 0);
@@ -688,10 +689,12 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
                         .map(ControlFlow::Break);
                 },
             };
+            let signed_at = self.now();
             self.state.replace_unsent_wallet_message(
                 id,
                 fresh.message_id.clone(),
                 fresh.expire_unix,
+                signed_at,
             )?;
             self.save_reservation(id)?;
             info!(

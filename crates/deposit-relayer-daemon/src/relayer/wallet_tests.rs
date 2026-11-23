@@ -1349,6 +1349,61 @@ async fn a_short_wallet_is_looked_at_again_only_after_a_minute() {
     assert_eq!(stand.on_disk().last_finalized_deposit_id, Some(0));
 }
 
+/// The daily cap counts a send from when it is recorded, right before it
+/// leaves, not from when its checks began: a minute of checks must not let
+/// the next send out a minute short of 24 hours after this one.
+#[tokio::test]
+async fn a_send_is_counted_from_when_it_is_recorded_not_from_when_its_checks_began() {
+    let stand = Stand::with_deposits([deposit(0, WALLET_LOG)]);
+    let io = Arc::new(FakeWalletIo::new(WALLET_A));
+    io.takes("dry_run_bridge", stand.clock.clone(), [60]);
+    let mut r = stand.sending(&io, 1);
+    assert!(matches!(
+        r.tick().await.unwrap(),
+        TickOutcome::WalletWaiting {
+            deposit_id: 0,
+            ..
+        }
+    ));
+    assert_eq!(io.sent_message_ids(), [message_id(1)]);
+    let s = stand.on_disk();
+    assert_eq!(s.wallet_send_times_unix, [NOW + 60]);
+    assert_eq!(s.open_wallet_attempt(0).unwrap().reserved_unix, NOW + 60);
+    // 24 hours after the checks began the send is still within its day.
+    assert_eq!(s.wallet_sends_last_day(NOW + 86_400 + 30), 1);
+    assert_eq!(s.wallet_sends_last_day(NOW + 86_400 + 60), 0);
+}
+
+/// A message signed anew leaves later than the one it replaces was recorded:
+/// the send is counted from the new signing.
+#[tokio::test]
+async fn a_send_signed_anew_is_counted_from_its_new_signing() {
+    let stand = Stand::with_deposits([deposit(0, WALLET_LOG)]);
+    let io = Arc::new(FakeWalletIo::new(WALLET_A));
+    // Messages of 50 seconds. The first one's run on the wallet takes 40, so
+    // it is recorded with 10 seconds left and signed anew; that signing takes
+    // another 50.
+    io.expire_after(stand.clock.clone(), 50)
+        .takes("dry_run_wallet", stand.clock.clone(), [40])
+        .takes("sign", stand.clock.clone(), [0, 50]);
+    let mut r = stand.sending(&io, 1);
+    assert!(matches!(
+        r.tick().await.unwrap(),
+        TickOutcome::WalletWaiting {
+            deposit_id: 0,
+            ..
+        }
+    ));
+    assert_eq!(io.sent_message_ids(), [message_id(2)]);
+    let s = stand.on_disk();
+    assert_eq!(s.wallet_send_times_unix, [NOW + 90]);
+    let attempt = s.open_wallet_attempt(0).unwrap();
+    assert_eq!(attempt.message_id, message_id(2));
+    assert_eq!(attempt.reserved_unix, NOW + 90);
+    assert_eq!(attempt.expire_unix, NOW + 140);
+    assert_eq!(s.wallet_sends_for(0), 1);
+}
+
 #[tokio::test]
 async fn two_refused_sends_park_the_deposit() {
     let stand = Stand::with_deposits([deposit(0, WALLET_LOG)]);

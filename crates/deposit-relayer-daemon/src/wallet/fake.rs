@@ -230,6 +230,8 @@ struct IoScripts {
     /// With a clock, a message `sign` makes expires this many seconds after
     /// the clock's time of signing; without one, at [`FAKE_EXPIRE_UNIX`].
     lifetime: Option<(Arc<AtomicU64>, u64)>,
+    /// How long the next calls of one method take, on a test's clock.
+    takes: Vec<(&'static str, Arc<AtomicU64>, VecDeque<u64>)>,
 }
 
 /// Runs inside [`FakeWalletIo::send`], before it answers: a test sees there
@@ -270,6 +272,7 @@ impl FakeWalletIo {
                 }),
                 await_sent: Script::new(Ok(None)),
                 lifetime: None,
+                takes: Vec::new(),
             }),
             on_send: Mutex::new(None),
         }
@@ -280,6 +283,32 @@ impl FakeWalletIo {
     pub(crate) fn expire_after(&self, clock: Arc<AtomicU64>, secs: u64) -> &Self {
         self.with(|s| s.lifetime = Some((clock, secs)));
         self
+    }
+
+    /// The next calls of `method` (`dry_run_bridge`, `sign` or
+    /// `dry_run_wallet`) take `secs` each, in order, on `clock`: the clock is
+    /// moved on before the call answers. Later calls take no time.
+    pub(crate) fn takes(
+        &self,
+        method: &'static str,
+        clock: Arc<AtomicU64>,
+        secs: impl IntoIterator<Item = u64>,
+    ) -> &Self {
+        self.with(|s| s.takes.push((method, clock, secs.into_iter().collect())));
+        self
+    }
+
+    /// Spends the time scripted for the next call of `method`.
+    fn spend(&self, method: &str) {
+        self.with(|s| {
+            for (m, clock, secs) in &mut s.takes {
+                if *m == method {
+                    if let Some(secs) = secs.pop_front() {
+                        clock.fetch_add(secs, Ordering::SeqCst);
+                    }
+                }
+            }
+        });
     }
 
     /// Call `f` with each message handed to `send`, at the moment it is
@@ -380,12 +409,14 @@ impl WalletIo for FakeWalletIo {
             "dry_run_bridge",
             format!("{value} {}", witness_arg(witness)),
         );
+        self.spend("dry_run_bridge");
         reply(self.with(|s| s.dry_run_bridge.next()))
     }
 
     async fn sign(&self, witness: &DepositWitness, value: u64) -> Result<SignedSend, RelayerError> {
         self.read
             .record("sign", format!("{value} {}", witness_arg(witness)));
+        self.spend("sign");
         let (scripted, expire_unix) = self.with(|s| {
             s.signed += 1;
             let expire_unix = s
@@ -409,6 +440,7 @@ impl WalletIo for FakeWalletIo {
 
     async fn dry_run_wallet(&self, msg: &SignedSend) -> Result<LocalRun, RelayerError> {
         self.read.record("dry_run_wallet", msg.message_id.clone());
+        self.spend("dry_run_wallet");
         reply(self.with(|s| s.dry_run_wallet.next()))
     }
 

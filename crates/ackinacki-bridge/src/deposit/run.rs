@@ -2972,17 +2972,20 @@ mod tests {
     async fn a_receipt_proof_over_the_gas_credit_closes_at_exit_35() {
         let mut w = World::healthy();
         let h = w.mined_deposit(7);
+        // Thirty proof nodes of a thousand bytes: over the gas credit, and
+        // short enough for a wallet's message.
         w.evm
             .witnesses
             .lock()
             .unwrap()
             .get_mut(&h)
             .unwrap()
-            .receipt_proof = vec![Bytes::from(vec![0u8; 100 * 1024])];
-        assert_eq!(
-            w.evm.witnesses.lock().unwrap()[&h].gas_path(),
-            deposit_receipt::GasPath::Wallet
-        );
+            .receipt_proof = vec![Bytes::from(vec![0u8; 1000]); 30];
+        {
+            let witnesses = w.evm.witnesses.lock().unwrap();
+            assert_eq!(witnesses[&h].gas_path(), deposit_receipt::GasPath::Wallet);
+            assert_eq!(witnesses[&h].check_payload_size(), Ok(()));
+        }
         let a = w.approve_hash();
         w.wallet.send_results.extend([Ok(a), Ok(h)]);
         w.anchor_after(0);
@@ -3008,6 +3011,43 @@ mod tests {
         let again = resume(&p, &d, &target, None).await.unwrap_err();
         assert_eq!(again.exit_code(), ExitCode::DepositUnprovable, "{again}");
         assert_eq!(w.witness_builds(), 1, "not built again");
+    }
+
+    /// A proof of 100 KiB is within a wallet's gas and longer than any message
+    /// a node takes: the run closes it as one no message can finalize, and does
+    /// not send the user to a wallet that would refuse the same proof.
+    #[tokio::test]
+    async fn a_receipt_proof_too_long_for_any_message_closes_at_exit_35_without_naming_a_wallet() {
+        let mut w = World::healthy();
+        let h = w.mined_deposit(7);
+        w.evm
+            .witnesses
+            .lock()
+            .unwrap()
+            .get_mut(&h)
+            .unwrap()
+            .receipt_proof = vec![Bytes::from(vec![0u8; 100 * 1024])];
+        assert_eq!(
+            w.evm.witnesses.lock().unwrap()[&h].gas_path(),
+            deposit_receipt::GasPath::Wallet
+        );
+        let a = w.approve_hash();
+        w.wallet.send_results.extend([Ok(a), Ok(h)]);
+        w.anchor_after(0);
+        let (p, d) = on_the_real_clock(&w);
+        let e = run_with(&p, &d, &mut w.wallet).await.unwrap_err();
+        assert_eq!(e.exit_code(), ExitCode::DepositUnprovable, "{e}");
+        let m = e.to_string();
+        assert!(m.contains("no message can finalize it"), "{m}");
+        assert!(m.contains("characters in base64"), "{m}");
+        assert!(!m.contains("finalize-one"), "{m}");
+        assert!(!m.contains("mint"), "{m}");
+        assert_eq!(*w.an.sent.lock().unwrap(), 0, "nothing was finalized");
+        let rec = Store::open(&p.state_dir)
+            .unwrap()
+            .load(e.op_id().unwrap())
+            .unwrap();
+        assert_eq!(rec.stage, OpStage::Failed);
     }
 
     #[tokio::test]

@@ -92,12 +92,19 @@ pub fn check_indices(tx_index: u64, receipt_log_index: u64) -> Result<(), Unfina
 
 /// Refuses a receipt proof the bridge could not check within the gas an
 /// external message may spend before the bridge accepts it: one that needs a
-/// wallet to send it, or one that no message can carry.
+/// wallet to send it, or one that no message can carry. A proof within a
+/// wallet's gas whose header and nodes alone are longer than a node takes is
+/// the second kind: a wallet's message holds those bytes too.
 pub fn check_gas(witness: &deposit_receipt::DepositWitness) -> Result<(), Unfinalizable> {
     match witness.gas_path() {
         deposit_receipt::GasPath::External => Ok(()),
-        deposit_receipt::GasPath::Wallet => Err(Unfinalizable::NeedsWallet {
-            reason: witness.check_gas().expect_err("over the credit"),
+        deposit_receipt::GasPath::Wallet => Err(match witness.check_payload_size() {
+            Err(reason) => Unfinalizable::TooLarge {
+                reason,
+            },
+            Ok(()) => Unfinalizable::NeedsWallet {
+                reason: witness.check_gas().expect_err("over the credit"),
+            },
         }),
         deposit_receipt::GasPath::TooMuch => Err(Unfinalizable::TooLarge {
             reason: witness.check_wallet().expect_err("over a transaction"),
@@ -161,6 +168,23 @@ mod tests {
         let e = check_gas(&too_much).unwrap_err();
         assert!(matches!(e, Unfinalizable::TooLarge { .. }), "{e}");
         assert!(e.to_string().contains("a transaction may spend"), "{e}");
+    }
+
+    /// A proof within a wallet's gas and longer than any message a node takes:
+    /// a wallet could not send it either, so it is not sent to one.
+    #[test]
+    fn a_proof_too_long_for_any_message_is_not_sent_to_a_wallet() {
+        let long = deposit_receipt::DepositWitness {
+            receipt_proof: vec![vec![0; 102_400].into()],
+            ..witness_at(0)
+        };
+        assert_eq!(long.gas_path(), deposit_receipt::GasPath::Wallet);
+        let e = check_gas(&long).unwrap_err();
+        assert!(matches!(e, Unfinalizable::TooLarge { .. }), "{e}");
+        let text = e.to_string();
+        assert!(text.starts_with("no message can finalize it"), "{text}");
+        assert!(text.contains("characters in base64"), "{text}");
+        assert!(!text.contains("finalize-one"), "{text}");
     }
 
     #[test]

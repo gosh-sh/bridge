@@ -86,6 +86,20 @@ def given_up(text, deposit_id):
     return [line for message in GIVEN_UP for line in log_lines(text, message, deposit_id)]
 
 
+def unsettled(state, deposit_id):
+    """Where the deposit relayer's state file still keeps the deposit: the names of its lists
+    that hold it, or that its cursor has not reached it. Empty for a deposit it is done with.
+    The file leaves an empty list out."""
+    held = [name for name in ("wallet_attempts", "outstanding_deposits")
+            if any(entry.get("deposit_id") == deposit_id for entry in state.get(name, []))]
+    held += [name for name in ("wallet_deposit_ids", "parked_deposit_ids", "unprovable_deposit_ids")
+             if deposit_id in state.get(name, [])]
+    processed = state.get("last_processed_deposit_id")
+    if processed is None or processed < deposit_id:
+        held.append("not processed yet")
+    return held
+
+
 def deposit_log(receipt, bridge):
     """Where the bridge's Deposit log sits among the receipt's logs, and its depositId."""
     for position, entry in enumerate(receipt["logs"]):
@@ -301,7 +315,7 @@ def run(ph, an, sha):
     yield r
     stop.set()
     for job in ("lc-prove", "lc-bootstrap", "lc-relayer", "relayer", "anchors", "deposit-relayer", "cli-deposit",
-                "burst-deposit"):
+                "burst-deposit", "relayer-state"):
         text = r.log(job, 80)
         if text:
             print(f"\n----- {job} (last 80 lines)\n{text}")

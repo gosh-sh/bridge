@@ -40,7 +40,7 @@ import urllib.error
 import urllib.request
 
 from conftest import (ARB_AAVE_POOL, ARB_AUSDC, ARB_CHAIN, ARB_ROLLUP, ARB_USDC, REPO, SEPOLIA_CHAIN, deposit_log,
-                      env, evm_address, field, given_up, keccak256, kv, log_lines, tail, wait_for)
+                      env, evm_address, field, given_up, keccak256, kv, log_lines, tail, unsettled, wait_for)
 
 AMOUNT = 2_000_000          # base units: the CLI's deposit, 2 USDC
 BURST_AMOUNT = 10_000       # base units: each of the two deposits behind a burst of logs, 0.01 USDC
@@ -49,7 +49,9 @@ EVENTS_EXTERNAL = 110       # logs before a deposit an external message still fi
 # about a quarter over an external message's gas credit, and its finalizeDeposit about a third
 # under the size the relayer allows a message.
 EVENTS_WALLET = 200
-WITHDRAW_AMOUNT = AMOUNT + 2 * BURST_AMOUNT   # the withdrawal takes all three deposits back
+WITHDRAW_AMOUNT = AMOUNT + 2 * BURST_AMOUNT   # what the three deposits bring; the withdrawal takes it back
+# The two deposits behind a burst of logs: how each is finalized, and the logs before it.
+BURSTS = (("external", EVENTS_EXTERNAL), ("wallet", EVENTS_WALLET))
 # deposit-relayer's log line for a finalizeDeposit it sent from the wallet.
 HANDED = "handed finalizeDeposit from the operator's wallet to the node"
 GENESIS_SECS = 600          # the genesis at seq_no 0 reads only the BK set from the chain
@@ -260,14 +262,16 @@ def test_31_deposit_services_started(run, ctx):
 
 
 def test_32_recipient_multisig(an, ctx):
-    """An empty multisig on Acki Nacki receives the CLI's deposit, and a second one the two
-    deposits behind a burst of logs, so each balance says exactly which deposits landed."""
+    """An empty multisig on Acki Nacki receives the CLI's deposit, and each of the two deposits
+    behind a burst of logs has a recipient of its own: a balance then says which deposit was
+    credited, and one credited twice cannot stand in for one not credited."""
     got = an("msig")
     ctx.update(msig=got["MSIG"], msig_account=got["MSIG_ACCOUNT"], msig_keys=an.cat(got["MSIG_KEYS"]))
     assert int(an("ecc", ctx["msig"])["ECC3"]) == 0
-    got = an("msig", "burst")
-    ctx.update(burst_msig=got["MSIG"], burst_account=got["MSIG_ACCOUNT"])
-    assert int(an("ecc", ctx["burst_msig"])["ECC3"]) == 0
+    for kind, _ in BURSTS:
+        got = an("msig", kind)
+        ctx.update({f"{kind}_msig": got["MSIG"], f"{kind}_account": got["MSIG_ACCOUNT"]})
+        assert int(an("ecc", got["MSIG"])["ECC3"]) == 0
 
 
 # ── 4 · deposit: ackinacki-bridge deposit ───────────────────────────────────
@@ -318,38 +322,50 @@ def test_41_deposit_event_received(run, arb, ctx):
     ctx.update(supplied=supplied)
 
 
-def test_41a_burst_deposits_sent(run, arb, ctx):
+def test_41a_burst_deposits_sent(run, ctx):
     """Two more deposits through EventBurst, each with its Deposit log behind a burst of other
     logs in the receipt: 110 for the one an external message still finalizes, 200 for the one
     that needs the operator's wallet. They leave from the deployer's key, so only now, with the
-    CLI's own deposit mined."""
-    run.job("burst-deposit", stdin=env("ARBITRUM_SEPOLIA_E2E_PRIVATE_KEY"), TO_ACCOUNT=ctx["burst_account"],
-            AMOUNT=BURST_AMOUNT, EVENTS_EXTERNAL=EVENTS_EXTERNAL, EVENTS_WALLET=EVENTS_WALLET)
-    run.finish("burst-deposit", 900)
-    sent = kv(run.get("burst.env"))
-    ids = {}
-    for kind, events in (("EXTERNAL", EVENTS_EXTERNAL), ("WALLET", EVENTS_WALLET)):
-        tx = sent[f"BURST_TX_{kind}"]
-        # The job saw the transaction mined; another backend of the public RPC may not have it yet.
-        receipt = wait_for(f"the receipt of {tx}", lambda: arb.receipt(tx), 300, interval=5)
-        assert receipt["status"] == "0x1", f"the deposit behind {events} logs reverted: {tx}"
-        position, ids[kind] = deposit_log(receipt, ctx["bridge"])
-        assert position >= events, f"the Deposit log of {tx} is at {position}, not behind {events} logs"
-        print(f"  deposit {ids[kind]} behind {position} logs https://sepolia.arbiscan.io/tx/{tx}")
-    assert ids["EXTERNAL"] != ids["WALLET"], f"both deposits have the id {ids['WALLET']}"
-    ctx.update(external_id=ids["EXTERNAL"], wallet_id=ids["WALLET"])
+    CLI's own deposit mined.
+
+    This step never fails. The CLI's 2 USDC are in the bridge already, and a run stopped here
+    would leave them and whatever these deposits added there: what went wrong is kept for
+    test_80, after the withdrawal, and the withdrawal takes back what was really deposited. The
+    job writes a deposit's transaction to burst.env only once it is mined and did not revert."""
+    txs, error = {}, None
+    try:
+        run.job("burst-deposit", stdin=env("ARBITRUM_SEPOLIA_E2E_PRIVATE_KEY"),
+                TO_EXTERNAL=ctx["external_account"], TO_WALLET=ctx["wallet_account"], AMOUNT=BURST_AMOUNT,
+                EVENTS_EXTERNAL=EVENTS_EXTERNAL, EVENTS_WALLET=EVENTS_WALLET)
+        code = run.wait("burst-deposit", 900)
+        sent = kv(run.get("burst.env"))
+        txs = {kind: sent[f"BURST_TX_{kind.upper()}"] for kind, _ in BURSTS if f"BURST_TX_{kind.upper()}" in sent}
+        if code != 0:
+            error = (f"the burst-deposit job exited {code} (None: still running after 900 s)\n"
+                     + tail(run.log("burst-deposit", 60)))
+        elif len(txs) != len(BURSTS):
+            error = f"burst.env names the deposits {sorted(txs)}, not both"
+    except Exception as e:  # nothing here may stop the run before the withdrawal
+        error = f"{type(e).__name__}: {e}"
+    deposited = AMOUNT + BURST_AMOUNT * len(txs)
+    ctx.update(burst_txs=txs, burst_error=error, withdraw_amount=deposited)
+    for kind, tx in txs.items():
+        print(f"  the {kind} deposit https://sepolia.arbiscan.io/tx/{tx}")
+    print(f"  in the bridge: {deposited / 1e6} USDC" + (f"; NOT BOTH SENT, checked in test_80: {error}" if error else ""))
 
 
 # ── 4b · withdrawal: a burn on Acki Nacki, alongside the deposit ──────────
 
 
 def test_42_withdrawal_multisig_funded(an, ctx):
-    """A third multisig gets the USDC the owner mints with mintAndSendBridged for 421614, so the
+    """One more multisig gets the USDC the owner mints with mintAndSendBridged for 421614, so the
     withdrawal runs alongside the deposits instead of after them: the bridge on Arbitrum Sepolia
-    already holds what the three deposits brought, 2.02 USDC, and the withdrawal takes all of it."""
-    got = an("msig-funded", WITHDRAW_AMOUNT)
+    already holds what the deposits brought, 2.02 USDC when all three were made, and the
+    withdrawal takes all of it."""
+    amount = ctx["withdraw_amount"]
+    got = an("msig-funded", amount)
     ctx.update(wmsig=got["MSIG"], wmsig_keys_path=got["MSIG_KEYS"])
-    assert int(an("ecc", ctx["wmsig"])["ECC3"]) == WITHDRAW_AMOUNT, \
+    assert int(an("ecc", ctx["wmsig"])["ECC3"]) == amount, \
         "the withdrawal multisig does not hold the USDC minted to it"
 
 
@@ -365,7 +381,7 @@ def the_claim(run, ctx):
         return None
     for claim in claims.get("withdrawals", []):
         if ((claim.get("recipient") or "").lower() == ctx["address"].lower()
-                and claim.get("amount") == str(WITHDRAW_AMOUNT)):
+                and claim.get("amount") == str(ctx["withdraw_amount"])):
             return claim
     return None
 
@@ -380,7 +396,7 @@ def claim_reaches(run, ctx, what, done, timeout):
 def test_43_burn_on_acki_nacki(an, ctx):
     """The multisig burns its USDC on Acki Nacki to ARBITRUM_SEPOLIA_E2E_ADDRESS, as the wallet
     does: sendTransaction to the bridge with initiateWithdrawal, and nothing after it."""
-    got = an("burn", ctx["wmsig"], ctx["wmsig_keys_path"], WITHDRAW_AMOUNT, ctx["address"])
+    got = an("burn", ctx["wmsig"], ctx["wmsig_keys_path"], ctx["withdraw_amount"], ctx["address"])
     assert int(got["ECC3_AFTER"]) == 0, "the multisig still holds the USDC it burned"
 
 
@@ -616,27 +632,52 @@ def relayer_log(run):
     return run.log("deposit-relayer", 999999)
 
 
-def test_80_burst_deposits_minted(run, an, ctx):
-    """Both deposits are minted: their recipient holds 0.02 USDC. Their blocks may come with a
-    later assertion than the CLI's deposit, hence the wait; it ends at once if the relayer has
-    exited or has given either deposit up."""
-    ids = (ctx["external_id"], ctx["wallet_id"])
+def burst_ids(ctx):
+    return tuple(ctx[f"{kind}_id"] for kind, _ in BURSTS)
+
+
+def test_80_burst_deposits_sent(arb, ctx):
+    """Both deposits were sent (what test_41a kept), each is mined without a revert, and its
+    Deposit log sits behind the burst of other logs in its receipt."""
+    assert not ctx["burst_error"], "the two deposits behind a burst of logs were not both sent:\n" + ctx["burst_error"]
+    ids = {}
+    for kind, events in BURSTS:
+        tx = ctx["burst_txs"][kind]
+        # The job saw the transaction mined; another backend of the public RPC may not have it yet.
+        receipt = wait_for(f"the receipt of {tx}", lambda: arb.receipt(tx), 300, interval=5)
+        assert receipt["status"] == "0x1", f"the deposit behind {events} logs reverted: {tx}"
+        position, ids[kind] = deposit_log(receipt, ctx["bridge"])
+        assert position >= events, f"the Deposit log of {tx} is at {position}, not behind {events} logs"
+        print(f"  deposit {ids[kind]} behind {position} logs https://sepolia.arbiscan.io/tx/{tx}")
+    assert ids["external"] != ids["wallet"], f"both deposits have the id {ids['wallet']}"
+    ctx.update(external_id=ids["external"], wallet_id=ids["wallet"])
+
+
+def test_81_burst_deposits_minted(run, an, ctx):
+    """Each deposit is minted to its own recipient, 0.01 USDC and no more. Their blocks may come
+    with a later assertion than the CLI's deposit, hence the wait; it ends at once if the relayer
+    has exited or has given either deposit up."""
+    ids = burst_ids(ctx)
 
     def about_them():
         log = relayer_log(run)
         return "\n".join(line for deposit in ids for line in log_lines(log, "", deposit))
+
+    def balances():
+        return {kind: int(an("ecc", ctx[f"{kind}_msig"])["ECC3"]) for kind, _ in BURSTS}
 
     def minted():
         assert run.wait("deposit-relayer", 1) is None, "deposit-relayer exited\n" + tail(run.log("deposit-relayer"))
         log = relayer_log(run)
         ended = [line for deposit in ids for line in given_up(log, deposit)]
         assert not ended, "deposit-relayer gave a deposit up:\n" + "\n".join(ended)
-        return int(an("ecc", ctx["burst_msig"])["ECC3"]) == 2 * BURST_AMOUNT
+        return all(balance == BURST_AMOUNT for balance in balances().values())
 
-    wait_for(f"deposits {ids[0]} and {ids[1]} are minted", minted, ANCHOR_SECS, interval=60, log=about_them)
+    wait_for(f"deposits {ids[0]} and {ids[1]} are minted, each to its recipient", minted, ANCHOR_SECS,
+             interval=60, log=lambda: f"the recipients hold {balances()}, want {BURST_AMOUNT} each\n" + about_them())
 
 
-def test_81_burst_deposit_finalized_by_an_external_message(run, ctx):
+def test_82_burst_deposit_finalized_by_an_external_message(run, ctx):
     """The deposit behind 110 logs was never sent from the wallet: its receipt check fits the gas
     credit of an external message, and that is how the relayer finalized it."""
     deposit = ctx["external_id"]
@@ -645,7 +686,7 @@ def test_81_burst_deposit_finalized_by_an_external_message(run, ctx):
         f"deposit {deposit}, behind {EVENTS_EXTERNAL} logs, was sent from the wallet:\n" + "\n".join(from_wallet)
 
 
-def test_82_burst_deposit_finalized_from_the_wallet(run, ctx):
+def test_83_burst_deposit_finalized_from_the_wallet(run, ctx):
     """The deposit behind 200 logs took one finalizeDeposit sent from the operator's wallet: an
     external message cannot pay for its receipt check."""
     deposit = ctx["wallet_id"]
@@ -654,7 +695,24 @@ def test_82_burst_deposit_finalized_from_the_wallet(run, ctx):
     ctx.update(wallet_value=int(field(handed[0], "value")))
 
 
-def test_83_operator_wallet_paid_for_its_send(an, ctx):
+def test_84_relayer_is_done_with_both_deposits(run, ctx):
+    """The relayer itself knows both deposits are finished: its state file holds no open send
+    from the wallet for either, keeps neither for a retry, a wallet or the operator, and its
+    cursor is past both. A credit the recipient holds says nothing of that: a send whose callback
+    the relayer could not follow would stay open in `wallet_attempts` for ever."""
+    ids = burst_ids(ctx)
+
+    def kept():
+        run.job("relayer-state")
+        run.finish("relayer-state", 120)
+        state = json.loads(run.get("deposit-relayer-state.json"))
+        return {deposit: unsettled(state, deposit) for deposit in ids}
+
+    wait_for("the deposit relayer is done with both deposits", lambda: not any(kept().values()), 600, interval=30,
+             log=lambda: f"its state still keeps {kept()}\n" + run.log("deposit-relayer"))
+
+
+def test_85_operator_wallet_paid_for_its_send(an, ctx):
     """The wallet paid for the one finalizeDeposit it sent, and for nothing else: its balance is
     down by no more than three times the value the relayer attached (the value, and the fees of
     a message that long). The last test, because no run has measured what a send costs the wallet

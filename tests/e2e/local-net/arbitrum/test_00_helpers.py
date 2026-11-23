@@ -4,7 +4,7 @@ second, and not hours into a run."""
 
 import pytest
 
-from conftest import DEPOSIT_TOPIC, deposit_log, field, given_up, log_lines, plain
+from conftest import DEPOSIT_TOPIC, deposit_log, field, given_up, log_lines, plain, unsettled
 
 # A line as the deposit relayer prints it to a job's log: tracing's colour codes included.
 LINE = ("\x1b[2m2026-11-21T01:52:29.140484Z\x1b[0m \x1b[32m INFO\x1b[0m \x1b[2mdeposit_relayer_daemon\x1b[0m"
@@ -51,6 +51,24 @@ def test_given_up_finds_every_line_that_ends_a_deposit():
 def test_given_up_passes_a_deposit_that_only_waits():
     waits = relayer_line("wallet-path deposit waits; nothing was sent", 2) + LINE
     assert given_up(waits, 2) == []
+
+
+def test_unsettled_names_every_place_the_relayer_still_keeps_a_deposit():
+    """The deposit relayer's state file: a deposit it is done with is behind its cursor and in
+    none of its lists. An empty list is not written to the file at all."""
+    assert unsettled({"last_processed_deposit_id": 2}, 2) == []
+    assert unsettled({"last_processed_deposit_id": 2, "wallet_attempts": [{"deposit_id": 1}]}, 2) == []
+    assert unsettled({"last_processed_deposit_id": 2, "wallet_attempts": [{"deposit_id": 2}]}, 2) == \
+        ["wallet_attempts"]
+    assert unsettled({"last_processed_deposit_id": 2, "outstanding_deposits": [{"deposit_id": 2}]}, 2) == \
+        ["outstanding_deposits"]
+    for name in ("wallet_deposit_ids", "parked_deposit_ids", "unprovable_deposit_ids"):
+        assert unsettled({"last_processed_deposit_id": 2, name: [1, 2]}, 2) == [name]
+    assert unsettled({"last_processed_deposit_id": 1}, 2) == ["not processed yet"]
+    assert unsettled({}, 0) == ["not processed yet"]
+    both = {"last_processed_deposit_id": 2, "wallet_attempts": [{"deposit_id": 2}],
+            "outstanding_deposits": [{"deposit_id": 2}]}
+    assert unsettled(both, 2) == ["wallet_attempts", "outstanding_deposits"]
 
 
 def test_the_deposit_topic_is_the_bridge_event():

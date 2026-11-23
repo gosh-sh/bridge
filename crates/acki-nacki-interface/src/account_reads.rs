@@ -486,7 +486,10 @@ mod tests {
         reader
             .push(parse_history_page(&newest, LOCAL_NOW).unwrap())
             .unwrap();
-        assert!(!reader.is_finished(), "wholly inside the window: older pages may hold more");
+        assert!(
+            !reader.is_finished(),
+            "wholly inside the window: older pages may hold more"
+        );
         assert_eq!(reader.next_cursor(), Some("c1"));
         let older = page(
             vec![
@@ -499,7 +502,10 @@ mod tests {
         reader
             .push(parse_history_page(&older, LOCAL_NOW).unwrap())
             .unwrap();
-        assert!(reader.is_finished(), "a transaction of second 90 is below the window");
+        assert!(
+            reader.is_finished(),
+            "a transaction of second 90 is below the window"
+        );
         assert_eq!(reader.next_cursor(), None);
         let nows: Vec<_> = reader
             .finish()
@@ -515,7 +521,11 @@ mod tests {
     #[test]
     fn a_window_from_the_beginning_reads_every_page() {
         let mut reader = HistoryReader::new(0, u64::MAX, BEFORE).unwrap();
-        let p = page(vec![tx_node(1, 0, false, json!(""))], json!(1_791_000_000u64), Some("c1"));
+        let p = page(
+            vec![tx_node(1, 0, false, json!(""))],
+            json!(1_791_000_000u64),
+            Some("c1"),
+        );
         reader
             .push(parse_history_page(&p, LOCAL_NOW).unwrap())
             .unwrap();

@@ -19,8 +19,16 @@ logs go to stderr.
   disable-owner-anchors <chain>
                             disableOwnerAnchorsOn(chain); OWNER_ANCHORS read back
   owner-anchors <chain>     OWNER_ANCHORS=true|false (isOwnerAnchorsEnabled)
-  msig                      deploy a multisig without USDC (the deposit brings it):
-                            MSIG, MSIG_ACCOUNT, MSIG_KEYS (the keys file)
+  msig [name]               deploy a multisig without USDC (the deposit brings it):
+                            MSIG, MSIG_ACCOUNT, MSIG_KEYS (the keys file). A run that needs a
+                            second one names it (lower-case letters and digits); the default
+                            name is e2e
+  relayer-wallet            deploy the wallet the deposit relayer finalizes from when an external
+                            message cannot carry a deposit: an UpdateCustodianMultisigWallet_v2
+                            of one custodian, from the files the relayer's own tests use:
+                            WALLET (as dapp::account), WALLET_KEYS (the keys file),
+                            WALLET_BALANCE
+  balance <dapp::account>   BALANCE=<the account's balance>
   msig-funded <amount>      deploy a multisig and have the owner mint <amount> base units of
                             USDC to it with mintAndSendBridged for 421614, so the withdrawal
                             does not wait for the deposit: MSIG, MSIG_ACCOUNT, MSIG_KEYS
@@ -69,6 +77,10 @@ GRAPHQL_URL = os.environ.get("GRAPHQL_URL", "http://localhost/graphql")
 _COMPILED = os.path.join(_HERE, "..", "..", "..", "contracts", "an", "0.81.1_compiled", "exchange")
 VERIFIER_ABI = os.path.join(_COMPILED, "ArbitrumBlockVerifier.abi.json")
 LC_ABI = os.path.join(_COMPILED, "EthBeaconLightClient.abi.json")
+# The v2 wallet deposit-relayer sends from, as its own tests deploy it.
+_RELAYER = os.path.join(_HERE, "..", "..", "deposit-relayer-daemon")
+WALLET_V2_TVC = os.path.join(_RELAYER, "tests", "fixtures", "UpdateCustodianMultisigWallet_v2.tvc")
+WALLET_V2_ABI = os.path.join(_RELAYER, "abi", "UpdateCustodianMultisigWallet_v2.abi.json")
 # Account state can lag a call by a block or two.
 READ_BACK_SECS = float(os.environ.get("READ_BACK_SECS", "120"))
 
@@ -182,9 +194,9 @@ def main():
                 uint(getter("getEvmBridge", {"dstChainId": str(ARB_SEPOLIA)}).get("value0"))))
             answer = [f"TRUSTED={str(bool(trusted)).lower()}", "TOKEN_REGISTERED=true",
                       f"EVM_BRIDGE={bound or 0:#042x}"]
-        elif cmd == "msig" and not args:
+        elif cmd == "msig" and len(args) <= 1 and re.fullmatch(r"[a-z0-9]{1,16}", (args or ["e2e"])[0]):
             gql = be.GqlClient(GRAPHQL_URL)
-            keys = os.path.join(WORK_DIR, "msig_arbitrum_e2e.keys.json")
+            keys = os.path.join(WORK_DIR, f"msig_arbitrum_{(args or ['e2e'])[0]}.keys.json")
             address, _abi = deploy_multisig(
                 tracer, gql, work_dir=WORK_DIR, msig_key_path=keys,
                 usdc_bridge_key_path=USDC_BRIDGE_KEYS, is_shellnet=False,
@@ -193,6 +205,21 @@ def main():
             # A multisig lives in its own dapp: keep the address the helper returns.
             ext = address if "::" in address else common.to_dapp_address(address)
             answer = [f"MSIG={ext}", f"MSIG_ACCOUNT={ext.split('::')[1]}", f"MSIG_KEYS={keys}"]
+        elif cmd == "relayer-wallet" and not args:
+            gql = be.GqlClient(GRAPHQL_URL)
+            keys = os.path.join(WORK_DIR, "relayer_wallet.keys.json")
+            # No top-up of its own: the wallet pays from the balance the giver leaves it.
+            address, _abi = deploy_multisig(
+                tracer, gql, work_dir=WORK_DIR, msig_key_path=keys,
+                usdc_bridge_key_path=USDC_BRIDGE_KEYS, is_shellnet=False,
+                verbose_faucet=False, mint=False,
+                tvc_path=WALLET_V2_TVC, abi_path=WALLET_V2_ABI,
+                extra_constructor={"minBalance": "0", "targetBalance": "0"},
+            )
+            ext = address if "::" in address else common.to_dapp_address(address)
+            answer = [f"WALLET={ext}", f"WALLET_KEYS={keys}", f"WALLET_BALANCE={uint(common.get_balance(ext))}"]
+        elif cmd == "balance" and len(args) == 1:
+            answer = [f"BALANCE={uint(common.get_balance(args[0]))}"]
         elif cmd == "msig-funded" and len(args) == 1:
             gql = be.GqlClient(GRAPHQL_URL)
             keys = os.path.join(WORK_DIR, "msig_arbitrum_withdraw.keys.json")

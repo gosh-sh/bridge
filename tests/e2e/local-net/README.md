@@ -120,7 +120,7 @@ The provers, daemons and the CLI run on a separate **prover host**, not on this 
 proving peaks at ~23 GB and reads ~40 GB of SRS and keys. The runner reaches it with a CI key
 whose `authorized_keys` entry allows only the dispatcher (a copy of
 `tests/e2e/local-net/prover-host/ci-entry` in the CI directory's `bin/`) and the tunnel ports
-127.0.0.1:28080 and :28600–28604. The copy is installed by hand: a pull request cannot change
+127.0.0.1:28080, :28081 and :28600–28604. The copy is installed by hand: a pull request cannot change
 what runs, and PR code runs only inside the containers the dispatcher starts, with no docker
 socket and capped memory and CPU (40 GB / 12 cores for the build, 64 GB /
 32 cores for the provers that have to keep pace: the light client's step prover, which has an
@@ -131,8 +131,16 @@ with `dev-unfixed-bridge`, since no release has set `MIN_BRIDGE_VERSION` yet), a
 service images, so the service jobs (`relayer`, `lc-relayer`, `anchors`, `deposit-relayer`,
 `lc-keygen`, `lc-prove`) run from the images a host deploys. `prover-host/build.sh` then
 builds the EVM contracts for `deploy.sh`. The jobs run on a docker network of its own where
-`nginx0` and `node0..4` are proxies to the runner's tunnels. The dispatcher's copy on the host
+`nginx0`, `qhistory` and `node0..4` are proxies to the runner's tunnels. The dispatcher's copy on the host
 must be updated by hand when `ci-entry` changes.
+
+`qhistory` is the history-only GraphQL server of the local network (see below): port 80 of
+that name leads to 127.0.0.1:28081 on the prover host, the runner's tunnel to 127.0.0.1:3001
+on the local-network host. It needs two things done by hand on the prover host, once: the
+current `ci-entry` in the CI directory's `bin/`, and `127.0.0.1:28081` added to the
+`permitlisten` list of the CI key's `authorized_keys` entry. Until both are there, `test_12`
+fails and says so. A branch whose `ci-entry` has no `qhistory` runs with the new copy as
+before: the extra proxy stays idle.
 
 A run is named `arbitrum-e2e-<UTC timestamp>`. Its work directory is `runs/<run>/` and its
 logs `run-logs/<run>/<job>.log` in the CI directory, an external volume every job mounts as

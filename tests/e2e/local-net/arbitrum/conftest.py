@@ -280,16 +280,21 @@ def run(ph, an, sha):
 
 @pytest.fixture(scope="session")
 def tunnels(an, ph):
-    """nginx0 and node0..4 of the local network, through this runner, on the prover host's
-    loopback (127.0.0.1:28080 and :28600-28604), where the dispatcher's proxies pick them up."""
+    """nginx0, the history-only GraphQL server and node0..4 of the local network, through this
+    runner, on the prover host's loopback (127.0.0.1:28080, :28081 and :28600-28604), where the
+    dispatcher's proxies pick them up. The history-only server listens on 127.0.0.1:3001 of the
+    local-network host and is 127.0.0.1:18081 here."""
     fwd, rev = ["-L", "127.0.0.1:18080:127.0.0.1:80"], ["-R", "127.0.0.1:28080:127.0.0.1:18080"]
+    fwd += ["-L", "127.0.0.1:18081:127.0.0.1:3001"]
+    rev += ["-R", "127.0.0.1:28081:127.0.0.1:18081"]
     for n in range(5):
         fwd += ["-L", f"127.0.0.1:1860{n}:node{n}:8600"]
         rev += ["-R", f"127.0.0.1:2860{n}:127.0.0.1:1860{n}"]
     procs = [an.tunnel(fwd), ph.tunnel(rev)]
     time.sleep(5)
     for p in procs:
-        assert p.poll() is None, "an ssh tunnel did not come up (a port held by an earlier run?)"
+        assert p.poll() is None, ("an ssh tunnel did not come up (a port held by an earlier run, or "
+                                  "127.0.0.1:28081 missing from the CI key's permitlisten on the prover host)")
     yield procs
     for p in procs:
         p.terminate()

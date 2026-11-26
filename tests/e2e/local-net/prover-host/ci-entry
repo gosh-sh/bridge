@@ -11,7 +11,7 @@
 #                               work directories. Run logs stay (run-logs/)
 #   build <sha>                 fetch the commit, build its docker/Dockerfile: the binaries as
 #                               files (/bin-ci) and the service images; forge build (build.sh)
-#   net-up <run> <sha>          docker network ci-<run> and the proxies nginx0, node0..4
+#   net-up <run> <sha>          docker network ci-<run> and the proxies nginx0, qhistory, node0..4
 #   job <run> <sha> <name> [K=V ...]   start tests/e2e/local-net/prover-host/jobs/<name>.sh
 #                               detached; its input (a key, a BK set) arrives on stdin, never
 #                               as an argument, and is mounted read-only as /run/input. Its
@@ -29,7 +29,9 @@
 #
 # The proxies give the jobs the local network under its own names: nginx0:80 and
 # nodeN:8600 forward to 127.0.0.1:28080 and 127.0.0.1:2860N, the ports the runner's
-# `ssh -R` tunnel opens here (permitlisten in authorized_keys).
+# `ssh -R` tunnel opens here (permitlisten in authorized_keys). qhistory:80 forwards to
+# 127.0.0.1:28081: the local network's second GraphQL server, which has the block
+# manager's history proofs store and an empty main database.
 set -euo pipefail
 # The CI directory: this file sits in its bin/.
 CI=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
@@ -135,12 +137,16 @@ case "$verb" in
     # this one re-listens on the network's gateway address only.
     docker rm -f "ci-$d-gw" >/dev/null 2>&1 || true
     fwd="socat TCP-LISTEN:28080,bind=$gw,fork,reuseaddr TCP:127.0.0.1:28080 &"
+    fwd+=" socat TCP-LISTEN:28081,bind=$gw,fork,reuseaddr TCP:127.0.0.1:28081 &"
     for n in 0 1 2 3 4; do fwd+=" socat TCP-LISTEN:2860$n,bind=$gw,fork,reuseaddr TCP:127.0.0.1:2860$n &"; done
     docker run -d --name "ci-$d-gw" --network host --entrypoint sh "$SOCAT_IMAGE" -c "$fwd wait" >/dev/null
     # Network side: the names and ports the AN client expects.
     docker rm -f "ci-$d-nginx0" >/dev/null 2>&1 || true
     docker run -d --name "ci-$d-nginx0" --network "ci-$d" --network-alias nginx0 "$SOCAT_IMAGE" \
       TCP-LISTEN:80,fork,reuseaddr "TCP:$gw:28080" >/dev/null
+    docker rm -f "ci-$d-qhistory" >/dev/null 2>&1 || true
+    docker run -d --name "ci-$d-qhistory" --network "ci-$d" --network-alias qhistory "$SOCAT_IMAGE" \
+      TCP-LISTEN:80,fork,reuseaddr "TCP:$gw:28081" >/dev/null
     for n in 0 1 2 3 4; do
       docker rm -f "ci-$d-node$n" >/dev/null 2>&1 || true
       docker run -d --name "ci-$d-node$n" --network "ci-$d" --network-alias "node$n" "$SOCAT_IMAGE" \

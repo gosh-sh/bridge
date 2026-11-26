@@ -126,6 +126,24 @@ def wait_for(what, check, timeout, interval=10, log=None):
         time.sleep(interval)
 
 
+class Attempts:
+    """A readiness check for `wait_for`. `fetch()` is tried once per call; a transport failure
+    (the server is not listening yet, the answer is cut short or is not JSON) is "not yet", not
+    an error. `last` keeps the latest answer or failure as text, for the timeout message."""
+
+    def __init__(self, fetch, accept):
+        self.fetch, self.accept, self.last = fetch, accept, "no attempt yet"
+
+    def __call__(self):
+        try:
+            answer = self.fetch()
+        except (OSError, ValueError, AssertionError) as e:
+            self.last = f"{type(e).__name__}: {e}"
+            return False
+        self.last = repr(answer)
+        return self.accept(answer)
+
+
 # ── the local-network host ──────────────────────────────────────────────────
 
 class LocalNet:
@@ -141,6 +159,17 @@ class LocalNet:
         p = subprocess.run([*self.ssh, cmd], input=self.script, capture_output=True, text=True, timeout=timeout)
         if p.returncode != 0:
             raise AssertionError(f"local network `{' '.join(str(a) for a in args)}` exited {p.returncode}:\n"
+                                 f"{tail(p.stderr)}")
+        return kv(p.stdout)
+
+    def history_gql(self):
+        """Starts the history-only GraphQL server on the local-network host (history-gql-on-host.sh)."""
+        with open(os.path.join(LOCAL_NET, "history-gql-on-host.sh")) as f:
+            script = f.read()
+        p = subprocess.run([*self.ssh, f"ACKI_DIR='{env('ACKI_DIR')}' bash -s"], input=script,
+                           capture_output=True, text=True, timeout=300)
+        if p.returncode != 0:
+            raise AssertionError(f"the history-only GraphQL server did not start (exit {p.returncode}):\n"
                                  f"{tail(p.stderr)}")
         return kv(p.stdout)
 

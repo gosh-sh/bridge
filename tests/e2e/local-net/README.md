@@ -93,7 +93,7 @@ waited for and the tail of the log.
 | Tests | Step |
 |---|---|
 | `test_00`–`02` | Clean every earlier deployment (its logs stay); the deployer key signs for `ARBITRUM_SEPOLIA_E2E_ADDRESS`, which has gas and ≥ 2 USDC; the Sepolia sync committee does not change within the next 2 hours |
-| `test_10`–`12` | The zerostate bridge is Active at 1.19.0; the commit is built on the prover host; GraphQL and every node are reachable through the tunnels |
+| `test_10`–`12` | The zerostate bridge is Active at 1.19.0; the commit is built on the prover host; a history-only GraphQL server is started on the local network (`test_11b`, see below) and serves block 128 from the block manager's history proofs store while its main database holds no block; GraphQL and every node are reachable through the tunnels, and behind `qhistory` the jobs reach that history-only server and not the network's own (`test_12`) |
 | `test_20`–`23` | Genesis at the network's start, seq_no 0 (L2 anchoring, as the live relayer runs; zero anchor, the BK set at 0 from GraphQL, which has to serve `blockchain.latestBkSet`); the bridge, oracle and four verifiers have code and the bridge's configuration; `deployL2Verifier` records the verifier; `setTrustedL1Bridge(421614, bridge)`, and the bridge holds the genesis anchor |
 | `test_30`–`32` | The keys of `daemon-live` and `daemon-withdraw-live` (derived from the deployer's) get gas; `daemon-live` (from `BRIDGE_BOOTSTRAP_SEQNO=0`), `daemon-withdraw-live` and `arbitrum-anchors` log their start; an empty multisig |
 | `test_40`–`44` | `deposit send` (job `cli-deposit`): sent, Deposit event, the bridge on the AAVE market of 421614 (`aavePool()`, `aUSDC()`) and part of the 2 USDC supplied to it (`suppliedPrincipal() > 0`) — as soon as the network is up; then the withdrawals, alongside it: a second multisig gets 2 USDC the owner mints with `mintAndSendBridged` for 421614; `withdraw send` (job `cli-withdraw-send`, logs `cli-withdraw-send-usdc`, `-nackl`) burns the 2 USDC and the 5 NACKL; daemon-withdraw-live finds both |
@@ -102,6 +102,29 @@ waited for and the tail of the log.
 | `test_70`–`74` | `verifyBlock` covering both burns (the first bundle, 16384); daemon-withdraw-live proves and pays the USDC burn out of the deposit's 2 USDC, pulling what it needs back from AAVE (`WithdrawnFromAave`, nothing left booked as supplied), then the NACKL burn; `withdraw proof --tx-hash` of each (job `cli-withdraw`, logs `cli-withdraw-usdc`, `-nackl`) builds the Circuit 4 proof and ends `already_paid`; 2 USDC back on the deployer |
 | NACKL (`test_21`, `23`, `42b`, `43`, `45`, `46`, `66`, `71b`, `75`, `76`) | `deploy` adds a test NACKL token minted by the bridge, 1000 NACKL on the deployer, listed under id 1; `setBridgeToken(421614, NACKL, 1)`; a multisig gets 5 NACKL from the giver; `withdraw send` burns them, and the bridge keeps them locked for 421614 and for this bridge (`getNacklLockedTo`); `cli-deposit-nackl` (`deposit send`) deposits 3 NACKL, burned on 421614 and unlocked to the deposit's multisig; daemon-withdraw-live's `withdrawByProof` mints the 5 NACKL at once; the supply, the lock and `nacklState()` reconcile |
 | `test_77` | How long each proof took on the prover host, printed from the relayer job's log: the bundle's Circuit 1A/1B and Circuit 2 proofs, every `aggregate-proof` run, the start and end of the withdrawal's proof |
+
+### The history-only GraphQL server
+
+A block manager rotates its archive away within about a day and a half; what a withdrawal
+proof needs of older blocks then lives only in its history proofs store
+(`bm-history-proofs.db`). The local network is two hours old, so that state is made instead of
+waited for: `history-gql-on-host.sh` starts `q_server_history` next to the network's own
+`q_server0`, from the same image, on the block manager's data volume, with an empty copy of
+the schema as its main database and no archive beside it. A block it returns can only have
+come from the store. It listens on 127.0.0.1:3001 of the local-network host, joins the
+network's compose project and is removed with it.
+
+`test_11b` starts it and asks it two things through the runner's tunnel: block 128 with its
+history proofs (the first layer-1 root, which the witness of a withdrawal anchored at layer 2
+reads; the store has to hold the chain from there), and the latest block of its main
+database, which must not exist while the network's own server has one. A connection refused
+while the server starts is waited out (up to 300 s). `test_12` asks the same from the prover
+host, through `qhistory`: the `probe` job leaves the three raw GraphQL answers in its output
+directory and the runner judges them, so a `qhistory` proxy that leads to the network's own
+server fails the run there instead of letting the proof below read the wrong server.
+
+The acki-nacki branch has to build a block manager that writes the store from the network's
+first blocks and a gql-server that serves `blockByHeight` from the store alone.
 
 Nothing is accepted by hand. The one trusted input is the Sepolia light client's committee:
 `lc-prove` proves the latest finality update from the beacon chain

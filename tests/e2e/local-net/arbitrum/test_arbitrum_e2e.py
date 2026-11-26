@@ -37,8 +37,8 @@ import urllib.request
 from datetime import datetime, timezone
 
 from conftest import (ARB_AAVE_POOL, ARB_AUSDC, ARB_CHAIN, ARB_ROLLUP, ARB_USDC, PERIOD_SLOTS, REPO,
-                      SEPOLIA_BEACON_GENESIS, SEPOLIA_CHAIN, SLOT_SECS, env, evm_address, keccak256, kv,
-                      tail, wait_for)
+                      SEPOLIA_BEACON_GENESIS, SEPOLIA_CHAIN, SLOT_SECS, Attempts, env, evm_address,
+                      keccak256, kv, tail, wait_for)
 
 AMOUNT = 2_000_000          # base units: 2 USDC, there and back
 NACKL = 1_000_000_000
@@ -55,6 +55,18 @@ RUN_SECS = 2 * 3600         # how long a run may take, for the committee-period 
 PERIOD_ENDED = "committee period advanced"
 # The local network's GraphQL behind nginx0, on this runner's end of the tunnels fixture.
 GRAPHQL = "http://127.0.0.1:18080/graphql"
+# The history-only GraphQL server (history-gql-on-host.sh), on this runner's end of the tunnels:
+# the block manager's history proofs store and an empty main database.
+GRAPHQL_HISTORY = "http://127.0.0.1:18081/graphql"
+HISTORY_SECS = 300          # the history-only server's start, and the store reaching block 128
+# Thread 0, as the prover names it (DEFAULT_THREAD_ID_HEX).
+THREAD0 = "0" * 68
+# Block 128 with its history proofs: the first L1 root, which the witness of a withdrawal
+# anchored at layer 2 reads; the store has to hold the chain from there.
+Q_BLOCK_128 = ('{ blockchain { blockByHeight(thread_id: "%s", height: 128) '
+               '{ height history_proofs { layer root_hash } } } }' % THREAD0)
+# The latest block of the main database: none on the history-only server.
+Q_LAST_BLOCK = "{ blockchain { blocks(last: 1) { edges { node { seq_no } } } } }"
 
 
 # ── 0 · the run ─────────────────────────────────────────────────────────────
@@ -109,8 +121,27 @@ def test_11_build_on_prover_host(ph, sha):
     print("  " + ph("build", sha, timeout=3600).strip().splitlines()[-1])
 
 
+def test_11b_history_only_graphql_serves_the_store(an, tunnels):
+    """A second GraphQL server on the local network has only the block manager's history proofs
+    store: it serves block 128 with its history proofs, and its main database holds no block,
+    while the network's own server has them. A block it returns can only come from the store."""
+    got = an.history_gql()
+    assert got.get("HISTORY_GQL") == "started", got
+    print(f"  q_server_history from {got.get('HISTORY_GQL_IMAGE')}")
+    # `docker compose up -d` returns before the server listens: a refused connection is "not yet".
+    block = Attempts(lambda: graphql(Q_BLOCK_128, GRAPHQL_HISTORY), block_128_served)
+    wait_for("the history-only GraphQL serves block 128 from the store", block, HISTORY_SECS,
+             log=lambda: block.last)
+    empty = Attempts(lambda: graphql(Q_LAST_BLOCK, GRAPHQL_HISTORY), lambda a: last_block_edges(a) == [])
+    assert empty(), ("the history-only server has a main database with blocks, or does not answer "
+                     f"the question: it is not history-only\n{empty.last}")
+    main = graphql(Q_LAST_BLOCK)
+    assert last_block_edges(main), f"the network's own GraphQL serves no block: {main}"
+
+
 def test_12_prover_host_reaches_the_network(ph, run, tunnels):
-    """Through the tunnels and the proxies, the jobs see GraphQL and every node."""
+    """Through the tunnels and the proxies, the jobs see GraphQL and every node; and behind
+    qhistory they see the history-only server, not the network's own."""
     print("  " + ph("net-up", run.name, run.sha).strip())
     run.job("probe")
     run.finish("probe", 120)
@@ -118,14 +149,26 @@ def test_12_prover_host_reaches_the_network(ph, run, tunnels):
     assert got.get("GRAPHQL_OK") == "true", "GraphQL behind nginx0 does not answer\n" + tail(run.log("probe"))
     closed = [n for n in range(5) if got.get(f"NODE{n}_8600") != "open"]
     assert not closed, f"node REST ports closed: {closed}"
+    block = probe_answer(run, "probe-history-128.json")
+    assert block is not None and block_128_served(block), (
+        "the jobs do not reach qhistory, or it does not serve block 128: install the current "
+        "tests/e2e/local-net/prover-host/ci-entry on the prover host\n"
+        f"{run.get('probe-history-128.json')[:500]}\n" + tail(run.log("probe")))
+    blocks = probe_answer(run, "probe-history-blocks.json")
+    assert blocks is not None and last_block_edges(blocks) == [], (
+        "qhistory leads to a server with a main database: the proxy points at the wrong port\n"
+        f"{run.get('probe-history-blocks.json')[:500]}")
+    blocks = probe_answer(run, "probe-nginx0-blocks.json")
+    assert blocks is not None and last_block_edges(blocks), (
+        f"nginx0 serves no blocks\n{run.get('probe-nginx0-blocks.json')[:500]}")
 
 
 # ── 2 · contracts ───────────────────────────────────────────────────────────
 
 
-def graphql(query):
-    """The local network's GraphQL answer to `query`, errors included."""
-    req = urllib.request.Request(GRAPHQL, json.dumps({"query": query}).encode(),
+def graphql(query, url=GRAPHQL):
+    """The answer of the local network's GraphQL at `url` to `query`, errors included."""
+    req = urllib.request.Request(url, json.dumps({"query": query}).encode(),
                                  {"content-type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=30) as answer:
@@ -266,6 +309,30 @@ def test_32_recipient_multisig(an, ctx):
 
 
 # ── 4 · deposits: ackinacki-bridge deposit send ─────────────────────────────
+
+
+def block_128_served(answer):
+    """Whether `answer` to Q_BLOCK_128 is block 128 with its history proofs."""
+    if not isinstance(answer, dict):
+        return False
+    block = ((answer.get("data") or {}).get("blockchain") or {}).get("blockByHeight") or {}
+    return block.get("height") == 128 and bool(block.get("history_proofs"))
+
+
+def last_block_edges(answer):
+    """The edges of `answer` to Q_LAST_BLOCK; None when it carries no such list."""
+    if not isinstance(answer, dict):
+        return None
+    edges = (((answer.get("data") or {}).get("blockchain") or {}).get("blocks") or {}).get("edges")
+    return edges if isinstance(edges, list) else None
+
+
+def probe_answer(run, file):
+    """A raw GraphQL answer the probe job left in `file`; None when it is empty or not JSON."""
+    try:
+        return json.loads(run.get(file))
+    except ValueError:
+        return None
 
 
 def steps(run, log):

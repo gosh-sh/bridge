@@ -131,8 +131,12 @@ def test_11b_history_only_graphql_serves_the_store(an, tunnels):
     print(f"  q_server_history from {got.get('HISTORY_GQL_IMAGE')}")
     # `docker compose up -d` returns before the server listens: a refused connection is "not yet".
     block = Attempts(lambda: graphql(Q_BLOCK_128, GRAPHQL_HISTORY), block_128_served)
+    # q_server_history starts its GraphQL server only once the block manager has written the
+    # store: a block manager that never writes one leaves the port answering nothing.
     wait_for("the history-only GraphQL serves block 128 from the store", block, HISTORY_SECS,
-             log=lambda: block.last)
+             log=lambda: (f"{block.last}\nq_server_history serves nothing until the block manager has "
+                          "written bm-history-proofs.db; its log on the local-network host is "
+                          "logs/q_server_history/qserver.log"))
     empty = Attempts(lambda: graphql(Q_LAST_BLOCK, GRAPHQL_HISTORY), lambda a: last_block_edges(a) == [])
     assert empty(), ("the history-only server has a main database with blocks, or does not answer "
                      f"the question: it is not history-only\n{empty.last}")

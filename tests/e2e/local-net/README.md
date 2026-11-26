@@ -119,7 +119,9 @@ network's compose project and is removed with it.
 history proofs (the first layer-1 root, which the witness of a withdrawal anchored at layer 2
 reads; the store has to hold the chain from there), and the latest block of its main
 database, which must not exist while the network's own server has one. A connection refused
-while the server starts is waited out (up to 300 s). `test_12` asks the same from the prover
+while the server starts is waited out (up to 300 s); the server itself starts only once the
+block manager has written the store, so a block manager that writes none shows here as a
+server that never answers. `test_12` asks the same from the prover
 host, through `qhistory`: the `probe` job leaves the three raw GraphQL answers in its output
 directory and the runner judges them, so a `qhistory` proxy that leads to the network's own
 server fails the run there instead of letting the proof below read the wrong server.
@@ -165,13 +167,17 @@ builds the EVM contracts for `deploy.sh`. The jobs run on a docker network of it
 `nginx0`, `qhistory` and `node0..4` are proxies to the runner's tunnels. The dispatcher's copy on the host
 must be updated by hand when `ci-entry` changes.
 
-`qhistory` is the history-only GraphQL server of the local network (see below): port 80 of
+`qhistory` is the history-only GraphQL server of the local network (see above): port 80 of
 that name leads to 127.0.0.1:28081 on the prover host, the runner's tunnel to 127.0.0.1:3001
 on the local-network host. It needs two things done by hand on the prover host, once: the
 current `ci-entry` in the CI directory's `bin/`, and `127.0.0.1:28081` added to the
-`permitlisten` list of the CI key's `authorized_keys` entry. Until both are there, `test_12`
-fails and says so. A branch whose `ci-entry` has no `qhistory` runs with the new copy as
-before: the extra proxy stays idle.
+`permitlisten` list of the CI key's `authorized_keys` entry. Each one missing fails the run
+at its own step and names itself there. Without the port in `permitlisten` the runner's
+tunnel does not come up, and the first step that needs the tunnels, `test_11b`, fails in its
+setup with `an ssh tunnel did not come up`. With the port permitted and an older `ci-entry`,
+the jobs have no `qhistory`, and `test_12` fails with `the jobs do not reach qhistory`. A
+branch whose `ci-entry` has no `qhistory` runs with the new copy as before: the extra proxy
+stays idle.
 
 A run is named `arbitrum-e2e-<UTC timestamp>`. Its work directory is `runs/<run>/` and its
 logs `run-logs/<run>/<job>.log` in the CI directory, an external volume every job mounts as

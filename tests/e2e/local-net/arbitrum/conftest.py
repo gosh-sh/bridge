@@ -13,6 +13,7 @@ Every wait goes through `wait_for`, which fails with what it waited for, how lon
 tail of the log it watched.
 """
 
+import http.client
 import json
 import os
 import re
@@ -137,7 +138,7 @@ class Attempts:
     def __call__(self):
         try:
             answer = self.fetch()
-        except (OSError, ValueError, AssertionError) as e:
+        except (OSError, ValueError, AssertionError, http.client.HTTPException) as e:
             self.last = f"{type(e).__name__}: {e}"
             return False
         self.last = repr(answer)

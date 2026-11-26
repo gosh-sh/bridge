@@ -163,6 +163,9 @@ assigns it when the release is tagged.
 - `ackinacki-bridge withdraw`, `relayer daemon-live` and `relayer daemon-withdraw-live` no longer read
   `LayerAnchorAppended` logs: their EVM requests per withdrawal and per start do not grow with the
   bridge's age.
+- `ackinacki-bridge withdraw proof --proof-gql-endpoint <URL>` (`BRIDGE_PROOF_GQL_ENDPOINT`) reads the
+  blocks of the proof's witness from that GraphQL endpoint; the burn and the bridge account still come
+  from `--gql-endpoint`. Without the flag nothing changes.
 
 ### Fixes
 

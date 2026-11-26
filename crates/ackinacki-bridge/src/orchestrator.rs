@@ -17,7 +17,7 @@
 //! 4b. **Resurrect + coverage-wait** — see [`crate::resurrect`].
 //!
 //! 5. **Prove** — reuses
-//!    [`bridge_relayer_daemon::withdraw_e2e::enrich_captured`] and
+//!    [`bridge_relayer_daemon::withdraw_e2e::enrich_captured_with`] and
 //!    [`bridge_relayer_daemon::withdraw_e2e::prove_enriched`] with the
 //!    just-captured event and the resurrected `BridgeState`; a withdrawal the
 //!    bridge has already paid out is not proven. Exit 12 on prover failure.
@@ -36,11 +36,13 @@ use std::{
 };
 
 use alloy::{network::EthereumWallet, providers::ProviderBuilder, signers::Signer};
-use bridge_event_witness::AnchorLayerMode;
+use bridge_event_witness::{AnchorLayerMode, EnrichedWitness};
+use bridge_gql_fetcher::gql_client::{create_client, normalize_endpoint};
+use bridge_prover_lib::bridge_state::BridgeState;
 use bridge_relayer_daemon::{
     bridge::{decode_withdraw_revert, DryRunOutcome, EthBridgeClient, WithdrawSubmitOutcome},
     withdraw_claimer::nullifier_of,
-    withdraw_e2e::{enrich_captured, prove_enriched, WithdrawE2EConfig},
+    withdraw_e2e::{enrich_captured_with, prove_enriched, CapturedEvent, WithdrawE2EConfig},
 };
 use tracing::{info, warn};
 
@@ -372,6 +374,7 @@ pub async fn run_proof(args: WithdrawProofArgs) -> CliResult<WithdrawSuccess> {
             amount: amount.display_with_decimals(decimals),
         },
         resume: &resume,
+        proof_gql_endpoint: args.proof_gql_endpoint.as_deref(),
     };
     // No record and no lock: the slot stays empty, and nothing is written.
     let slot = idempotency::LockSlot::empty();
@@ -1195,6 +1198,8 @@ pub async fn run(args: WithdrawArgs, part: Part, skip_prompt: bool) -> CliResult
             amount: amount.display_with_decimals(decimals),
         },
         resume: &resume,
+        // Only `withdraw proof` takes `--proof-gql-endpoint`.
+        proof_gql_endpoint: None,
     };
     prove_and_submit(
         proving,
@@ -1218,6 +1223,38 @@ struct Proving<'a> {
     chain_id: u64,
     burn: BurnSummary,
     resume: &'a ResumeNote,
+    /// `withdraw proof --proof-gql-endpoint`: where the witness blocks are
+    /// read from instead of `prove.gql_endpoint`. A whole `withdraw` has
+    /// none.
+    proof_gql_endpoint: Option<&'a str>,
+}
+
+/// The witness of `captured`, its blocks read from `proof_gql_endpoint`
+/// when a `withdraw proof` named one and from `cfg.gql_endpoint` otherwise.
+///
+/// Only a named endpoint is logged, and only as `scheme://host[:port]`: a
+/// provider's key sits in the path or the query of its URL. Without the
+/// flag nothing is logged here, so a run that does not use it prints what
+/// it always printed.
+async fn enrich_the_witness(
+    cfg: &WithdrawE2EConfig,
+    proof_gql_endpoint: Option<&str>,
+    bridge_state: &BridgeState,
+    captured: &CapturedEvent,
+) -> anyhow::Result<EnrichedWitness> {
+    let endpoint = match proof_gql_endpoint {
+        Some(endpoint) => {
+            info!(
+                endpoint = %crate::deposit::ui::redact(&normalize_endpoint(endpoint)),
+                "witness blocks are read from --proof-gql-endpoint",
+            );
+            endpoint
+        },
+        None => cfg.gql_endpoint.as_str(),
+    };
+    let gql = create_client(endpoint)
+        .map_err(|e| e.context("create the GraphQL client the witness blocks are read with"))?;
+    enrich_captured_with(&gql, cfg, bridge_state, captured).await
 }
 
 /// Stages 4b-6: wait for the bundle that covers the burn, prove it and send
@@ -1240,12 +1277,13 @@ async fn prove_and_submit(
         target_covering_seq_no,
         "waiting for on-chain coverage",
     );
-    let ro_provider = ProviderBuilder::new().connect_http(c.prove.rpc_url.parse().map_err(|e| {
-        CliError::EthSubmitFailed {
-            reason: format!("--rpc-url is not a valid URL: {e}"),
-            source: None,
-        }
-    })?);
+    let ro_provider =
+        ProviderBuilder::new().connect_http(c.prove.rpc_url.parse().map_err(|e| {
+            CliError::EthSubmitFailed {
+                reason: format!("--rpc-url is not a valid URL: {e}"),
+                source: None,
+            }
+        })?);
     let ro_bridge_for_wait = EthBridgeClient::new(c.prove.bridge_address, ro_provider);
     let bridge_state = wait_for_coverage(
         &ro_bridge_for_wait,
@@ -1261,7 +1299,7 @@ async fn prove_and_submit(
     info!("stage 5/6: Circuit-4 SHPLONK proof (in-process C4 → aggregator subprocess)");
 
     // `prover_state_path` and `window_size` are ignored by
-    // `enrich_captured` and `prove_enriched`, but the config struct still has the
+    // the enrichment and `prove_enriched`, but the config struct still has the
     // fields (the daemon binary uses them on the file path). Fill in stubs
     // that make the intent clear if anything ever accidentally reads
     // them.
@@ -1335,7 +1373,7 @@ async fn prove_and_submit(
     // The proof is built whether or not the bridge has paid this burn out
     // meanwhile: the send is where a payout by someone else (the relayer
     // daemon, say) is found, and it ends the run in success, `already_paid`.
-    let enriched = enrich_captured(&e2e_cfg, &bridge_state, &captured)
+    let enriched = enrich_the_witness(&e2e_cfg, c.proof_gql_endpoint, &bridge_state, &captured)
         .await
         .map_err(|e| {
             proof_failed_after_burn(format!("enrich the witness: {e:#}"), Some(e), c.resume)
@@ -6197,5 +6235,246 @@ mod tests {
     #[test]
     fn split_extended_missing_sep_none() {
         assert!(split_extended("no-sep").is_none());
+    }
+}
+
+/// Where the witness blocks are read from: `--gql-endpoint`, or
+/// `--proof-gql-endpoint` when a `withdraw proof` names one.
+#[cfg(test)]
+mod witness_endpoint_tests {
+    use std::sync::{Arc, Mutex};
+
+    use bridge_prover_lib::bridge_state::BridgeState;
+    use bridge_relayer_daemon::withdraw_e2e::CapturedEvent;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    use super::*;
+
+    const MAIN_ANSWER: &str = r#"{"errors":[{"message":"main endpoint asked"}],"data":null}"#;
+    const PROOF_ANSWER: &str = r#"{"errors":[{"message":"history endpoint asked"}],"data":null}"#;
+    const LINE: &str = "witness blocks are read from --proof-gql-endpoint";
+
+    /// A GraphQL server that answers every request with one body and keeps
+    /// what it was asked: the request line and the body of each request.
+    struct GqlStub {
+        /// `http://127.0.0.1:<port>/graphql`
+        url: String,
+        /// `127.0.0.1:<port>`
+        authority: String,
+        requests: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl GqlStub {
+        fn asked(&self, what: &str) -> bool {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.contains(what))
+        }
+
+        fn count(&self) -> usize {
+            self.requests.lock().unwrap().len()
+        }
+    }
+
+    async fn gql_stub(body: &'static str) -> GqlStub {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let authority = listener.local_addr().unwrap().to_string();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut wanted = usize::MAX;
+                while buf.len() < wanted {
+                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
+                        let length = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        wanted = head_end + 4 + length;
+                    }
+                }
+                seen.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf).into_owned());
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \
+                     {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                // A client that hung up has its answer in `requests` all the same.
+                if sock.write_all(response.as_bytes()).await.is_ok() {
+                    sock.shutdown().await.ok();
+                }
+            }
+        });
+        GqlStub {
+            url: format!("http://{authority}/graphql"),
+            authority,
+            requests,
+        }
+    }
+
+    fn captured_fixture() -> CapturedEvent {
+        CapturedEvent {
+            event_boc_b64: crate::event_identity::tests::EVENT_1_000000.to_string(),
+            block_id_hex: "11".repeat(32),
+            block_hash: "22".repeat(32),
+            block_seq_no: 200,
+            block_height: 200,
+            envelope_hash_hex: "33".repeat(32),
+            account_dapp_id_hex: "00".repeat(32),
+            account_id_hex: "1a".repeat(32),
+            message_id: "44".repeat(32),
+            key_block: false,
+        }
+    }
+
+    fn e2e_cfg(gql_endpoint: &str) -> WithdrawE2EConfig {
+        WithdrawE2EConfig {
+            gql_endpoint: gql_endpoint.to_string(),
+            prover_state_path: PathBuf::new(),
+            window_size: 0,
+            bridge_account_id_hex: "1a".repeat(32),
+            bridge_dapp_id_hex: "00".repeat(32),
+            event_dst_filter: DEFAULT_EVENT_DST.to_string(),
+            event_wait: Duration::from_secs(1),
+            event_poll_interval: Duration::from_secs(1),
+            anchor_mode: AnchorLayerMode::Explicit(2),
+            i_know_the_wait: true,
+            work_dir: PathBuf::new(),
+            aggregate_proof_bin: PathBuf::new(),
+            verifiers_dir: PathBuf::new(),
+            params_dir: PathBuf::new(),
+            snark_dir: PathBuf::new(),
+            pk_cache_dir: None,
+            prover_out_dir: None,
+            prover_timeout: Duration::from_secs(1),
+            slot_report: None,
+            prover_seq_no: 200,
+            replay_latest: true,
+        }
+    }
+
+    fn bridge_state() -> BridgeState {
+        let mut state = BridgeState::new(128);
+        state.initialized = true;
+        state
+    }
+
+    #[derive(Clone)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Sink {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The error chain of the enrichment against `main` and, when `proof`
+    /// names one, the proof endpoint; and what it logged.
+    fn enrich(rt: &tokio::runtime::Runtime, main: &str, proof: Option<&str>) -> (String, String) {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let out = Sink(Arc::clone(&buf));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || out.clone())
+            .with_ansi(false)
+            .finish();
+        let err = crate::test_log::with_default(subscriber, || {
+            rt.block_on(enrich_the_witness(
+                &e2e_cfg(main),
+                proof,
+                &bridge_state(),
+                &captured_fixture(),
+            ))
+        })
+        .expect_err("neither stub serves a block");
+        let log = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        (format!("{err:#}"), log)
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn the_witness_blocks_come_from_the_proof_endpoint() {
+        let rt = runtime();
+        let main = rt.block_on(gql_stub(MAIN_ANSWER));
+        let proof = rt.block_on(gql_stub(PROOF_ANSWER));
+        let (err, log) = enrich(&rt, &main.url, Some(&proof.url));
+
+        assert_eq!(
+            main.count(),
+            0,
+            "the main endpoint was asked: {:?}",
+            main.requests
+        );
+        assert!(proof.asked("blockByHeight"), "{:?}", proof.requests);
+        assert!(err.contains("history endpoint asked"), "{err}");
+        assert!(!err.contains("main endpoint asked"), "{err}");
+
+        let lines: Vec<&str> = log.lines().filter(|l| l.contains(LINE)).collect();
+        assert_eq!(lines.len(), 1, "{log}");
+        assert!(
+            lines[0].contains(&format!("http://{}", proof.authority)),
+            "{log}"
+        );
+        assert!(!lines[0].contains("/graphql"), "{log}");
+    }
+
+    #[test]
+    fn without_the_flag_the_witness_blocks_come_from_the_main_endpoint() {
+        let rt = runtime();
+        let main = rt.block_on(gql_stub(MAIN_ANSWER));
+        let proof = rt.block_on(gql_stub(PROOF_ANSWER));
+        let (err, log) = enrich(&rt, &main.url, None);
+
+        assert!(main.asked("blockByHeight"), "{:?}", main.requests);
+        assert_eq!(proof.count(), 0, "{:?}", proof.requests);
+        assert!(err.contains("main endpoint asked"), "{err}");
+        assert!(!err.contains("history endpoint asked"), "{err}");
+        assert!(!log.contains("witness blocks are read from"), "{log}");
+    }
+
+    #[test]
+    fn a_proof_endpoint_without_a_scheme_is_reached() {
+        let rt = runtime();
+        let main = rt.block_on(gql_stub(MAIN_ANSWER));
+        let proof = rt.block_on(gql_stub(PROOF_ANSWER));
+        let (err, log) = enrich(&rt, &main.url, Some(&proof.authority));
+
+        assert!(proof.asked("blockByHeight"), "{:?}", proof.requests);
+        assert_eq!(main.count(), 0, "{:?}", main.requests);
+        assert!(err.contains("history endpoint asked"), "{err}");
+        let line = log.lines().find(|l| l.contains(LINE)).expect(&log);
+        assert!(
+            line.contains(&format!("http://{}", proof.authority)),
+            "{log}"
+        );
     }
 }

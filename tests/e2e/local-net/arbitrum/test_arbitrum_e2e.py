@@ -37,8 +37,9 @@ import urllib.request
 from datetime import datetime, timezone
 
 from conftest import (ARB_AAVE_POOL, ARB_AUSDC, ARB_CHAIN, ARB_ROLLUP, ARB_USDC, PERIOD_SLOTS, REPO,
-                      SEPOLIA_BEACON_GENESIS, SEPOLIA_CHAIN, SLOT_SECS, Attempts, env, evm_address,
-                      keccak256, kv, tail, wait_for)
+                      SEPOLIA_BEACON_GENESIS, SEPOLIA_CHAIN, SLOT_SECS, VERIFY_WITHDRAWAL, Attempts,
+                      abi_bool, env, evm_address, keccak256, kv, tail, tampered, verify_withdrawal_args,
+                      wait_for, withdrawal_pub)
 
 AMOUNT = 2_000_000          # base units: 2 USDC, there and back
 NACKL = 1_000_000_000
@@ -704,19 +705,85 @@ def test_72a_withdrawal_pulled_from_aave(arb, ctx):
         f"{ctx['supplied'] / 1e6} USDC were supplied; the payout left some booked"
 
 
+# The ECC currency id of each token the CLI proves a burn of: the tokenId its proof commits to.
+PROVEN_TOKENS = {"usdc": 3, "nackl": 1}
+
+
 def test_73_withdraw_proofs_find_them_paid(run, ctx):
     """`withdraw proof --tx-hash` of each burn `withdraw send` made, once daemon-withdraw-live paid both:
     the CLI builds the Circuit 4 proof, finds the burn paid out when it sends and ends in
-    success, submit.status already_paid."""
+    success, submit.status already_paid. The USDC proof reads the blocks of its witness from the
+    history-only GraphQL server (`--proof-gql-endpoint`), the NACKL proof from the network's own:
+    nothing but the block manager's history proofs store stands behind the first."""
     burns = {"usdc": ctx["usdc_burn_tx"], "nackl": ctx["nackl_burn_tx"]}
+    assert set(burns) == set(PROVEN_TOKENS)
     run.job("cli-withdraw", stdin=env("ARBITRUM_SEPOLIA_E2E_PRIVATE_KEY"),
-            BURNS="+".join(f"{t}:{tx}" for t, tx in burns.items()))
-    run.finish("cli-withdraw", 3600)
+            BURNS="+".join(f"{t}:{tx}" for t, tx in burns.items()), HISTORY="usdc")
+    code = run.wait("cli-withdraw", 3600)
+    # Each proof logs to a file of its own: a witness the history-only server could not serve
+    # is named there ("enrich the witness"), not in the job's log.
+    assert code == 0, f"job cli-withdraw exited {code} (None: still running after 3600 s)\n" + "\n".join(
+        f"----- {log}\n{tail(run.log(log, 80))}" for log in ("cli-withdraw", "cli-withdraw-usdc", "cli-withdraw-nackl"))
+    ctx["cli_proofs"] = {}
     for token, tx in burns.items():
         got = summary(run, f"cli-withdraw-{token}", "submit")
         assert got["burn"]["an_tx"] == tx.removeprefix("0x").lower(), got
         assert got["proof"] and got["proof"]["calldata_bytes"] > 0, f"{token}: no proof built: {got}"
         assert got["submit"]["status"] == "already_paid" and got["submit"]["eth_tx"] is None, got
+        ctx["cli_proofs"][token] = got
+
+
+def test_73a_proof_files_belong_to_their_runs(run, ctx):
+    """The proof each run left for the runner is that run's own: its nullifier is the one the run
+    reported, its token the run's, its anchor layer 2. One file left twice would not pass."""
+    files = {}
+    for token, token_id in PROVEN_TOKENS.items():
+        left = run.get(f"withdraw-proof-{token}.json")
+        try:
+            proof = json.loads(left)
+        except ValueError:
+            raise AssertionError(f"{token}: the job left no proof file: {left[:300]!r}\n"
+                                 + tail(run.log("cli-withdraw"))) from None
+        pub = withdrawal_pub(proof["public_instances_hex"])
+        reported = ctx["cli_proofs"][token]["submit"]["nullifier"]
+        assert pub["nullifier"] == int(reported, 16), \
+            f"{token}: the proof's nullifier is {pub['nullifier']:#066x}, the run reported {reported}"
+        assert pub["tokenId"] == token_id, f"{token}: the proof commits to token {pub['tokenId']}"
+        assert pub["anchorLayer"] == 2, f"{token}: the proof is anchored at layer {pub['anchorLayer']}"
+        files[token] = (bytes.fromhex(proof["proof_hex"].removeprefix("0x")), pub)
+    assert files["usdc"][1]["nullifier"] != files["nackl"][1]["nullifier"], "the two proofs are one withdrawal"
+    ctx["cli_proof_files"] = files
+
+
+def test_73b_cli_proofs_verify_on_chain(arb, ctx):
+    """The bridge's own withdrawal verifier accepts both proofs. The payout never asked it: a burn
+    already paid is refused on its nullifier before the proof is looked at."""
+    verifier = "0x%040x" % arb.call(ctx["bridge"], "bridgeWithdrawalVerifier()")
+    assert arb.code(verifier) != "0x", f"no code at the bridge's withdrawal verifier {verifier}"
+    ctx["withdrawal_verifier"] = verifier
+    for token, (proof, pub) in ctx["cli_proof_files"].items():
+        answer = arb.raw(verifier, VERIFY_WITHDRAWAL, verify_withdrawal_args(proof, pub))
+        assert abi_bool(answer) is True, f"{token}: the bridge's verifier {verifier} refuses the CLI's proof"
+        print(f"  verifyWithdrawal accepts the {token} proof ({len(proof)} bytes)")
+
+
+def test_73c_a_tampered_proof_is_rejected(arb, ctx):
+    """The same call with one bit of the USDC proof flipped past its public inputs and key digest
+    answers false: what test_73b saw accepted was the proof, checked. A revert, a timeout or an
+    RPC error is not that answer and fails the step."""
+    proof, pub = ctx["cli_proof_files"]["usdc"]
+    answer = arb.raw(ctx["withdrawal_verifier"], VERIFY_WITHDRAWAL, verify_withdrawal_args(tampered(proof), pub))
+    assert abi_bool(answer) is False, "the bridge's verifier accepts a proof with a flipped bit"
+
+
+def test_73d_usdc_witness_came_from_the_history_store(run):
+    """The CLI names the endpoint it read the USDC witness from, the history-only server, and
+    names none for NACKL. test_12 showed what stands behind that name."""
+    named = [l for l in run.log("cli-withdraw-usdc", 999999).splitlines() if "--proof-gql-endpoint" in l]
+    assert any("qhistory" in l for l in named), \
+        "the USDC proof did not read its witness from qhistory:\n" + "\n".join(named[-5:])
+    named = [l for l in run.log("cli-withdraw-nackl", 999999).splitlines() if "--proof-gql-endpoint" in l]
+    assert not named, "the NACKL proof was given a proof endpoint:\n" + "\n".join(named[-5:])
 
 
 def test_74_usdc_delivered(arb, an, ctx):

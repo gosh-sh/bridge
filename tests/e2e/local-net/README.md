@@ -100,6 +100,7 @@ waited for and the tail of the log.
 | `test_50`–`55` | While the deposit waits for its assertion: the light client's step proving key is generated once (`lc-keygen`) and its VK is `EthBeaconLightClient`'s `VK_BLOB`; `eth-lc-relayer prove-one` proves the latest Sepolia finality update; `deployLightClient` deployed the light client without a committee; the proven committee is set once (`set-gloas-fork-slot`, `set-committee`); the owner's anchors are off for 11155111 (`flip-owner`) and 421614, and the light client's owner rotation is off; `eth-lc-relayer daemon` gets its first checkpoint accepted |
 | `test_60`–`65` | The light client accepts a span (`submitAncestry`), the deposit block is anchored through the verifier, the deposit relayer finalizes both deposits and they are credited; `deposit proof --tx-hash` of each (job `cli-deposit-proof`, logs `cli-deposit-proof-usdc`, `-nackl`) builds the receipt proof and ends `already_finalized`; 2 USDC on the multisig |
 | `test_70`–`74` | `verifyBlock` covering both burns (the first bundle, 16384); daemon-withdraw-live proves and pays the USDC burn out of the deposit's 2 USDC, pulling what it needs back from AAVE (`WithdrawnFromAave`, nothing left booked as supplied), then the NACKL burn; `withdraw proof --tx-hash` of each (job `cli-withdraw`, logs `cli-withdraw-usdc`, `-nackl`) builds the Circuit 4 proof and ends `already_paid`; 2 USDC back on the deployer |
+| `test_73`, `73a`–`73d` | The USDC proof of `cli-withdraw` reads the blocks of its witness from the history-only server (`HISTORY=usdc`: `--proof-gql-endpoint http://qhistory/graphql`), the NACKL proof from the network's own; the burn is captured from the network's own in both. Each run leaves its proof as `withdraw-proof-<token>.json`, and the file is that run's own: the nullifier the run reported, its token, anchor layer 2 (`73a`). The bridge's `bridgeWithdrawalVerifier()` accepts both proofs in a direct `verifyWithdrawal` call (`73b`) and answers false to the USDC proof with one bit flipped past its public inputs (`73c`); the CLI's log names `qhistory` for USDC and no proof endpoint for NACKL (`73d`) |
 | NACKL (`test_21`, `23`, `42b`, `43`, `45`, `46`, `66`, `71b`, `75`, `76`) | `deploy` adds a test NACKL token minted by the bridge, 1000 NACKL on the deployer, listed under id 1; `setBridgeToken(421614, NACKL, 1)`; a multisig gets 5 NACKL from the giver; `withdraw send` burns them, and the bridge keeps them locked for 421614 and for this bridge (`getNacklLockedTo`); `cli-deposit-nackl` (`deposit send`) deposits 3 NACKL, burned on 421614 and unlocked to the deposit's multisig; daemon-withdraw-live's `withdrawByProof` mints the 5 NACKL at once; the supply, the lock and `nacklState()` reconcile |
 | `test_77` | How long each proof took on the prover host, printed from the relayer job's log: the bundle's Circuit 1A/1B and Circuit 2 proofs, every `aggregate-proof` run, the start and end of the withdrawal's proof |
 
@@ -125,6 +126,13 @@ server fails the run there instead of letting the proof below read the wrong ser
 
 The acki-nacki branch has to build a block manager that writes the store from the network's
 first blocks and a gql-server that serves `blockByHeight` from the store alone.
+
+The withdrawal proof that reads it is the USDC one of `test_73`. A burn already paid is refused
+by the bridge on its nullifier before the proof is looked at, so `already_paid` says nothing of
+the proof; `test_73b` therefore hands each proof to the bridge's withdrawal verifier itself, an
+`eth_call` that costs nothing and changes nothing, and `test_73c` shows that call refusing a
+proof with one flipped bit. Both answers are read as one whole ABI word; a revert, a timeout
+or an RPC error fails the step.
 
 Nothing is accepted by hand. The one trusted input is the Sepolia light client's committee:
 `lc-prove` proves the latest finality update from the beacon chain

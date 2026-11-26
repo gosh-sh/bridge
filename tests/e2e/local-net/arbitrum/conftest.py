@@ -212,6 +212,11 @@ class Arbitrum:
         raw = self.rpc("eth_call", [{"to": to, "data": data}, block])[2:]
         return [int(raw[i:i + 64], 16) for i in range(0, len(raw), 64)]
 
+    def raw(self, to, signature, args=b"", block="latest"):
+        """The eth_call result as the node returned it, for a caller that checks its length."""
+        data = "0x" + keccak256(signature.encode())[:4].hex() + args.hex()
+        return self.rpc("eth_call", [{"to": to, "data": data}, block])
+
     def erc20(self, token, address):
         return self.call(token, "balanceOf(address)", bytes(12) + bytes.fromhex(address[2:]))
 
@@ -226,6 +231,50 @@ class Arbitrum:
 
     def usdc(self, address):
         return self.call(ARB_USDC, "balanceOf(address)", bytes(12) + bytes.fromhex(address[2:]))
+
+
+# ── IBridgeWithdrawalVerifier.verifyWithdrawal, called directly ─────────────
+
+# The fields of WithdrawalPublicInputs, in the order of the struct and of the twelve public
+# instances a withdrawal proof carries (proof_event_*.json, public_instances_hex).
+WITHDRAWAL_PUB_FIELDS = ("tokenId", "amount", "recipientHi", "recipientLo", "dstChainId", "senderAccFr",
+                         "dappFr", "accFr", "nullifier", "finalRoot", "anchorLayer", "dstBridge")
+VERIFY_WITHDRAWAL = "verifyWithdrawal(bytes,(" + ",".join(["uint256"] * len(WITHDRAWAL_PUB_FIELDS)) + "))"
+
+
+def withdrawal_pub(instances_hex):
+    """The public inputs of a withdrawal proof by name: each instance is a 32-byte little-endian
+    field element."""
+    assert len(instances_hex) == len(WITHDRAWAL_PUB_FIELDS), f"{len(instances_hex)} public instances"
+    values = [bytes.fromhex(h.removeprefix("0x")) for h in instances_hex]
+    assert all(len(v) == 32 for v in values), "a public instance is not 32 bytes"
+    return {name: int.from_bytes(v, "little") for name, v in zip(WITHDRAWAL_PUB_FIELDS, values)}
+
+
+def verify_withdrawal_args(proof, pub):
+    """The ABI-encoded arguments of verifyWithdrawal(bytes proof, WithdrawalPublicInputs pub): the
+    offset of `proof` past the head, the twelve words of the static struct, then the length of
+    `proof` and its bytes padded to a whole word."""
+    head = (1 + len(WITHDRAWAL_PUB_FIELDS)) * 32
+    words = [head, *(pub[name] for name in WITHDRAWAL_PUB_FIELDS), len(proof)]
+    return b"".join(w.to_bytes(32, "big") for w in words) + proof + bytes(-len(proof) % 32)
+
+
+def tampered(proof, at=1000):
+    """`proof` with one bit of byte `at` flipped. The first 25 words (800 bytes) are the
+    accumulator, the public inputs and the key digest, which the adapter compares before it
+    verifies anything: a change past them is refused by the SNARK verifier alone."""
+    assert 800 <= at < len(proof), f"offset {at} is not inside the SNARK part of a {len(proof)}-byte proof"
+    return proof[:at] + bytes([proof[at] ^ 0x01]) + proof[at + 1:]
+
+
+def abi_bool(raw):
+    """The bool an eth_call returned: exactly one 32-byte word that is 0 or 1. Anything shorter,
+    longer or other is not an answer of the verifier."""
+    assert isinstance(raw, str) and raw.startswith("0x") and len(raw) == 2 + 64, f"not one ABI word: {raw!r}"
+    value = int(raw, 16)
+    assert value in (0, 1), f"not an ABI bool: {raw!r}"
+    return value == 1
 
 
 # ── secp256k1, to tie the deployer key to its address ───────────────────────

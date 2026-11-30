@@ -225,6 +225,9 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
             AttemptFate::VoucherNotDeployed {
                 reason,
             } => self.spent_attempt(event, Refusal::Failed(reason)),
+            AttemptFate::Released {
+                reason,
+            } => self.spent_attempt(event, Refusal::Waits(reason)),
             AttemptFate::Voucher(VoucherOutcome::Absent) => Err(RelayerError::other(format!(
                 "deposit {id}: the outcome of a send from the wallet names a voucher that is not \
                  there; the send stays open"

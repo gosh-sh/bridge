@@ -155,6 +155,10 @@ pub enum AttemptFate {
     /// The bridge exited 0 but the voucher was not deployed; nothing was
     /// minted.
     VoucherNotDeployed { reason: String },
+    /// The voucher was deployed and its callback succeeded, but the bridge
+    /// could not pay the deposit and released the voucher: nothing was
+    /// minted, the attempt is spent, and the deposit may be sent again.
+    Released { reason: String },
     /// The voucher existed already (exit 51) or its callback failed after our
     /// send: the voucher's own callback decides. Also how a saved attempt
     /// that would stay in doubt ends when the voucher's own callback credited
@@ -233,6 +237,10 @@ pub enum Settled {
     CallbackFailed,
     /// The voucher's constructor had run before (exit 51).
     VoucherExisted,
+    /// The voucher was deployed and its callback succeeded, but the bridge
+    /// could not pay the deposit and told the voucher to delete itself
+    /// (`release`); nothing was minted.
+    Released { reason: String },
 }
 
 /// Reads that need neither the wallet nor its keys. The reconciliation of an
@@ -294,8 +302,9 @@ pub trait WalletRead: Send + Sync {
     /// transactions it set off:
     ///
     /// - [`Settled::Credited`] only when the voucher deploy succeeded and the
-    ///   callback's transaction was found and succeeded (not aborted, exit code
-    ///   zero);
+    ///   callback's transaction was found, succeeded (not aborted, exit code
+    ///   zero) and paid rather than released the voucher;
+    /// - [`Settled::Released`] when that transaction released the voucher;
     /// - [`Settled::CallbackFailed`] only when the voucher deploy succeeded and
     ///   the callback's transaction was found and failed (aborted, or a
     ///   non-zero exit code);

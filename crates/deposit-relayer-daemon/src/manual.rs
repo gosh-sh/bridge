@@ -688,6 +688,13 @@ impl<'a> Deposit<'a> {
                  credited",
                 self.name()
             ))),
+            AttemptFate::Released {
+                reason,
+            } => Err(RelayerError::other(format!(
+                "{}: finalizeDeposit ran, but {reason}. Run finalize-one again once the bridge can \
+                 pay it",
+                self.name()
+            ))),
             AttemptFate::WalletRefused {
                 reason,
             } => Err(may_still_run(

@@ -60,6 +60,7 @@ use tracing::{error, info, warn};
 use tvm_client::crypto::KeyPair;
 
 use crate::{
+    arbitrum_metrics as prom,
     error::RelayerError,
     header_rlp::{encode_header_rlp, link_headers},
     source::get_logs_with_retry,
@@ -241,6 +242,10 @@ pub struct ReadyProof {
     /// [`MAX_SPAN_SENDS`].
     #[serde(default)]
     pub spans_sent: u32,
+    #[serde(default)]
+    pub ancestry_cursor: Option<u64>,
+    #[serde(default)]
+    pub ancestry_generation: Option<u64>,
 }
 
 /// What `arbitrum-anchors` keeps between runs. The slot proofs cannot be
@@ -402,6 +407,12 @@ pub trait ArbitrumView: Send + Sync {
         tx_index: u32,
     ) -> Result<(B256, Bytes, Vec<Bytes>), RelayerError>;
     /// A parent-chain block's header; `None` past the head.
+    async fn parent_header_by_hash(
+        &self,
+        _hash: B256,
+    ) -> Result<Option<ParentHeader>, RelayerError> {
+        Ok(None)
+    }
     async fn parent_header(&self, number: u64) -> Result<Option<ParentHeader>, RelayerError>;
 }
 
@@ -461,6 +472,18 @@ pub trait AnchorTarget: Send + Sync {
     /// The beacon slot of the light client's head (`getHead`); `None` when
     /// the bridge has no light client for the parent chain.
     async fn light_client_head_slot(&self) -> Result<Option<u64>, RelayerError>;
+    async fn ancestry_anchor(&self, chain_id: u64, hash: B256) -> Result<bool, RelayerError> {
+        self.is_accepted(chain_id, hash).await
+    }
+    async fn retry_proven_parent_delivery(&self, _hash: B256) -> Result<bool, RelayerError> {
+        Ok(false)
+    }
+    async fn ancestry_generation(&self) -> Result<Option<u64>, RelayerError> {
+        Ok(None)
+    }
+    async fn ancestry_head(&self) -> Result<Option<B256>, RelayerError> {
+        Ok(None)
+    }
     /// `submitAncestry(headerRlps)` on the light client, oldest header first.
     async fn submit_ancestry(&self, headers: &[Bytes]) -> Result<(), RelayerError>;
 }
@@ -519,7 +542,15 @@ pub struct TickReport {
 }
 
 /// One round: new deposits, new batches and assertions, then every proof
-/// whose parent-chain block the bridge accepts. The caller saves `state`.
+/// whose parent-chain block the bridge accepts. The caller saves `state`,
+/// after a round that failed too.
+/// The round is recorded in the metrics ([`crate::arbitrum_metrics`])
+/// however it ends, because a failed round keeps what it did: a deposit
+/// block it put in `pending` is not new to the next round, and the blocks
+/// of the scan it did not get to are scanned for again. What a failed round
+/// did in the parent-chain block it stopped at, the next one does again and
+/// counts again; an assertion matched there is then counted as missed, its
+/// proofs being taken already.
 pub async fn tick<V: ArbitrumView + ?Sized, T: AnchorTarget + ?Sized>(
     chain: &ArbitrumChain,
     view: &V,
@@ -528,10 +559,23 @@ pub async fn tick<V: ArbitrumView + ?Sized, T: AnchorTarget + ?Sized>(
     cfg: &TickConfig,
 ) -> Result<TickReport, RelayerError> {
     let mut report = TickReport::default();
+    let ended = round(chain, view, an, state, cfg, &mut report).await;
+    prom::record_tick(&report, ended.is_ok(), state);
+    ended.map(|()| report)
+}
 
+async fn round<V: ArbitrumView + ?Sized, T: AnchorTarget + ?Sized>(
+    chain: &ArbitrumChain,
+    view: &V,
+    an: &T,
+    state: &mut AnchorState,
+    cfg: &TickConfig,
+    report: &mut TickReport,
+) -> Result<(), RelayerError> {
     // Deposits, up to `arbitrum_lag` blocks behind the head. A batch seen below
     // may end past that point; a deposit there is waiting by the next batch.
     let latest = view.arbitrum_head().await?;
+    prom::set_arbitrum_head(latest);
     let head = latest.saturating_sub(cfg.arbitrum_lag);
     if head > state.deposit_cursor {
         let head = head.min(
@@ -547,11 +591,6 @@ pub async fn tick<V: ArbitrumView + ?Sized, T: AnchorTarget + ?Sized>(
         let made = view.deposit_count(latest).await?;
         if state.deposits_seen != Some(made) {
             let scan = view.deposit_blocks(state.deposit_cursor + 1, head).await?;
-            state.deposits_seen = match (scan.next_id, state.deposits_seen) {
-                (Some(next), seen) => Some(seen.map_or(next, |s| s.max(next))),
-                (None, None) if made == 0 => Some(0),
-                (None, seen) => seen,
-            };
             for (n, hash) in scan.blocks {
                 if state.pending.contains_key(&n) || an.is_accepted(chain.chain_id, hash).await? {
                     continue;
@@ -560,6 +599,16 @@ pub async fn tick<V: ArbitrumView + ?Sized, T: AnchorTarget + ?Sized>(
                 state.pending.insert(n, hash);
                 report.new_deposit_blocks += 1;
             }
+            // Only once every block of the scan is placed, in one step with
+            // the cursor: a round that failed above has moved neither, and the
+            // next one scans this window again. A count moved before that
+            // would equal the bridge's, the next round would read no logs and
+            // move the cursor past a block that is not in `pending`.
+            state.deposits_seen = match (scan.next_id, state.deposits_seen) {
+                (Some(next), seen) => Some(seen.map_or(next, |s| s.max(next))),
+                (None, None) if made == 0 => Some(0),
+                (None, seen) => seen,
+            };
         }
         state.deposit_cursor = head;
     }
@@ -597,7 +646,9 @@ pub async fn tick<V: ArbitrumView + ?Sized, T: AnchorTarget + ?Sized>(
     }
 
     // Batches and assertions.
-    let parent_head = view.parent_head().await?.saturating_sub(cfg.parent_lag);
+    let parent_latest = view.parent_head().await?;
+    prom::set_parent_head(parent_latest);
+    let parent_head = parent_latest.saturating_sub(cfg.parent_lag);
     if parent_head > state.parent_cursor {
         let mut events = view
             .parent_events(state.parent_cursor + 1, parent_head)
@@ -661,6 +712,8 @@ pub async fn tick<V: ArbitrumView + ?Sized, T: AnchorTarget + ?Sized>(
                                 sent: BTreeMap::new(),
                                 span_tried: None,
                                 spans_sent: 0,
+                                ancestry_cursor: None,
+                                ancestry_generation: None,
                             });
                             report.assertions_matched += 1;
                         },
@@ -701,7 +754,7 @@ pub async fn tick<V: ArbitrumView + ?Sized, T: AnchorTarget + ?Sized>(
                 .is_none_or(|at| now >= at + cfg.resend_after_secs)
             {
                 proof.span_tried = Some(now);
-                if let Err(e) = cover_parent_block(chain, view, an, proof, &mut report).await {
+                if let Err(e) = cover_parent_block(chain, view, an, proof, report).await {
                     warn!(
                         parent_block = proof.parent_block,
                         error = %e,
@@ -766,7 +819,7 @@ pub async fn tick<V: ArbitrumView + ?Sized, T: AnchorTarget + ?Sized>(
         }
     }
     state.ready.retain(|p| !p.end.slots.is_empty());
-    Ok(report)
+    Ok(())
 }
 
 /// Most `submitAncestry` calls sent for one assertion block. One is sent only
@@ -795,6 +848,16 @@ async fn cover_parent_block<V: ArbitrumView + ?Sized, T: AnchorTarget + ?Sized>(
     proof: &mut ReadyProof,
     report: &mut TickReport,
 ) -> Result<(), RelayerError> {
+    if an.retry_proven_parent_delivery(proof.parent_hash).await? {
+        return Ok(());
+    }
+    if let Some(generation) = an.ancestry_generation().await? {
+        if proof.ancestry_generation != Some(generation) {
+            proof.ancestry_generation = Some(generation);
+            proof.ancestry_cursor = None;
+            proof.spans_sent = 0;
+        }
+    }
     if proof.spans_sent >= MAX_SPAN_SENDS {
         return Ok(());
     }
@@ -849,7 +912,7 @@ async fn cover_parent_block<V: ArbitrumView + ?Sized, T: AnchorTarget + ?Sized>(
     }
     let mut newer = None;
     for (i, h) in after.iter().enumerate().rev().take(ANCHOR_CANDIDATES) {
-        if an.is_accepted(chain.parent_chain_id, h.hash).await? {
+        if an.ancestry_anchor(chain.parent_chain_id, h.hash).await? {
             newer = Some(i);
             break;
         }
@@ -866,34 +929,74 @@ async fn cover_parent_block<V: ArbitrumView + ?Sized, T: AnchorTarget + ?Sized>(
             break;
         }
     }
-    let (Some(older), Some(newer)) = (older, newer) else {
-        info!(
-            parent_block = b,
-            newer_found = newer.is_some(),
-            older_found = older.is_some(),
-            "the bridge does not accept the checkpoints around the assertion's parent-chain block \
-             yet; waiting for the light client"
-        );
-        return Ok(());
+    let mut cursor = None;
+    let headers: Vec<Bytes> = if let (Some(older), Some(newer)) = (older, newer) {
+        before[..=older]
+            .iter()
+            .rev()
+            .chain(std::iter::once(&block))
+            .chain(&after[..=newer])
+            .map(|h| h.rlp.clone())
+            .collect()
+    } else {
+        let mut top = None;
+        if let Some(number) = proof.ancestry_cursor {
+            if let Some(h) = view.parent_header(number).await? {
+                if an.ancestry_anchor(chain.parent_chain_id, h.hash).await? {
+                    top = Some(h);
+                }
+            }
+        }
+        if top.is_none() {
+            let Some(hash) = an.ancestry_head().await? else {
+                return Ok(());
+            };
+            top = view.parent_header_by_hash(hash).await?;
+        }
+        let Some(top) = top.filter(|top| {
+            top.number > b
+                && top.timestamp.saturating_sub(block.timestamp) <= 100_800 * SECONDS_PER_SLOT
+        }) else {
+            return Ok(());
+        };
+        let first = b.max(top.number.saturating_sub(SLOTS_PER_EPOCH));
+        let mut headers = Vec::new();
+        for number in first..top.number {
+            let Some(h) = view.parent_header(number).await? else {
+                return Ok(());
+            };
+            headers.push(h.rlp);
+        }
+        headers.push(top.rlp);
+        if first > b {
+            cursor = Some(first);
+        }
+        headers
     };
-    let headers: Vec<Bytes> = before[..=older]
-        .iter()
-        .rev()
-        .chain(std::iter::once(&block))
-        .chain(&after[..=newer])
-        .map(|h| h.rlp.clone())
-        .collect();
     let rlps: Vec<Vec<u8>> = headers.iter().map(|h| h.to_vec()).collect();
     link_headers(&rlps)?;
     match an.submit_ancestry(&headers).await {
         Ok(()) => {
             info!(
                 parent_block = b,
-                from = before[older].number,
-                to = after[newer].number,
+                next_ancestor = ?cursor,
                 "submitAncestry sent for the assertion's parent-chain block"
             );
             report.spans_sent += 1;
+            proof.ancestry_cursor = cursor;
+            if cursor.is_some() {
+                proof.spans_sent = 0;
+                return Ok(());
+            }
+        },
+        Err(e)
+            if matches!(
+                crate::submitter::parsed_exit_code(&e.to_string()),
+                Some(259 | 262)
+            ) =>
+        {
+            proof.ancestry_cursor = None;
+            return Ok(());
         },
         Err(e) => {
             warn!(
@@ -974,6 +1077,7 @@ async fn take_batch<V: ArbitrumView + ?Sized>(
              needs the bridge owner"
         );
         state.pending.remove(&n);
+        prom::count_expired_deposit_block();
     }
     let wanted: Vec<(u64, B256)> = state
         .pending
@@ -1356,6 +1460,26 @@ impl<P: Provider, A: Provider> ArbitrumView for RpcArbitrumView<P, A> {
         Ok((header.hash, encode_header_rlp(&header)?, proof))
     }
 
+    async fn parent_header_by_hash(
+        &self,
+        hash: B256,
+    ) -> Result<Option<ParentHeader>, RelayerError> {
+        let Some(block) = self
+            .parent
+            .get_block_by_hash(hash)
+            .await
+            .map_err(eth("parent eth_getBlockByHash"))?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(ParentHeader {
+            number: block.header.inner.number,
+            hash: block.header.hash,
+            rlp: encode_header_rlp(&block.header)?,
+            timestamp: block.header.inner.timestamp,
+        }))
+    }
+
     async fn parent_header(&self, number: u64) -> Result<Option<ParentHeader>, RelayerError> {
         let Some(block) = self
             .parent
@@ -1594,6 +1718,90 @@ impl AnchorTarget for TvmAnchorTarget {
             .and_then(|s| u64::try_from(s).ok())
             .ok_or_else(|| RelayerError::AckiNacki(format!("getHead answered {out}")))?;
         Ok(Some(slot))
+    }
+
+    async fn ancestry_anchor(&self, _: u64, hash: B256) -> Result<bool, RelayerError> {
+        let Some(address) = self.light_client_address().await? else {
+            return Ok(false);
+        };
+        let output = self
+            .light_client
+            .run_getter(
+                &address.to_string(),
+                "isAncestryAnchor",
+                serde_json::json!({ "executionBlockHash": hash.to_string() }),
+            )
+            .await?;
+        Ok(
+            matches!(output.get("value0"), Some(serde_json::Value::Bool(true)))
+                || output.get("value0").and_then(serde_json::Value::as_str) == Some("true"),
+        )
+    }
+
+    async fn retry_proven_parent_delivery(&self, hash: B256) -> Result<bool, RelayerError> {
+        let Some(address) = self.light_client_address().await? else {
+            return Ok(false);
+        };
+        let key = crate::submitter::anchor_key_hex(&hash.0);
+        let out = self
+            .light_client
+            .run_getter(
+                &address.to_string(),
+                "isProvenExecutionBlockHash",
+                serde_json::json!({ "blockHash": key }),
+            )
+            .await?;
+        let proven = matches!(out.get("value0"), Some(serde_json::Value::Bool(true)))
+            || out.get("value0").and_then(serde_json::Value::as_str) == Some("true");
+        if proven {
+            self.light_client
+                .call_contract(ContractCallRequest {
+                    from: address.clone(),
+                    to: address,
+                    function: "rePushAnchor".into(),
+                    params: serde_json::json!({ "blockHash": key }),
+                })
+                .await?;
+        }
+        Ok(proven)
+    }
+
+    async fn ancestry_generation(&self) -> Result<Option<u64>, RelayerError> {
+        let Some(address) = self.light_client_address().await? else {
+            return Ok(None);
+        };
+        let output = self
+            .light_client
+            .run_getter(&address.to_string(), "getTrustState", serde_json::json!({}))
+            .await?;
+        output
+            .get("reAnchorsApplied")
+            .and_then(abi_uint)
+            .and_then(|n| u64::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| RelayerError::other("getTrustState: missing trust generation"))
+    }
+
+    async fn ancestry_head(&self) -> Result<Option<B256>, RelayerError> {
+        let Some(address) = self.light_client_address().await? else {
+            return Ok(None);
+        };
+        let output = self
+            .light_client
+            .run_getter(&address.to_string(), "getTrustState", serde_json::json!({}))
+            .await?;
+        let ready = output.get("checkpointReady");
+        if !matches!(ready, Some(serde_json::Value::Bool(true)))
+            && ready.and_then(serde_json::Value::as_str) != Some("true")
+        {
+            return Ok(None);
+        }
+        let hash: U256 = output
+            .get("executionBlockHash")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| RelayerError::other("getTrustState: missing execution hash"))?;
+        Ok(Some(B256::from(hash.to_be_bytes::<32>())))
     }
 
     async fn submit_ancestry(&self, headers: &[Bytes]) -> Result<(), RelayerError> {
@@ -1996,11 +2204,18 @@ mod tests {
         spans: Mutex<Vec<Vec<Bytes>>>,
         /// How many submitAncestry calls fail before one is sent.
         failing_spans: Mutex<u32>,
+        /// Block hashes `is_accepted` fails for, once each.
+        failing_accepted: Mutex<Vec<B256>>,
     }
 
     #[async_trait]
     impl AnchorTarget for FakeBridge {
         async fn is_accepted(&self, chain_id: u64, block_hash: B256) -> Result<bool, RelayerError> {
+            let mut failing = self.failing_accepted.lock().unwrap();
+            if let Some(at) = failing.iter().position(|h| *h == block_hash) {
+                failing.remove(at);
+                return Err(RelayerError::Eth("Acki Nacki is not reachable".into()));
+            }
             Ok(self
                 .accepted
                 .lock()
@@ -2431,6 +2646,45 @@ mod tests {
         tick(ARB, &chain, &an, &mut state, &behind).await.unwrap();
         assert!(state.pending.contains_key(&180));
         assert_eq!(state.deposits_seen, Some(1));
+    }
+
+    /// Two deposit blocks in one scan, and Acki Nacki does not answer for the
+    /// second. The failed round has moved neither the cursor nor the count of
+    /// deposits seen, so the next one scans the same window: it finds the
+    /// second block, and the first, pending already, is not new to it. A
+    /// count moved before the blocks were placed would equal the bridge's;
+    /// the next round would read no logs, the cursor would pass the second
+    /// block, and its deposits would wait for the owner.
+    #[tokio::test]
+    async fn a_round_that_fails_placing_a_deposit_block_finds_it_again() {
+        let chain = Mutex::new(FakeChain {
+            arbitrum_head: 200,
+            ..FakeChain::default()
+        });
+        let an = FakeBridge::default();
+        let mut state = AnchorState::default();
+        run(&chain, &an, &mut state).await;
+        {
+            let mut c = chain.lock().unwrap();
+            c.deposits.push((300, h(300)));
+            c.deposits.push((310, h(310)));
+            c.arbitrum_head = 400;
+        }
+        an.failing_accepted.lock().unwrap().push(h(310));
+        tick(ARB, &chain, &an, &mut state, &cfg())
+            .await
+            .unwrap_err();
+        assert_eq!(state.pending.keys().collect::<Vec<_>>(), [&300]);
+        assert_eq!(state.deposit_cursor, 200, "both blocks are still ahead");
+        assert_eq!(state.deposits_seen, Some(0), "and neither is counted");
+        // No deposit since: the bridge's count is what the failed round read.
+        chain.lock().unwrap().arbitrum_head = 600;
+        let report = run(&chain, &an, &mut state).await;
+        assert_eq!(report.new_deposit_blocks, 1, "310; 300 is not new");
+        assert_eq!(state.pending.keys().collect::<Vec<_>>(), [&300, &310]);
+        assert_eq!(state.deposits_seen, Some(2));
+        assert_eq!(state.deposit_cursor, 600);
+        assert_eq!(chain.lock().unwrap().deposit_scans, 3);
     }
 
     #[tokio::test]
@@ -2981,5 +3235,173 @@ mod tests {
         assert_eq!(params["l1Header"], "f901");
         assert_eq!(params["storageProof"], serde_json::json!(["ef", "01"]));
         assert_eq!(params["blockNumber"], "518171193");
+    }
+
+    /// The first round of one deposit block, read from the metrics: what the
+    /// round did, and what the state holds after it.
+    #[tokio::test]
+    async fn the_first_round_of_a_deposit_block_shows_in_the_metrics() {
+        use crate::metrics::testing::Recorded;
+
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _local = metrics::set_default_local_recorder(&recorder);
+
+        let chain = one_deposit();
+        let an = FakeBridge::default();
+        let mut state = AnchorState::default();
+
+        run(&chain, &an, &mut state).await;
+        let m = Recorded::take(&snapshotter);
+        let get = |name| m.get(name, &[]);
+        assert_eq!(get(prom::NEW_DEPOSIT_BLOCKS_TOTAL), Some(1.0));
+        assert_eq!(get(prom::BATCHES_TAKEN_TOTAL), Some(1.0));
+        assert_eq!(get(prom::ASSERTIONS_MATCHED_TOTAL), Some(1.0));
+        assert_eq!(
+            get(prom::PROOFS_SENT_TOTAL),
+            Some(0.0),
+            "a counter that has not moved is there, at zero"
+        );
+        assert_eq!(get(prom::WAITING_FOR_PARENT), Some(1.0));
+        assert_eq!(get(prom::PENDING_DEPOSIT_BLOCKS), Some(1.0));
+        assert_eq!(get(prom::OLDEST_PENDING_DEPOSIT_BLOCK), Some(100.0));
+        assert_eq!(get(prom::READY_PROOFS), Some(1.0));
+        assert_eq!(get(prom::HELD_BATCH_ENDS), Some(0.0));
+        assert_eq!(get(prom::UNPLACED_BATCHES), Some(0.0));
+        assert_eq!(get(prom::ARBITRUM_HEAD_BLOCK), Some(200.0));
+        assert_eq!(get(prom::DEPOSIT_CURSOR_BLOCK), Some(200.0));
+        assert_eq!(get(prom::PARENT_HEAD_BLOCK), Some(30.0));
+        assert_eq!(
+            get(prom::PARENT_CURSOR_BLOCK),
+            Some(29.0),
+            "one block behind"
+        );
+        assert_eq!(m.get(prom::TICKS_TOTAL, &[("outcome", "ok")]), Some(1.0));
+        assert_eq!(m.get(prom::TICKS_TOTAL, &[("outcome", "error")]), None);
+    }
+
+    /// The whole way of one deposit block: every `TickReport` field adds up
+    /// in its counter over the rounds, and the gauges end where the state
+    /// does. One snapshot at the end: the gauges read 1 after the first round
+    /// (the test above), so a 0 here was written by a later round.
+    #[tokio::test]
+    async fn the_rounds_of_a_deposit_block_add_up_in_the_metrics() {
+        use crate::metrics::testing::Recorded;
+
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _local = metrics::set_default_local_recorder(&recorder);
+
+        let chain = one_deposit();
+        let an = FakeBridge::default();
+        let mut state = AnchorState::default();
+
+        run(&chain, &an, &mut state).await;
+        accept(&an, ARB.parent_chain_id, h(1_000_020));
+        run(&chain, &an, &mut state).await;
+        accept(&an, ARB.chain_id, h(100));
+        run(&chain, &an, &mut state).await;
+        assert!(state.pending.is_empty() && state.ready.is_empty());
+
+        let m = Recorded::take(&snapshotter);
+        let get = |name| m.get(name, &[]);
+        assert_eq!(get(prom::NEW_DEPOSIT_BLOCKS_TOTAL), Some(1.0), "found once");
+        assert_eq!(get(prom::BATCHES_TAKEN_TOTAL), Some(1.0));
+        assert_eq!(get(prom::ASSERTIONS_MATCHED_TOTAL), Some(1.0));
+        assert_eq!(get(prom::ASSERTIONS_MISSED_TOTAL), Some(0.0));
+        assert_eq!(get(prom::PROOFS_SENT_TOTAL), Some(1.0));
+        assert_eq!(get(prom::PROOFS_FAILED_TOTAL), Some(0.0));
+        assert_eq!(get(prom::ACCEPTED_TOTAL), Some(1.0));
+        assert_eq!(get(prom::WAITING_FOR_PARENT), Some(0.0));
+        assert_eq!(get(prom::PENDING_DEPOSIT_BLOCKS), Some(0.0));
+        assert_eq!(get(prom::OLDEST_PENDING_DEPOSIT_BLOCK), Some(0.0));
+        assert_eq!(get(prom::READY_PROOFS), Some(0.0));
+        assert_eq!(m.get(prom::TICKS_TOTAL, &[("outcome", "ok")]), Some(3.0));
+        let now = crate::metrics::unix_now();
+        let good = get(prom::LAST_SUCCESSFUL_TICK_TIMESTAMP_SECONDS).expect("stamped");
+        assert!(good <= now && good > now - 60.0, "{good} vs {now}");
+        assert_eq!(get(prom::LAST_TICK_TIMESTAMP_SECONDS), Some(good));
+    }
+
+    /// A round that fails is counted as one, with what it got through: the
+    /// deposit block it found is in the state, and the next round does not
+    /// find it again. The time of the last good round stands still.
+    #[tokio::test]
+    async fn a_failed_round_is_counted_with_what_it_got_through() {
+        use crate::metrics::testing::Recorded;
+
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _local = metrics::set_default_local_recorder(&recorder);
+
+        let chain = one_deposit();
+        chain.lock().unwrap().failing_receipts = 1;
+        let an = FakeBridge::default();
+        let mut state = AnchorState::default();
+        assert!(tick(ARB, &chain, &an, &mut state, &cfg()).await.is_err());
+
+        let m = Recorded::take(&snapshotter);
+        let get = |name| m.get(name, &[]);
+        assert_eq!(m.get(prom::TICKS_TOTAL, &[("outcome", "error")]), Some(1.0));
+        assert_eq!(m.get(prom::TICKS_TOTAL, &[("outcome", "ok")]), None);
+        assert_eq!(get(prom::NEW_DEPOSIT_BLOCKS_TOTAL), Some(1.0));
+        assert_eq!(get(prom::BATCHES_TAKEN_TOTAL), Some(1.0));
+        assert_eq!(get(prom::ASSERTIONS_MATCHED_TOTAL), Some(0.0));
+        assert!(get(prom::LAST_TICK_TIMESTAMP_SECONDS).is_some());
+        assert_eq!(
+            get(prom::LAST_SUCCESSFUL_TICK_TIMESTAMP_SECONDS),
+            None,
+            "no good round, no time of one"
+        );
+        assert_eq!(
+            get(prom::WAITING_FOR_PARENT),
+            None,
+            "not from a round that stopped before the proofs"
+        );
+        assert_eq!(get(prom::PENDING_DEPOSIT_BLOCKS), Some(1.0));
+        assert_eq!(get(prom::HELD_BATCH_ENDS), Some(1.0));
+
+        run(&chain, &an, &mut state).await;
+        let m = Recorded::take(&snapshotter);
+        let get = |name| m.get(name, &[]);
+        assert_eq!(get(prom::NEW_DEPOSIT_BLOCKS_TOTAL), Some(0.0), "found once");
+        assert_eq!(get(prom::ASSERTIONS_MATCHED_TOTAL), Some(1.0));
+        assert_eq!(m.get(prom::TICKS_TOTAL, &[("outcome", "ok")]), Some(1.0));
+        assert!(get(prom::LAST_SUCCESSFUL_TICK_TIMESTAMP_SECONDS).is_some());
+    }
+
+    /// A deposit block past the history window is given up, and counted: it
+    /// needs the owner.
+    #[tokio::test]
+    async fn a_deposit_block_too_old_to_prove_is_counted_as_expired() {
+        use crate::metrics::testing::Recorded;
+
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _local = metrics::set_default_local_recorder(&recorder);
+
+        // The first batch seen ends past block 100's window.
+        let late = 100 + HISTORY_WINDOW + 1;
+        let chain = Mutex::new(FakeChain {
+            arbitrum_head: late + 10,
+            parent_head: 30,
+            deposits: vec![(100, h(100))],
+            events: vec![ParentEvent::Batch {
+                block: 10,
+                log_index: 0,
+                batch: 7,
+            }],
+            batch_ends: BTreeMap::from([(7, late)]),
+            ..FakeChain::default()
+        });
+        let an = FakeBridge::default();
+        let mut state = AnchorState::default();
+        run(&chain, &an, &mut state).await;
+        assert!(state.pending.is_empty(), "given up");
+
+        let m = Recorded::take(&snapshotter);
+        assert_eq!(m.get(prom::EXPIRED_DEPOSIT_BLOCKS_TOTAL, &[]), Some(1.0));
+        assert_eq!(m.get(prom::NEW_DEPOSIT_BLOCKS_TOTAL, &[]), Some(1.0));
+        assert_eq!(m.get(prom::PENDING_DEPOSIT_BLOCKS, &[]), Some(0.0));
     }
 }

@@ -1059,27 +1059,39 @@ async fn settle_tells_a_failed_callback_from_a_failed_deploy_and_cannot_settle_w
             aborted: c != 0,
         }),
     };
-    let chain = |deploy: Option<i32>, confirm: Option<i32>| {
+    // What the callback's transaction sent: the payout to the recipient, or
+    // the voucher's `release`.
+    let chain = |deploy: Option<i32>, confirm: Option<i32>, sent: &[&str]| {
         HashMap::from([
             (tx(1), vec![child(2, "0:voucher", deploy)]),
             (tx(2), vec![child(3, "0:bridge", confirm)]),
+            (tx(3), sent.iter().map(|d| child(4, d, None)).collect()),
         ])
     };
-    for (deploy, confirm, settled) in [
-        (Some(0), Some(0), Some(Settled::Credited)),
-        (Some(0), Some(241), Some(Settled::CallbackFailed)),
-        (Some(51), None, Some(Settled::VoucherExisted)),
-        (Some(0), None, None),
-        (None, None, None),
+    let recipient = format!("0:{}", "43".repeat(32));
+    for (deploy, confirm, sent, settled) in [
+        (Some(0), Some(0), vec![recipient.as_str()], Some(Settled::Credited)),
+        (Some(0), Some(241), vec![], Some(Settled::CallbackFailed)),
+        (Some(51), None, vec![], Some(Settled::VoucherExisted)),
+        // A callback whose payout is not visible yet is not a credit.
+        (Some(0), Some(0), vec![], None),
+        (Some(0), None, vec![], None),
+        (None, None, vec![], None),
     ] {
-        client.script().children = Some(chain(deploy, confirm));
+        client.script().children = Some(chain(deploy, confirm, &sent));
         assert_eq!(
             read.settle(&tx(1)).await.unwrap(),
             settled,
-            "{deploy:?} {confirm:?}"
+            "{deploy:?} {confirm:?} {sent:?}"
         );
     }
-    client.script().children = Some(chain(Some(9), None));
+    // A callback that sent its voucher `release` minted nothing.
+    client.script().children = Some(chain(Some(0), Some(0), &["0:voucher"]));
+    assert!(matches!(
+        read.settle(&tx(1)).await.unwrap(),
+        Some(Settled::Released { reason }) if reason.contains("released voucher 0:voucher")
+    ));
+    client.script().children = Some(chain(Some(9), None, &[]));
     assert!(matches!(
         read.settle(&tx(1)).await.unwrap(),
         Some(Settled::VoucherNotDeployed { reason }) if reason.contains("nothing was minted")

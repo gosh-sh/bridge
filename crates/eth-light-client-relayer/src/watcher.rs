@@ -16,6 +16,7 @@ use tracing::{error, info, warn};
 
 use crate::{
     error::RelayerError,
+    metrics as prom,
     source::BeaconSource,
     step_queue::{missed_between, StepQueue},
     types::FinalityUpdate,
@@ -39,6 +40,9 @@ pub(crate) struct Taken {
     /// The newest finalized slot the light client has, as the daemon
     /// recorded it.
     pub(crate) recorded: Option<u64>,
+    /// The oldest signing period the light client may still take.
+    pub(crate) signed_from: Option<u64>,
+    pub(crate) skipped_through: Option<u64>,
     /// The beacon head as last seen.
     pub(crate) latest: Option<FinalityUpdate>,
     /// The `genesis_validators_root` the state file is pinned to.
@@ -49,10 +53,17 @@ pub(crate) struct Taken {
 }
 
 impl Taken {
-    pub(crate) fn new(queue: StepQueue, recorded: Option<u64>, network: Option<String>) -> Self {
+    pub(crate) fn new(
+        queue: StepQueue,
+        recorded: Option<u64>,
+        signed_from: Option<u64>,
+        network: Option<String>,
+    ) -> Self {
         Self {
             queue,
             recorded,
+            signed_from,
+            skipped_through: None,
             latest: None,
             network,
             thin: None,
@@ -106,6 +117,18 @@ impl Taken {
         if newest.is_some_and(|n| latest.finalized_slot <= n) {
             return Ok(());
         }
+        if self
+            .skipped_through
+            .is_some_and(|slot| latest.finalized_slot <= slot)
+        {
+            return Ok(());
+        }
+        if self
+            .signed_from
+            .is_some_and(|f| latest.signing_period() < f)
+        {
+            return Ok(());
+        }
         if latest.participation < MIN_PARTICIPATION {
             if self.thin != Some(latest.finalized_slot) {
                 self.thin = Some(latest.finalized_slot);
@@ -119,8 +142,9 @@ impl Taken {
             }
             return Ok(());
         }
+        let mut missed = 0;
         if let Some(newest) = newest {
-            let missed = missed_between(newest, latest.finalized_slot);
+            missed = missed_between(newest, latest.finalized_slot);
             if missed > 0 {
                 error!(
                     after_slot = newest,
@@ -132,6 +156,10 @@ impl Taken {
             }
         }
         self.queue.push(latest.clone())?;
+        // Counted once the checkpoint is in the queue: one a failed write
+        // left out is seen again on the next poll, with the same gap.
+        prom::count_missed_checkpoints(missed);
+        prom::set_queued_checkpoints(self.queue.len());
         info!(
             slot = latest.finalized_slot,
             queued = self.queue.len(),
@@ -167,10 +195,21 @@ impl<S: BeaconSource> Watcher<S> {
 
     /// Ask the beacon node once and take its checkpoint if it is new.
     pub async fn poll(&self) -> Result<FinalityUpdate, RelayerError> {
-        let latest = self.source.fetch_finality().await?;
+        let latest = match self.source.fetch_finality().await {
+            Ok(latest) => latest,
+            Err(e) => {
+                prom::count_beacon_poll(false);
+                return Err(e);
+            },
+        };
         let mut taken = lock(&self.taken);
-        taken.guard_network(&latest)?;
+        let known = taken.guard_network(&latest);
+        // What the beacon node answered, whatever becomes of the checkpoint
+        // in the queue below.
+        prom::count_beacon_poll(known.is_ok());
+        known?;
         taken.latest = Some(latest.clone());
+        prom::set_beacon_finalized_slot(latest.finalized_slot);
         taken.capture(&latest)?;
         Ok(latest)
     }

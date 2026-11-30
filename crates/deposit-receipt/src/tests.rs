@@ -151,46 +151,46 @@ fn witness(nodes: usize, node_len: usize, header_len: usize, log_index: u16) -> 
     }
 }
 
-/// Gas measured in tvm-debugger up to `tvm.accept()` of eccBridge 1.19.0's
+/// Gas measured in tvm-debugger up to `tvm.accept()` of eccBridge 1.20.0's
 /// `finalizeDeposit` (`scripts/measure_finalize_gas.py`): (proof nodes, header
 /// plus proof bytes, logIndex, gas).
 const MEASURED: [(usize, usize, u16, u64); 36] = [
-    (3, 1825, 0, 93029),     // deposit alone, block 40, transaction 17
-    (3, 4966, 20, 139130),   // 20 transfers, block 40, transaction 17
-    (3, 11246, 60, 247338),  // 60 transfers, block 40, transaction 17
-    (3, 17526, 100, 336616), // 100 transfers, block 40, transaction 17
-    (3, 25376, 150, 477079), // 150 transfers, block 40, transaction 17
-    (3, 41076, 250, 732888), // 250 transfers, block 40, transaction 17
-    (3, 1986, 0, 93198),     // deposit alone, block 3000, transaction 17
-    (3, 5127, 20, 139099),   // 20 transfers, block 3000, transaction 17
-    (3, 11407, 60, 247407),  // 60 transfers, block 3000, transaction 17
-    (3, 17687, 100, 336285), // 100 transfers, block 3000, transaction 17
-    (3, 25537, 150, 476948), // 150 transfers, block 3000, transaction 17
-    (3, 41237, 250, 733288), // 250 transfers, block 3000, transaction 17
-    (3, 31887, 1, 210563),   // one log of 30061 B, block 40, transaction 17
-    (3, 12436, 10, 154993),  // 10 logs of 1061 B, block 40, transaction 17
-    (3, 28351, 25, 248013),  // 25 logs of 1061 B, block 40, transaction 17
-    (3, 44266, 40, 340594),  // 40 logs of 1061 B, block 40, transaction 17
-    (7, 2656, 0, 148369),    // deposit alone, block 3000, transaction 2999
-    (7, 12077, 60, 302203),  // 60 transfers, block 3000, transaction 2999
-    (7, 18357, 100, 391581), // 100 transfers, block 3000, transaction 2999
-    (7, 26207, 150, 532044), // 150 transfers, block 3000, transaction 2999
-    (7, 41907, 250, 788384), // 250 transfers, block 3000, transaction 2999
-    (3, 21260, 158, 473676), // 158 logs of 123 B, block 40, transaction 17
-    (3, 21765, 157, 475661), // 157 logs of 127 B, block 40, transaction 17
-    (3, 22262, 156, 476248), // 156 logs of 131 B, block 40, transaction 17
-    (3, 22751, 155, 471010), // 155 logs of 135 B, block 40, transaction 17
-    (3, 23093, 153, 473640), // 153 logs of 139 B, block 40, transaction 17
-    (7, 19262, 135, 467846), // 135 logs of 123 B, block 3000, transaction 2999
-    (7, 19675, 134, 474775), // 134 logs of 127 B, block 3000, transaction 2999
-    (7, 20080, 133, 474956), // 133 logs of 131 B, block 3000, transaction 2999
-    (7, 20477, 132, 474562), // 132 logs of 135 B, block 3000, transaction 2999
-    (7, 20866, 131, 474268), // 131 logs of 139 B, block 3000, transaction 2999
-    (3, 6626, 200, 391536),  // 200 logs of 24 B (no topic, no data), block 40, transaction 17
-    (3, 10526, 150, 385374), // 150 logs of 58 B (one topic, no data), block 40, transaction 17
-    (3, 25526, 150, 477458), // 150 logs of 158 B (four topics, no data), block 40, transaction 17
-    (3, 7346, 230, 441901),  // 230 logs of 24 B (no topic, no data), block 40, transaction 17
-    (7, 7217, 190, 437065),  // 190 logs of 24 B (no topic, no data), block 3000, transaction 2999
+    (3, 1825, 0, 92568),     // deposit alone, block 40, transaction 17
+    (3, 4966, 20, 138669),   // 20 transfers, block 40, transaction 17
+    (3, 11246, 60, 246877),  // 60 transfers, block 40, transaction 17
+    (3, 17526, 100, 336055), // 100 transfers, block 40, transaction 17
+    (3, 25376, 150, 476618), // 150 transfers, block 40, transaction 17
+    (3, 41076, 250, 732427), // 250 transfers, block 40, transaction 17
+    (3, 1986, 0, 92737),     // deposit alone, block 3000, transaction 17
+    (3, 5127, 20, 138638),   // 20 transfers, block 3000, transaction 17
+    (3, 11407, 60, 246946),  // 60 transfers, block 3000, transaction 17
+    (3, 17687, 100, 335824), // 100 transfers, block 3000, transaction 17
+    (3, 25537, 150, 476487), // 150 transfers, block 3000, transaction 17
+    (3, 41237, 250, 732827), // 250 transfers, block 3000, transaction 17
+    (3, 31887, 1, 210102),   // one log of 30061 B, block 40, transaction 17
+    (3, 12436, 10, 154532),  // 10 logs of 1061 B, block 40, transaction 17
+    (3, 28351, 25, 247552),  // 25 logs of 1061 B, block 40, transaction 17
+    (3, 44266, 40, 340133),  // 40 logs of 1061 B, block 40, transaction 17
+    (7, 2656, 0, 147908),    // deposit alone, block 3000, transaction 2999
+    (7, 12077, 60, 301742),  // 60 transfers, block 3000, transaction 2999
+    (7, 18357, 100, 391120), // 100 transfers, block 3000, transaction 2999
+    (7, 26207, 150, 531583), // 150 transfers, block 3000, transaction 2999
+    (7, 41907, 250, 787923), // 250 transfers, block 3000, transaction 2999
+    (3, 21260, 158, 473215), // 158 logs of 123 B, block 40, transaction 17
+    (3, 21765, 157, 475200), // 157 logs of 127 B, block 40, transaction 17
+    (3, 22262, 156, 475787), // 156 logs of 131 B, block 40, transaction 17
+    (3, 22751, 155, 470549), // 155 logs of 135 B, block 40, transaction 17
+    (3, 23093, 153, 473179), // 153 logs of 139 B, block 40, transaction 17
+    (7, 19262, 135, 467385), // 135 logs of 123 B, block 3000, transaction 2999
+    (7, 19675, 134, 474314), // 134 logs of 127 B, block 3000, transaction 2999
+    (7, 20080, 133, 474495), // 133 logs of 131 B, block 3000, transaction 2999
+    (7, 20477, 132, 474101), // 132 logs of 135 B, block 3000, transaction 2999
+    (7, 20866, 131, 473807), // 131 logs of 139 B, block 3000, transaction 2999
+    (3, 6626, 200, 391075),  // 200 logs of 24 B (no topic, no data), block 40, transaction 17
+    (3, 10526, 150, 384913), // 150 logs of 58 B (one topic, no data), block 40, transaction 17
+    (3, 25526, 150, 476997), // 150 logs of 158 B (four topics, no data), block 40, transaction 17
+    (3, 7346, 230, 441440),  // 230 logs of 24 B (no topic, no data), block 40, transaction 17
+    (7, 7217, 190, 436604),  // 190 logs of 24 B (no topic, no data), block 3000, transaction 2999
 ];
 
 /// The estimate exceeds every measurement by more than 1/25, 4%.
@@ -1259,4 +1259,23 @@ fn no_change_to_a_witness_makes_it_panic() {
             assert!(cut.verify().is_err(), "node {n} cut to {len} bytes");
         }
     }
+}
+
+#[test]
+fn the_witness_names_the_deposit_it_proves() {
+    let mut receipts: Vec<RpcReceipt> = serde_json::from_str(RECEIPTS).unwrap();
+    receipts.sort_by_key(|r| r.transaction_index);
+    let vector: serde_json::Value = serde_json::from_str(VECTOR).unwrap();
+    let fd = &vector["finalizeDeposit"];
+    let tx_index = fd["txIndex"].as_u64().unwrap() as usize;
+    let log_index = fd["logIndex"].as_u64().unwrap() as u16;
+    let values: Vec<Vec<u8>> = receipts.iter().map(RpcReceipt::trie_value).collect();
+    let mut w = witness(0, 0, 0, log_index);
+    w.receipt_proof = receipt_proof(&values, tx_index).1;
+    let log = &receipts[tx_index].logs[usize::from(log_index)];
+    assert_eq!(w.deposit_log(), Some((log.address, log.topics[1])));
+    w.log_index = 1000;
+    assert_eq!(w.deposit_log(), None);
+    w.receipt_proof = vec![];
+    assert_eq!(w.deposit_log(), None);
 }

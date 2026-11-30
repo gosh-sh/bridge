@@ -267,6 +267,13 @@ async fn read_after_wallet_tx(
                 reason,
             }))
         },
+        Some(Settled::Released {
+            reason,
+        }) => {
+            return Ok(Followed::Fate(AttemptFate::Released {
+                reason,
+            }))
+        },
         Some(Settled::CallbackFailed) => Seen::CallbackFailed,
         Some(Settled::VoucherExisted) => Seen::VoucherExisted,
     };

@@ -238,7 +238,7 @@ impl DepositWitness {
     /// the message: every proof node is hashed and parsed, every byte of the
     /// receipt is walked, and every log before `logIndex` is skipped.
     ///
-    /// Fitted to eccBridge 1.19.0 in tvm-debugger
+    /// Fitted to eccBridge 1.20.0 in tvm-debugger
     /// (`scripts/measure_finalize_gas.py`) on proofs of 3 and 7 nodes, up to
     /// 250 logs before the deposit, logs from 24 to 1,061 bytes and one of
     /// 30 KiB. It is at least 4% above every measured shape. Of the measured
@@ -339,6 +339,27 @@ impl DepositWitness {
             ));
         }
         Ok(())
+    }
+
+    pub fn deposit_log(&self) -> Option<(Address, B256)> {
+        use alloy::rlp::{Decodable, Header};
+        let node: Vec<Bytes> = Decodable::decode(&mut self.receipt_proof.last()?.as_ref()).ok()?;
+        let [_, value] = node.as_slice() else {
+            return None;
+        };
+        let mut v: &[u8] = value;
+        if v.first().is_some_and(|b| *b < 0x80) {
+            v = &v[1..];
+        }
+        let list = Header::decode(&mut v).ok().filter(|h| h.list)?;
+        let mut fields = v.get(..list.payload_length)?;
+        for _ in 0..3 {
+            let f = Header::decode(&mut fields).ok()?;
+            fields = fields.get(f.payload_length..)?;
+        }
+        let logs: Vec<Log> = Decodable::decode(&mut fields).ok()?;
+        let log = logs.get(usize::from(self.log_index))?;
+        Some((log.address, *log.topics().get(1)?))
     }
 }
 

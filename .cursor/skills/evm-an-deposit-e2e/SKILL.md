@@ -15,7 +15,7 @@ There is no deposit circuit and no deposit proof to generate (bridge-audit#139).
 `KECCAK256` instruction and a Merkle-Patricia walk in `contracts/an/exchange/EthTrieFast.sol`
 (`EthTrie.sol` is the reference walk: `ArbitrumBlockVerifier` uses it, and CI checks the fast walk
 against it with `scripts/test_eth_trie_fast.py`). Off chain, the only work is collecting the witness
-from an RPC node. `eccBridge` 1.19.0 is the version this describes.
+from an RPC node. `eccBridge` 1.20.0 is the version this describes.
 
 Gone with that change: `deposit-prover/` (circuit and tools), the deposit VK and
 `scripts/embed_deposit_vk_blob.py`, error 220, `scripts/check_deposit_prover_bundle.sh`,

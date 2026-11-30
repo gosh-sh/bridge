@@ -7,7 +7,7 @@ use crate::{
     error::{AckiNackiError, Result},
     types::{
         AccountHistory, AccountInfo, AckiNackiTransaction, ChildTransaction, ContractCallRequest,
-        MessageInfo, TransactionReceipt, TransactionStatus, TxHash,
+        ExtOutPage, MessageInfo, TransactionReceipt, TransactionStatus, TxHash,
     },
 };
 
@@ -118,6 +118,18 @@ pub trait IAckiNacki: Send + Sync {
     /// the message id differ); its id must not be recorded as the id of a sent
     /// message.
     async fn encode_call(&self, _call: &ContractCallRequest) -> Result<String> {
+        Err(AckiNackiError::NotImplemented)
+    }
+
+    async fn get_last_deploy(&self, _address: &ExtendedAddress) -> Result<Option<TxHash>> {
+        Err(AckiNackiError::NotImplemented)
+    }
+
+    async fn get_ext_out_page(
+        &self,
+        _address: &ExtendedAddress,
+        _before: Option<String>,
+    ) -> Result<ExtOutPage> {
         Err(AckiNackiError::NotImplemented)
     }
 }

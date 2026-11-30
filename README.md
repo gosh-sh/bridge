@@ -66,8 +66,9 @@ receipt against the header's receipts root, and reads every deposit field out of
 be a `Deposit` event emitted by a trusted EVM bridge. Then it mints. A receipt whose check costs
 more than the 500,000 gas an external message may spend is finalized by a message from the operator's
 wallet instead (`deposit-relayer`, `crates/deposit-relayer-daemon/docs/operator_runbook.md`).
-Each transfer is capped at 50 USDC, and the outstanding principal at 10,000 USDC
-per L1 chain.
+There is no per-transfer limit; an amount only has to fit `uint64`. The owner sets
+the USDC TVL cap of each EVM bridge (`tvlCap`) and a rolling 24-hour withdrawal
+limit per token on both sides.
 
 **Acki Nacki → Ethereum (state attestation + payout).** Three permissionless entrypoints:
 

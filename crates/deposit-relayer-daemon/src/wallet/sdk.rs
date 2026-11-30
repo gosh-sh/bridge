@@ -960,7 +960,14 @@ impl<C: IAckiNacki + 'static> WalletRead for SdkWalletRead<C> {
                     Some(false) => Some(Settled::CallbackFailed),
                     None => None,
                 },
-                Some(FinalizeVerdict::VoucherExisted) => Some(Settled::VoucherExisted),
+                Some(FinalizeVerdict::VoucherExisted {
+                    ..
+                }) => Some(Settled::VoucherExisted),
+                Some(FinalizeVerdict::Released {
+                    reason,
+                }) => Some(Settled::Released {
+                    reason,
+                }),
                 Some(FinalizeVerdict::VoucherNotDeployed {
                     reason,
                 }) => Some(Settled::VoucherNotDeployed {

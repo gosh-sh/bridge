@@ -243,7 +243,7 @@ async fn bridge(accepted: &DepositWitness) -> String {
         (
             "setBridgeToken",
             json!({ "chainId": CHAIN_ID.to_string(), "evmToken": uint(EVM_TOKEN.as_slice()),
-                    "tokenId": 3, "maxTransfer": "50000000", "maxTvl": "10000000000",
+                    "tokenId": 3, "maxTvl": "10000000000", "dailyLimit": "10000000000",
                     "depositsEnabled": true }),
         ),
         (

@@ -29,7 +29,8 @@ pub use tvm_client::{
 };
 pub use types::{
     AccountHistory, AccountInfo, AccountTransaction, AckiNackiTransaction, ChildOutcome,
-    ChildTransaction, ContractCallRequest, MessageInfo, TransactionReceipt, TransactionStatus,
+    ChildTransaction, ContractCallRequest, ExtOutMessage, ExtOutPage, MessageInfo,
+    TransactionReceipt, TransactionStatus,
 };
 
 #[cfg(test)]

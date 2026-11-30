@@ -267,6 +267,7 @@ pub(crate) struct FakeWalletIo {
 const PASSED: LocalRun = LocalRun {
     ok: true,
     exit_code: Some(0),
+    refusal: None,
 };
 
 impl FakeWalletIo {

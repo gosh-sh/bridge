@@ -67,6 +67,7 @@ impl WalletIo for UnsettledWallet {
         Ok(LocalRun {
             ok: true,
             exit_code: Some(0),
+            refusal: None,
         })
     }
 
@@ -83,6 +84,7 @@ impl WalletIo for UnsettledWallet {
         Ok(LocalRun {
             ok: true,
             exit_code: Some(0),
+            refusal: None,
         })
     }
 

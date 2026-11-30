@@ -14,8 +14,8 @@ use deposit_receipt::check_message_size;
 use tracing::debug;
 
 use super::{
-    history_since, AttemptFate, CallbackOutcome, Prepared, RecoveryDetails, SendAnswer, Settled,
-    SignedSend, VoucherOutcome, WalletIo, WalletRead, NACKL_ECC_ID, USDC_ECC_ID,
+    history_since, AttemptFate, CallbackOutcome, Prepared, RecoveryDetails, Refusal, SendAnswer,
+    Settled, SignedSend, VoucherOutcome, WalletIo, WalletRead, NACKL_ECC_ID, USDC_ECC_ID,
 };
 use crate::{
     error::RelayerError, state::WalletAttempt, supported_chains::supported_deposit_chain_name,
@@ -113,13 +113,27 @@ pub async fn sign_checked(
     }
     let wallet = io.dry_run_wallet(&msg).await?;
     if !wallet.ok {
-        return Ok(Prepared::WalletShort {
-            reason: format!(
-                "the signed call fails when run on the wallet's current state (exit_code={:?}); \
-                 it attaches {value} nano-shell and the wallet pays the fees on top: check the \
-                 wallet's balance and its SHELL reserve",
-                wallet.exit_code
-            ),
+        return Ok(match wallet.refusal {
+            Some(Refusal::TooLarge) => Prepared::TooLarge {
+                reason: "the wallet's call carrying it is over the executor's cell limit when run \
+                         on the wallet, so no message from a wallet can carry it"
+                    .to_owned(),
+            },
+            Some(Refusal::AccountState(state)) => Prepared::WalletUnusable {
+                reason: format!(
+                    "the wallet {} {state}, so it cannot send anything, and topping it up does \
+                     not change that: repair or replace the wallet",
+                    io.wallet()
+                ),
+            },
+            None => Prepared::WalletShort {
+                reason: format!(
+                    "the signed call fails when run on the wallet's current state \
+                     (exit_code={:?}); it attaches {value} nano-shell and the wallet pays the \
+                     fees on top: check the wallet's balance and its SHELL reserve",
+                    wallet.exit_code
+                ),
+            },
         });
     }
     Ok(Prepared::Ready(msg))

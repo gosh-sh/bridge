@@ -4,7 +4,7 @@ use deposit_receipt::MAX_MESSAGE_BASE64;
 use super::*;
 use crate::wallet::{
     fake::{identity_arg, witness_arg, FakeWalletIo, FakeWalletRead},
-    BridgeTx, Callback, CallbackOutcome, LocalRun, NACKL_ECC_ID, USDC_ECC_ID,
+    BridgeTx, Callback, CallbackOutcome, LocalRun, Refusal, NACKL_ECC_ID, USDC_ECC_ID,
 };
 
 const WALLET_A: &str = "0:aa::bb";
@@ -116,6 +116,7 @@ fn refused(exit_code: i32) -> LocalRun {
     LocalRun {
         ok: false,
         exit_code: Some(exit_code),
+        refusal: None,
     }
 }
 
@@ -242,10 +243,10 @@ async fn a_bridge_dry_run_refusal_signs_nothing() {
 }
 
 #[tokio::test]
-async fn a_message_over_64000_characters_is_too_large() {
+async fn a_message_over_the_limit_is_too_large() {
     let (got, calls) = run_prepare(|io| {
         io.answer_sign(Ok(SignedSend {
-            boc_base64: "A".repeat(64_001),
+            boc_base64: "A".repeat(MAX_MESSAGE_BASE64 + 1),
             ..signed()
         }));
     })
@@ -254,14 +255,17 @@ async fn a_message_over_64000_characters_is_too_large() {
         reason,
     } = got.unwrap()
     else {
-        panic!("64,001 characters are over the limit");
+        panic!("one character over the limit is over it");
     };
-    assert!(reason.contains("64001"), "{reason}");
+    assert!(
+        reason.contains(&(MAX_MESSAGE_BASE64 + 1).to_string()),
+        "{reason}"
+    );
     assert_eq!(calls, ["voucher_active", "dry_run_bridge", "sign"]);
 
     let (got, calls) = run_prepare(|io| {
         io.answer_sign(Ok(SignedSend {
-            boc_base64: "A".repeat(64_000),
+            boc_base64: "A".repeat(MAX_MESSAGE_BASE64),
             ..signed()
         }));
     })
@@ -275,6 +279,52 @@ async fn a_message_over_64000_characters_is_too_large() {
     .await;
     assert!(got.is_err());
     assert_eq!(calls, ["voucher_active", "dry_run_bridge", "sign"]);
+}
+
+/// The wallet's local run says what stopped it: a cell tree over the
+/// executor's limit, which no wallet can carry; an account that cannot run
+/// anything, which a top-up does not fix; or the run itself, as a wallet too
+/// short for the value and the fees.
+#[tokio::test]
+async fn a_wallet_dry_run_refusal_says_what_stopped_it() {
+    let (got, _) = run_prepare(|io| {
+        io.answer_dry_run_wallet(Ok(LocalRun {
+            ok: false,
+            exit_code: None,
+            refusal: Some(Refusal::TooLarge),
+        }));
+    })
+    .await;
+    assert!(matches!(got.unwrap(), Prepared::TooLarge { .. }));
+
+    let (got, _) = run_prepare(|io| {
+        io.answer_dry_run_wallet(Ok(LocalRun {
+            ok: false,
+            exit_code: None,
+            refusal: Some(Refusal::AccountState("is suspended")),
+        }));
+    })
+    .await;
+    match got.unwrap() {
+        Prepared::WalletUnusable {
+            reason,
+        } => assert!(
+            reason.contains("is suspended") && !reason.contains("balance"),
+            "{reason}"
+        ),
+        other => panic!("expected WalletUnusable, got {other:?}"),
+    }
+
+    let (got, _) = run_prepare(|io| {
+        io.answer_dry_run_wallet(Ok(refused(100)));
+    })
+    .await;
+    match got.unwrap() {
+        Prepared::WalletShort {
+            reason,
+        } => assert!(reason.contains("balance"), "{reason}"),
+        other => panic!("expected WalletShort, got {other:?}"),
+    }
 }
 
 #[tokio::test]

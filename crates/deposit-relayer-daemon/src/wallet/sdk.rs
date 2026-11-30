@@ -42,8 +42,8 @@ use tvm_client::{
 };
 
 use super::{
-    history_since, BridgeTx, Callback, CallbackOutcome, LocalRun, RecoveryDetails, SendAnswer,
-    Settled, SignedSend, WalletIo, WalletRead, PAST_EXPIRY_SECS, USDC_ECC_ID,
+    history_since, BridgeTx, Callback, CallbackOutcome, LocalRun, RecoveryDetails, Refusal,
+    SendAnswer, Settled, SignedSend, WalletIo, WalletRead, PAST_EXPIRY_SECS, USDC_ECC_ID,
 };
 use crate::{
     error::RelayerError,
@@ -244,6 +244,7 @@ fn judge_transaction(tx: &Value, judge: Judge) -> LocalRun {
     LocalRun {
         ok,
         exit_code,
+        refusal: None,
     }
 }
 
@@ -262,20 +263,33 @@ fn refused_by_account(e: &ClientError) -> Option<LocalRun> {
         .get("exit_code")
         .and_then(Value::as_i64)
         .map(|c| c as i32);
-    let refused = [
-        ErrorCode::ContractExecutionError as u32,
-        ErrorCode::LowBalance as u32,
-        ErrorCode::AccountCodeMissing as u32,
-        ErrorCode::AccountFrozenOrDeleted as u32,
-        ErrorCode::AccountIsSuspended as u32,
-    ]
-    .contains(&e.code());
-    let too_large = e.code() == ErrorCode::UnknownExecutionError as u32
+    let code = e.code();
+    let refusal = if code == ErrorCode::ContractExecutionError as u32
+        || code == ErrorCode::LowBalance as u32
+    {
+        None
+    } else if code == ErrorCode::AccountCodeMissing as u32 {
+        Some(Refusal::AccountState("has no code"))
+    } else if code == ErrorCode::AccountFrozenOrDeleted as u32 {
+        Some(Refusal::AccountState("is frozen or deleted"))
+    } else if code == ErrorCode::AccountIsSuspended as u32 {
+        Some(Refusal::AccountState("is suspended"))
+    } else if code == ErrorCode::UnknownExecutionError as u32
         && e.message()
-            .contains(&tvm_types::cell::DataCellError::MaxBOCSizeExceeded.to_string());
-    (refused || too_large).then_some(LocalRun {
+            .contains(&tvm_types::cell::DataCellError::MaxBOCSizeExceeded.to_string())
+    {
+        return Some(LocalRun {
+            ok: false,
+            exit_code: None,
+            refusal: Some(Refusal::TooLarge),
+        });
+    } else {
+        return None;
+    };
+    Some(LocalRun {
         ok: false,
-        exit_code: exit_code.filter(|_| refused),
+        exit_code,
+        refusal,
     })
 }
 

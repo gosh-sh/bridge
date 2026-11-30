@@ -288,24 +288,70 @@ fn the_gas_checks_do_not_refuse_a_large_witness() {
 
 #[test]
 fn an_encoded_message_is_judged_by_its_length_in_base64() {
-    assert!(check_message_size(64_000).is_ok());
-    assert!(check_message_size(64_001).is_err());
+    assert!(check_message_size(MAX_MESSAGE_BASE64).is_ok());
+    assert!(check_message_size(MAX_MESSAGE_BASE64 + 1).is_err());
 }
 
-/// 48,000 bytes are 64,000 characters in base64: a payload of that size may
+/// The length of the request a node gets for a message whose base64 is
+/// `body_len` characters, as tvm-sdk's `send_message` builds it
+/// (`ExtMessageV3`, the same in v3.0.6.an and v3.1.0.an): the message's id,
+/// the message itself as `body`, no expiry, the thread id (34 bytes in hex),
+/// the block manager's token as acki-nacki's `ext-messages-auth` issues it
+/// (`unsigned` in milliseconds, a hex signature, the issuer's hex key), and
+/// the destination's dapp and account ids. The order of the fields does not
+/// change the length.
+fn request_len(body_len: usize) -> usize {
+    let token = serde_json::json!({
+        "unsigned": "1".repeat(13),
+        "signature": "ab".repeat(64),
+        "issuer": { "bm": "cd".repeat(32) },
+    });
+    serde_json::json!([{
+        "id": "ef".repeat(32),
+        "body": "A".repeat(body_len),
+        "expire_at": null,
+        "thread_id": "00".repeat(34),
+        "ext_message_token": token,
+        "dapp_id": "12".repeat(32),
+        "account_id": "34".repeat(32),
+    }])
+    .to_string()
+    .len()
+}
+
+/// A node reads a request body of up to 64 KiB. The longest message the
+/// relayer and the CLI send fits it with today's token, and gives away at
+/// most a little room for a longer token: a message that would fit is not
+/// called too long.
+#[test]
+fn the_longest_message_fits_one_request_with_little_room_to_spare() {
+    assert!(request_len(MAX_MESSAGE_BASE64) <= MAX_REQUEST_BODY);
+    assert!(
+        MAX_REQUEST_BODY - request_len(MAX_MESSAGE_BASE64) < 72,
+        "{} bytes of the request are left unused",
+        MAX_REQUEST_BODY - request_len(MAX_MESSAGE_BASE64)
+    );
+    assert_eq!(
+        MAX_MESSAGE_BASE64 % 4,
+        0,
+        "a base64 length is a multiple of 4"
+    );
+}
+
+/// 48,639 bytes are 64,852 characters in base64: a payload of that size may
 /// still fit, and one byte more cannot, whatever the rest of the message.
 #[test]
 fn a_payload_longer_in_base64_than_a_node_takes_is_refused_before_any_encoding() {
-    let at = witness(1, 100, 47_900, 0);
-    assert_eq!(at.payload_len(), 48_000);
+    let at = witness(1, 100, 48_539, 0);
+    assert_eq!(at.payload_len(), 48_639);
     assert_eq!(at.check_payload_size(), Ok(()));
 
-    let over = witness(1, 100, 47_901, 0);
-    assert_eq!(over.payload_len(), 48_001);
+    let over = witness(1, 100, 48_540, 0);
+    assert_eq!(over.payload_len(), 48_640);
     let reason = over.check_payload_size().unwrap_err();
     assert!(
-        reason.contains("48001 bytes")
-            && reason.contains("64004 characters in base64")
+        reason.contains("48640 bytes")
+            && reason.contains("64856 characters in base64")
             && reason.contains(&format!("over the {MAX_MESSAGE_BASE64} a node accepts")),
         "{reason}"
     );

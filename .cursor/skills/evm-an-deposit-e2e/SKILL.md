@@ -88,7 +88,7 @@ per byte `+ 1,840` per `logIndex`) is kept above every measurement. It sorts a d
 `Deposit` by the estimate, 126 at the end of a large block); up to 10,000,000, a message from the
 operator's wallet (`UpdateCustodianMultisigWallet_v2`, `deposit-relayer daemon --an-wallet` or
 `finalize-one --an-wallet`; the CLI has none and ends at exit 35); over that, none. A message of
-over `MAX_MESSAGE_BASE64` (64,000) base64 characters does not fit one request to the node, which
+over `MAX_MESSAGE_BASE64` (64,852) base64 characters does not fit one request to the node, which
 reads at most 64 KiB; for the wallet path that is the binding limit (about 260 transfers of 157
 bytes, calculated). Receipts with hundreds of very small logs are sent through the wallet earlier
 than their real cost requires.

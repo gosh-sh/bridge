@@ -85,13 +85,14 @@ assigns it when the release is tagged.
 - `eccBridge.finalizeDeposit` takes an external message for a receipt proof estimated at up to 500,000
   gas: 149 ERC-20 transfers of 157 bytes before the `Deposit`, 126 when it sits at the end of a large
   block (the size of the other logs decides, not only their number). A larger one needs a message from
-  a wallet, up to 10,000,000 gas and 64,000 base64 characters; beyond that no message finalizes it.
-  `deposit-relayer` records a deposit whose header and proof exceed 48,000 bytes as unprovable, and
+  a wallet, up to 10,000,000 gas and 64,852 base64 characters (`MAX_MESSAGE_BASE64`: a node's 64 KiB
+  request less the fields tvm-sdk sends beside the message); beyond that no message finalizes it.
+  `deposit-relayer` records a deposit whose header and proof exceed 48,639 bytes as unprovable, and
   `ackinacki-bridge` refuses it, before encoding anything; `deposit-relayer` retries, as `proof_failed`, a
   deposit whose message it cannot encode to measure.
 - `ackinacki-bridge deposit` exit 35 for a receipt check over 500,000 gas now says the operator's
   `deposit-relayer` wallet finalizes it (or anyone with `prove-one` and `finalize-one --an-wallet`); a
-  deposit no message can finalize (a check over 10,000,000 gas, or an external message over 64,000
+  deposit no message can finalize (a check over 10,000,000 gas, or an external message over 64,852
   base64 characters) also ends at exit 35, and gets no mint.
 - `deposit-relayer daemon` `--an-wallet` (`AN_WALLET`, `dapp_id::account_id`) with `--an-wallet-keys`
   (`AN_WALLET_KEYS`) sends such a deposit from an `UpdateCustodianMultisigWallet_v2` of one custodian,
@@ -111,6 +112,11 @@ assigns it when the release is tagged.
 - `deposit-relayer` (the wallet path and `finalize-one`) judges an existing voucher by the callback of its
   latest deploy: a voucher the bridge released because it could not pay the deposit (241, 236) is not a
   credit; the daemon waits and sends again once the voucher is gone, and `finalize-one` exits non-zero.
+  The daemon reads the voucher before it sets a deposit aside for a wallet or holds it at the daily cap,
+  so a failed callback parks the deposit for the bridge owner (`needs_owner`).
+- `deposit-relayer daemon`: a wallet that cannot run anything (no code, frozen or deleted, suspended) is
+  logged as an error and the deposit is looked at again every 5 minutes; a wallet call over the
+  executor's cell limit makes the deposit `unprovable`.
 - `deposit-relayer`: the text for the bridge owner after a failed voucher callback names
   `mintAndSendBridged` for USDC only; a NACKL deposit has no recovery mint in this version (operator
   runbook §11).
@@ -121,9 +127,6 @@ assigns it when the release is tagged.
   `deposit_relayer_outstanding_deposits` no longer counts deposits waiting for a wallet: adjust alerts on it.
 - `deposit-relayer daemon`: a wallet that fails the start check, or an unreadable `AN_WALLET_KEYS` file, stops
   the whole daemon, also with `WALLET_MAX_SENDS_PER_DAY=0`; to run without a wallet, unset both `AN_WALLET` and `AN_WALLET_KEYS` (with Docker, also drop `compose.wallet.yaml`, which sets `AN_WALLET_KEYS`).
-- `deposit-relayer daemon` builds the witness of a deposit whose voucher is already active before judging it:
-  catching up over finalized deposits needs the EVM RPC to still serve their receipts, else they show as
-  `proof_failed`.
 - `deposit-relayer` upgrade: deposits the previous relayer put in `unprovable_deposit_ids` for the 500,000
   gas credit alone are not revisited; finish them with `prove-one` and `finalize-one` (with `--an-wallet`
   when the witness needs a wallet).

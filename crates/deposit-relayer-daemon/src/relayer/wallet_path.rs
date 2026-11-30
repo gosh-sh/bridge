@@ -8,8 +8,9 @@
 //! - a send recorded for the deposit is settled before anything else of the
 //!   deposit is looked at, and while its fate is unknown nothing new is sent
 //!   for it; other deposits go on (`settle_open_attempt`);
-//! - an active voucher is a credit only when its callback says so
-//!   (`finish_on_active_voucher`, `voucher_verdict`);
+//! - an existing voucher is a credit only when its callback paid; one whose
+//!   callback failed needs the bridge owner, read before the deposit waits for
+//!   a wallet or for the daily cap (`existing_voucher`, `voucher_verdict`);
 //! - both caps are checked, then the checks before a send run (`wallet_path`);
 //!   the send is recorded on disk, durably, before the message leaves, and the
 //!   message handed to the node is exactly the one whose id is on disk
@@ -24,13 +25,12 @@
 use std::{ops::ControlFlow, sync::Arc};
 
 use alloy::primitives::U256;
-use deposit_receipt::GasPath;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use super::{Relayer, TickOutcome, NOT_SENT_NO_PAYOUT, WALLET_SENDS_PER_DEPOSIT};
 use crate::{
     error::RelayerError,
-    metrics::{self as prom, StageTimer},
+    metrics as prom,
     source::DepositSource,
     state::WalletAttempt,
     submitter::{classify_exit, AnSubmitter, SubmitOutcome},
@@ -60,6 +60,10 @@ const DAILY_CAP_WAIT_SECS: u64 = 5 * 60;
 /// A deposit whose wallet could not pay for its send is looked at again no
 /// sooner than this.
 const WALLET_SHORT_WAIT_SECS: u64 = 60;
+/// A deposit whose wallet cannot run anything in its state (no code, frozen
+/// or deleted, suspended) is looked at again no sooner than this: that takes
+/// the operator, not a top-up.
+const WALLET_UNUSABLE_WAIT_SECS: u64 = 5 * 60;
 /// A deposit whose recorded send is still in doubt, or whose reconciliation
 /// failed, is looked at again no sooner than this: each look reads the
 /// wallet's history, up to twice, and warns.
@@ -376,43 +380,30 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
         })
     }
 
-    /// The pre-check found the deposit's voucher active. On the external path
-    /// that is a finalized deposit, as it always was. On the wallet path the
-    /// voucher's own callback decides: another sender may have deployed the
-    /// voucher and its callback may have failed. The anchor is not needed for
-    /// that; a witness that cannot be built gives no verdict. A relayer
-    /// without a reader reads nothing and counts the deposit as before.
-    pub(super) async fn finish_on_active_voucher(
+    /// The verdict of an existing voucher, read before the deposit is set
+    /// aside for a wallet or waits for room in the daily cap: a voucher whose
+    /// callback failed needs the bridge owner, and no wallet or send changes
+    /// that. `None` without a reader, for no voucher, and for a read that
+    /// fails: the deposit then goes the way it was going, and [`flow::prepare`]
+    /// reads the voucher again before any send.
+    async fn existing_voucher(
         &mut self,
         event: &DepositEvent,
-    ) -> Result<TickOutcome, RelayerError> {
+    ) -> Result<Option<TickOutcome>, RelayerError> {
         let Some(reader) = self.wallet_reader() else {
-            return self.finalized_before(event);
+            return Ok(None);
         };
-        let timer = StageTimer::start("prove");
-        let built = self.witness.build(event).await;
-        timer.finish();
-        let witness = match built {
-            Ok(w) => w,
-            Err(e) => return self.proof_failed(event, e),
-        };
-        if witness.gas_path() == GasPath::External {
-            return self.finalized_before(event);
-        }
         match flow::voucher_outcome(reader.as_ref(), &deposit_identity(event)).await {
-            Ok(VoucherOutcome::Absent) => self.wallet_wait(
-                event,
-                "the voucher pre-check finds the deposit's voucher active and the wallet reader \
-                 finds none; nothing is sent until the two agree"
-                    .to_owned(),
-                NO_VERDICT_WAIT_SECS,
-            ),
-            Ok(outcome) => self.voucher_verdict(event, outcome),
-            Err(e) => self.wallet_wait(
-                event,
-                format!("reading the deposit's voucher failed: {e}"),
-                NO_VERDICT_WAIT_SECS,
-            ),
+            Ok(VoucherOutcome::Absent) => Ok(None),
+            Ok(outcome) => self.voucher_verdict(event, outcome).map(Some),
+            Err(e) => {
+                debug!(
+                    deposit_id = event.deposit_id,
+                    error = %e,
+                    "the deposit's voucher could not be read before it waits for a wallet",
+                );
+                Ok(None)
+            },
         }
     }
 
@@ -503,6 +494,9 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
             return Ok(outcome);
         }
         let Some((io, max_sends_per_day)) = self.wallet_sender() else {
+            if let Some(outcome) = self.existing_voucher(event).await? {
+                return Ok(outcome);
+            }
             return self.wallet_needed(event);
         };
         if self.state.wallet_sends_for(id) >= WALLET_SENDS_PER_DEPOSIT {
@@ -511,6 +505,9 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
         let now = self.now();
         let sent_today = self.state.wallet_sends_last_day(now);
         if sent_today >= max_sends_per_day {
+            if let Some(outcome) = self.existing_voucher(event).await? {
+                return Ok(outcome);
+            }
             return self.wallet_wait(
                 event,
                 format!(
@@ -598,6 +595,12 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
             Prepared::WalletShort {
                 reason,
             } => self.wallet_wait(event, reason, WALLET_SHORT_WAIT_SECS),
+            Prepared::WalletUnusable {
+                reason,
+            } => {
+                error!(deposit_id = event.deposit_id, reason = %reason, "the operator's wallet cannot send");
+                self.wallet_wait(event, reason, WALLET_UNUSABLE_WAIT_SECS)
+            },
         }
     }
 

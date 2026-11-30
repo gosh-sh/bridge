@@ -362,6 +362,48 @@ fn node_error(code: &str, exit_code: Option<i32>) -> ClientError {
     e
 }
 
+/// What the executor's refusal says, kept for the operator: the account's
+/// state and a cell tree over the limit apart from a run that failed.
+#[test]
+fn a_refusal_of_the_local_run_names_its_cause() {
+    use tvm_client::tvm::ErrorCode;
+    let error = |code: u32, message: &str| {
+        let mut e = ClientError::with_code_message(code, message.to_owned());
+        e.data_mut()["exit_code"] = json!(100);
+        e
+    };
+    for (code, refusal) in [
+        (ErrorCode::ContractExecutionError, None),
+        (ErrorCode::LowBalance, None),
+        (
+            ErrorCode::AccountCodeMissing,
+            Some(Refusal::AccountState("has no code")),
+        ),
+        (
+            ErrorCode::AccountFrozenOrDeleted,
+            Some(Refusal::AccountState("is frozen or deleted")),
+        ),
+        (
+            ErrorCode::AccountIsSuspended,
+            Some(Refusal::AccountState("is suspended")),
+        ),
+    ] {
+        let code = code as u32;
+        let run = refused_by_account(&error(code, "refused")).unwrap();
+        assert!(!run.ok);
+        assert_eq!(run.refusal, refusal, "{code}");
+    }
+    let too_large = error(
+        ErrorCode::UnknownExecutionError as u32,
+        &tvm_types::cell::DataCellError::MaxBOCSizeExceeded.to_string(),
+    );
+    assert_eq!(
+        refused_by_account(&too_large).unwrap().refusal,
+        Some(Refusal::TooLarge)
+    );
+    assert!(refused_by_account(&error(ErrorCode::UnknownExecutionError as u32, "other")).is_none());
+}
+
 fn result(
     aborted: Option<bool>,
     exit_code: Option<i32>,
@@ -1831,7 +1873,8 @@ async fn the_wallets_local_run_reads_its_current_state_and_includes_the_fees() {
     node.bocs.lock().unwrap().insert(account.clone(), rich);
     assert_eq!(io.dry_run_wallet(&msg).await.unwrap(), LocalRun {
         ok: true,
-        exit_code: Some(0)
+        exit_code: Some(0),
+        refusal: None,
     });
     // The same message on a balance of exactly the value: the forwarding
     // fee and the wallet's own gas do not fit, its action phase fails.

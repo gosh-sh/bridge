@@ -647,6 +647,9 @@ impl<'a> Deposit<'a> {
             },
             Ok(Prepared::WalletShort {
                 reason,
+            })
+            | Ok(Prepared::WalletUnusable {
+                reason,
             }) => return Err(RelayerError::other(format!("{reason}. Nothing was sent"))),
             Err(e) => {
                 return Err(RelayerError::other(format!(

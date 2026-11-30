@@ -75,6 +75,22 @@ pub struct LocalRun {
     /// The run's exit code. With `ok: false`, the code it failed with
     /// whenever there is one.
     pub exit_code: Option<i32>,
+    /// With `ok: false`, what stopped the message other than the run itself,
+    /// when the executor said; `None` for a run that failed, or an account
+    /// too short for it.
+    pub refusal: Option<Refusal>,
+}
+
+/// What stopped a message before or apart from its run, from the executor's
+/// refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The account cannot run anything in its state; the text names it: "has
+    /// no code", "is frozen or deleted" or "is suspended".
+    AccountState(&'static str),
+    /// The message's cell tree is over the executor's limit: no run of it can
+    /// succeed.
+    TooLarge,
 }
 
 /// The node's answer to `send_message`, one of four kinds.
@@ -196,10 +212,15 @@ pub enum Prepared {
     VoucherExists(VoucherOutcome),
     /// The bridge's local run refused the call, with this code.
     BridgeRefused { exit_code: Option<i32> },
-    /// The signed message is longer than a node takes.
+    /// The signed message is longer than a node takes, or its cell tree is
+    /// over the executor's limit when run on the wallet.
     TooLarge { reason: String },
-    /// The wallet's local run of the signed message failed.
+    /// The wallet's local run of the signed message failed: the wallet is too
+    /// short for the value and the fees, or its call failed otherwise.
     WalletShort { reason: String },
+    /// The wallet cannot run anything in its state: no code, frozen or
+    /// deleted, or suspended. A top-up of its balance does not fix that.
+    WalletUnusable { reason: String },
 }
 
 /// The bridge's USDC currency.

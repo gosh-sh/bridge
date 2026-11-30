@@ -556,6 +556,7 @@ async fn finalize_one_sends_from_the_wallet_after_the_same_checks() {
     io.answer_dry_run_bridge(Ok(LocalRun {
         ok: false,
         exit_code: Some(224),
+        refusal: None,
     }));
     let external = FakeExternal::new();
     let err = run(&w, &io, Some(&io), &external).await.unwrap_err();

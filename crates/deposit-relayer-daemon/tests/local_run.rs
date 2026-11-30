@@ -285,7 +285,8 @@ async fn a_valid_internal_finalize_runs_to_the_end_in_the_relayers_own_sdk() {
     let bridge = bridge(&w).await;
     assert_eq!(run_on_bridge(&bridge, &w).await, LocalRun {
         ok: true,
-        exit_code: Some(0)
+        exit_code: Some(0),
+        refusal: None,
     });
 }
 
@@ -336,7 +337,8 @@ async fn a_check_over_a_million_gas_runs_under_the_nodes_limits() {
     let bridge = bridge(&w).await;
     assert_eq!(run_on_bridge(&bridge, &w).await, LocalRun {
         ok: true,
-        exit_code: Some(0)
+        exit_code: Some(0),
+        refusal: None,
     });
 }
 
@@ -362,7 +364,8 @@ async fn the_bridges_run_has_only_the_gas_its_value_buys() {
             .unwrap(),
         LocalRun {
             ok: false,
-            exit_code: Some(-14)
+            exit_code: Some(-14),
+            refusal: None,
         }
     );
 }
@@ -379,7 +382,8 @@ async fn a_tampered_witness_gives_the_bridges_refusal_code() {
     *leaf = bytes.into();
     assert_eq!(run_on_bridge(&bridge, &tampered).await, LocalRun {
         ok: false,
-        exit_code: Some(302)
+        exit_code: Some(302),
+        refusal: None,
     });
 }
 
@@ -438,7 +442,8 @@ async fn a_wallet_with_exactly_the_value_and_no_top_up_fails_its_dry_run() {
         .unwrap();
     assert_eq!(run, LocalRun {
         ok: false,
-        exit_code: Some(37)
+        exit_code: Some(37),
+        refusal: None,
     });
     // A reserve of SHELL alone does not help while the top-up is off.
     let boc = wallet(&keys, value, u128::from(value) * 4, 0, 0).await;
@@ -461,6 +466,7 @@ async fn the_same_balance_with_enough_top_up_passes() {
         .unwrap();
     assert_eq!(run, LocalRun {
         ok: true,
-        exit_code: Some(0)
+        exit_code: Some(0),
+        refusal: None,
     });
 }

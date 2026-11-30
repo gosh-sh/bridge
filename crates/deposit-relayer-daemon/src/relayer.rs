@@ -453,13 +453,14 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
         }
 
         // 3. Cheap pre-check — send nothing on replays. Needs the event: the deposit's
-        //    AN identity includes its source contract and chain. On the wallet path an
-        //    active voucher is judged by its callback.
+        //    AN identity includes its source contract and chain. It reports a deposit
+        //    only once the payout behind its voucher shows, so nothing else is read or
+        //    built for it.
         let timer = StageTimer::start("is_finalized");
         let finalized = self.submitter.is_finalized(&event).await;
         timer.finish();
         if finalized? {
-            return self.finish_on_active_voucher(&event).await;
+            return self.finalized_before(&event);
         }
 
         // Ethereum confirmation depth is not AN anchor readiness: the light
@@ -691,8 +692,7 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
             .hold_outstanding_until(id, now.saturating_add(at_least_secs));
     }
 
-    /// The deposit's voucher exists and nothing else is asked of it: counted
-    /// as finalized, as the external path always has.
+    /// The pre-check found the deposit paid: counted as finalized.
     fn finalized_before(&mut self, event: &DepositEvent) -> Result<TickOutcome, RelayerError> {
         let target = event.deposit_id;
         self.mark_finalized_block(event.block_number);

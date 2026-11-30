@@ -1576,7 +1576,7 @@ record.
   deposit is not lost.
 - **Exit 35, no message can finalize it** — the check takes more gas than one
   transaction may spend (10 000 000), or the CLI's own external message is too
-  long for one request (over 64 000 base64 characters). Nobody can finalize the
+  long for one request (over 64 852 base64 characters). Nobody can finalize the
   deposit by a message. The operator makes no mint for it: its voucher is
   unspent, and a message that later gets through would credit it a second time.
   The USDC stays in the EVM bridge.

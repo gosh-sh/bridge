@@ -724,10 +724,20 @@ pub const AN_TX_GAS_LIMIT: u64 = 10_000_000;
 /// Nano-shell the network charges for a unit of gas.
 pub const AN_NANO_PER_GAS: u64 = 1_000;
 
+/// The longest request body a node reads, in bytes: 64 KiB, the default of the
+/// HTTP framework both the block manager and the node parse `/v2/messages`
+/// with.
+pub const MAX_REQUEST_BODY: usize = 64 * 1024;
+
 /// The longest `finalizeDeposit` message, in base64 characters, a node takes:
-/// its 64 KiB request body less room for the other fields and the block
-/// manager's token.
-pub const MAX_MESSAGE_BASE64: usize = 64_000;
+/// [`MAX_REQUEST_BODY`] less the request's other fields. tvm-sdk's
+/// `send_message` puts beside the message its id, the thread id, the dapp and
+/// account ids of the destination and the block manager's token: 617 bytes
+/// with the token acki-nacki issues today. 67 more are left for a longer
+/// token, and the length is a multiple of 4, as every base64 length is. A
+/// request still too long is refused by the node for free, and the deposit is
+/// tried again: an error on this side, not a deposit called unprovable.
+pub const MAX_MESSAGE_BASE64: usize = 64_852;
 
 async fn rpc<N, P, R>(
     provider: &P,

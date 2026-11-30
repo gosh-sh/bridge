@@ -125,6 +125,11 @@ impl FakeWalletRead {
         self.with(|s| s.log.iter().map(|(name, _)| *name).collect())
     }
 
+    /// The time each `wallet_tx` call was told to read the history back to.
+    pub(crate) fn wallet_tx_since(&self) -> Vec<u64> {
+        self.with(|s| s.wallet_tx_since.clone())
+    }
+
     /// The arguments of every call of `name`, in order, enough to tell two
     /// deposits apart:
     ///
@@ -135,11 +140,6 @@ impl FakeWalletRead {
     /// - `dry_run_wallet`, `send`: the message id;
     /// - `await_sent`: `"<message id> <tx hash>"`;
     /// - `bridge_tx`, `settle`: the hash in hex.
-    /// The time each `wallet_tx` call was told to read the history back to.
-    pub(crate) fn wallet_tx_since(&self) -> Vec<u64> {
-        self.with(|s| s.wallet_tx_since.clone())
-    }
-
     pub(crate) fn args(&self, name: &str) -> Vec<String> {
         self.with(|s| {
             s.log

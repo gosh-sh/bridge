@@ -711,6 +711,8 @@ def test_72a_withdrawal_pulled_from_aave(arb, ctx):
 
 # The ECC currency id of each token the CLI proves a burn of: the tokenId its proof commits to.
 PROVEN_TOKENS = {"usdc": 3, "nackl": 1}
+# What each burn withdrew, in base units: the amount its proof commits to.
+PROVEN_AMOUNTS = {"usdc": AMOUNT, "nackl": NACKL_OUT}
 
 
 def test_73_withdraw_proofs_find_them_paid(run, ctx):
@@ -739,7 +741,9 @@ def test_73_withdraw_proofs_find_them_paid(run, ctx):
 
 def test_73a_proof_files_belong_to_their_runs(run, ctx):
     """The proof each run left for the runner is that run's own: its nullifier is the one the run
-    reported, its token the run's, its anchor layer 2. One file left twice would not pass."""
+    reported, its token the run's, its anchor layer 2. One file left twice would not pass. And it
+    pays what the burn withdrew: the amount, to ARBITRUM_SEPOLIA_E2E_ADDRESS, on 421614, from this
+    run's bridge."""
     files = {}
     for token, token_id in PROVEN_TOKENS.items():
         left = run.get(f"withdraw-proof-{token}.json")
@@ -754,18 +758,33 @@ def test_73a_proof_files_belong_to_their_runs(run, ctx):
             f"{token}: the proof's nullifier is {pub['nullifier']:#066x}, the run reported {reported}"
         assert pub["tokenId"] == token_id, f"{token}: the proof commits to token {pub['tokenId']}"
         assert pub["anchorLayer"] == 2, f"{token}: the proof is anchored at layer {pub['anchorLayer']}"
+        assert pub["amount"] == PROVEN_AMOUNTS[token], f"{token}: the proof pays {pub['amount']}"
+        recipient = (pub["recipientHi"] << 80) | pub["recipientLo"]
+        assert recipient == int(ctx["address"], 16), f"{token}: the proof pays {recipient:#042x}"
+        assert pub["dstChainId"] == ARB_CHAIN, f"{token}: the proof is for chain {pub['dstChainId']}"
+        assert pub["dstBridge"] == int(ctx["bridge"], 16), f"{token}: the proof is for bridge {pub['dstBridge']:#042x}"
         files[token] = (bytes.fromhex(proof["proof_hex"].removeprefix("0x")), pub)
     assert files["usdc"][1]["nullifier"] != files["nackl"][1]["nullifier"], "the two proofs are one withdrawal"
     ctx["cli_proof_files"] = files
 
 
 def test_73b_cli_proofs_verify_on_chain(arb, ctx):
-    """The bridge's own withdrawal verifier accepts both proofs. The payout never asked it: a burn
-    already paid is refused on its nullifier before the proof is looked at."""
-    verifier = "0x%040x" % arb.call(ctx["bridge"], "bridgeWithdrawalVerifier()")
+    """The bridge would pay both proofs but for their spent nullifiers. The payout never got this
+    far: a burn already paid is refused on its nullifier before the rest is looked at. So the
+    rest is asked here, with the bridge's own views. Each proof names the Acki Nacki bridge this
+    bridge trusts, ends at a layer-2 root the bridge holds (the root the witness blocks, read
+    from the history store for USDC, led to), and its own withdrawal verifier accepts it."""
+    bridge = ctx["bridge"]
+    verifier = "0x%040x" % arb.call(bridge, "bridgeWithdrawalVerifier()")
     assert arb.code(verifier) != "0x", f"no code at the bridge's withdrawal verifier {verifier}"
     ctx["withdrawal_verifier"] = verifier
+    dapp, acc = arb.call(bridge, "bridgeWithdrawalDappFr()"), arb.call(bridge, "bridgeWithdrawalAccFr()")
     for token, (proof, pub) in ctx["cli_proof_files"].items():
+        assert (pub["dappFr"], pub["accFr"]) == (dapp, acc), \
+            f"{token}: the proof names another Acki Nacki bridge than the one {bridge} trusts"
+        known = arb.call(bridge, "isKnownLayerAnchor(uint8,uint256)",
+                         (2).to_bytes(32, "big") + pub["finalRoot"].to_bytes(32, "big"))
+        assert known == 1, f"{token}: the proof ends at {pub['finalRoot']:#066x}, not in the bridge's layer-2 window"
         answer = arb.raw(verifier, VERIFY_WITHDRAWAL, verify_withdrawal_args(proof, pub))
         assert abi_bool(answer) is True, f"{token}: the bridge's verifier {verifier} refuses the CLI's proof"
         print(f"  verifyWithdrawal accepts the {token} proof ({len(proof)} bytes)")

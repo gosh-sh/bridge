@@ -197,7 +197,8 @@ pub(crate) fn parse_history_page(data: &Value, local_now_unix: u64) -> Result<Hi
 pub(crate) struct HistoryReader {
     from_unix: u64,
     to_unix: u64,
-    transactions: Vec<AccountTransaction>,
+    /// The pages read so far, newest first; each in the node's order.
+    pages: Vec<Vec<AccountTransaction>>,
     index_time_min: Option<u64>,
     seen_cursors: Vec<String>,
     next_cursor: Option<String>,
@@ -218,7 +219,7 @@ impl HistoryReader {
         Ok(Self {
             from_unix,
             to_unix,
-            transactions: Vec::new(),
+            pages: Vec::new(),
             index_time_min: Some(index_time_before),
             seen_cursors: Vec::new(),
             next_cursor: None,
@@ -256,17 +257,18 @@ impl HistoryReader {
                 .map_or(page.index_time_unix, |m| m.min(page.index_time_unix)),
         );
         let below_the_window = page.transactions.iter().any(|t| t.now < self.from_unix);
-        self.transactions.extend(
+        self.pages.push(
             page.transactions
                 .into_iter()
-                .filter(|t| self.from_unix <= t.now && t.now <= self.to_unix),
+                .filter(|t| self.from_unix <= t.now && t.now <= self.to_unix)
+                .collect(),
         );
         self.finished = page.next_cursor.is_none() || below_the_window;
         self.next_cursor = page.next_cursor.filter(|_| !self.finished);
         Ok(())
     }
 
-    pub(crate) fn finish(mut self) -> Result<AccountHistory> {
+    pub(crate) fn finish(self) -> Result<AccountHistory> {
         if !self.finished {
             return Err(unreadable("account history", "the last page was not read"));
         }
@@ -274,10 +276,11 @@ impl HistoryReader {
             .index_time_min
             .ok_or_else(|| unreadable("account history", "no index time was read"))?;
         // The pages came newest first; within a page the node lists oldest
-        // first. A stable sort by time puts the history in order.
-        self.transactions.sort_by_key(|t| t.now);
+        // first, in its own order. The pages taken back to front keep that
+        // order, also for transactions of the same second on two pages,
+        // which a sort by time would not.
         Ok(AccountHistory {
-            transactions: self.transactions,
+            transactions: self.pages.into_iter().rev().flatten().collect(),
             index_time_unix_min,
         })
     }
@@ -490,6 +493,32 @@ mod tests {
             let p = page(vec![v], json!(1_791_000_000u64), None);
             assert!(read(&[p], 0, u64::MAX).is_err(), "{field}");
         }
+    }
+
+    /// Two transactions of the same second on two pages: the older page's
+    /// comes first, as the node ordered them, whatever their times say.
+    #[test]
+    fn transactions_of_one_second_keep_the_nodes_order_across_pages() {
+        let newest = page(
+            vec![tx_node(3, 500, false, json!(""))],
+            json!(1_791_000_150u64),
+            Some("c1"),
+        );
+        let older = page(
+            vec![
+                tx_node(1, 400, false, json!("")),
+                tx_node(2, 500, false, json!("")),
+            ],
+            json!(1_791_000_200u64),
+            None,
+        );
+        let hashes: Vec<_> = read(&[newest, older], 0, u64::MAX)
+            .unwrap()
+            .transactions
+            .iter()
+            .map(|t| t.tx_hash[0])
+            .collect();
+        assert_eq!(hashes, [1, 2, 3]);
     }
 
     #[test]

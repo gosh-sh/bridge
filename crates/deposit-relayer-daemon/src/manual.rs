@@ -470,6 +470,15 @@ impl<'a> Deposit<'a> {
                      credit is not confirmed. {sent}. Run finalize-one again later: {RUN_AGAIN}"
                 )))
             },
+            VoucherOutcome::Released => {
+                return Err(RelayerError::other(format!(
+                    "{deposit}: the bridge could not pay it (an unregistered token, 241, or less \
+                     NACKL locked for its chain than the deposit, 236) and released its voucher. \
+                     Nothing was credited, and there is nothing for the bridge owner to pay by \
+                     hand. {sent}. Once the voucher is gone and the bridge can pay the deposit, \
+                     run finalize-one again: {RUN_AGAIN}"
+                )))
+            },
         }
         let (chain_id, block_hash) = (self.witness.chain_id, self.witness.block_hash);
         match checks.is_block_accepted(chain_id, block_hash).await {
@@ -527,6 +536,9 @@ impl<'a> Deposit<'a> {
                     },
                     Ok(VoucherOutcome::CallbackFailed(_)) => {
                         "the voucher's callback reads as failed".to_owned()
+                    },
+                    Ok(VoucherOutcome::Released) => {
+                        "the voucher's callback reads as having released it".to_owned()
                     },
                     Err(e) => format!("the voucher could not be read: {e}"),
                 };
@@ -691,8 +703,8 @@ impl<'a> Deposit<'a> {
             AttemptFate::Released {
                 reason,
             } => Err(RelayerError::other(format!(
-                "{}: finalizeDeposit ran, but {reason}. Run finalize-one again once the bridge can \
-                 pay it",
+                "{}: finalizeDeposit ran, but {reason}. Run finalize-one again once the bridge \
+                 can pay it",
                 self.name()
             ))),
             AttemptFate::WalletRefused {

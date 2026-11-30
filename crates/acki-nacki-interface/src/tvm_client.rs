@@ -391,8 +391,9 @@ impl IAckiNacki for TvmAckiNacki {
             let gql = format!(
                 "{{ info {{ lastBlockTime }} blockchain {{ account(account_id:\"{}\", \
                  dapp_id:\"{}\") {{ info {{ acc_type }} transactions(last: 50, archive: \
-                 true{before}) {{ edges {{ node {{ id now aborted in_msg out_msgs }} }} pageInfo \
-                 {{ hasPreviousPage startCursor }} }} }} }} }}",
+                 true{before}) {{ edges {{ node {{ id now aborted in_msg out_msgs \
+                 orig_status_name end_status_name }} }} pageInfo {{ hasPreviousPage startCursor \
+                 }} }} }} }} }}",
                 address.account_id(),
                 address.dapp_id()
             );

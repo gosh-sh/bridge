@@ -740,21 +740,19 @@ pub(crate) async fn finalize_verdict<C: IAckiNacki + ?Sized>(
     };
     match &confirm.outcome {
         None => Ok(None),
-        Some(c) if c.is_success() => {
-            match payout(client, &c.tx_hash, &voucher.dst, reads).await? {
-                Verdict::Paid => Ok(Some(FinalizeVerdict::Credited {
-                    callback: c.clone(),
-                })),
-                Verdict::Released => Ok(Some(FinalizeVerdict::Released {
-                    reason: format!(
-                        "the bridge cannot pay this deposit now (NACKL lock or token \
-                         registration) and released voucher {}; nothing was credited, and \
-                         finalizeDeposit can be sent again",
-                        voucher.dst
-                    ),
-                })),
-                Verdict::Aborted(_) | Verdict::Unknown => Ok(None),
-            }
+        Some(c) if c.is_success() => match payout(client, &c.tx_hash, &voucher.dst, reads).await? {
+            Verdict::Paid => Ok(Some(FinalizeVerdict::Credited {
+                callback: c.clone(),
+            })),
+            Verdict::Released => Ok(Some(FinalizeVerdict::Released {
+                reason: format!(
+                    "the bridge cannot pay this deposit now (NACKL lock or token registration) \
+                     and released voucher {}; nothing was credited, and finalizeDeposit can be \
+                     sent again",
+                    voucher.dst
+                ),
+            })),
+            Verdict::Aborted(_) | Verdict::Unknown => Ok(None),
         },
         Some(c) => Ok(Some(FinalizeVerdict::CallbackFailed {
             reason: aborted_reason(c, &voucher.dst),
@@ -771,7 +769,12 @@ enum Verdict {
 }
 
 fn same_account(a: &str, b: &str) -> bool {
-    let id = |s: &str| s.rsplit(':').next().unwrap_or_default().to_ascii_lowercase();
+    let id = |s: &str| {
+        s.rsplit(':')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    };
     id(a) == id(b)
 }
 
@@ -1367,7 +1370,10 @@ mod tests {
 
     fn earlier_attempt(client: &acki_nacki_interface::MockAckiNacki, sent: &str) {
         client.set_deploy(&VOUCHER[2..], EARLIER_DEPLOY);
-        client.set_children(EARLIER_DEPLOY, vec![child(BRIDGE_AT, Some((EARLIER_CONFIRM, 0)))]);
+        client.set_children(EARLIER_DEPLOY, vec![child(
+            BRIDGE_AT,
+            Some((EARLIER_CONFIRM, 0)),
+        )]);
         client.set_children(EARLIER_CONFIRM, vec![child(sent, None)]);
     }
 

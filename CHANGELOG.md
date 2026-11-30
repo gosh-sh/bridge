@@ -108,6 +108,12 @@ assigns it when the release is tagged.
   from any `UpdateCustodianMultisigWallet_v2` of one custodian, and waits up to 60 seconds for what the
   wallet's message led to; a non-zero exit after a send says when to run it again (operator runbook
   §10). `prove-one` writes the witness of such a deposit and prints the value the wallet attaches.
+- `deposit-relayer` (the wallet path and `finalize-one`) judges an existing voucher by the callback of its
+  latest deploy: a voucher the bridge released because it could not pay the deposit (241, 236) is not a
+  credit; the daemon waits and sends again once the voucher is gone, and `finalize-one` exits non-zero.
+- `deposit-relayer`: the text for the bridge owner after a failed voucher callback names
+  `mintAndSendBridged` for USDC only; a NACKL deposit has no recovery mint in this version (operator
+  runbook §11).
 - `deposit-relayer` metrics `deposit_relayer_wallet_deposits`, `deposit_relayer_wallet_attempts_open`,
   `deposit_relayer_wallet_sends_total` and the `deposit_relayer_ticks_total` outcomes `wallet_waiting`,
   `wallet_needed` and `needs_owner`; `deposit_relayer_parked_deposits` also counts deposits whose voucher

@@ -219,6 +219,9 @@ pub struct AccountTransaction {
     pub in_message_id: Option<String>,
     /// Hashes of the messages the transaction sent.
     pub out_message_ids: Vec<String>,
+    /// The transaction deployed the account: it took it from `NonExist` or
+    /// `Uninit` to `Active`.
+    pub deploy: bool,
 }
 
 /// A message read by its hash.

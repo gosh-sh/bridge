@@ -787,28 +787,39 @@ async fn confirm_body(name: &str, evm_token: Option<&str>) -> String {
 
 /// The voucher's history: a transfer to its address before the deploy
 /// (aborted), then the deploy, whose message to the bridge is `body`; the
-/// bridge's transaction ended with `outcome`.
+/// bridge's transaction ended with `outcome` and, when it has one, paid the
+/// recipient. The bridge registers the callback's token as USDC.
 fn voucher_chain(client: &FakeClient, body: String, outcome: Option<ChildOutcome>) {
-    let account_tx = |n: u8, aborted: bool| AccountTransaction {
+    let account_tx = |n: u8, aborted: bool, deploy: bool| AccountTransaction {
         tx_hash: tx(n),
         now: 1_000 + u64::from(n),
         aborted,
         in_message_id: Some(format!("{n:02x}").repeat(32)),
         out_message_ids: vec!["ee".repeat(32)],
+        deploy,
     };
     let mut s = client.script();
     s.histories.insert(
         VOUCHER.to_owned(),
         Ok(AccountHistory {
-            transactions: vec![account_tx(1, true), account_tx(2, false)],
+            transactions: vec![account_tx(1, true, false), account_tx(2, false, true)],
             index_time_unix_min: 2_000,
         }),
     );
-    s.children = Some(HashMap::from([(tx(2), vec![ChildTransaction {
+    let mut children = HashMap::from([(tx(2), vec![ChildTransaction {
         message_id: "ca".repeat(32),
         dst: format!("0:{BRIDGE}"),
-        outcome,
-    }])]));
+        outcome: outcome.clone(),
+    }])]);
+    if let Some(o) = &outcome {
+        children.insert(o.tx_hash, vec![ChildTransaction {
+            message_id: "fa".repeat(32),
+            dst: format!("0:{}", "77".repeat(32)),
+            outcome: None,
+        }]);
+    }
+    s.children = Some(children);
+    s.getter = Some(json!({ "listed": true, "tokenId": "3" }));
     s.messages.insert(
         "ca".repeat(32),
         Ok(Some(MessageInfo {
@@ -841,7 +852,7 @@ async fn the_callback_details_come_from_the_callback_message() {
         .unwrap()
         .unwrap();
     assert_eq!(callback, Callback {
-        success: false,
+        outcome: CallbackOutcome::Failed,
         details: RecoveryDetails {
             chain_id: 11_155_111,
             evm_bridge: "0x32b9e87acaa1ad7d61a81f93dd9d525f64ff4f38"
@@ -851,16 +862,22 @@ async fn the_callback_details_come_from_the_callback_message() {
             recipient: format!("0:{}", "77".repeat(32)),
             amount: 2_500_000,
             evm_token: Address::repeat_byte(0x55),
-            usdc: true,
+            token_id: Some(3),
             callback_tx: Some(hex::encode(tx(3))),
             callback_exit_code: Some(241),
         },
     });
-    // Followed from the voucher's own account, the aborted transfer skipped.
+    // Followed from the voucher's own account, from its deploy; the token is
+    // the one the bridge registers for the callback's EVM token.
     assert_eq!(client.calls(), [
         format!("account_transactions {VOUCHER} 0 {}", u64::MAX),
         format!("get_internal_children {}", hex::encode(tx(2))),
         format!("get_message {}", "ca".repeat(32)),
+        format!(
+            "run_getter {} getTokenDepositConfig {}",
+            bridge(),
+            json!({ "chainId": "11155111", "evmToken": format!("0x{}", "55".repeat(20)) })
+        ),
     ]);
 }
 
@@ -892,7 +909,7 @@ async fn a_callback_is_judged_only_once_its_transaction_is_found() {
         .await
         .unwrap()
         .unwrap();
-    assert!(callback.success);
+    assert_eq!(callback.outcome, CallbackOutcome::Paid);
     // An earlier voucher's confirmDeposit names no token: the bridge's
     // registered USDC is read for the chain.
     voucher_chain(
@@ -912,8 +929,205 @@ async fn a_callback_is_judged_only_once_its_transaction_is_found() {
         .unwrap()
         .unwrap();
     assert_eq!(callback.details.evm_token, Address::repeat_byte(0x66));
+    assert_eq!(callback.details.token_id, Some(3));
     // A voucher whose history cannot be read is an error.
     client.script().histories.clear();
+    assert!(read.voucher_callback(&shellnet_identity()).await.is_err());
+}
+
+/// A voucher's history across a release: deployed (`deploy`), its callback
+/// in the bridge's transaction `callback`, and what that transaction sent.
+struct Incarnation {
+    deploy: u8,
+    callback: u8,
+    sent: Vec<String>,
+}
+
+/// The voucher's history: each incarnation's deploy, its callback (a
+/// success) and what that sent; after every incarnation but the last, the
+/// voucher's `release`, which sends what it holds to the bridge.
+fn voucher_lives(client: &FakeClient, body: &str, lives: &[Incarnation]) {
+    let account_tx = |n: u8, deploy: bool| AccountTransaction {
+        tx_hash: tx(n),
+        now: 1_000 + u64::from(n),
+        aborted: false,
+        in_message_id: Some(format!("{n:02x}").repeat(32)),
+        out_message_ids: vec![format!("{n:02x}").repeat(32)],
+        deploy,
+    };
+    let to_bridge = |n: u8, outcome: Option<ChildOutcome>| ChildTransaction {
+        message_id: format!("{n:02x}").repeat(32),
+        dst: format!("0:{BRIDGE}"),
+        outcome,
+    };
+    let mut transactions = vec![];
+    let mut children = HashMap::new();
+    let mut s = client.script();
+    for (i, life) in lives.iter().enumerate() {
+        transactions.push(account_tx(life.deploy, true));
+        children.insert(tx(life.deploy), vec![to_bridge(
+            life.deploy,
+            Some(ChildOutcome {
+                tx_hash: tx(life.callback),
+                exit_code: Some(0),
+                aborted: false,
+            }),
+        )]);
+        children.insert(
+            tx(life.callback),
+            life.sent
+                .iter()
+                .map(|dst| ChildTransaction {
+                    message_id: format!("{:02x}", life.callback).repeat(32),
+                    dst: dst.clone(),
+                    outcome: None,
+                })
+                .collect(),
+        );
+        s.messages.insert(
+            format!("{:02x}", life.deploy).repeat(32),
+            Ok(Some(MessageInfo {
+                message_id: format!("{:02x}", life.deploy).repeat(32),
+                src: format!("0:{VOUCHER}"),
+                dst: format!("0:{BRIDGE}"),
+                body_base64: Some(body.to_owned()),
+                dst_transaction: None,
+            })),
+        );
+        if i + 1 < lives.len() {
+            // The release: the voucher deletes itself and sends what it holds
+            // to the bridge. Not a deploy, and not a callback.
+            let release = life.deploy + 1;
+            transactions.push(account_tx(release, false));
+            children.insert(tx(release), vec![to_bridge(
+                release,
+                Some(ChildOutcome {
+                    tx_hash: tx(release + 100),
+                    exit_code: Some(0),
+                    aborted: false,
+                }),
+            )]);
+        }
+    }
+    s.histories.insert(
+        VOUCHER.to_owned(),
+        Ok(AccountHistory {
+            transactions,
+            index_time_unix_min: 2_000,
+        }),
+    );
+    s.children = Some(children);
+    s.getter = Some(json!({ "listed": true, "tokenId": "3" }));
+}
+
+/// The bridge released the voucher of a deposit it could not pay, and a
+/// later `finalizeDeposit` deployed it again: the callback of the latest
+/// deploy decides, and the release's transfer to the bridge is no callback.
+#[tokio::test]
+async fn the_latest_deploy_of_the_voucher_decides_and_a_release_is_no_callback() {
+    let client = Arc::new(FakeClient::default());
+    let body = confirm_body(
+        "confirmTokenDeposit",
+        Some(&format!("0x{}", "55".repeat(20))),
+    )
+    .await;
+    let recipient = format!("0:{}", "77".repeat(32));
+    let released = Incarnation {
+        deploy: 10,
+        callback: 20,
+        sent: vec![format!("0:{VOUCHER}")],
+    };
+    let paid = Incarnation {
+        deploy: 30,
+        callback: 40,
+        sent: vec![recipient],
+    };
+    let read = with_voucher_code(reader(&client));
+    voucher_lives(&client, &body, &[released, paid]);
+    let callback = read
+        .voucher_callback(&shellnet_identity())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(callback.outcome, CallbackOutcome::Paid);
+    assert_eq!(callback.details.callback_tx, Some(hex::encode(tx(40))));
+}
+
+/// A successful callback paid the deposit, or released the voucher (a
+/// message back to it), or is not judged while nothing it sent is visible.
+#[tokio::test]
+async fn a_successful_callback_is_paid_or_released_by_what_it_sent() {
+    let client = Arc::new(FakeClient::default());
+    let body = confirm_body(
+        "confirmTokenDeposit",
+        Some(&format!("0x{}", "55".repeat(20))),
+    )
+    .await;
+    let read = with_voucher_code(reader(&client));
+    for (sent, outcome) in [
+        (
+            vec![format!("0:{}", "77".repeat(32))],
+            Some(CallbackOutcome::Paid),
+        ),
+        (
+            vec![format!("0:{VOUCHER}")],
+            Some(CallbackOutcome::Released),
+        ),
+        (
+            vec![format!("0:{}", VOUCHER.to_ascii_uppercase())],
+            Some(CallbackOutcome::Released),
+        ),
+        (vec![], None),
+    ] {
+        voucher_lives(&client, &body, &[Incarnation {
+            deploy: 10,
+            callback: 20,
+            sent: sent.clone(),
+        }]);
+        assert_eq!(
+            read.voucher_callback(&shellnet_identity())
+                .await
+                .unwrap()
+                .map(|c| c.outcome),
+            outcome,
+            "{sent:?}"
+        );
+    }
+}
+
+/// The token of a callback is the one the bridge registers for its EVM token
+/// on its chain: USDC, NACKL, or none when the bridge does not list it now.
+#[tokio::test]
+async fn the_token_of_a_callback_is_the_one_the_bridge_registers() {
+    let client = Arc::new(FakeClient::default());
+    let body = confirm_body(
+        "confirmTokenDeposit",
+        Some(&format!("0x{}", "55".repeat(20))),
+    )
+    .await;
+    let read = with_voucher_code(reader(&client));
+    let failed = Some(ChildOutcome {
+        tx_hash: tx(3),
+        exit_code: Some(214),
+        aborted: true,
+    });
+    for (registry, token_id) in [
+        (json!({ "listed": true, "tokenId": "3" }), Some(3)),
+        (json!({ "listed": true, "tokenId": "1" }), Some(1)),
+        (json!({ "listed": false, "tokenId": "0" }), None),
+    ] {
+        voucher_chain(&client, body.clone(), failed.clone());
+        client.script().getter = Some(registry.clone());
+        let callback = read
+            .voucher_callback(&shellnet_identity())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(callback.details.token_id, token_id, "{registry}");
+    }
+    // A registry that cannot be read is an error, not "no token".
+    voucher_chain(&client, body, failed);
+    client.script().getter = None;
     assert!(read.voucher_callback(&shellnet_identity()).await.is_err());
 }
 
@@ -932,6 +1146,7 @@ async fn a_wallet_transaction_is_found_in_its_history_when_the_message_is_not() 
                     aborted: false,
                     in_message_id: Some("ef".repeat(32)),
                     out_message_ids: vec![],
+                    deploy: false,
                 },
                 AccountTransaction {
                     tx_hash: tx(2),
@@ -939,6 +1154,7 @@ async fn a_wallet_transaction_is_found_in_its_history_when_the_message_is_not() 
                     aborted: false,
                     in_message_id: Some(id.to_ascii_uppercase()),
                     out_message_ids: vec![],
+                    deploy: false,
                 },
             ],
             index_time_unix_min: 200,
@@ -966,7 +1182,10 @@ async fn a_wallet_transaction_is_found_in_its_history_when_the_message_is_not() 
     );
     // A history that cannot be read is an error.
     let other = wallet_address(&"ee".repeat(32));
-    assert!(read.wallet_tx(&other.to_string(), &id, 1_000).await.is_err());
+    assert!(read
+        .wallet_tx(&other.to_string(), &id, 1_000)
+        .await
+        .is_err());
 }
 
 #[tokio::test]
@@ -1070,7 +1289,12 @@ async fn settle_tells_a_failed_callback_from_a_failed_deploy_and_cannot_settle_w
     };
     let recipient = format!("0:{}", "43".repeat(32));
     for (deploy, confirm, sent, settled) in [
-        (Some(0), Some(0), vec![recipient.as_str()], Some(Settled::Credited)),
+        (
+            Some(0),
+            Some(0),
+            vec![recipient.as_str()],
+            Some(Settled::Credited),
+        ),
         (Some(0), Some(241), vec![], Some(Settled::CallbackFailed)),
         (Some(51), None, vec![], Some(Settled::VoucherExisted)),
         // A callback whose payout is not visible yet is not a credit.
@@ -1125,13 +1349,13 @@ async fn a_callback_without_an_exit_code_is_not_judged() {
         None
     );
     voucher_chain(&client, body, outcome(None, true));
-    assert!(
-        !read
-            .voucher_callback(&shellnet_identity())
+    assert_eq!(
+        read.voucher_callback(&shellnet_identity())
             .await
             .unwrap()
             .unwrap()
-            .success
+            .outcome,
+        CallbackOutcome::Failed
     );
     // The callback's transaction in `settle`: the same rule.
     let child = |n: u8, exit_code, aborted| ChildTransaction {
@@ -1278,6 +1502,7 @@ fn history(index_time_min: u64, in_messages: &[&str]) -> AccountHistory {
                 aborted: false,
                 in_message_id: Some((*m).to_owned()),
                 out_message_ids: vec![],
+                deploy: false,
             })
             .collect(),
         index_time_unix_min: index_time_min,

@@ -4,7 +4,7 @@ use deposit_receipt::MAX_MESSAGE_BASE64;
 use super::*;
 use crate::wallet::{
     fake::{identity_arg, witness_arg, FakeWalletIo, FakeWalletRead},
-    BridgeTx, Callback, LocalRun,
+    BridgeTx, Callback, CallbackOutcome, LocalRun, NACKL_ECC_ID, USDC_ECC_ID,
 };
 
 const WALLET_A: &str = "0:aa::bb";
@@ -50,24 +50,36 @@ fn usdc_details() -> RecoveryDetails {
         recipient: format!("0:{}", "77".repeat(32)),
         amount: 1_000_000,
         evm_token: Address::repeat_byte(0x1c),
-        usdc: true,
+        token_id: Some(USDC_ECC_ID),
         callback_tx: Some("cc".repeat(32)),
         // ERR_TVL_CAP: a recovery mint checks it too.
         callback_exit_code: Some(235),
     }
 }
 
-fn other_token_details() -> RecoveryDetails {
+fn nackl_details() -> RecoveryDetails {
     RecoveryDetails {
-        usdc: false,
+        token_id: Some(NACKL_ECC_ID),
         evm_token: Address::repeat_byte(0x5e),
         ..usdc_details()
     }
 }
 
+/// The voucher's callback succeeded and released the voucher.
+fn released() -> Callback {
+    Callback {
+        outcome: CallbackOutcome::Released,
+        details: usdc_details(),
+    }
+}
+
 fn callback(success: bool) -> Callback {
     Callback {
-        success,
+        outcome: if success {
+            CallbackOutcome::Paid
+        } else {
+            CallbackOutcome::Failed
+        },
         details: usdc_details(),
     }
 }
@@ -630,7 +642,7 @@ async fn resolve_in_doubt_closes_only_on_the_voucher_s_own_callback() {
         ),
     ];
     // The third field: what the voucher's own callback says, when it is found.
-    let vouchers: [(&str, Script, Option<bool>); 6] = [
+    let vouchers: [(&str, Script, Option<bool>); 7] = [
         (
             "credited",
             |r| {
@@ -652,6 +664,16 @@ async fn resolve_in_doubt_closes_only_on_the_voucher_s_own_callback() {
             |r| {
                 r.answer_voucher_active(Ok(true))
                     .answer_voucher_callback(Ok(None));
+            },
+            None,
+        ),
+        // The voucher deletes itself and a later send may mint: whether this
+        // attempt's message ran is still open.
+        (
+            "callback released",
+            |r| {
+                r.answer_voucher_active(Ok(true))
+                    .answer_voucher_callback(Ok(Some(released())));
             },
             None,
         ),
@@ -821,6 +843,51 @@ async fn an_existing_voucher_is_credited_failed_or_unconfirmed() {
     assert!(voucher_outcome(&read, &id()).await.is_err());
 }
 
+/// A voucher whose callback released it minted nothing: it reads as
+/// released, never as a credit or a failed callback.
+#[tokio::test]
+async fn a_voucher_whose_callback_released_it_reads_as_released() {
+    let read = FakeWalletRead::new();
+    read.answer_voucher_active(Ok(true))
+        .answer_voucher_callback(Ok(Some(released())));
+    assert_eq!(
+        voucher_outcome(&read, &id()).await.unwrap(),
+        VoucherOutcome::Released
+    );
+}
+
+/// A send that met a voucher deployed before (exit 51) whose callback
+/// released it is over: the voucher decides, and it says released. A send
+/// whose own callback failed while the voucher reads as released is two
+/// reads that disagree: in doubt.
+#[tokio::test]
+async fn a_send_that_met_a_released_voucher_ends_on_it_unless_its_callback_failed() {
+    for (settled, released_ends_it) in [
+        (Settled::VoucherExisted, true),
+        (Settled::CallbackFailed, false),
+    ] {
+        let read = FakeWalletRead::new();
+        read.answer_wallet_tx(Ok(Some(WALLET_TX)))
+            .answer_bridge_tx(Ok(Some(bridge_tx(false, Some(0)))))
+            .answer_settle(Ok(Some(settled.clone())))
+            .answer_voucher_active(Ok(true))
+            .answer_voucher_callback(Ok(Some(released())));
+        let fate = resolve(&read, &id(), &attempt(WALLET_A)).await.unwrap();
+        if released_ends_it {
+            assert_eq!(
+                fate,
+                AttemptFate::Voucher(VoucherOutcome::Released),
+                "{settled:?}"
+            );
+        } else {
+            assert!(
+                matches!(fate, AttemptFate::InDoubt { .. }),
+                "{settled:?}: {fate:?}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_callback_that_names_another_deposit_is_an_error() {
     let others = [
@@ -838,11 +905,15 @@ async fn a_callback_that_names_another_deposit_is_an_error() {
         },
     ];
     for details in others {
-        for success in [true, false] {
+        for outcome in [
+            CallbackOutcome::Paid,
+            CallbackOutcome::Released,
+            CallbackOutcome::Failed,
+        ] {
             let read = FakeWalletRead::new();
             read.answer_voucher_active(Ok(true))
                 .answer_voucher_callback(Ok(Some(Callback {
-                    success,
+                    outcome,
                     details: details.clone(),
                 })));
             assert!(voucher_outcome(&read, &id()).await.is_err());
@@ -876,7 +947,6 @@ fn the_recovery_message_names_the_function_by_token_and_asks_for_the_operators_r
     assert!(m.contains("mintAndSendBridged") && m.contains("record of recovery mints"));
     assert!(!m.contains("UsdcMinted") && !m.to_lowercase().contains("event"));
     assert!(m.contains("depositId") && m.contains("0x"));
-    assert!(recovery_message(&other_token_details()).contains("mintAndSendTokenBridged"));
 
     let d = usdc_details();
     for printed in [
@@ -952,11 +1022,55 @@ fn the_recovery_message_names_the_function_by_token_and_asks_for_the_operators_r
         ));
         assert!(!text.to_lowercase().contains("event"), "{text}");
     }
-    let other = recovery_message(&other_token_details());
-    assert!(!other.to_lowercase().contains("event"), "{other}");
-    assert_eq!(mint_function(&usdc_details()), "mintAndSendBridged");
-    assert_eq!(
-        mint_function(&other_token_details()),
-        "mintAndSendTokenBridged"
+    assert_eq!(mint_function(&usdc_details()), Some("mintAndSendBridged"));
+}
+
+/// NACKL is unlocked on Acki Nacki from what the bridge holds locked for the
+/// chain, never minted, and `mintAndSendTokenBridged` refuses it: a failed
+/// NACKL callback names no recovery mint. Nor does one whose EVM token the
+/// bridge no longer registers.
+#[test]
+fn a_failed_callback_names_no_recovery_mint_for_nackl_or_an_unregistered_token() {
+    let d = nackl_details();
+    let m = recovery_message(&d);
+    assert!(m.starts_with("The voucher's callback failed."), "{m}");
+    assert!(
+        m.contains(&format!("NACKL (EVM token {})", d.evm_token)),
+        "{m}"
     );
+    assert!(
+        m.contains("No recovery mint") && m.contains("mintAndSendTokenBridged refuses NACKL"),
+        "{m}"
+    );
+    assert!(
+        !m.contains("Before minting") && !m.contains("Recovery function"),
+        "{m}"
+    );
+    for printed in [
+        CHAIN_ID.to_string(),
+        d.evm_bridge.to_string(),
+        d.recipient.clone(),
+        d.amount.to_string(),
+        format!("depositId {DEPOSIT_ID}"),
+    ] {
+        assert!(m.contains(&printed), "{printed} is missing from: {m}");
+    }
+    let unlisted = RecoveryDetails {
+        token_id: None,
+        ..nackl_details()
+    };
+    let u = recovery_message(&unlisted);
+    assert!(
+        u.contains(&format!(
+            "EVM token {}, which the bridge does not register for chain {CHAIN_ID} now",
+            d.evm_token
+        )) && u.contains("no recovery function is named"),
+        "{u}"
+    );
+    assert!(!u.contains("Recovery function"), "{u}");
+    for text in [&m, &u] {
+        assert!(!text.to_lowercase().contains("event"), "{text}");
+    }
+    assert_eq!(mint_function(&d), None);
+    assert_eq!(mint_function(&unlisted), None);
 }

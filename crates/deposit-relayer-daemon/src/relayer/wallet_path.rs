@@ -252,8 +252,8 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
                     event,
                     format!(
                         "the node did not take the wallet's message ({reason}); an earlier \
-                         delivery of it may have run, so the send stays open until the message \
-                         is found or confirmed never to have run"
+                         delivery of it may have run, so the send stays open until the message is \
+                         found or confirmed never to have run"
                     ),
                     IN_DOUBT_WAIT_SECS,
                 )
@@ -417,9 +417,10 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
     }
 
     /// What an existing voucher means for the deposit; nothing is sent in any
-    /// case. Only a callback found and successful is a credit. A failed
-    /// callback parks the deposit for the bridge owner, with the details the
-    /// callback carried. A callback not found yet leaves the deposit waiting.
+    /// case. Only a callback found that paid is a credit. A failed callback
+    /// parks the deposit for the bridge owner, with the details the callback
+    /// carried. A callback not found yet, or one that released the voucher,
+    /// leaves the deposit waiting.
     fn voucher_verdict(
         &mut self,
         event: &DepositEvent,
@@ -463,6 +464,15 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
                 event,
                 "the deposit's voucher exists, but its callback is not found yet; nothing is sent \
                  and the voucher is read again later"
+                    .to_owned(),
+                NO_VERDICT_WAIT_SECS,
+            ),
+            VoucherOutcome::Released => self.wallet_wait(
+                event,
+                "the bridge could not pay the deposit (an unregistered token, 241, or less NACKL \
+                 locked for its chain, 236) and released its voucher: nothing was credited. \
+                 Nothing is sent while the voucher is there; once it is gone the deposit is sent \
+                 again"
                     .to_owned(),
                 NO_VERDICT_WAIT_SECS,
             ),

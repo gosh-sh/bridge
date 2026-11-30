@@ -115,9 +115,10 @@ pub struct RecoveryDetails {
     /// In the token's smallest unit.
     pub amount: u128,
     pub evm_token: Address,
-    /// The token is USDC. On this version of the bridge it always is: it
-    /// registers no other deposit token.
-    pub usdc: bool,
+    /// The id the bridge registers for `evm_token` on `chain_id` when the
+    /// callback was read: [`USDC_ECC_ID`] or [`NACKL_ECC_ID`]. `None`: the
+    /// bridge lists no token for it now.
+    pub token_id: Option<u32>,
     /// Hash of the bridge transaction that took the callback, when known.
     pub callback_tx: Option<String>,
     /// That transaction's exit code, when it has one.
@@ -129,7 +130,8 @@ pub struct RecoveryDetails {
 pub enum VoucherOutcome {
     /// There is no voucher.
     Absent,
-    /// The voucher's original callback was found and succeeded.
+    /// The callback of the voucher's latest deploy was found, succeeded and
+    /// paid the deposit.
     Credited,
     /// The voucher's original callback was found and failed: nothing was
     /// minted, a new `finalizeDeposit` cannot mint either, and the deposit
@@ -137,6 +139,12 @@ pub enum VoucherOutcome {
     CallbackFailed(RecoveryDetails),
     /// The voucher exists, but its original callback was not found.
     Unconfirmed,
+    /// The voucher's callback found that the bridge could not pay the deposit
+    /// (an unregistered token, 241, or less NACKL locked for the chain than
+    /// the deposit, 236) and released the voucher: nothing was minted, the
+    /// voucher deletes itself, and the deposit can be finalized again once it
+    /// is gone. Nothing is sent while it is there.
+    Released,
 }
 
 /// How a send, or the reconciliation of a saved attempt, ended.
@@ -194,18 +202,40 @@ pub enum Prepared {
     WalletShort { reason: String },
 }
 
-/// The voucher's original callback into the bridge: the message the voucher's
-/// successful constructor sent, and the bridge transaction that took it. It
-/// exists only once that transaction is found: while the message or its
-/// transaction is not visible, [`WalletRead::voucher_callback`] answers
-/// `Ok(None)`, never a `Callback`.
+/// The bridge's USDC currency.
+pub const USDC_ECC_ID: u32 = 3;
+/// The bridge's NACKL currency: locked on the bridge by a withdrawal and
+/// unlocked by a deposit, never minted on Acki Nacki.
+pub const NACKL_ECC_ID: u32 = 1;
+
+/// What the bridge transaction that took a voucher's callback did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallbackOutcome {
+    /// It succeeded and paid the deposit: none of the messages it sent went
+    /// back to the voucher.
+    Paid,
+    /// It succeeded and sent the voucher `release`: the bridge could not pay
+    /// the deposit (an unregistered token, 241, or less NACKL locked for the
+    /// chain than the deposit, 236). Nothing was minted; the voucher deletes
+    /// itself, and the deposit can be finalized again once it is gone.
+    Released,
+    /// It was aborted or has a non-zero exit code: nothing was paid, and the
+    /// voucher stays spent.
+    Failed,
+}
+
+/// The callback into the bridge of the voucher's latest deploy: the message
+/// the voucher's constructor sent, and the bridge transaction that took it.
+/// It exists only once that transaction is found and, for one that
+/// succeeded, once what it sent is visible: until then
+/// [`WalletRead::voucher_callback`] answers `Ok(None)`, never a `Callback`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Callback {
-    /// `true` only for a bridge transaction that was found, is not aborted and
-    /// has exit code zero; `false` only for one that was found and is aborted
-    /// or has a non-zero exit code. A failed callback leads the bridge owner
-    /// to mint by hand, so `false` is never a guess.
-    pub success: bool,
+    /// Read from the bridge transaction: [`CallbackOutcome::Failed`] only for
+    /// one found aborted or with a non-zero exit code, the others only for
+    /// one found not aborted with exit code zero, by what it sent. A failed
+    /// callback leads the bridge owner to pay by hand, so it is never a guess.
+    pub outcome: CallbackOutcome,
     /// Decoded from the callback message's body.
     pub details: RecoveryDetails,
 }
@@ -253,19 +283,19 @@ pub trait WalletRead: Send + Sync {
     /// which is never "no voucher".
     async fn voucher_active(&self, id: &DepositIdentity) -> Result<bool, RelayerError>;
 
-    /// The voucher's original callback: the outbound message of the
-    /// successful constructor of this very voucher, and the bridge
-    /// transaction that took it, followed from the voucher's own account. It
-    /// is chosen by where it comes from, never by method name or selector; its
+    /// The callback of the voucher's latest deploy: the voucher's account is
+    /// deployed again after the bridge released it, and only its latest
+    /// deploy speaks for the voucher there now. The callback is the outbound
+    /// message of that deploy's transaction to the bridge, followed from the
+    /// voucher's own account, never chosen by method name or selector; its
     /// details are decoded from that message's body.
     ///
     /// `Ok(Some(_))` only once the bridge transaction that took the message is
-    /// found, with [`Callback::success`] read from that transaction: `true`
-    /// for one not aborted with exit code zero, `false` for one aborted or
-    /// with a non-zero exit code. `Ok(None)`: the message, or its bridge
-    /// transaction, is not found (yet). A message found whose transaction is
-    /// not visible, or is not aborted and reports no exit code, is
-    /// `Ok(None)`, never a callback judged either way.
+    /// found, with [`Callback::outcome`] read from it. `Ok(None)`: no deploy,
+    /// the message, or its bridge transaction is not found (yet); a bridge
+    /// transaction not aborted that reports no exit code, or a successful one
+    /// whose messages are not visible, is `Ok(None)` too, never a callback
+    /// judged either way.
     async fn voucher_callback(
         &self,
         id: &DepositIdentity,
@@ -323,10 +353,10 @@ pub trait WalletRead: Send + Sync {
     ///    `attempt.expire_unix`;
     /// 2. then the whole transaction history of `attempt.wallet` (the wallet
     ///    saved with the attempt, whatever wallet is configured now) is read
-    ///    over the window from [`history_since`] (an hour before `reserved_unix`) to
-    ///    `expire_unix + PAST_EXPIRY_SECS`, both ends inclusive, and the index
-    ///    time that history was read at is also more than [`PAST_EXPIRY_SECS`]
-    ///    past `expire_unix`;
+    ///    over the window from [`history_since`] (an hour before
+    ///    `reserved_unix`) to `expire_unix + PAST_EXPIRY_SECS`, both ends
+    ///    inclusive, and the index time that history was read at is also more
+    ///    than [`PAST_EXPIRY_SECS`] past `expire_unix`;
     /// 3. it has no transaction for `attempt.message_id`.
     ///
     /// The other order is wrong: the index can catch up between the two

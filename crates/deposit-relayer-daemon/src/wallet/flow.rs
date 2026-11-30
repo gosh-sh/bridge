@@ -14,8 +14,8 @@ use deposit_receipt::check_message_size;
 use tracing::debug;
 
 use super::{
-    history_since, AttemptFate, Prepared, RecoveryDetails, SendAnswer, Settled, SignedSend,
-    VoucherOutcome, WalletIo, WalletRead,
+    history_since, AttemptFate, CallbackOutcome, Prepared, RecoveryDetails, SendAnswer, Settled,
+    SignedSend, VoucherOutcome, WalletIo, WalletRead, NACKL_ECC_ID, USDC_ECC_ID,
 };
 use crate::{
     error::RelayerError, state::WalletAttempt, supported_chains::supported_deposit_chain_name,
@@ -54,10 +54,10 @@ async fn active_voucher_outcome(
             d.deposit_id, d.evm_bridge, d.chain_id, id.deposit_id, id.contract_addr, id.chain_id,
         )));
     }
-    Ok(if callback.success {
-        VoucherOutcome::Credited
-    } else {
-        VoucherOutcome::CallbackFailed(callback.details)
+    Ok(match callback.outcome {
+        CallbackOutcome::Paid => VoucherOutcome::Credited,
+        CallbackOutcome::Released => VoucherOutcome::Released,
+        CallbackOutcome::Failed => VoucherOutcome::CallbackFailed(callback.details),
     })
 }
 
@@ -283,6 +283,9 @@ async fn read_after_wallet_tx(
         (Seen::CallbackFailed, VoucherOutcome::Credited) => {
             "the voucher's callback reads as successful"
         },
+        (Seen::CallbackFailed, VoucherOutcome::Released) => {
+            "the voucher's callback reads as having released it"
+        },
         (_, outcome) => return Ok(Followed::Fate(AttemptFate::Voucher(outcome))),
     };
     let shows = match seen {
@@ -318,10 +321,11 @@ enum Seen {
 /// deploy and callback are not visible, the voucher is read last: its own
 /// callback, found, closes the attempt as [`AttemptFate::Voucher`], whoever's
 /// message deployed the voucher: with [`VoucherOutcome::Credited`] when it
-/// succeeded, and with [`VoucherOutcome::CallbackFailed`] and its details when
-/// it failed, because the voucher is spent then and no later send can mint
-/// for the deposit; the bridge owner needs those details. A callback not
-/// found, no voucher, and a read of it that fails leave the attempt in doubt.
+/// paid the deposit, and with [`VoucherOutcome::CallbackFailed`] and its
+/// details when it failed, because the voucher is spent then and no later send
+/// can mint for the deposit; the bridge owner needs those details. A callback
+/// not found, one that released the voucher, no voucher, and a read of it that
+/// fails leave the attempt in doubt.
 /// Reads that disagree stay in doubt without this look.
 pub async fn resolve(
     io: &dyn WalletRead,
@@ -357,7 +361,9 @@ pub async fn resolve(
         Ok(outcome @ (VoucherOutcome::Credited | VoucherOutcome::CallbackFailed(_))) => {
             return Ok(AttemptFate::Voucher(outcome))
         },
-        Ok(VoucherOutcome::Absent | VoucherOutcome::Unconfirmed) => {},
+        // A released voucher deletes itself and a later send may mint:
+        // whether this attempt's message ran is still open.
+        Ok(VoucherOutcome::Absent | VoucherOutcome::Unconfirmed | VoucherOutcome::Released) => {},
         Err(e) => debug!(
             deposit_id = attempt.deposit_id,
             error = %e,
@@ -370,34 +376,16 @@ pub async fn resolve(
 }
 
 /// The text for the bridge owner when the voucher's callback failed: the
-/// deposit, the payout the callback carried and the recovery function by
-/// token. It states what was observed; it cannot tell whether the deposit was
-/// paid out by hand already, and says so.
+/// deposit, the payout the callback carried, and the recovery function by
+/// token. USDC has one, `mintAndSendBridged`. NACKL has none: it is unlocked on
+/// Acki Nacki from what the bridge holds locked for the chain, never minted,
+/// and `mintAndSendTokenBridged` refuses it. A token the bridge does not
+/// register now gets none named. The text states what was observed; it
+/// cannot tell whether the deposit was paid out by hand already, and says so.
 pub fn recovery_message(d: &RecoveryDetails) -> String {
     let network = match supported_deposit_chain_name(d.chain_id) {
         Some(name) => format!("chain {} ({name})", d.chain_id),
         None => format!("chain {}", d.chain_id),
-    };
-    let function = mint_function(d);
-    let (token, call) = if d.usdc {
-        (
-            format!("USDC (EVM token {})", d.evm_token),
-            format!(
-                "{function}(recipient, value, nonce, chainId) with that recipient, value {}, \
-                 chainId {} and",
-                d.amount, d.chain_id
-            ),
-        )
-    } else {
-        (
-            format!("EVM token {}", d.evm_token),
-            format!(
-                "{function}(recipient, value, nonce, chainId, tokenId) with that recipient, value \
-                 {}, chainId {}, the tokenId the bridge registered for that token on that chain \
-                 and",
-                d.amount, d.chain_id
-            ),
-        )
     };
     // A failed callback's transaction was aborted; its exit code is named
     // only when it is not zero.
@@ -409,26 +397,47 @@ pub fn recovery_message(d: &RecoveryDetails) -> String {
         Some(tx) => format!(" The callback's transaction {tx} {aborted}."),
         None => format!(" The callback's transaction {aborted}."),
     };
-    format!(
-        "The voucher's callback failed. Before minting, check the record of recovery mints for an \
-         earlier manual payout of this deposit. The callback minted nothing, and a new \
-         finalizeDeposit cannot mint for this deposit: its voucher is spent. A recovery mint does \
-         not record the depositId, so this message reads the same after a payout. Look the \
-         deposit up in that record by network, EVM bridge address and depositId, and after \
-         minting record the payout under the same three: {network}, EVM bridge {}, depositId {}. \
-         The callback carried recipient {}, amount {} in the token's smallest unit, of \
-         {token}.{why} Recovery function: {call} nonce one above the bridge's current mint nonce.",
+    let carried = format!(
+        "{network}, EVM bridge {}, depositId {}. The callback carried recipient {}, amount {} in \
+         the token's smallest unit, of",
         d.evm_bridge, d.deposit_id, d.recipient, d.amount,
-    )
+    );
+    match d.token_id {
+        Some(USDC_ECC_ID) => format!(
+            "The voucher's callback failed. Before minting, check the record of recovery mints \
+             for an earlier manual payout of this deposit. The callback minted nothing, and a new \
+             finalizeDeposit cannot mint for this deposit: its voucher is spent. A recovery mint \
+             does not record the depositId, so this message reads the same after a payout. Look \
+             the deposit up in that record by network, EVM bridge address and depositId, and \
+             after minting record the payout under the same three: {carried} USDC (EVM token \
+             {}).{why} Recovery function: mintAndSendBridged(recipient, value, nonce, chainId) \
+             with that recipient, value {}, chainId {} and nonce one above the bridge's current \
+             mint nonce.",
+            d.evm_token, d.amount, d.chain_id,
+        ),
+        Some(NACKL_ECC_ID) => format!(
+            "The voucher's callback failed. Nothing was paid, and a new finalizeDeposit cannot \
+             pay this deposit: its voucher is spent. The deposit is {carried} NACKL (EVM token \
+             {}).{why} No recovery mint: NACKL is unlocked on Acki Nacki from what the bridge \
+             holds locked for the chain, never minted, mintAndSendTokenBridged refuses NACKL, and \
+             this version of the bridge has no call that pays the deposit out by hand. Its NACKL \
+             stays burned on the EVM chain and locked on the Acki Nacki bridge.",
+            d.evm_token,
+        ),
+        _ => format!(
+            "The voucher's callback failed. Nothing was paid, and a new finalizeDeposit cannot \
+             pay this deposit: its voucher is spent. The deposit is {carried} EVM token {}, which \
+             the bridge does not register for chain {} now, so no recovery function is named: \
+             check the token's registration before paying anything.{why}",
+            d.evm_token, d.chain_id,
+        ),
+    }
 }
 
-/// The bridge owner's recovery mint for the token the callback carried.
-pub fn mint_function(d: &RecoveryDetails) -> &'static str {
-    if d.usdc {
-        "mintAndSendBridged"
-    } else {
-        "mintAndSendTokenBridged"
-    }
+/// The bridge owner's recovery mint for the token the callback carried:
+/// only USDC has one.
+pub fn mint_function(d: &RecoveryDetails) -> Option<&'static str> {
+    (d.token_id == Some(USDC_ECC_ID)).then_some("mintAndSendBridged")
 }
 
 #[cfg(test)]

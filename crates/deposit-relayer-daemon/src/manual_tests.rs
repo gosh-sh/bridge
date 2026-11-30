@@ -14,7 +14,8 @@ use super::*;
 use crate::{
     wallet::{
         fake::{identity_arg, witness_arg, FakeWalletIo, FakeWalletRead, FAKE_EXPIRE_UNIX},
-        BridgeTx, Callback, LocalRun, RecoveryDetails, SendAnswer, Settled,
+        BridgeTx, Callback, CallbackOutcome, LocalRun, RecoveryDetails, SendAnswer, Settled,
+        USDC_ECC_ID,
     },
     witness::MockWitnessBuilder,
 };
@@ -176,7 +177,11 @@ fn deposit_arg(deposit_id: u64) -> String {
 /// [`AMOUNT`] to [`RECIPIENT`].
 fn callback(deposit_id: u64, success: bool) -> Callback {
     Callback {
-        success,
+        outcome: if success {
+            CallbackOutcome::Paid
+        } else {
+            CallbackOutcome::Failed
+        },
         details: RecoveryDetails {
             chain_id: CHAIN_ID,
             evm_bridge: EVM_BRIDGE,
@@ -184,7 +189,7 @@ fn callback(deposit_id: u64, success: bool) -> Callback {
             recipient: format!("0:{:064x}", RECIPIENT),
             amount: u128::from(AMOUNT),
             evm_token: EVM_TOKEN,
-            usdc: true,
+            token_id: Some(USDC_ECC_ID),
             callback_tx: Some("cc".repeat(32)),
             callback_exit_code: Some(235),
         },
@@ -813,6 +818,29 @@ async fn finalize_one_after_a_failed_callback_neither_sends_nor_succeeds() {
     assert!(needs_owner(&err, 8), "{err:?}");
     assert_eq!(io.calls(), ["voucher_active", "voucher_callback"]);
     sent_nothing(&external, Some(&io));
+}
+
+/// The bridge released the deposit's voucher: nothing was credited, the
+/// owner has nothing to pay by hand, and the deposit is sent again once the
+/// voucher is gone and the bridge can pay it.
+#[tokio::test]
+async fn finalize_one_on_a_released_voucher_neither_sends_nor_succeeds() {
+    let w = external_witness(7);
+    let read = FakeWalletRead::new();
+    read.answer_voucher_active(Ok(true))
+        .answer_voucher_callback(Ok(Some(Callback {
+            outcome: CallbackOutcome::Released,
+            details: callback(7, true).details,
+        })));
+    let external = FakeExternal::new().block_accepted(Ok(true));
+    let err = run(&w, &read, None, &external).await.unwrap_err();
+    assert!(!matches!(err, RelayerError::NeedsOwner(_)), "{err:?}");
+    let t = text(&err);
+    assert!(
+        t.contains("released its voucher") && t.contains("Nothing was credited"),
+        "{t}"
+    );
+    sent_nothing(&external, None);
 }
 
 #[tokio::test]

@@ -42,8 +42,8 @@ use tvm_client::{
 };
 
 use super::{
-    history_since, BridgeTx, Callback, LocalRun, RecoveryDetails, SendAnswer, Settled, SignedSend,
-    WalletIo, WalletRead, PAST_EXPIRY_SECS,
+    history_since, BridgeTx, Callback, CallbackOutcome, LocalRun, RecoveryDetails, SendAnswer,
+    Settled, SignedSend, WalletIo, WalletRead, PAST_EXPIRY_SECS, USDC_ECC_ID,
 };
 use crate::{
     error::RelayerError,
@@ -73,9 +73,6 @@ pub const NODE_BLOCKCHAIN_CONFIG_JSON: &str = include_str!("../../an/blockchain.
 /// only with at least 30 seconds of that left, after the wallet's local run
 /// and a durable save of the attempt.
 pub const WALLET_MESSAGE_LIFETIME_SECS: u64 = 120;
-
-/// The bridge's USDC currency, the only deposit token this bridge registers.
-const USDC_ECC_ID: u32 = 3;
 
 /// `sendTransaction` flags: the wallet pays the forwarding fee on top of the
 /// value.
@@ -694,12 +691,15 @@ impl<C: IAckiNacki> SdkWalletRead<C> {
         .map_err(|e| sdk_err("decode the voucher's callback by the bridge's ABI", e))?;
         let v = decoded.value.unwrap_or(Value::Null);
         let chain_id = to_u64(uint(&v, "chainId")?, "chainId")?;
-        let evm_token = match decoded.name.as_str() {
-            "confirmTokenDeposit" => to_address(uint(&v, "evmToken")?, "evmToken")?,
+        let (evm_token, token_id) = match decoded.name.as_str() {
+            "confirmTokenDeposit" => {
+                let token = to_address(uint(&v, "evmToken")?, "evmToken")?;
+                (token, self.registered_token(chain_id, token).await?)
+            },
             // The callback of an earlier voucher names no token: the bridge
             // paid the USDC it registered for the chain, an association that
             // never changes once made.
-            "confirmDeposit" => self.registered_usdc(chain_id).await?,
+            "confirmDeposit" => (self.registered_usdc(chain_id).await?, Some(USDC_ECC_ID)),
             other => {
                 return Err(RelayerError::other(format!(
                     "the voucher's callback to the bridge is {other}, not confirmTokenDeposit"
@@ -714,12 +714,39 @@ impl<C: IAckiNacki> SdkWalletRead<C> {
             amount: u128::try_from(uint(&v, "amount")?)
                 .map_err(|_| RelayerError::other("the callback's amount does not fit a uint128"))?,
             evm_token,
-            // This bridge registers no deposit token but USDC: setBridgeToken
-            // takes only USDC_ECC_ID.
-            usdc: true,
+            token_id,
             callback_tx: Some(hex::encode(callback.tx_hash)),
             callback_exit_code: callback.exit_code,
         })
+    }
+
+    /// The id the bridge registers for `token` on `chain_id`, `None` when it
+    /// lists no token for it; an answer that cannot be read is an `Err`.
+    async fn registered_token(
+        &self,
+        chain_id: u64,
+        token: Address,
+    ) -> Result<Option<u32>, RelayerError> {
+        let config = self
+            .client
+            .run_getter(
+                &self.bridge.to_string(),
+                "getTokenDepositConfig",
+                json!({ "chainId": chain_id.to_string(), "evmToken": format!("{token:#x}") }),
+            )
+            .await?;
+        match config.get("listed").and_then(Value::as_bool) {
+            Some(true) => {
+                let id = uint(&config, "tokenId")?;
+                u32::try_from(id)
+                    .map(Some)
+                    .map_err(|_| RelayerError::other(format!("tokenId {id} does not fit a u32")))
+            },
+            Some(false) => Ok(None),
+            None => Err(RelayerError::other(format!(
+                "getTokenDepositConfig answered without a readable listed: {config}"
+            ))),
+        }
     }
 
     async fn registered_usdc(&self, chain_id: u64) -> Result<Address, RelayerError> {
@@ -830,10 +857,12 @@ impl<C: IAckiNacki + 'static> WalletRead for SdkWalletRead<C> {
         Ok(info.is_some_and(|i| i.active))
     }
 
-    /// The voucher's history, oldest first; its first transaction that is
-    /// not aborted and sends an internal message to the bridge is its
-    /// constructor's (a voucher has no other function that sends anything);
-    /// that message's transaction at the bridge, read strictly; and the
+    /// The voucher's history, newest first, to its latest deploy that was not
+    /// aborted; that transaction's internal message to the bridge, the
+    /// constructor's callback (a voucher's `release` also sends the bridge
+    /// what it holds, but is no deploy); the bridge transaction that took it,
+    /// read strictly; for a successful one, the messages it sent, read
+    /// strictly, one back to the voucher being its `release`; and the
     /// message's body. The callback is judged only on a transaction with an
     /// exit code or an abort.
     async fn voucher_callback(
@@ -845,38 +874,57 @@ impl<C: IAckiNacki + 'static> WalletRead for SdkWalletRead<C> {
             .client
             .account_transactions(&voucher, 0, u64::MAX)
             .await?;
-        for tx in history
+        let Some(deploy) = history
             .transactions
             .iter()
-            .filter(|t| !t.aborted && !t.out_message_ids.is_empty())
-        {
-            let children = self
-                .client
-                .get_internal_children_strict(&tx.tx_hash)
-                .await?;
-            let Some(callback) = children.iter().find(|c| self.is_bridge(&c.dst)) else {
-                continue;
-            };
-            let Some(outcome) = &callback.outcome else {
-                return Ok(None);
-            };
-            let Some(success) = judged(outcome) else {
-                return Ok(None);
-            };
-            let Some(body) = self
-                .client
-                .get_message(&callback.message_id)
-                .await?
-                .and_then(|m| m.body_base64)
-            else {
-                return Ok(None);
-            };
-            return Ok(Some(Callback {
-                success,
-                details: self.recovery_details(&body, outcome).await?,
-            }));
-        }
-        Ok(None)
+            .rev()
+            .find(|t| t.deploy && !t.aborted)
+        else {
+            return Ok(None);
+        };
+        let children = self
+            .client
+            .get_internal_children_strict(&deploy.tx_hash)
+            .await?;
+        let Some(callback) = children.iter().find(|c| self.is_bridge(&c.dst)) else {
+            return Ok(None);
+        };
+        let Some(outcome) = &callback.outcome else {
+            return Ok(None);
+        };
+        let callback_outcome = match judged(outcome) {
+            None => return Ok(None),
+            Some(false) => CallbackOutcome::Failed,
+            Some(true) => {
+                let sent = self
+                    .client
+                    .get_internal_children_strict(&outcome.tx_hash)
+                    .await?;
+                if sent.is_empty() {
+                    return Ok(None);
+                }
+                if sent
+                    .iter()
+                    .any(|m| is_account(&m.dst, voucher.account_id()))
+                {
+                    CallbackOutcome::Released
+                } else {
+                    CallbackOutcome::Paid
+                }
+            },
+        };
+        let Some(body) = self
+            .client
+            .get_message(&callback.message_id)
+            .await?
+            .and_then(|m| m.body_base64)
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Callback {
+            outcome: callback_outcome,
+            details: self.recovery_details(&body, outcome).await?,
+        }))
     }
 
     /// The message by its id first, accepted only when its destination is

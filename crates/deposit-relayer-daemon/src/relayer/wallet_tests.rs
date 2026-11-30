@@ -23,7 +23,8 @@ use crate::{
     submitter::{AnInterfaceSubmitter, AnSubmitConfig, MockAnSubmitter},
     wallet::{
         fake::{FakeWalletIo, FakeWalletRead},
-        BridgeTx, Callback, LocalRun, RecoveryDetails, SendAnswer, Settled, SignedSend,
+        BridgeTx, Callback, CallbackOutcome, LocalRun, RecoveryDetails, SendAnswer, Settled,
+        SignedSend, USDC_ECC_ID,
     },
     witness::{DepositWitness, MockWitnessBuilder},
 };
@@ -286,7 +287,11 @@ fn found_and_credited(read: &FakeWalletRead) {
 
 fn callback(deposit: &DepositEvent, success: bool) -> Callback {
     Callback {
-        success,
+        outcome: if success {
+            CallbackOutcome::Paid
+        } else {
+            CallbackOutcome::Failed
+        },
         details: RecoveryDetails {
             chain_id: deposit.source_chain_id,
             evm_bridge: deposit.source_contract,
@@ -294,7 +299,7 @@ fn callback(deposit: &DepositEvent, success: bool) -> Callback {
             recipient: format!("0:{}", "77".repeat(32)),
             amount: 1_000_000,
             evm_token: deposit.token,
-            usdc: true,
+            token_id: Some(USDC_ECC_ID),
             callback_tx: Some("cc".repeat(32)),
             callback_exit_code: Some(235),
         },
@@ -1249,7 +1254,11 @@ async fn a_released_send_waits_a_minute_doubling_with_each_release_up_to_15_minu
         assert_eq!(io.sent_message_ids().len(), sends + 1, "at {wait} s");
     }
     assert!(r.state().parked_deposit_ids.is_empty());
-    assert_eq!(r.state().wallet_sends_for(0), 1, "the last send is still open");
+    assert_eq!(
+        r.state().wallet_sends_for(0),
+        1,
+        "the last send is still open"
+    );
 }
 
 #[tokio::test]
@@ -1590,6 +1599,36 @@ async fn an_active_voucher_on_the_wallet_path_with_a_failed_callback_is_parked_n
     assert!(io.sent_message_ids().is_empty());
     // The anchor is not needed for a verdict by the voucher.
     assert_eq!(stand.submitter.calls(), ["is_finalized"]);
+}
+
+/// The bridge could not pay the deposit and released its voucher: nothing
+/// was credited, and the voucher deletes itself. The deposit waits for that,
+/// neither finalized nor parked, and nothing is sent while the voucher is
+/// there.
+#[tokio::test]
+async fn an_active_voucher_on_the_wallet_path_whose_callback_released_it_waits() {
+    let d = deposit(0, WALLET_LOG);
+    let stand = Stand::with_deposits([d.clone()]);
+    stand.submitter.seed_finalized(0);
+    let io = Arc::new(FakeWalletIo::new(WALLET_A));
+    io.answer_voucher_active(Ok(true))
+        .answer_voucher_callback(Ok(Some(Callback {
+            outcome: CallbackOutcome::Released,
+            details: callback(&d, true).details,
+        })));
+    let mut r = stand.sending(&io, CAP);
+    match r.tick().await.unwrap() {
+        TickOutcome::WalletWaiting {
+            deposit_id: 0,
+            reason,
+        } => assert!(reason.contains("released"), "{reason}"),
+        other => panic!("expected WalletWaiting(0), got {other:?}"),
+    }
+    let s = stand.on_disk();
+    assert!(s.parked_deposit_ids.is_empty());
+    assert_eq!(s.last_finalized_deposit_id, None);
+    assert!(s.outstanding(0).is_some());
+    assert!(io.sent_message_ids().is_empty());
 }
 
 #[tokio::test]

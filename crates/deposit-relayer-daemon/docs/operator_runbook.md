@@ -492,7 +492,7 @@ has, the later one holds (`relayer/wallet_path.rs`).
 | its send was refused by the wallet | the message's expiry plus 60 seconds (`PAST_EXPIRY_SECS`) |
 | its send was given back: it was confirmed never to have run | 60 seconds, doubling for each give-back in a row, up to 15 minutes (`RELEASED_SEND_WAIT_SECS`, `RELEASED_SEND_MAX_WAIT_SECS`) |
 | its recorded send is still in doubt (a send the node did not take is one), or reading what it led to failed | 30 seconds (`IN_DOUBT_WAIT_SECS`) |
-| its voucher exists and the callback is not found, its voucher could not be read, or the checks before a send could not run (a read or the signing failed, or a message signed anew still expires too soon) | 60 seconds (`NO_VERDICT_WAIT_SECS`) |
+| its voucher exists and the callback is not found or released the voucher, its voucher could not be read, or the checks before a send could not run (a read or the signing failed, or a message signed anew still expires too soon) | 60 seconds (`NO_VERDICT_WAIT_SECS`) |
 
 **What the node's answer means.** A node's answer to a send is not final until the message has expired.
 "This message was never executed" is concluded from the node's index: the index time is past the message's
@@ -510,22 +510,30 @@ deposits go on, each retry of that deposit warns with the message id, the wallet
 recorded with it, so it can be settled after a restart, and with another wallet configured. The index can lack
 a transaction for good: while a send stays in doubt because the wallet's transaction, the bridge's or the
 voucher's are not visible, each later look at it also reads the deposit's voucher, whoever's message deployed
-it. A voucher whose own callback succeeded closes the send as settled (`already_finalized`); one whose own
+it. A voucher whose callback paid the deposit closes the send as settled (`already_finalized`); one whose
 callback failed closes it too and parks the deposit for the bridge owner (`needs_owner`, §11), because the
-voucher is spent and no later send can mint. A callback not found, no voucher, or a read of it that fails
-leaves the send open.
+voucher is spent and no later send can mint. A callback not found, one that released the voucher, no
+voucher, or a read of it that fails leaves the send open.
 
 **Without a wallet.** The deposit goes to `wallet_deposit_ids` (`wallet_needed`, `deposit_relayer_wallet_deposits`),
 the cursor moves on, and the next start with a wallet and a non-zero cap queues it again.
 
 **What an existing voucher means.** Before a send, and in `finalize-one`, the deposit's voucher is read. A
-voucher alone is not a credit: its callback is read as well. Three results:
+voucher alone is not a credit: its callback is read as well, the one of the voucher's latest deploy. The
+bridge deletes a voucher it releases, and a later `finalizeDeposit` deploys it at the same address again, so
+only the latest deploy speaks for the voucher there now. Four results:
 
-1. *Credited*: the callback succeeded. `finalize-one` exits 0 and prints that the deposit is credited.
-2. *The callback failed*: nothing was minted and a new `finalizeDeposit` cannot mint. The deposit needs the
+1. *Credited*: the callback succeeded and paid the deposit. `finalize-one` exits 0 and prints that the deposit
+   is credited.
+2. *The callback failed*: nothing was paid and a new `finalizeDeposit` cannot pay. The deposit needs the
    bridge owner (§11); `finalize-one` exits non-zero and prints the text for the owner, and the daemon parks the
    deposit (`needs_owner`).
-3. *Credit not confirmed*: the voucher exists but its callback is not found yet. The daemon waits
+3. *Released*: the callback succeeded but the bridge could not pay the deposit (its token is not registered,
+   241, or less NACKL is locked for its chain than the deposit, 236) and told the voucher to delete itself.
+   Nothing was paid, and there is nothing for the owner to pay by hand. The daemon waits (`wallet_waiting`)
+   and sends again once the voucher is gone; the bridge refuses that send for free while it still cannot pay
+   (§5). `finalize-one` exits non-zero, says the voucher was released, and sends nothing.
+4. *Credit not confirmed*: the voucher exists but its callback is not found yet. The daemon waits
    (`wallet_waiting`); `finalize-one` exits non-zero and says to run it again in a few minutes. It sends
    nothing in the meantime.
 
@@ -584,20 +592,31 @@ test in `src/wallet/sdk_tests.rs` pins its `gas_credit`, `gas_limit` and gas pri
 
 ## 11. The voucher's callback failed: the recovery mint
 
-A voucher whose callback failed has consumed the deposit's identity and minted nothing. A new `finalizeDeposit`
-cannot mint for it. The relayer prints a text that starts "The voucher's callback failed." (`needs_owner` in the
-daemon, an error of `finalize-one`), built from the callback's own message: the recipient, the amount in the
-token's smallest unit, the EVM token, the chain, the EVM bridge address, the `depositId`, and that the
-callback's transaction was aborted, naming that transaction when it is known and its exit code when it is not
-zero. It parks the deposit; `finalize-one` cannot help. The daemon reads a voucher's callback only for a
-deposit on the wallet path. For a deposit an external message carries, the daemon reports an active voucher as `already_finalized` even if its callback failed; `finalize-one` on that
-deposit, or the CLI's exit 37, shows the failure.
+A voucher whose callback failed has consumed the deposit's identity and paid nothing. A new `finalizeDeposit`
+cannot pay for it. (A callback that released the voucher is not this case: nothing is owed by hand, and the
+deposit is finalized again once the voucher is gone, §10.) The relayer prints a text that starts "The
+voucher's callback failed." (`needs_owner` in the daemon, an error of `finalize-one`), built from the
+callback's own message: the recipient, the amount in the token's smallest unit, the EVM token, the chain, the
+EVM bridge address, the `depositId`, and that the callback's transaction was aborted, naming that transaction
+when it is known and its exit code when it is not zero. The token is the one the bridge registers for that
+EVM token on that chain when the callback is read. It parks the deposit; `finalize-one` cannot help. The
+daemon reads a voucher's callback this way only for a deposit on the wallet path. For a deposit an external
+message carries, the daemon counts an active voucher as finalized only once the payout behind its callback
+shows, or the bridge's `DepositFinalized` event for the deposit when the callback cannot be followed;
+otherwise it sends `finalizeDeposit` again, the repeat meets the voucher (exit 51) and is rejected
+with `confirmDeposit failed … needs the bridge owner`, and the deposit is retried and parked like any other
+rejection (§3). `finalize-one` on that deposit, or the CLI's exit 37, shows the failure.
 
-**Only the bridge owner can mint.** The recovery mint is for a confirmed failed callback of a spent voucher,
-and for USDC only: `mintAndSendBridged(recipient, value, nonce, chainId)` with the callback's recipient and
-value, the deposit's `chainId`, and a nonce one above the bridge's current mint nonce. It credits
-`getTotalBridged` the way `confirmDeposit` would have; ordinary `mintAndSend` does not. Check on chain that the
-callback failed before minting: the message is built from it, but the decision is the owner's.
+**Only the bridge owner can pay, and only USDC by a mint.** The recovery mint is for a confirmed failed
+callback of a spent voucher, and for USDC only: `mintAndSendBridged(recipient, value, nonce, chainId)` with
+the callback's recipient and value, the deposit's `chainId`, and a nonce one above the bridge's current mint
+nonce. It credits `getTotalBridged` the way `confirmDeposit` would have; ordinary `mintAndSend` does not. Check
+on chain that the callback failed before minting: the message is built from it, but the decision is the
+owner's. A NACKL deposit has no recovery mint, and the text says so: NACKL is unlocked on Acki Nacki from what
+the bridge holds locked for the chain, never minted, `mintAndSendTokenBridged` refuses NACKL, and this version
+of the bridge has no call that pays such a deposit out by hand. Its NACKL stays burned on the EVM chain and
+locked on the Acki Nacki bridge. For an EVM token the bridge does not register at the time, the text names no
+function: check the token's registration first.
 
 **Keep a record of recovery mints.** The message is printed again after a payout, because a recovery mint
 carries no `depositId`: neither the relayer nor the bridge can tell whether the deposit was already paid by

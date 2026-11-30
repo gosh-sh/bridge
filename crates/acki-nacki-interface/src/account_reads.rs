@@ -105,12 +105,20 @@ fn parse_account_transaction(node: &Value) -> Result<AccountTransaction> {
                 .ok_or_else(|| unreadable(what, &format!("{id}: out_msgs entry is not a string")))
         })
         .collect::<Result<Vec<_>>>()?;
+    let status = |field: &str| {
+        node.get(field)
+            .and_then(Value::as_str)
+            .ok_or_else(|| unreadable(what, &format!("{id}: no {field}")))
+    };
+    let (orig, end) = (status("orig_status_name")?, status("end_status_name")?);
+    let deploy = matches!(orig, "NonExist" | "Uninit") && end == "Active";
     Ok(AccountTransaction {
         tx_hash,
         now,
         aborted,
         in_message_id,
         out_message_ids,
+        deploy,
     })
 }
 
@@ -385,6 +393,8 @@ mod tests {
             "aborted": aborted,
             "in_msg": in_msg,
             "out_msgs": [format!("{:02x}", n + 1).repeat(32)],
+            "orig_status_name": "Active",
+            "end_status_name": "Active",
         } })
     }
 
@@ -437,6 +447,49 @@ mod tests {
         assert_eq!(history.transactions[2].in_message_id, None);
         assert_eq!(history.transactions[0].out_message_ids, ["02".repeat(32)]);
         assert_eq!(history.transactions[0].tx_hash, [1u8; 32]);
+    }
+
+    /// A deploy takes the account from `NonExist` or `Uninit` to `Active`. A
+    /// voucher's `release` takes it from `Active` to `NonExist`, and any other
+    /// call leaves it `Active`: neither is a deploy.
+    #[test]
+    fn a_transaction_is_a_deploy_only_from_nonexist_or_uninit_to_active() {
+        let node = |n: u8, orig: &str, end: &str| {
+            let mut v = tx_node(n, 100 + u64::from(n), false, json!(""));
+            v["node"]["orig_status_name"] = json!(orig);
+            v["node"]["end_status_name"] = json!(end);
+            v
+        };
+        let p = page(
+            vec![
+                node(1, "NonExist", "Active"),
+                node(2, "Uninit", "Active"),
+                node(3, "Active", "Active"),
+                node(4, "Active", "NonExist"),
+                node(5, "NonExist", "NonExist"),
+            ],
+            json!(1_791_000_000u64),
+            None,
+        );
+        let deploys: Vec<_> = read(&[p], 0, u64::MAX)
+            .unwrap()
+            .transactions
+            .iter()
+            .map(|t| t.deploy)
+            .collect();
+        assert_eq!(deploys, [true, true, false, false, false]);
+    }
+
+    /// Without the account's statuses a deploy cannot be told from any other
+    /// transaction: such an answer is unreadable, not "no deploy".
+    #[test]
+    fn a_transaction_without_its_account_statuses_is_unreadable() {
+        for field in ["orig_status_name", "end_status_name"] {
+            let mut v = tx_node(1, 100, false, json!(""));
+            v["node"].as_object_mut().unwrap().remove(field);
+            let p = page(vec![v], json!(1_791_000_000u64), None);
+            assert!(read(&[p], 0, u64::MAX).is_err(), "{field}");
+        }
     }
 
     #[test]

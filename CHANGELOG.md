@@ -85,14 +85,14 @@ assigns it when the release is tagged.
 - `eccBridge.finalizeDeposit` takes an external message for a receipt proof estimated at up to 500,000
   gas: 149 ERC-20 transfers of 157 bytes before the `Deposit`, 126 when it sits at the end of a large
   block (the size of the other logs decides, not only their number). A larger one needs a message from
-  a wallet, up to 10,000,000 gas and 64,852 base64 characters (`MAX_MESSAGE_BASE64`: a node's 64 KiB
+  a wallet, up to 10,000,000 gas and 64,916 base64 characters (`MAX_MESSAGE_BASE64`: a node's 64 KiB
   request less the fields tvm-sdk sends beside the message); beyond that no message finalizes it.
-  `deposit-relayer` records a deposit whose header and proof exceed 48,639 bytes as unprovable, and
+  `deposit-relayer` records a deposit whose header and proof exceed 48,687 bytes as unprovable, and
   `ackinacki-bridge` refuses it, before encoding anything; `deposit-relayer` retries, as `proof_failed`, a
   deposit whose message it cannot encode to measure.
 - `ackinacki-bridge deposit` exit 35 for a receipt check over 500,000 gas now says the operator's
   `deposit-relayer` wallet finalizes it (or anyone with `prove-one` and `finalize-one --an-wallet`); a
-  deposit no message can finalize (a check over 10,000,000 gas, or an external message over 64,852
+  deposit no message can finalize (a check over 10,000,000 gas, or an external message over 64,916
   base64 characters) also ends at exit 35, and gets no mint.
 - `deposit-relayer daemon` `--an-wallet` (`AN_WALLET`, `dapp_id::account_id`) with `--an-wallet-keys`
   (`AN_WALLET_KEYS`) sends such a deposit from an `UpdateCustodianMultisigWallet_v2` of one custodian,

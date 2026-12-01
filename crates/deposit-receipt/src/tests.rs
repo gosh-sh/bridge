@@ -320,17 +320,14 @@ fn request_len(body_len: usize) -> usize {
 }
 
 /// A node reads a request body of up to 64 KiB. The longest message the
-/// relayer and the CLI send fits it with today's token, and gives away at
-/// most a little room for a longer token: a message that would fit is not
-/// called too long.
+/// relayer and the CLI send fits it with today's token, and the next longer
+/// base64 does not: no message that would fit is called too long. A longer
+/// token makes the node refuse the request for free, and the deposit is tried
+/// again; a margin here would only make some deposits unprovable for good.
 #[test]
-fn the_longest_message_fits_one_request_with_little_room_to_spare() {
+fn the_longest_message_fills_one_request() {
     assert!(request_len(MAX_MESSAGE_BASE64) <= MAX_REQUEST_BODY);
-    assert!(
-        MAX_REQUEST_BODY - request_len(MAX_MESSAGE_BASE64) < 72,
-        "{} bytes of the request are left unused",
-        MAX_REQUEST_BODY - request_len(MAX_MESSAGE_BASE64)
-    );
+    assert!(request_len(MAX_MESSAGE_BASE64 + 4) > MAX_REQUEST_BODY);
     assert_eq!(
         MAX_MESSAGE_BASE64 % 4,
         0,
@@ -338,20 +335,20 @@ fn the_longest_message_fits_one_request_with_little_room_to_spare() {
     );
 }
 
-/// 48,639 bytes are 64,852 characters in base64: a payload of that size may
+/// 48,687 bytes are 64,916 characters in base64: a payload of that size may
 /// still fit, and one byte more cannot, whatever the rest of the message.
 #[test]
 fn a_payload_longer_in_base64_than_a_node_takes_is_refused_before_any_encoding() {
-    let at = witness(1, 100, 48_539, 0);
-    assert_eq!(at.payload_len(), 48_639);
+    let at = witness(1, 100, 48_587, 0);
+    assert_eq!(at.payload_len(), 48_687);
     assert_eq!(at.check_payload_size(), Ok(()));
 
-    let over = witness(1, 100, 48_540, 0);
-    assert_eq!(over.payload_len(), 48_640);
+    let over = witness(1, 100, 48_588, 0);
+    assert_eq!(over.payload_len(), 48_688);
     let reason = over.check_payload_size().unwrap_err();
     assert!(
-        reason.contains("48640 bytes")
-            && reason.contains("64856 characters in base64")
+        reason.contains("48688 bytes")
+            && reason.contains("64920 characters in base64")
             && reason.contains(&format!("over the {MAX_MESSAGE_BASE64} a node accepts")),
         "{reason}"
     );

@@ -733,11 +733,12 @@ pub const MAX_REQUEST_BODY: usize = 64 * 1024;
 /// [`MAX_REQUEST_BODY`] less the request's other fields. tvm-sdk's
 /// `send_message` puts beside the message its id, the thread id, the dapp and
 /// account ids of the destination and the block manager's token: 617 bytes
-/// with the token acki-nacki issues today. 67 more are left for a longer
-/// token, and the length is a multiple of 4, as every base64 length is. A
-/// request still too long is refused by the node for free, and the deposit is
-/// tried again: an error on this side, not a deposit called unprovable.
-pub const MAX_MESSAGE_BASE64: usize = 64_852;
+/// with the token acki-nacki issues today. The rest is the message, to the
+/// largest multiple of 4, as every base64 length is. No margin is kept for a
+/// longer token: the node refuses a request that is too long for free, and
+/// the deposit is tried again, while a margin would make deposits that fit
+/// unprovable for good.
+pub const MAX_MESSAGE_BASE64: usize = 64_916;
 
 async fn rpc<N, P, R>(
     provider: &P,

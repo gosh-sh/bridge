@@ -77,7 +77,7 @@ outcomes follow from the estimate `DepositWitness::estimated_gas` in
   `finalize-one --an-wallet`. `ackinacki-bridge` has no wallet path and ends
   such a deposit at exit 35.
 - **Over 10 000 000 gas: not finalizable.** No message can finalize it. A
-  message longer than 64 852 base64 characters (what one request to a node
+  message longer than 64 916 base64 characters (what one request to a node
   carries; about 260 transfers of 157 bytes by calculation, not measured end
   to end) is not finalizable either.
 

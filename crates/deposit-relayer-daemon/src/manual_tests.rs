@@ -704,7 +704,7 @@ async fn a_wallet_send_whose_outcome_stays_out_of_sight_ends_after_the_settle_ti
     assert!(
         t.contains(&format!("the wallet sent message {id}"))
             && t.contains(&hex::encode(WALLET_TX))
-            && t.contains("not visible yet"),
+            && t.contains("is not settled"),
         "{t}"
     );
     assert!(
@@ -716,6 +716,70 @@ async fn a_wallet_send_whose_outcome_stays_out_of_sight_ends_after_the_settle_ti
     assert!(!t.contains("do not run finalize-one"), "{t}");
     assert!(!t.contains("is credited"), "{t}");
     assert_eq!(io.sent_message_ids().len(), 1);
+}
+
+/// Once the wallet's transaction showed, the message has run: a read that
+/// fails while following it is not a message that may still run, and the
+/// error does not ask to wait for its expiry.
+#[tokio::test(start_paused = true)]
+async fn a_read_that_fails_after_the_wallets_transaction_showed_does_not_wait_for_expiry() {
+    let w = wallet_witness(8);
+    let io = FakeWalletIo::new(WALLET);
+    io.answer_send(SendAnswer::Accepted {
+        tx_hash: "ee".repeat(32),
+    })
+    .answer_await_sent(Ok(Some(WALLET_TX)))
+    .answer_bridge_tx(Err("the index is down"));
+    let t = text(
+        &run(&w, &io, Some(&io), &FakeExternal::new())
+            .await
+            .unwrap_err(),
+    );
+    let id = &io.sent_message_ids()[0];
+    assert!(
+        t.contains(&format!("the wallet sent message {id}"))
+            && t.contains(&hex::encode(WALLET_TX))
+            && t.contains("the index is down")
+            && t.contains("Run finalize-one again later"),
+        "{t}"
+    );
+    assert!(!t.contains("do not run finalize-one"), "{t}");
+    assert!(!t.contains("may still run"), "{t}");
+}
+
+/// Two reads that disagree leave the outcome in doubt; the error names the
+/// disagreement and does not call it something not visible yet.
+#[tokio::test(start_paused = true)]
+async fn a_wallet_send_whose_reads_disagree_says_so_after_the_settle_time() {
+    let w = wallet_witness(8);
+    let io = FakeWalletIo::new(WALLET);
+    io.answer_send(SendAnswer::Accepted {
+        tx_hash: "ee".repeat(32),
+    })
+    .answer_await_sent(Ok(Some(WALLET_TX)))
+    .answer_bridge_tx(Ok(Some(BridgeTx {
+        hash: BRIDGE_TX,
+        aborted: false,
+        exit_code: Some(0),
+    })))
+    .answer_settle(Ok(Some(Settled::CallbackFailed)))
+    // No voucher at the start and in the checks before the send; then one
+    // whose callback reads as successful.
+    .answer_voucher_active(Ok(false))
+    .answer_voucher_active(Ok(false))
+    .answer_voucher_active(Ok(true))
+    .answer_voucher_callback(Ok(Some(callback(8, true))));
+    let t = text(
+        &run(&w, &io, Some(&io), &FakeExternal::new())
+            .await
+            .unwrap_err(),
+    );
+    assert!(
+        t.contains("shows a voucher whose callback failed")
+            && t.contains("the voucher's callback reads as successful"),
+        "{t}"
+    );
+    assert!(!t.contains("not visible yet"), "{t}");
 }
 
 /// A wallet's transaction that did not show is not waited for: the message may

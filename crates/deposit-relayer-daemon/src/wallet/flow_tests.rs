@@ -1038,11 +1038,12 @@ fn the_recovery_message_names_the_function_by_token_and_asks_for_the_operators_r
             && m.contains("record the payout under the same three"),
         "{m}"
     );
-    // Why the callback failed: its transaction was aborted, with its exit code
+    // Why the callback failed: its transaction failed (aborted, or a non-zero
+    // exit code), with its exit code
     // when that is not zero, and the transaction when it is known.
     assert!(
         m.contains(&format!(
-            "The callback's transaction {} was aborted with exit code 235.",
+            "The callback's transaction {} failed with exit code 235.",
             "cc".repeat(32)
         )),
         "{m}"
@@ -1052,7 +1053,7 @@ fn the_recovery_message_names_the_function_by_token_and_asks_for_the_operators_r
         ..usdc_details()
     });
     assert!(
-        code_only.contains("The callback's transaction was aborted with exit code 235.")
+        code_only.contains("The callback's transaction failed with exit code 235.")
             && !code_only.contains("cc".repeat(32).as_str()),
         "{code_only}"
     );
@@ -1062,7 +1063,7 @@ fn the_recovery_message_names_the_function_by_token_and_asks_for_the_operators_r
     });
     assert!(
         tx_only.contains(&format!(
-            "The callback's transaction {} was aborted.",
+            "The callback's transaction {} failed.",
             "cc".repeat(32)
         )) && !tx_only.contains("exit code"),
         "{tx_only}"
@@ -1075,7 +1076,7 @@ fn the_recovery_message_names_the_function_by_token_and_asks_for_the_operators_r
     });
     assert!(
         aborted_at_zero.contains(&format!(
-            "The callback's transaction {} was aborted.",
+            "The callback's transaction {} failed.",
             "cc".repeat(32)
         )) && !aborted_at_zero.contains("exit code"),
         "{aborted_at_zero}"
@@ -1086,7 +1087,7 @@ fn the_recovery_message_names_the_function_by_token_and_asks_for_the_operators_r
         ..usdc_details()
     });
     assert!(
-        bare.contains("The callback's transaction was aborted.") && !bare.contains("exit code"),
+        bare.contains("The callback's transaction failed.") && !bare.contains("exit code"),
         "{bare}"
     );
     for text in [&code_only, &tx_only, &aborted_at_zero, &bare] {

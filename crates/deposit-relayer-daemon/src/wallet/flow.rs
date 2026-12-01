@@ -418,15 +418,15 @@ pub fn recovery_message(d: &RecoveryDetails) -> String {
         Some(name) => format!("chain {} ({name})", d.chain_id),
         None => format!("chain {}", d.chain_id),
     };
-    // A failed callback's transaction was aborted; its exit code is named
-    // only when it is not zero.
-    let aborted = match d.callback_exit_code {
-        Some(code) if code != 0 => format!("was aborted with exit code {code}"),
-        _ => "was aborted".to_owned(),
+    // A failed callback's transaction was aborted or exited with a code other
+    // than zero; the code is named only when it is not zero.
+    let failed = match d.callback_exit_code {
+        Some(code) if code != 0 => format!("failed with exit code {code}"),
+        _ => "failed".to_owned(),
     };
     let why = match &d.callback_tx {
-        Some(tx) => format!(" The callback's transaction {tx} {aborted}."),
-        None => format!(" The callback's transaction {aborted}."),
+        Some(tx) => format!(" The callback's transaction {tx} {failed}."),
+        None => format!(" The callback's transaction {failed}."),
     };
     let carried = format!(
         "{network}, EVM bridge {}, depositId {}. The callback carried recipient {}, amount {} in \

@@ -680,7 +680,18 @@ impl<'a> Deposit<'a> {
             Ok(ControlFlow::Continue(wallet_tx)) => {
                 match self.follow_wallet_tx(io, &wallet_tx, settle).await {
                     Ok(fate) => (fate, Some(wallet_tx)),
-                    Err(e) => return Err(unread(e)),
+                    // The wallet's transaction showed: the message ran, and
+                    // there is no expiry to wait for.
+                    Err(e) => {
+                        return Err(RelayerError::other(format!(
+                            "{}: the wallet sent message {} in its transaction {}, and reading \
+                             what it led to failed: {e}. The credit is not confirmed. Run \
+                             finalize-one again later: {RUN_AGAIN}",
+                            self.name(),
+                            msg.message_id,
+                            hex::encode(wallet_tx),
+                        )))
+                    },
                 }
             },
             Err(e) => return Err(unread(e)),
@@ -729,11 +740,12 @@ impl<'a> Deposit<'a> {
             AttemptFate::InDoubt {
                 reason,
             } => Err(match wallet_tx {
-                // The message ran in the wallet, and what it led to stayed out
-                // of sight for the whole settle time.
+                // The message ran in the wallet, and what it led to stayed in
+                // doubt for the whole settle time: out of sight, or two reads
+                // that disagree, as the reason says.
                 Some(wallet_tx) => RelayerError::other(format!(
                     "{}: the wallet sent message {} in its transaction {}, and what it led to is \
-                     not visible yet, {} seconds on: {reason}. The credit is not confirmed. Run \
+                     not settled, {} seconds on: {reason}. The credit is not confirmed. Run \
                      finalize-one again later: {RUN_AGAIN}",
                     self.name(),
                     msg.message_id,

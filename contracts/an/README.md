@@ -71,7 +71,7 @@ outcomes follow from the estimate `DepositWitness::estimated_gas` in
   a wallet earlier than its real cost requires.
 - **Over 500 000 and up to 10 000 000 gas (one transaction's limit): a message
   from a wallet.** An internal message from the operator's
-  `UpdateCustodianMultisigWallet_v2` calls `finalizeDeposit` with the same arguments and
+  `UpdateCustodianMultisigWallet` (1.x or `_v2` 2.x) calls `finalizeDeposit` with the same arguments and
   attaches the value that pays for the check. `deposit-relayer` sends it from its wallet
   (`--an-wallet`), or anyone can with `deposit-relayer prove-one` and
   `finalize-one --an-wallet`. `ackinacki-bridge` has no wallet path and ends

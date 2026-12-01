@@ -80,7 +80,7 @@ download.
 | `START_DEPOSIT_ID` | first deposit not yet finalized on the current AN bridge | Used only while `state.json` has no progress. A too-low id is only a cheap re-check when `FROM_BLOCK` still covers that deposit (the voucher is active, so it is not submitted again). If `FROM_BLOCK` is above it — the row above, "just below the oldest still to deliver" — `fetch` finds no log and every tick fails; raise `START_DEPOSIT_ID` or lower `FROM_BLOCK`. |
 | `SKIP_AFTER_ATTEMPTS` | **recommendation:** a value that takes a few hours of backoff to reach (for example 64) | 0 (the default) never parks: a broken deposit stays in `outstanding_deposits` and later ids still go through. That queue also contains normal anchor waits; monitor failed attempts and prolonged waits as described in §7. |
 | `--backoff-initial-secs` / `-max-secs` / `-multiplier` | defaults 5 / 120 / 2 | A zero initial delay or a multiplier of 0 is rejected at start-up (`BackoffConfig::validate`); either would busy-loop. |
-| `AN_WALLET`, `AN_WALLET_KEYS` | optional, both or neither: the wallet's `dapp_id::account_id` and the path of its custodian's keys file | The operator's wallet for deposits an external message cannot carry (§10). Checked at start: the daemon exits with the reason if the wallet is not active, is not an `UpdateCustodianMultisigWallet_v2` or has other than one custodian, or if the key is not the custodian's. Without them such a deposit waits in `wallet_deposit_ids`. `--dry-run` ignores them, with a warning. |
+| `AN_WALLET`, `AN_WALLET_KEYS` | optional, both or neither: the wallet's `dapp_id::account_id` and the path of its custodian's keys file | The operator's wallet for deposits an external message cannot carry (§10). Checked at start: the daemon exits with the reason if the wallet is not active, is not an `UpdateCustodianMultisigWallet` 1.x or `UpdateCustodianMultisigWallet_v2` 2.x or has other than one custodian, or if the key is not the custodian's. Without them such a deposit waits in `wallet_deposit_ids`. `--dry-run` ignores them, with a warning. |
 | `WALLET_MAX_SENDS_PER_DAY` | default 20; `0` turns sending off; the wallet is still checked at start | At most this many sends from the wallet in any 24 hours, and at most 2 per deposit (§10). |
 | `DEPOSIT_RELAYER_METRICS_ADDR` | loopback or a monitoring-only interface | Prometheus `GET /metrics`; alerts in §7. |
 | systemd | `Restart=on-failure`, `TimeoutStopSec=180`, `KillMode=mixed` (as in `scripts/ursus/deposit-relayer.service`) | Shutdown is checked only between ticks; a tick waits up to 60 s for the AN confirmation. |
@@ -457,9 +457,10 @@ estimate is deliberately high there. For the wallet path the binding limit is th
 transfers of 157 bytes, calculated, not measured end to end. `ackinacki-bridge` has no wallet path: such a
 deposit ends at its exit 35, and the operator finishes it.
 
-**The wallet.** An `UpdateCustodianMultisigWallet_v2` with one custodian. Fund it with a balance, or with a
-SHELL reserve it tops itself up from (`minBalance` and `targetBalance` of the v2 wallet): every send costs the
-value above plus fees. Set `AN_WALLET` and `AN_WALLET_KEYS` (§2; with Docker, `docker/compose.wallet.yaml`
+**The wallet.** An `UpdateCustodianMultisigWallet` (1.x) or `UpdateCustodianMultisigWallet_v2` (2.x) with one
+custodian; the daemon tells which by its `getVersion` and signs `sendTransaction` by that version's ABI (v2's
+takes a `dapp_id`, v1's does not). Every send costs the value above plus fees. Fund a v1 wallet with a balance;
+a v2 wallet also tops itself up from a SHELL reserve (its `minBalance` and `targetBalance`), which v1 cannot. Set `AN_WALLET` and `AN_WALLET_KEYS` (§2; with Docker, `docker/compose.wallet.yaml`
 mounts the key file). The daemon checks the wallet before its first tick and exits with the reason if it
 fails. A wallet that fails the check, or a key file that cannot be read, stops the whole daemon, not only the
 wallet path, and it does so with `WALLET_MAX_SENDS_PER_DAY=0` too. To run without a wallet, unset both `AN_WALLET` and
@@ -472,7 +473,8 @@ executor's limit can never go out, and the deposit is recorded as `unprovable`.
 **Caps.** At most `WALLET_MAX_SENDS_PER_DAY` sends in any 24 hours (default 20), and at most 2 per deposit.
 At the daily cap a deposit's voucher is read first (an existing one decides, as below), and a deposit with
 no voucher is looked at again after 5 minutes. A deposit that has had two sends without a
-credit is parked (`parked_deposit_ids`) for `finalize-one`.
+credit is parked (`parked_deposit_ids`) for `finalize-one`; when the second was refused by the wallet, only
+once its message is past running (its expiry plus 60 seconds) and the voucher, read first, shows none.
 
 **Waits.** A send the wallet refused counts against the deposit's two. A send confirmed never to have run is
 given back: it does not count against the deposit's two, but it stays in the daily count. A send the node did
@@ -499,15 +501,19 @@ has, the later one holds (`relayer/wallet_path.rs`).
 | its voucher exists and the callback is not found or released the voucher, its voucher could not be read, or the checks before a send could not run (a read or the signing failed, or a message signed anew still expires too soon) | 60 seconds (`NO_VERDICT_WAIT_SECS`) |
 
 **What the node's answer means.** A node's answer to a send is not final until the message has expired.
-"This message was never executed" is concluded from the node's index: the index time is past the message's
-expiry plus a minute, and the wallet's whole history over the message's lifetime does not hold it. The index
-time is network-wide, so an index that lags, or has a gap on the wallet's own thread, can confirm absence
-wrongly. The consequence is bounded: one more paid send for that deposit, within the daily cap. It is never a
-second credit: the voucher is read from the account state before every send, and the bridge refuses a second
-finalization.
+"This message was never executed" is concluded from the wallet's own state, not from its history, which a
+node keeps only so far back: the wallet's replay protection keeps in `_timestamp` the time of the last
+external message it accepted and accepts none at or before it. Read together with an index time past the
+message's expiry plus a minute, a `_timestamp` below the time the message was signed with proves it never ran,
+and the send is given back. A `_timestamp` at or past it cannot tell: this message or a later one of the wallet
+ran. Such a send, whose transaction the node does not show either, is closed as spent: it stays counted
+against the deposit's two and the day's, and the voucher, read before the next send, decides. A send recorded
+by an earlier relayer, without the message's time, ends the same way. No outcome is a second credit: the
+voucher is read from the account state before every send, and the bridge refuses a second finalization.
 
 **An open send is visible.** While a send's outcome is unknown, `wallet_attempts` holds it (`deposit_id`,
-`message_id`, `expire_unix`, `wallet`, `reserved_unix`, `sent`), nothing new is sent for that deposit, other
+`message_id`, `expire_unix`, `wallet`, `reserved_unix`, `sent`, and `time_ms`, the time the message was
+signed with, in milliseconds), nothing new is sent for that deposit, other
 deposits go on, each retry of that deposit warns with the message id, the wallet and the age, and
 `deposit_relayer_wallet_attempts_open` is above 0. A wallet message lives 120 seconds
 (`WALLET_MESSAGE_LIFETIME_SECS`); an attempt normally closes after that lifetime, then 60 seconds, then the index's delay. The relayer settles it from the wallet and the message id
@@ -545,7 +551,8 @@ only the latest deploy speaks for the voucher there now. Four results:
    nothing in the meantime.
 
 **By hand, including with someone else's wallet.** Anyone can finish a deposit that needs a wallet, with any
-`UpdateCustodianMultisigWallet_v2` of one custodian whose key they hold:
+`UpdateCustodianMultisigWallet` 1.x or `UpdateCustodianMultisigWallet_v2` 2.x of one custodian whose key they
+hold:
 
 ```bash
 deposit-relayer prove-one --rpc-url "$RPC_URL" --bridge-address "$BRIDGE_ADDRESS" \
@@ -587,14 +594,17 @@ paid deposits does not need the EVM RPC to still serve their receipts.
 `blockchain.conf.json` kept in `crates/deposit-relayer-daemon/an/` (the node compiles its own in, as
 `node/blockchain.conf.json` of the acki-nacki repository). The copy has to follow the node's releases: a
 test in `src/wallet/sdk_tests.rs` pins its `gas_credit`, `gas_limit` and gas price to the constants of
-`deposit-receipt`, so a copy that drifts from them fails `cargo test`. Three files of
-`crates/deposit-relayer-daemon/` are copies from the acki-nacki repository, taken at `dev` @ `f574d3d1`:
+`deposit-receipt`, so a copy that drifts from them fails `cargo test`. Five files of
+`crates/deposit-relayer-daemon/` are copies from the acki-nacki repository, the first three taken at `dev` @
+`f574d3d1`, the v1 wallet's at `dev` @ `5e00796f2`:
 
 | File here | In acki-nacki |
 |---|---|
 | `an/blockchain.conf.json` | `node/blockchain.conf.json` |
 | `abi/UpdateCustodianMultisigWallet_v2.abi.json` | `contracts/0.81.0_compiled/updatecustodianmultisigwallet_v2/UpdateCustodianMultisigWallet_v2.abi.json` |
 | `tests/fixtures/UpdateCustodianMultisigWallet_v2.tvc` | `contracts/0.81.0_compiled/updatecustodianmultisigwallet_v2/UpdateCustodianMultisigWallet_v2.tvc` |
+| `abi/UpdateCustodianMultisigWallet.abi.json` | `contracts/0.79.3_compiled/updatecustodianmultisigwallet/UpdateCustodianMultisigWallet.abi.json` |
+| `tests/fixtures/UpdateCustodianMultisigWallet.tvc` | `contracts/0.79.3_compiled/updatecustodianmultisigwallet/UpdateCustodianMultisigWallet.tvc` |
 
 ## 11. The voucher's callback failed: the recovery mint
 

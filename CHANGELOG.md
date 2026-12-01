@@ -95,12 +95,16 @@ assigns it when the release is tagged.
   deposit no message can finalize (a check over 10,000,000 gas, or an external message over 64,916
   base64 characters) also ends at exit 35, and gets no mint.
 - `deposit-relayer daemon` `--an-wallet` (`AN_WALLET`, `dapp_id::account_id`) with `--an-wallet-keys`
-  (`AN_WALLET_KEYS`) sends such a deposit from an `UpdateCustodianMultisigWallet_v2` of one custodian,
-  paid from the wallet's balance: keep it funded. `--wallet-max-sends-per-day`
+  (`AN_WALLET_KEYS`) sends such a deposit from an `UpdateCustodianMultisigWallet` (1.x) or
+  `UpdateCustodianMultisigWallet_v2` (2.x) of one custodian, paid from the wallet's balance: keep it funded. `--wallet-max-sends-per-day`
   (`WALLET_MAX_SENDS_PER_DAY`, default 20, `0` = off) and two sends per deposit cap the spending. Without a
   wallet such a deposit waits in `wallet_deposit_ids` until the daemon starts with one. Such a deposit is
   looked at again no sooner than 30 seconds while its send is in doubt, and 60 seconds while its voucher has
   no callback found or a read or check before its send fails (the other waits: operator runbook §10).
+- `deposit-relayer` tells a send from the wallet that never ran by the wallet's `_timestamp`, not by its
+  history, which a node keeps only so far back: past the message's expiry, a send the wallet's state cannot
+  rule out and the node does not show is counted as spent, not given back. A deposit whose second send the
+  wallet refused is parked only once that message is past running and the voucher shows none.
 - `deposit-relayer` `state.json` gains `wallet_deposit_ids`, `wallet_attempts`,
   `wallet_send_times_unix` and, in each entry of `outstanding_deposits`, `wallet_sends`,
   `wallet_last_refusal` and `wallet_releases`: do not downgrade the relayer while a wallet attempt is

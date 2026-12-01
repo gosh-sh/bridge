@@ -197,8 +197,9 @@ from the operator's wallet, paid for by the wallet. Without a wallet the deposit
 `wallet_deposit_ids` of the relayer's state file. `compose.wallet.yaml` adds the wallet to the
 `deposit-relayer` service:
 
-1. Have an `UpdateCustodianMultisigWallet_v2` of one custodian, funded (a balance, or a SHELL
-   reserve with `minBalance` and `targetBalance`), and the tvm-cli keys file of its custodian.
+1. Have an `UpdateCustodianMultisigWallet` (1.x) or `UpdateCustodianMultisigWallet_v2` (2.x) of one
+   custodian, funded (a balance; a v2 wallet can also top itself up from a SHELL reserve with
+   `minBalance` and `targetBalance`), and the tvm-cli keys file of its custodian.
 2. Put the file at `$BRIDGE_OPT/keys/deposit-wallet.keys.json`. The service runs as
    `${BRIDGE_UID:-998}:${BRIDGE_GID:-998}` (`compose.yaml`): that user must be able to read the file,
    so make it that user's own, mode `0600`, like the other keys. A file that user cannot read

@@ -7,8 +7,9 @@
 # It mounts the key file of the wallet's custodian,
 # $BRIDGE_OPT/keys/deposit-wallet.keys.json, read-only at
 # /run/keys/deposit-wallet.keys.json, and sets AN_WALLET_KEYS to it. The wallet
-# itself, AN_WALLET (dapp_id::account_id, an UpdateCustodianMultisigWallet_v2 of
-# one custodian), goes in $BRIDGE_OPT/env/deposit-relayer.env. The service runs as
+# itself, AN_WALLET (dapp_id::account_id, an UpdateCustodianMultisigWallet 1.x or
+# UpdateCustodianMultisigWallet_v2 2.x of one custodian), goes in
+# $BRIDGE_OPT/env/deposit-relayer.env. The service runs as
 # ${BRIDGE_UID:-998}:${BRIDGE_GID:-998}: that user must be able to read the key
 # file (docker/README.md).
 

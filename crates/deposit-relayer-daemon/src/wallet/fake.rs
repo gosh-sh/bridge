@@ -17,7 +17,9 @@ use std::{
 use acki_nacki_interface::types::TxHash;
 use async_trait::async_trait;
 
-use super::{BridgeTx, Callback, LocalRun, SendAnswer, Settled, SignedSend, WalletIo, WalletRead};
+use super::{
+    Absence, BridgeTx, Callback, LocalRun, SendAnswer, Settled, SignedSend, WalletIo, WalletRead,
+};
 use crate::{
     error::RelayerError, state::WalletAttempt, voucher::DepositIdentity, witness::DepositWitness,
 };
@@ -82,7 +84,7 @@ struct ReadScripts {
     wallet_tx_since: Vec<u64>,
     bridge_tx: Script<Answer<Option<BridgeTx>>>,
     settle: Script<Answer<Option<Settled>>>,
-    absence_confirmed: Script<Answer<bool>>,
+    absence: Script<Answer<Absence>>,
 }
 
 /// A reader with no wallet and no keys.
@@ -101,7 +103,7 @@ impl Default for FakeWalletRead {
                 wallet_tx_since: Vec::new(),
                 bridge_tx: Script::new(Ok(None)),
                 settle: Script::new(Ok(None)),
-                absence_confirmed: Script::new(Ok(false)),
+                absence: Script::new(Ok(Absence::NotYet)),
             }),
         }
     }
@@ -136,7 +138,7 @@ impl FakeWalletRead {
     /// - `voucher_active`, `voucher_callback`: [`identity_arg`];
     /// - `dry_run_bridge`, `sign`: `"<value> "` and [`witness_arg`];
     /// - `wallet_tx`: `"<wallet> <message id>"`;
-    /// - `absence_confirmed`: `"<wallet> <message id> deposit <deposit id>"`;
+    /// - `absence`: `"<wallet> <message id> deposit <deposit id>"`;
     /// - `dry_run_wallet`, `send`: the message id;
     /// - `await_sent`: `"<message id> <tx hash>"`;
     /// - `bridge_tx`, `settle`: the hash in hex.
@@ -175,8 +177,8 @@ impl FakeWalletRead {
         self
     }
 
-    pub(crate) fn answer_absence_confirmed(&self, a: Answer<bool>) -> &Self {
-        self.with(|s| s.absence_confirmed.queue.push_back(a));
+    pub(crate) fn answer_absence(&self, a: Answer<Absence>) -> &Self {
+        self.with(|s| s.absence.queue.push_back(a));
         self
     }
 }
@@ -219,15 +221,15 @@ impl WalletRead for FakeWalletRead {
         reply(self.with(|s| s.settle.next()))
     }
 
-    async fn absence_confirmed(&self, attempt: &WalletAttempt) -> Result<bool, RelayerError> {
+    async fn absence(&self, attempt: &WalletAttempt) -> Result<Absence, RelayerError> {
         self.record(
-            "absence_confirmed",
+            "absence",
             format!(
                 "{} {} deposit {}",
                 attempt.wallet, attempt.message_id, attempt.deposit_id
             ),
         );
-        reply(self.with(|s| s.absence_confirmed.next()))
+        reply(self.with(|s| s.absence.next()))
     }
 }
 
@@ -403,8 +405,8 @@ impl WalletRead for FakeWalletIo {
         self.read.settle(bridge_tx).await
     }
 
-    async fn absence_confirmed(&self, attempt: &WalletAttempt) -> Result<bool, RelayerError> {
-        self.read.absence_confirmed(attempt).await
+    async fn absence(&self, attempt: &WalletAttempt) -> Result<Absence, RelayerError> {
+        self.read.absence(attempt).await
     }
 }
 
@@ -448,6 +450,7 @@ impl WalletIo for FakeWalletIo {
                 message_id: format!("{n:064x}"),
                 expire_unix,
                 value,
+                time_ms: expire_unix * 1000,
             }),
         }
     }

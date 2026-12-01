@@ -111,6 +111,16 @@ pub trait IAckiNacki: Send + Sync {
         Err(AckiNackiError::NotImplemented)
     }
 
+    /// The account's state, read strictly as [`Self::get_account_info_strict`]
+    /// does, and the index time (unix seconds) of the node that answered, in
+    /// one document: the state is at least as fresh as that time.
+    async fn account_state_at_index(
+        &self,
+        _address: &ExtendedAddress,
+    ) -> Result<(Option<AccountInfo>, u64)> {
+        Err(AckiNackiError::NotImplemented)
+    }
+
     /// A signed external message of a call, base64, without sending it: of
     /// the same shape and length as the one `call_contract` sends, so the
     /// length can be measured first. It is not the message that will be sent

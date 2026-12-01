@@ -232,6 +232,9 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
             AttemptFate::Released {
                 reason,
             } => self.spent_attempt(event, Refusal::Waits(reason)),
+            AttemptFate::Unresolved {
+                reason,
+            } => self.spent_attempt(event, Refusal::Waits(reason)),
             AttemptFate::Voucher(VoucherOutcome::Absent) => Err(RelayerError::other(format!(
                 "deposit {id}: the outcome of a send from the wallet names a voucher that is not \
                  there; the send stays open"
@@ -330,6 +333,21 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
         self.state
             .close_wallet_attempt(id, Some(reason.clone()), false)?;
         if self.state.wallet_sends_for(id) >= WALLET_SENDS_PER_DEPOSIT {
+            // A message that may still run (one the wallet refused, which a
+            // node can run again until it expires) parks nothing yet: the
+            // deposit waits until it is past running, and then
+            // `at_send_cap` reads the voucher first.
+            if not_before_unix > self.now() {
+                return self.refused_until(
+                    event,
+                    Refusal::Waits(format!(
+                        "{reason}; its message may still run, so the deposit, at its \
+                         {WALLET_SENDS_PER_DEPOSIT} sends from the wallet, waits until it is past \
+                         running before its voucher decides"
+                    )),
+                    not_before_unix,
+                );
+            }
             return self.park_after_wallet_sends(event, &reason);
         }
         self.refused_until(event, refusal, not_before_unix)
@@ -630,6 +648,7 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
                 wallet: io.wallet(),
                 reserved_unix: now,
                 sent: false,
+                time_ms: msg.time_ms,
             },
             now,
         )?;
@@ -708,6 +727,7 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
                 id,
                 fresh.message_id.clone(),
                 fresh.expire_unix,
+                fresh.time_ms,
                 signed_at,
             )?;
             self.save_reservation(id)?;

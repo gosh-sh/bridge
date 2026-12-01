@@ -228,6 +228,23 @@ impl IAckiNacki for FakeClient {
             Some(answer) => answer.clone().map_err(|e| net(&e)),
         }
     }
+
+    async fn account_state_at_index(
+        &self,
+        address: &ExtendedAddress,
+    ) -> acki_nacki_interface::Result<(Option<AccountInfo>, u64)> {
+        self.record(format!("account_state_at_index {}", address.account_id()));
+        let s = self.script();
+        let index_time = match &s.index_time {
+            None => return Err(AckiNackiError::NotImplemented),
+            Some(answer) => answer.clone().map_err(|e| net(&e))?,
+        };
+        let info = match s.accounts.get(address.account_id()) {
+            None => None,
+            Some(answer) => Some(answer.clone().map_err(|e| net(&e))?),
+        };
+        Ok((info, index_time))
+    }
 }
 
 #[derive(Default)]
@@ -1516,7 +1533,7 @@ fn a_key_pair_whose_public_key_is_not_its_secrets_is_refused() {
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// absence_confirmed
+// absence
 // ─────────────────────────────────────────────────────────────────────
 
 const EXPIRE: u64 = 1_800_000_000;
@@ -1530,91 +1547,158 @@ fn attempt() -> WalletAttempt {
         wallet: wallet_address(&"dd".repeat(32)).to_string(),
         reserved_unix: RESERVED,
         sent: true,
+        time_ms: 0,
     }
 }
 
-fn history(index_time_min: u64, in_messages: &[&str]) -> AccountHistory {
-    AccountHistory {
-        transactions: in_messages
-            .iter()
-            .enumerate()
-            .map(|(i, m)| AccountTransaction {
-                tx_hash: tx(i as u8),
-                now: RESERVED + i as u64,
-                aborted: false,
-                in_message_id: Some((*m).to_owned()),
-                out_message_ids: vec![],
-                deploy: false,
-            })
-            .collect(),
-        index_time_unix_min: index_time_min,
+/// The data of an account, base64.
+fn data_of(account_boc: &str) -> String {
+    let account = tvm_block::Account::construct_from_base64(account_boc).unwrap();
+    tvm_types::base64_encode(tvm_types::write_boc(&account.get_data().unwrap()).unwrap())
+}
+
+/// `_timestamp` of a wallet's data, read with the wallet's whole ABI.
+fn timestamp_of(data: &str) -> u64 {
+    let decoded =
+        tvm_client::abi::decode_account_data(ctx(), tvm_client::abi::ParamsOfDecodeAccountData {
+            abi: wallet_abi(),
+            data: data.to_owned(),
+            allow_partial: false,
+        })
+        .unwrap();
+    decoded.data["_timestamp"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+/// A deployed wallet's data and its `_timestamp`: the time of the message
+/// that deployed it, which the wallet's replay protection stored.
+async fn wallet_data() -> (String, u64) {
+    let keys = generate_random_sign_keys(ctx()).unwrap();
+    let (_, boc) = deployed_wallet(&keys, &[&keys], 1_000_000_000).await;
+    let data = data_of(&boc);
+    let timestamp = timestamp_of(&data);
+    assert!(timestamp > 0);
+    (data, timestamp)
+}
+
+/// The wallet of [`attempt`] with `data`, and the index time of the answer.
+fn wallet_state(client: &FakeClient, index_time: Answer<u64>, data: Option<&str>) {
+    let mut s = client.script();
+    s.index_time = Some(index_time);
+    if let Some(data) = data {
+        s.accounts.insert(
+            "dd".repeat(32),
+            Ok(AccountInfo {
+                active: true,
+                code_hash: None,
+                data: Some(data.to_owned()),
+            }),
+        );
     }
 }
 
-fn absence_client(index_time: Answer<u64>, history: Answer<AccountHistory>) -> Arc<FakeClient> {
-    let client = Arc::new(FakeClient::default());
-    {
-        let mut s = client.script();
-        s.index_time = Some(index_time);
-        s.histories.insert("dd".repeat(32), history);
-    }
-    client
-}
-
-fn window() -> String {
-    format!(
-        "account_transactions {} {} {}",
-        "dd".repeat(32),
-        RESERVED - 3600,
-        EXPIRE + 60
-    )
-}
-
+/// The wallet's replay protection keeps the time of the last external
+/// message it accepted, which is what `absence` reads: a message the wallet
+/// ran leaves `_timestamp` at the time it was signed with.
 #[tokio::test]
-async fn absence_is_not_confirmed_before_the_index_passes_expire() {
-    for index_time in [EXPIRE + 10, EXPIRE + 60] {
-        let client = absence_client(Ok(index_time), Ok(history(EXPIRE + 600, &[])));
-        assert!(!reader(&client).absence_confirmed(&attempt()).await.unwrap());
-        assert_eq!(client.calls(), ["index_time_unix"], "history not read");
-    }
-}
-
-#[tokio::test]
-async fn the_index_time_is_read_before_the_history() {
-    let client = absence_client(Ok(EXPIRE + 120), Ok(history(EXPIRE + 120, &[])));
-    assert!(reader(&client).absence_confirmed(&attempt()).await.unwrap());
-    assert_eq!(client.calls(), ["index_time_unix".to_owned(), window()]);
-}
-
-#[tokio::test]
-async fn a_history_page_from_a_lagging_node_does_not_confirm_absence() {
-    let client = absence_client(Ok(EXPIRE + 120), Ok(history(EXPIRE - 5, &[])));
-    assert!(!reader(&client).absence_confirmed(&attempt()).await.unwrap());
-    let client = absence_client(Ok(EXPIRE + 120), Ok(history(EXPIRE + 60, &[])));
-    assert!(!reader(&client).absence_confirmed(&attempt()).await.unwrap());
-}
-
-#[tokio::test]
-async fn absence_is_confirmed_when_the_index_is_past_expire_and_the_history_has_no_such_message() {
-    let other = "ef".repeat(32);
-    let client = absence_client(Ok(EXPIRE + 120), Ok(history(EXPIRE + 90, &[&other])));
-    assert!(reader(&client).absence_confirmed(&attempt()).await.unwrap());
-    let ours = "AB".repeat(32);
-    let client = absence_client(Ok(EXPIRE + 120), Ok(history(EXPIRE + 90, &[&other, &ours])));
-    assert!(!reader(&client).absence_confirmed(&attempt()).await.unwrap());
-}
-
-#[tokio::test]
-async fn a_read_that_fails_does_not_confirm_absence() {
-    let client = absence_client(Err("down".into()), Ok(history(EXPIRE + 600, &[])));
-    assert!(!reader(&client).absence_confirmed(&attempt()).await.unwrap());
-    let client = absence_client(Ok(EXPIRE + 600), Err("page failed".into()));
-    assert!(!reader(&client).absence_confirmed(&attempt()).await.unwrap());
-    let client = Arc::new(FakeClient::default());
-    assert!(
-        !reader(&client).absence_confirmed(&attempt()).await.unwrap(),
-        "not implemented"
+async fn a_message_the_wallet_ran_leaves_its_time_as_the_wallets_timestamp() {
+    let (client, node) = (
+        Arc::new(FakeClient::default()),
+        Arc::new(FakeNode::default()),
     );
+    let keys = generate_random_sign_keys(ctx()).unwrap();
+    let (_, witness) = event(2, 600);
+    let value = 1_000_000_000;
+    let (account, boc) = deployed_wallet(&keys, &[&keys], 10 * value).await;
+    let io = io_with(&client, &node, &account, keys);
+    let msg = io.sign(&witness, value).await.unwrap();
+    assert!(msg.time_ms > timestamp_of(&data_of(&boc)), "{msg:?}");
+    let ran = run_executor(ctx(), ParamsOfRunExecutor {
+        message: msg.boc_base64.clone(),
+        account: AccountForExecutor::Account {
+            boc,
+            unlimited_balance: Some(false),
+        },
+        execution_options: Some(node_options().unwrap()),
+        return_updated_account: Some(true),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(timestamp_of(&data_of(&ran.account)), msg.time_ms);
+}
+
+#[tokio::test]
+async fn absence_waits_for_the_index_to_pass_the_messages_expiry() {
+    let (data, timestamp) = wallet_data().await;
+    for index_time in [EXPIRE + 10, EXPIRE + 60] {
+        let client = Arc::new(FakeClient::default());
+        wallet_state(&client, Ok(index_time), Some(&data));
+        let a = WalletAttempt {
+            time_ms: timestamp + 1,
+            ..attempt()
+        };
+        assert_eq!(reader(&client).absence(&a).await.unwrap(), Absence::NotYet);
+    }
+}
+
+/// A wallet accepts no external message at or before its `_timestamp`. One
+/// below the message's time, read once the message has expired, proves the
+/// message never ran, however little history the node keeps. At or past it,
+/// this message or a later one ran: unknown.
+#[tokio::test]
+async fn a_wallet_timestamp_below_the_messages_time_confirms_it_never_ran() {
+    let (data, timestamp) = wallet_data().await;
+    let client = Arc::new(FakeClient::default());
+    wallet_state(&client, Ok(EXPIRE + 120), Some(&data));
+    let read = reader(&client);
+    let at = |time_ms| WalletAttempt {
+        time_ms,
+        ..attempt()
+    };
+    assert_eq!(
+        read.absence(&at(timestamp + 1)).await.unwrap(),
+        Absence::Confirmed
+    );
+    for time_ms in [timestamp, timestamp - 1] {
+        assert_eq!(read.absence(&at(time_ms)).await.unwrap(), Absence::Unknown);
+    }
+    // An attempt recorded without its message's time cannot be judged by it.
+    assert_eq!(read.absence(&attempt()).await.unwrap(), Absence::Unknown);
+    // The wallet's history is not read.
+    assert!(
+        client
+            .calls()
+            .iter()
+            .all(|c| !c.starts_with("account_transactions")),
+        "{:?}",
+        client.calls()
+    );
+}
+
+#[tokio::test]
+async fn a_wallet_state_that_cannot_be_read_or_judged_confirms_nothing() {
+    let (data, timestamp) = wallet_data().await;
+    let a = WalletAttempt {
+        time_ms: timestamp + 1,
+        ..attempt()
+    };
+    // The read fails, or the client cannot make it: not yet.
+    let client = Arc::new(FakeClient::default());
+    wallet_state(&client, Err("down".into()), Some(&data));
+    assert_eq!(reader(&client).absence(&a).await.unwrap(), Absence::NotYet);
+    let client = Arc::new(FakeClient::default());
+    assert_eq!(reader(&client).absence(&a).await.unwrap(), Absence::NotYet);
+    // No wallet account, or data that is not a wallet's: unknown.
+    let client = Arc::new(FakeClient::default());
+    wallet_state(&client, Ok(EXPIRE + 120), None);
+    assert_eq!(reader(&client).absence(&a).await.unwrap(), Absence::Unknown);
+    let client = Arc::new(FakeClient::default());
+    wallet_state(&client, Ok(EXPIRE + 120), Some("te6ccgEBAQEAAgAAAA=="));
+    assert_eq!(reader(&client).absence(&a).await.unwrap(), Absence::Unknown);
 }
 
 // ─────────────────────────────────────────────────────────────────────

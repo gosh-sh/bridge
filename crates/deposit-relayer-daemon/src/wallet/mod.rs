@@ -62,6 +62,27 @@ pub struct SignedSend {
     pub expire_unix: u64,
     /// Nano-shell the wallet attaches to the bridge call.
     pub value: u64,
+    /// The `time` of the message's header, unix milliseconds: what the
+    /// wallet's replay protection keeps in `_timestamp` once it runs the
+    /// message, and accepts no message at or before.
+    pub time_ms: u64,
+}
+
+/// Whether a saved attempt's message ran, as far as the wallet's own state
+/// tells ([`WalletRead::absence`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Absence {
+    /// Nothing is decided yet: the node that answered has not indexed past
+    /// the message's expiry plus [`PAST_EXPIRY_SECS`], or could not be read.
+    NotYet,
+    /// The message never ran: past its expiry, the wallet's `_timestamp` is
+    /// below the message's time.
+    Confirmed,
+    /// Past its expiry, the wallet's state cannot tell whether the message
+    /// ran: its `_timestamp` is at or past the message's time (this message
+    /// or a later one ran), the attempt has no time recorded, or the wallet's
+    /// state is missing or not one that can be read.
+    Unknown,
 }
 
 /// A local run of a message on an account's current state. What the run
@@ -201,6 +222,10 @@ pub enum AttemptFate {
     /// The message was confirmed never to have executed; the deposit's attempt
     /// is released.
     AbsenceConfirmed,
+    /// The message is past running, its transaction is not found, and the
+    /// wallet's state cannot tell whether it ran ([`Absence::Unknown`]): the
+    /// attempt is closed as spent, counted and not given back.
+    Unresolved { reason: String },
 }
 
 /// The checks before a send, and where they stopped.
@@ -367,27 +392,19 @@ pub trait WalletRead: Send + Sync {
     /// `Err`, never a verdict.
     async fn settle(&self, bridge_tx: &TxHash) -> Result<Option<Settled>, RelayerError>;
 
-    /// `true` only when it is confirmed that `attempt`'s message never
-    /// executed, by these steps in this order:
+    /// Whether `attempt`'s message ran, from the state of `attempt.wallet` (the
+    /// wallet saved with the attempt, whatever wallet is configured now) and
+    /// the index time of the node that answered, read in one document. The
+    /// wallet's replay protection keeps in `_timestamp` the time of the last
+    /// external message it accepted and accepts none at or before it, and an
+    /// account's state does not depend on how much history the node keeps:
     ///
-    /// 1. the index time, read first, is more than [`PAST_EXPIRY_SECS`] past
-    ///    `attempt.expire_unix`;
-    /// 2. then the whole transaction history of `attempt.wallet` (the wallet
-    ///    saved with the attempt, whatever wallet is configured now) is read
-    ///    over the window from [`history_since`] (an hour before
-    ///    `reserved_unix`) to `expire_unix + PAST_EXPIRY_SECS`, both ends
-    ///    inclusive, and the index time that history was read at is also more
-    ///    than [`PAST_EXPIRY_SECS`] past `expire_unix`;
-    /// 3. it has no transaction for `attempt.message_id`.
-    ///
-    /// The other order is wrong: the index can catch up between the two
-    /// reads, and an empty history read before that would release the
-    /// attempt. The window starts an hour early because `reserved_unix` is the
-    /// relayer's clock, which may run ahead of the chain's. The message cannot
-    /// run before it was signed or after it expired, so a wider window cannot
-    /// hide its transaction and a narrower one can. Any read error, or a
-    /// client that cannot read histories, is `Ok(false)`: not confirmed.
-    async fn absence_confirmed(&self, attempt: &WalletAttempt) -> Result<bool, RelayerError>;
+    /// - [`Absence::NotYet`] while that index time is not more than
+    ///   [`PAST_EXPIRY_SECS`] past `attempt.expire_unix`, and for a read that
+    ///   fails;
+    /// - [`Absence::Confirmed`] when `_timestamp` is below `attempt.time_ms`;
+    /// - [`Absence::Unknown`] otherwise.
+    async fn absence(&self, attempt: &WalletAttempt) -> Result<Absence, RelayerError>;
 }
 
 /// Signing and sending: needs the wallet and its key.

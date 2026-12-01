@@ -23,7 +23,8 @@ use tvm_client::{
 
 use crate::{
     account_reads::{
-        normalize_message_id, parse_history_page, parse_index_time, parse_message, HistoryReader,
+        normalize_message_id, parse_account_state_at_index, parse_history_page, parse_index_time,
+        parse_message, HistoryReader,
     },
     address::ExtendedAddress,
     children::{
@@ -415,6 +416,19 @@ impl IAckiNacki for TvmAckiNacki {
     async fn index_time_unix(&self) -> Result<u64> {
         let data = self.gql("{ info { lastBlockTime } }".to_owned()).await?;
         parse_index_time(&data, local_unix_time())
+    }
+
+    async fn account_state_at_index(
+        &self,
+        address: &ExtendedAddress,
+    ) -> Result<(Option<AccountInfo>, u64)> {
+        let gql = format!(
+            "{{ info {{ lastBlockTime }} blockchain {{ account(account_id:\"{}\", dapp_id:\"{}\") \
+             {{ info {{ acc_type code_hash data }} }} }} }}",
+            address.account_id(),
+            address.dapp_id()
+        );
+        parse_account_state_at_index(&self.gql(gql).await?, local_unix_time())
     }
 
     async fn encode_call(&self, call: &ContractCallRequest) -> Result<String> {

@@ -14,8 +14,9 @@ use deposit_receipt::check_message_size;
 use tracing::debug;
 
 use super::{
-    history_since, AttemptFate, CallbackOutcome, Prepared, RecoveryDetails, Refusal, SendAnswer,
-    Settled, SignedSend, VoucherOutcome, WalletIo, WalletRead, NACKL_ECC_ID, USDC_ECC_ID,
+    history_since, Absence, AttemptFate, CallbackOutcome, Prepared, RecoveryDetails, Refusal,
+    SendAnswer, Settled, SignedSend, VoucherOutcome, WalletIo, WalletRead, NACKL_ECC_ID,
+    USDC_ECC_ID,
 };
 use crate::{
     error::RelayerError, state::WalletAttempt, supported_chains::supported_deposit_chain_name,
@@ -352,23 +353,34 @@ pub async fn resolve(
             attempt.deposit_id, id.deposit_id
         )));
     }
-    let not_visible = match io
+    let (not_visible, past_running) = match io
         .wallet_tx(&attempt.wallet, &attempt.message_id, history_since(attempt))
         .await?
     {
         Some(wallet_tx) => match read_after_wallet_tx(io, id, &wallet_tx).await? {
             Followed::Fate(fate) => return Ok(fate),
-            Followed::NotVisible(reason) => reason,
+            Followed::NotVisible(reason) => (reason, false),
         },
-        None => {
-            if io.absence_confirmed(attempt).await? {
-                return Ok(AttemptFate::AbsenceConfirmed);
-            }
-            format!(
-                "message {} of wallet {} is not in this node's index, and its absence is not \
-                 confirmed",
-                attempt.message_id, attempt.wallet
-            )
+        None => match io.absence(attempt).await? {
+            Absence::Confirmed => return Ok(AttemptFate::AbsenceConfirmed),
+            Absence::NotYet => (
+                format!(
+                    "message {} of wallet {} is not in this node's index, and its absence is not \
+                     confirmed",
+                    attempt.message_id, attempt.wallet
+                ),
+                false,
+            ),
+            Absence::Unknown => (
+                format!(
+                    "message {} of wallet {} is not in this node's index and is past running, and \
+                     the wallet's state cannot tell whether it ran (its _timestamp is at or past \
+                     the message's time, or no time was recorded with the send); the send is \
+                     counted as spent",
+                    attempt.message_id, attempt.wallet
+                ),
+                true,
+            ),
         },
     };
     match voucher_outcome(io, id).await {
@@ -383,6 +395,11 @@ pub async fn resolve(
             error = %e,
             "the voucher of a send in doubt could not be read; the send stays in doubt",
         ),
+    }
+    if past_running {
+        return Ok(AttemptFate::Unresolved {
+            reason: not_visible,
+        });
     }
     Ok(AttemptFate::InDoubt {
         reason: not_visible,

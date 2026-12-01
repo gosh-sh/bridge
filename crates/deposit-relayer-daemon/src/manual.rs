@@ -753,6 +753,13 @@ impl<'a> Deposit<'a> {
                 msg.message_id,
                 io.wallet()
             ))),
+            AttemptFate::Unresolved {
+                reason,
+            } => Err(RelayerError::other(format!(
+                "{reason}. Whether it credited the deposit is the voucher's to say: run \
+                 finalize-one again, which reads the voucher first and sends nothing while it \
+                 exists: {RUN_AGAIN}"
+            ))),
         }
     }
 }

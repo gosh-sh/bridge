@@ -776,7 +776,7 @@ mod tests {
     /// other deposits are served meanwhile.
     #[tokio::test(start_paused = true)]
     async fn daemon_holds_a_released_wallet_send_for_its_delay_and_serves_others_meanwhile() {
-        use crate::wallet::{fake::FakeWalletIo, SendAnswer, SignedSend};
+        use crate::wallet::{fake::FakeWalletIo, Absence, SendAnswer, SignedSend};
 
         const START: u64 = 1_800_000_000;
         let dir = tempdir().unwrap();
@@ -794,6 +794,7 @@ mod tests {
             value: MockWitnessBuilder::new()
                 .witness_for(&wallet_deposit)
                 .wallet_value(),
+            time_ms: 1_700_000_000_000,
         };
         // The node takes nothing, and no message ever ran: every send is given
         // back, the first one 30 seconds in, when it is looked at again; the
@@ -803,7 +804,7 @@ mod tests {
             .answer_send(SendAnswer::NotTaken {
                 reason: "QUEUE_OVERFLOW".to_owned(),
             })
-            .answer_absence_confirmed(Ok(true));
+            .answer_absence(Ok(Absence::Confirmed));
         let started = tokio::time::Instant::now();
         let mut relayer = make_relayer(
             source.clone(),

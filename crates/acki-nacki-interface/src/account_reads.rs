@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::{
     error::{AckiNackiError, Result},
-    types::{AccountHistory, AccountTransaction, ChildOutcome, MessageInfo, TxHash},
+    types::{AccountHistory, AccountInfo, AccountTransaction, ChildOutcome, MessageInfo, TxHash},
 };
 
 /// An index time this far ahead of the local clock, or more, is taken for a
@@ -59,6 +59,17 @@ pub(crate) fn validate_index_time(value: &Value, local_now_unix: u64) -> Result<
 }
 
 /// `index_time_unix` from the `data` of `{ info { lastBlockTime } }`.
+/// An account's state and the index time of the node that answered, from
+/// one document with `info { lastBlockTime }` and the account's `info`, read
+/// strictly ([`AccountInfo::from_blockchain_api_strict`]).
+pub(crate) fn parse_account_state_at_index(
+    data: &Value,
+    local_now_unix: u64,
+) -> Result<(Option<AccountInfo>, u64)> {
+    let index_time = parse_index_time(data, local_now_unix)?;
+    Ok((AccountInfo::from_blockchain_api_strict(data)?, index_time))
+}
+
 pub(crate) fn parse_index_time(data: &Value, local_now_unix: u64) -> Result<u64> {
     validate_index_time(
         data.pointer("/info/lastBlockTime").unwrap_or(&Value::Null),
@@ -519,6 +530,46 @@ mod tests {
             .map(|t| t.tx_hash[0])
             .collect();
         assert_eq!(hashes, [1, 2, 3]);
+    }
+
+    /// An account's state and the index time of the node that answered, read
+    /// in one document: the state is at least as fresh as that time.
+    #[test]
+    fn an_account_state_comes_with_the_index_time_of_its_answer() {
+        let answer = |info: Value, last_block_time: Value| {
+            json!({
+                "info": { "lastBlockTime": last_block_time },
+                "blockchain": { "account": { "info": info } },
+            })
+        };
+        let (info, index_time) = parse_account_state_at_index(
+            &answer(
+                json!({ "acc_type": 1, "code_hash": "ab".repeat(32), "data": "te6cc" }),
+                json!(1_791_000_000u64),
+            ),
+            LOCAL_NOW,
+        )
+        .unwrap();
+        let info = info.unwrap();
+        assert!(info.active);
+        assert_eq!(info.data.as_deref(), Some("te6cc"));
+        assert_eq!(index_time, 1_791_000_000);
+        // An account the node does not know.
+        let (info, _) =
+            parse_account_state_at_index(&answer(Value::Null, json!(1_791_000_000u64)), LOCAL_NOW)
+                .unwrap();
+        assert_eq!(info, None);
+        // No index time, or a state that cannot be read: an error.
+        assert!(parse_account_state_at_index(
+            &answer(json!({ "acc_type": 1 }), Value::Null),
+            LOCAL_NOW
+        )
+        .is_err());
+        assert!(parse_account_state_at_index(
+            &answer(json!({ "acc_type": 7 }), json!(1_791_000_000u64)),
+            LOCAL_NOW
+        )
+        .is_err());
     }
 
     #[test]

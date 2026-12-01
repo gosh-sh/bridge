@@ -88,8 +88,8 @@ pub use supported_chains::{
 pub use types::DepositEvent;
 pub use voucher::DepositIdentity;
 pub use wallet::{
-    AttemptFate, BridgeTx, Callback, LocalRun, Prepared, RecoveryDetails, SendAnswer, Settled,
-    SignedSend, VoucherOutcome, WalletIo, WalletRead,
+    Absence, AttemptFate, BridgeTx, Callback, LocalRun, Prepared, RecoveryDetails, SendAnswer,
+    Settled, SignedSend, VoucherOutcome, WalletIo, WalletRead,
 };
 pub use witness::{
     check_gas_credit, check_witness_matches, DepositWitness, MockWitnessBuilder,

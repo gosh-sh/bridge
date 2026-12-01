@@ -132,6 +132,11 @@ pub struct WalletAttempt {
     /// after a restart, `false` proves nothing: the process may have stopped
     /// between handing the message over and recording it here.
     pub sent: bool,
+    /// The `time` of the message's header, unix milliseconds
+    /// ([`crate::wallet::SignedSend::time_ms`]); 0 for an attempt saved before
+    /// it was recorded.
+    #[serde(default)]
+    pub time_ms: u64,
 }
 
 /// Seconds in the window the daily send count looks back over.
@@ -408,6 +413,7 @@ impl RelayerState {
         deposit_id: u64,
         message_id: String,
         expire_unix: u64,
+        time_ms: u64,
         now: u64,
     ) -> Result<(), RelayerError> {
         let attempt = self
@@ -425,6 +431,7 @@ impl RelayerState {
         }
         attempt.message_id = message_id;
         attempt.expire_unix = expire_unix;
+        attempt.time_ms = time_ms;
         let reserved = std::mem::replace(&mut attempt.reserved_unix, now);
         if let Some(t) = self
             .wallet_send_times_unix
@@ -1361,6 +1368,7 @@ mod tests {
             wallet: "0:aa::bb".to_owned(),
             reserved_unix: 1_000_000,
             sent: false,
+            time_ms: 0,
         }
     }
 
@@ -1431,7 +1439,7 @@ mod tests {
     fn replacing_an_unsent_message_keeps_both_counters() {
         let mut s = RelayerState::default();
         s.reserve_wallet_attempt(attempt(7), 1_000_000).unwrap();
-        s.replace_unsent_wallet_message(7, "new".to_owned(), 3_000_000, 1_000_050)
+        s.replace_unsent_wallet_message(7, "new".to_owned(), 3_000_000, 2, 1_000_050)
             .unwrap();
         let open = s.open_wallet_attempt(7).unwrap();
         assert_eq!(open.message_id, "new");
@@ -1453,14 +1461,14 @@ mod tests {
         s.reserve_wallet_attempt(attempt(7), 1_000_000).unwrap();
         s.mark_wallet_attempt_sent(7).unwrap();
         assert!(s
-            .replace_unsent_wallet_message(7, "new".to_owned(), 3_000_000, 1_000_050)
+            .replace_unsent_wallet_message(7, "new".to_owned(), 3_000_000, 2, 1_000_050)
             .is_err());
         assert_eq!(
             s.open_wallet_attempt(7).unwrap().message_id,
             attempt(7).message_id
         );
         assert!(s
-            .replace_unsent_wallet_message(9, "x".to_owned(), 1, 1)
+            .replace_unsent_wallet_message(9, "x".to_owned(), 1, 1, 1)
             .is_err());
     }
 
@@ -1704,11 +1712,29 @@ mod tests {
                 "expire_unix": 2_000_000,
                 "wallet": "0:aa::bb",
                 "reserved_unix": 1_000_000,
-                "sent": false
+                "sent": false,
+                "time_ms": 0
             }],
             "wallet_send_times_unix": [1_000_000]
         });
         assert_eq!(got, want);
+    }
+
+    /// An attempt saved by a relayer that did not record the message's time
+    /// loads with none: `absence` cannot judge it by the wallet's state.
+    #[test]
+    fn an_attempt_saved_without_its_messages_time_loads_with_none() {
+        let saved = serde_json::json!({
+            "deposit_id": 7,
+            "message_id": format!("{:064x}", 7),
+            "expire_unix": 2_000_000,
+            "wallet": "0:aa::bb",
+            "reserved_unix": 1_000_000,
+            "sent": true
+        });
+        let attempt: WalletAttempt = serde_json::from_value(saved).unwrap();
+        assert_eq!(attempt.time_ms, 0);
+        assert!(attempt.sent);
     }
 
     #[test]

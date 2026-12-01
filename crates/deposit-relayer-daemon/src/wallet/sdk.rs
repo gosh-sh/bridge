@@ -24,8 +24,9 @@ use tracing::{debug, warn};
 use tvm_block::{CurrencyCollection, InternalMessageHeader, Message, MsgAddressInt, Serializable};
 use tvm_client::{
     abi::{
-        decode_message_body, encode_message, encode_message_body, Abi, CallSet, FunctionHeader,
-        ParamsOfDecodeMessageBody, ParamsOfEncodeMessage, ParamsOfEncodeMessageBody, Signer,
+        decode_account_data, decode_message_body, encode_message, encode_message_body, Abi,
+        CallSet, FunctionHeader, ParamsOfDecodeAccountData, ParamsOfDecodeMessageBody,
+        ParamsOfEncodeMessage, ParamsOfEncodeMessageBody, Signer,
     },
     account::{get_account, ParamsOfGetAccount},
     crypto::{nacl_sign_keypair_from_secret_key, KeyPair, ParamsOfNaclSignKeyPairFromSecret},
@@ -42,8 +43,8 @@ use tvm_client::{
 };
 
 use super::{
-    history_since, BridgeTx, Callback, CallbackOutcome, LocalRun, RecoveryDetails, Refusal,
-    SendAnswer, Settled, SignedSend, WalletIo, WalletRead, PAST_EXPIRY_SECS, USDC_ECC_ID,
+    Absence, BridgeTx, Callback, CallbackOutcome, LocalRun, RecoveryDetails, Refusal, SendAnswer,
+    Settled, SignedSend, WalletIo, WalletRead, PAST_EXPIRY_SECS, USDC_ECC_ID,
 };
 use crate::{
     error::RelayerError,
@@ -816,6 +817,45 @@ fn check_bridge_abi(abi: &Abi) -> Result<(), RelayerError> {
 
 /// `dst`, as the node prints a destination (`0:<hex>`), is the account
 /// `account_id`.
+/// The first two fields of a wallet's data, the same in both wallet versions:
+/// the owner's key and the replay protection's `_timestamp`.
+const REPLAY_FIELDS_ABI: &str = r#"{
+    "ABI version": 2,
+    "version": "2.4",
+    "header": ["pubkey", "time", "expire"],
+    "functions": [],
+    "events": [],
+    "fields": [
+        { "name": "_pubkey", "type": "uint256" },
+        { "name": "_timestamp", "type": "uint64" }
+    ]
+}"#;
+
+/// `_timestamp` of a wallet's data (base64): the time, unix milliseconds, of
+/// the last external message the wallet accepted. Only the leading fields are
+/// decoded, so either wallet version reads.
+fn wallet_timestamp(ctx: &Arc<ClientContext>, data: &str) -> Result<u64, RelayerError> {
+    let decoded = decode_account_data(ctx.clone(), ParamsOfDecodeAccountData {
+        abi: Abi::Json(REPLAY_FIELDS_ABI.to_owned()),
+        data: data.to_owned(),
+        allow_partial: true,
+    })
+    .map_err(|e| sdk_err("decode the wallet's _timestamp", e))?;
+    decoded
+        .data
+        .get("_timestamp")
+        .and_then(Value::as_str)
+        .and_then(|t| t.parse().ok())
+        .ok_or_else(|| RelayerError::other(format!("no readable _timestamp in {}", decoded.data)))
+}
+
+fn unix_now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or_default()
+}
+
 fn is_account(dst: &str, account_id: &str) -> bool {
     dst.strip_prefix("0:")
         .is_some_and(|hex| hex.eq_ignore_ascii_case(account_id))
@@ -1042,41 +1082,35 @@ impl<C: IAckiNacki + 'static> WalletRead for SdkWalletRead<C> {
         )
     }
 
-    async fn absence_confirmed(&self, attempt: &WalletAttempt) -> Result<bool, RelayerError> {
+    async fn absence(&self, attempt: &WalletAttempt) -> Result<Absence, RelayerError> {
         let past = attempt.expire_unix.saturating_add(PAST_EXPIRY_SECS);
-        // 1. The index time, read first, and before any history.
-        let index_time = match self.client.index_time_unix().await {
-            Ok(t) => t,
+        let wallet = ExtendedAddress::parse(&attempt.wallet)?;
+        // The state and the index time in one document: the state is at least
+        // as fresh as that time.
+        let (info, index_time) = match self.client.account_state_at_index(&wallet).await {
+            Ok(read) => read,
             Err(e) => {
-                debug!(error = %e, "index time unreadable: absence not confirmed");
-                return Ok(false);
+                debug!(wallet = %wallet, error = %e, "wallet state unreadable: nothing decided");
+                return Ok(Absence::NotYet);
             },
         };
         if index_time <= past {
-            return Ok(false);
+            return Ok(Absence::NotYet);
         }
-        // 2. The saved wallet's whole history over the message's lifetime.
-        let wallet = ExtendedAddress::parse(&attempt.wallet)?;
-        let history = match self
-            .client
-            .account_transactions(&wallet, history_since(attempt), past)
-            .await
-        {
-            Ok(h) => h,
-            Err(e) => {
-                debug!(wallet = %wallet, error = %e, "history unreadable: absence not confirmed");
-                return Ok(false);
-            },
+        if attempt.time_ms == 0 {
+            return Ok(Absence::Unknown);
+        }
+        let Some(data) = info.filter(|i| i.active).and_then(|i| i.data) else {
+            return Ok(Absence::Unknown);
         };
-        // 3. Read from an index that is past the window too.
-        if history.index_time_unix_min <= past {
-            return Ok(false);
+        match wallet_timestamp(&self.ctx, &data) {
+            Ok(timestamp) if timestamp < attempt.time_ms => Ok(Absence::Confirmed),
+            Ok(_) => Ok(Absence::Unknown),
+            Err(e) => {
+                debug!(wallet = %wallet, error = %e, "the wallet's _timestamp is unreadable");
+                Ok(Absence::Unknown)
+            },
         }
-        // 4. No transaction took the message.
-        Ok(!history
-            .transactions
-            .iter()
-            .any(|t| has_message(t, &attempt.message_id)))
     }
 }
 
@@ -1272,8 +1306,8 @@ impl<C: IAckiNacki + 'static> WalletRead for SdkWalletIo<C> {
         self.read.settle(bridge_tx).await
     }
 
-    async fn absence_confirmed(&self, attempt: &WalletAttempt) -> Result<bool, RelayerError> {
-        self.read.absence_confirmed(attempt).await
+    async fn absence(&self, attempt: &WalletAttempt) -> Result<Absence, RelayerError> {
+        self.read.absence(attempt).await
     }
 }
 
@@ -1313,6 +1347,9 @@ impl<C: IAckiNacki + 'static> WalletIo for SdkWalletIo<C> {
         let expire_unix = unix_now_secs() + WALLET_MESSAGE_LIFETIME_SECS;
         let expire = u32::try_from(expire_unix)
             .map_err(|_| RelayerError::other(format!("expiry {expire_unix} does not fit u32")))?;
+        // Set here, not left to the SDK: the wallet keeps it as `_timestamp`
+        // once it runs the message, and `absence` compares the two.
+        let time_ms = unix_now_millis();
         let encoded = encode_message(ctx.clone(), ParamsOfEncodeMessage {
             abi: wallet_abi(),
             address: Some(self.wallet.workchain_address()),
@@ -1320,6 +1357,7 @@ impl<C: IAckiNacki + 'static> WalletIo for SdkWalletIo<C> {
                 function_name: "sendTransaction".to_owned(),
                 header: Some(FunctionHeader {
                     expire: Some(expire),
+                    time: Some(time_ms),
                     ..Default::default()
                 }),
                 input: Some(json!({
@@ -1344,6 +1382,7 @@ impl<C: IAckiNacki + 'static> WalletIo for SdkWalletIo<C> {
             message_id: encoded.message_id,
             expire_unix,
             value,
+            time_ms,
         })
     }
 

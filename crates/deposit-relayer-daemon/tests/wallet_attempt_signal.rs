@@ -12,10 +12,10 @@ use acki_nacki_interface::types::TxHash;
 use alloy::primitives::{Address, B256, U256};
 use async_trait::async_trait;
 use deposit_relayer_daemon::{
-    state::WalletAttempt, BridgeTx, Callback, DepositEvent, DepositIdentity, DepositLogRef,
-    DepositWitness, InMemoryDepositSource, LocalRun, MockAnSubmitter, MockWitnessBuilder, Relayer,
-    RelayerConfig, RelayerError, RelayerState, SendAnswer, Settled, SignedSend, TickOutcome,
-    WalletIo, WalletRead,
+    state::WalletAttempt, Absence, BridgeTx, Callback, DepositEvent, DepositIdentity,
+    DepositLogRef, DepositWitness, InMemoryDepositSource, LocalRun, MockAnSubmitter,
+    MockWitnessBuilder, Relayer, RelayerConfig, RelayerError, RelayerState, SendAnswer, Settled,
+    SignedSend, TickOutcome, WalletIo, WalletRead,
 };
 use metrics_exporter_prometheus::PrometheusBuilder;
 use tempfile::tempdir;
@@ -52,8 +52,8 @@ impl WalletRead for UnsettledWallet {
         Ok(None)
     }
 
-    async fn absence_confirmed(&self, _: &WalletAttempt) -> Result<bool, RelayerError> {
-        Ok(false)
+    async fn absence(&self, _: &WalletAttempt) -> Result<Absence, RelayerError> {
+        Ok(Absence::NotYet)
     }
 }
 
@@ -77,6 +77,7 @@ impl WalletIo for UnsettledWallet {
             message_id: "0e".repeat(32),
             expire_unix: NOW + 300,
             value,
+            time_ms: 1_700_000_000_000,
         })
     }
 
@@ -180,6 +181,7 @@ async fn an_unsettled_wallet_send_is_logged_every_tick_and_counted_in_the_gauges
                 wallet: WALLET.to_owned(),
                 reserved_unix: 0,
                 sent: false,
+                time_ms: 0,
             },
             NOW - 120,
         )

@@ -4,7 +4,7 @@ use deposit_receipt::MAX_MESSAGE_BASE64;
 use super::*;
 use crate::wallet::{
     fake::{identity_arg, witness_arg, FakeWalletIo, FakeWalletRead},
-    BridgeTx, Callback, CallbackOutcome, LocalRun, Refusal, NACKL_ECC_ID, USDC_ECC_ID,
+    Absence, BridgeTx, Callback, CallbackOutcome, LocalRun, Refusal, NACKL_ECC_ID, USDC_ECC_ID,
 };
 
 const WALLET_A: &str = "0:aa::bb";
@@ -90,6 +90,7 @@ fn signed() -> SignedSend {
         message_id: "ab".repeat(32),
         expire_unix: 2_000_000,
         value: witness().wallet_value(),
+        time_ms: 1_700_000_000_000,
     }
 }
 
@@ -101,6 +102,7 @@ fn attempt(wallet: &str) -> WalletAttempt {
         wallet: wallet.to_owned(),
         reserved_unix: 1_999_000,
         sent: true,
+        time_ms: 0,
     }
 }
 
@@ -606,7 +608,7 @@ async fn resolve_finds_a_transaction_that_was_indexed_after_expire() {
     let read = FakeWalletRead::new();
     read.answer_wallet_tx(Ok(None))
         .answer_wallet_tx(Ok(Some(WALLET_TX)))
-        .answer_absence_confirmed(Ok(false))
+        .answer_absence(Ok(Absence::NotYet))
         .answer_bridge_tx(Ok(Some(bridge_tx(false, Some(0)))))
         .answer_settle(Ok(Some(Settled::Credited)));
     let expired = attempt(WALLET_A);
@@ -619,7 +621,7 @@ async fn resolve_finds_a_transaction_that_was_indexed_after_expire() {
     });
     assert_eq!(read.calls(), [
         "wallet_tx",
-        "absence_confirmed",
+        "absence",
         "voucher_active",
         "wallet_tx",
         "bridge_tx",
@@ -630,8 +632,8 @@ async fn resolve_finds_a_transaction_that_was_indexed_after_expire() {
 #[tokio::test]
 async fn resolve_without_a_transaction_is_in_doubt_until_absence_is_confirmed() {
     let read = FakeWalletRead::new();
-    read.answer_absence_confirmed(Ok(false))
-        .answer_absence_confirmed(Ok(true));
+    read.answer_absence(Ok(Absence::NotYet))
+        .answer_absence(Ok(Absence::Confirmed));
     let saved = attempt(WALLET_A);
     let fate = resolve(&read, &id(), &saved).await.unwrap();
     assert!(matches!(fate, AttemptFate::InDoubt { .. }), "{fate:?}");
@@ -641,21 +643,46 @@ async fn resolve_without_a_transaction_is_in_doubt_until_absence_is_confirmed() 
     );
     assert_eq!(read.calls(), [
         "wallet_tx",
-        "absence_confirmed",
+        "absence",
         "voucher_active",
         "wallet_tx",
-        "absence_confirmed"
+        "absence"
     ]);
 
     let read = FakeWalletRead::new();
-    read.answer_absence_confirmed(Err("the history could not be read"));
+    read.answer_absence(Err("the history could not be read"));
     assert!(resolve(&read, &id(), &saved).await.is_err());
 
     let read = FakeWalletRead::new();
     read.answer_wallet_tx(Err("the history could not be read"))
-        .answer_absence_confirmed(Ok(true));
+        .answer_absence(Ok(Absence::Confirmed));
     assert!(resolve(&read, &id(), &saved).await.is_err());
     assert_eq!(read.calls(), ["wallet_tx"]);
+}
+
+/// Past running, a message whose transaction the index does not show and that
+/// the wallet's state cannot rule out is closed as spent, unless the voucher's
+/// own callback decides first.
+#[tokio::test]
+async fn resolve_closes_an_attempt_the_wallet_cannot_rule_out_as_spent() {
+    let read = FakeWalletRead::new();
+    read.answer_absence(Ok(Absence::Unknown));
+    match resolve(&read, &id(), &attempt(WALLET_A)).await.unwrap() {
+        AttemptFate::Unresolved {
+            reason,
+        } => assert!(reason.contains("cannot tell"), "{reason}"),
+        other => panic!("expected Unresolved, got {other:?}"),
+    }
+    assert_eq!(read.calls(), ["wallet_tx", "absence", "voucher_active"]);
+
+    let read = FakeWalletRead::new();
+    read.answer_absence(Ok(Absence::Unknown))
+        .answer_voucher_active(Ok(true))
+        .answer_voucher_callback(Ok(Some(callback(true))));
+    assert_eq!(
+        resolve(&read, &id(), &attempt(WALLET_A)).await.unwrap(),
+        AttemptFate::Voucher(VoucherOutcome::Credited)
+    );
 }
 
 /// An attempt that stays in doubt because the index does not show the
@@ -669,10 +696,7 @@ async fn resolve_without_a_transaction_is_in_doubt_until_absence_is_confirmed() 
 async fn resolve_in_doubt_closes_only_on_the_voucher_s_own_callback() {
     type Script = fn(&FakeWalletRead);
     let unseen: [(&str, Script, &[&str]); 3] = [
-        ("wallet transaction", |_| {}, &[
-            "wallet_tx",
-            "absence_confirmed",
-        ]),
+        ("wallet transaction", |_| {}, &["wallet_tx", "absence"]),
         (
             "bridge transaction",
             |r| {
@@ -811,7 +835,7 @@ async fn resolve_asks_the_history_of_the_wallet_saved_with_the_attempt() {
     resolve(&io, &id(), &saved).await.unwrap();
     let asked = format!("{WALLET_A} {}", saved.message_id);
     assert_eq!(io.args("wallet_tx"), [asked.as_str()]);
-    assert_eq!(io.args("absence_confirmed"), [format!(
+    assert_eq!(io.args("absence"), [format!(
         "{asked} deposit {DEPOSIT_ID}"
     )]);
 }

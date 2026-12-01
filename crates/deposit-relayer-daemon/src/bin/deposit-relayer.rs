@@ -1473,10 +1473,10 @@ mod tests {
             ))
         }
 
-        async fn absence_confirmed(
+        async fn absence(
             &self,
             _: &WalletAttempt,
-        ) -> Result<bool, deposit_relayer_daemon::RelayerError> {
+        ) -> Result<deposit_relayer_daemon::Absence, deposit_relayer_daemon::RelayerError> {
             Err(deposit_relayer_daemon::RelayerError::other(
                 "not to be asked",
             ))
@@ -1889,6 +1889,18 @@ mod tests {
             self.0.lock().unwrap().push("index_time_unix".to_owned());
             Ok(NOW)
         }
+
+        async fn account_state_at_index(
+            &self,
+            address: &acki_nacki_interface::ExtendedAddress,
+        ) -> acki_nacki_interface::Result<(Option<acki_nacki_interface::AccountInfo>, u64)>
+        {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("account_state_at_index {address}"));
+            Ok((None, NOW))
+        }
     }
 
     #[tokio::test]
@@ -1918,6 +1930,7 @@ mod tests {
                     wallet: saved.clone(),
                     reserved_unix: 0,
                     sent: false,
+                    time_ms: 0,
                 },
                 NOW - 120,
             )
@@ -1957,10 +1970,12 @@ mod tests {
             }
         ));
         let calls = client.0.lock().unwrap().clone();
+        // The saved wallet's state is read, with the index time, from the
+        // saved wallet: not past the message's expiry, nothing is decided.
         assert_eq!(calls, [
             format!("get_message {}", "ab".repeat(32)),
             format!("account_transactions {saved}"),
-            "index_time_unix".to_owned(),
+            format!("account_state_at_index {saved}"),
         ]);
         assert!(
             relayer.state().open_wallet_attempt(0).is_some(),

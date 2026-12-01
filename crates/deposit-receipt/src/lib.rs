@@ -325,7 +325,11 @@ impl DepositWitness {
     /// anything is encoded. Every message that carries the deposit, from an
     /// external sender or from a wallet, holds those bytes as they are, so
     /// their length in base64 is a lower bound of the message's: over
-    /// [`MAX_MESSAGE_BASE64`] no message can carry the deposit. Within it this
+    /// [`MAX_MESSAGE_BASE64`] no message can carry the deposit. The bound
+    /// takes the header and the nodes to be different byte strings, as they
+    /// are in every witness this crate builds or verifies (each node of a
+    /// receipt proof is a different level of the trie, and the header is no
+    /// node): a message stores two equal cells once. Within the bound this
     /// says nothing: the encoded message is still measured, by
     /// [`check_message_size`].
     pub fn check_payload_size(&self) -> Result<(), String> {

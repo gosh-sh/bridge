@@ -110,9 +110,10 @@ assigns it when the release is tagged.
   `wallet_last_refusal` and `wallet_releases`: do not downgrade the relayer while a wallet attempt is
   open or a deposit waits for a wallet.
 - `deposit-relayer finalize-one --an-wallet <addr> --an-wallet-keys <file>` (command line only) sends
-  from any `UpdateCustodianMultisigWallet_v2` of one custodian, and waits up to 60 seconds for what the
-  wallet's message led to; a non-zero exit after a send says when to run it again (operator runbook
-  §10). `prove-one` writes the witness of such a deposit and prints the value the wallet attaches.
+  from any `UpdateCustodianMultisigWallet` (1.x) or `UpdateCustodianMultisigWallet_v2` (2.x) of one
+  custodian, and waits up to 60 seconds for what the wallet's message led to; a non-zero exit after a
+  send says whether the message may still run and, if it may, not to run the command again before the
+  unix time it names (operator runbook §10). `prove-one` writes the witness of such a deposit and prints the value the wallet attaches.
 - `deposit-relayer` (the wallet path and `finalize-one`) judges an existing voucher by the callback of its
   latest deploy: a voucher the bridge released because it could not pay the deposit (241, 236) is not a
   credit; the daemon waits and sends again once the voucher is gone, and `finalize-one` exits non-zero.

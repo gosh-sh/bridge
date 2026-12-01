@@ -574,15 +574,20 @@ to be run again later.
 **A non-zero exit after a send from the wallet.** Once the wallet's transaction for the message shows,
 `finalize-one` waits for what the message led to as the external path waits for its own send: up to 60
 seconds (`AnSubmitConfig::confirm_timeout_secs`), looking every 2 seconds (`SETTLE_POLL`). It still sends
-nothing more. Two ends are non-zero after a send:
+nothing more. Every end after a send but a confirmed credit is non-zero. Most are final for that message, and
+the error says what follows: the bridge refused the call (its code, §5); the voucher was not deployed; the
+bridge released the voucher because it cannot pay the deposit yet (run again once it can); the voucher's
+callback failed (the text for the owner, §11); the message was confirmed never to have run, or is past running
+with its fate unknown (run again: the next run reads the voucher first). Two leave the message's outcome open:
 
-- *The wallet sent the message, and what it led to is not visible yet.* The message ran in the wallet and is on
-  its way through the bridge and the voucher. Run `finalize-one` again a few minutes later: it reads the voucher
-  first, and once the voucher exists it sends nothing and reports what the voucher's callback says. A run before
-  the bridge has taken the first message can send a second one; that one cannot credit the deposit again (its
-  voucher deploy fails with exit 51), but the wallet pays for it.
+- *The wallet sent the message, and what it led to is not settled.* The wallet's transaction shows, so the
+  message ran and is on its way through the bridge and the voucher, but within the wait its outcome stayed out
+  of sight, two reads of it disagreed (the error names both), or reading it failed. Run `finalize-one` again a
+  few minutes later: it reads the voucher first, and once the voucher exists it sends nothing and reports what
+  the voucher's callback says. A run before the bridge has taken the first message can send a second one; that
+  one cannot credit the deposit again (its voucher deploy fails with exit 51), but the wallet pays for it.
 - *The wallet's transaction did not show*: the node's answer was in doubt, the wallet refused, the node did not
-  take the message, the transaction did not show in time, or a read after the send failed. The message may
+  take the message, the transaction did not show in time, or a read before it showed failed. The message may
   still run until it expires: do not run `finalize-one` for the deposit again before the unix time the error
   names, the message's expiry plus 60 seconds (`PAST_EXPIRY_SECS`).
 
@@ -613,8 +618,8 @@ cannot pay for it. (A callback that released the voucher is not this case: nothi
 deposit is finalized again once the voucher is gone, §10.) The relayer prints a text that starts "The
 voucher's callback failed." (`needs_owner` in the daemon, an error of `finalize-one`), built from the
 callback's own message: the recipient, the amount in the token's smallest unit, the EVM token, the chain, the
-EVM bridge address, the `depositId`, and that the callback's transaction was aborted, naming that transaction
-when it is known and its exit code when it is not zero. The token is the one the bridge registers for that
+EVM bridge address, the `depositId`, and that the callback's transaction failed (aborted, or an exit code other
+than zero), naming that transaction when it is known and its exit code when it is not zero. The token is the one the bridge registers for that
 EVM token on that chain when the callback is read. It parks the deposit; `finalize-one` cannot help. The
 daemon reads a voucher's callback this way only for a deposit on the wallet path. For a deposit an external
 message carries, the daemon counts an active voucher as finalized only once the payout behind its callback

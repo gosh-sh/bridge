@@ -58,7 +58,8 @@ pub struct AnConfig {
     /// Seconds to wait for a finalize tx to confirm.
     #[serde(default = "default_confirm_timeout_secs")]
     pub confirm_timeout_secs: u64,
-    /// The operator's `UpdateCustodianMultisigWallet_v2`, of one custodian,
+    /// The operator's `UpdateCustodianMultisigWallet` (1.x) or
+    /// `UpdateCustodianMultisigWallet_v2` (2.x), of one custodian,
     /// that sends `finalizeDeposit` for a deposit an external message cannot
     /// carry, in `dapp_id::account_id` form. Empty: no wallet. Set together
     /// with `wallet_keys_path`.

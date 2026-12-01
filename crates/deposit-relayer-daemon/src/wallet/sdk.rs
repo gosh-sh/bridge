@@ -55,12 +55,58 @@ use crate::{
 };
 
 /// The ABI of `UpdateCustodianMultisigWallet_v2`, whose `sendTransaction`
-/// takes the recipient's `dapp_id` as its seventh parameter.
+/// takes the recipient's `dapp_id` as its seventh parameter. Its `getVersion`
+/// and `getCustodians` are the same as v1's, so the check reads either
+/// version with it.
 pub const WALLET_ABI_JSON: &str =
     include_str!("../../abi/UpdateCustodianMultisigWallet_v2.abi.json");
 
-/// The name the v2 wallet's `getVersion` answers with.
-pub const WALLET_CONTRACT: &str = "UpdateCustodianMultisigWallet_v2";
+/// The ABI of `UpdateCustodianMultisigWallet` (v1), whose `sendTransaction`
+/// has no `dapp_id`.
+pub const WALLET_V1_ABI_JSON: &str =
+    include_str!("../../abi/UpdateCustodianMultisigWallet.abi.json");
+
+/// The wallet contracts the relayer sends from, one custodian each, told
+/// apart by what their `getVersion` answers. The call itself differs: v2's
+/// `sendTransaction` takes a `dapp_id`, which it only reports in its event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WalletVersion {
+    /// `UpdateCustodianMultisigWallet`, version 1.x.
+    V1,
+    /// `UpdateCustodianMultisigWallet_v2`, version 2.x.
+    V2,
+}
+
+impl WalletVersion {
+    /// The name its `getVersion` answers with.
+    pub const fn contract(self) -> &'static str {
+        match self {
+            WalletVersion::V1 => "UpdateCustodianMultisigWallet",
+            WalletVersion::V2 => "UpdateCustodianMultisigWallet_v2",
+        }
+    }
+
+    /// Its ABI, which its `sendTransaction` is signed by.
+    pub fn abi(self) -> Abi {
+        match self {
+            WalletVersion::V1 => wallet_v1_abi(),
+            WalletVersion::V2 => wallet_abi(),
+        }
+    }
+
+    /// The version a `getVersion` answer of `(number, name)` names, if any.
+    fn of(number: &str, name: &str) -> Option<Self> {
+        [WalletVersion::V1, WalletVersion::V2]
+            .into_iter()
+            .find(|v| {
+                name == v.contract()
+                    && number.starts_with(match v {
+                        WalletVersion::V1 => "1.",
+                        WalletVersion::V2 => "2.",
+                    })
+            })
+    }
+}
 
 /// The blockchain config an Acki Nacki node executes under, a copy of the
 /// node's `node/blockchain.conf.json`, which the node compiles in. The local
@@ -79,9 +125,14 @@ pub const WALLET_MESSAGE_LIFETIME_SECS: u64 = 120;
 /// value.
 const SEND_FLAGS: u8 = 1;
 
-/// The wallet's ABI as `tvm_client` wants it.
+/// The v2 wallet's ABI as `tvm_client` wants it.
 pub fn wallet_abi() -> Abi {
     Abi::Json(WALLET_ABI_JSON.to_owned())
+}
+
+/// The v1 wallet's ABI as `tvm_client` wants it.
+pub fn wallet_v1_abi() -> Abi {
+    Abi::Json(WALLET_V1_ABI_JSON.to_owned())
 }
 
 fn sdk_err(what: &str, e: impl std::fmt::Display) -> RelayerError {
@@ -1125,6 +1176,8 @@ pub struct SdkWalletIo<C: IAckiNacki> {
     wallet: ExtendedAddress,
     keys: KeyPair,
     node: Arc<dyn SdkNode>,
+    /// Told by [`Self::check_wallet`]; nothing is signed before.
+    version: std::sync::RwLock<Option<WalletVersion>>,
 }
 
 impl<C: IAckiNacki> SdkWalletIo<C> {
@@ -1169,6 +1222,7 @@ impl<C: IAckiNacki> SdkWalletIo<C> {
             wallet,
             keys,
             node,
+            version: std::sync::RwLock::new(None),
         })
     }
 
@@ -1178,12 +1232,26 @@ impl<C: IAckiNacki> SdkWalletIo<C> {
         self
     }
 
-    /// The account is active and is a v2 multisig of one custodian whose key
-    /// is `keys`. The account state is read from the node; that it is a v2
-    /// wallet is told by running its `getVersion` on its own code with the v2
-    /// ABI (it must answer [`WALLET_CONTRACT`] and a version 2); the custodians
-    /// by running its `getCustodians`. Every refusal names the address and
-    /// the reason.
+    /// The wallet's version, given by a caller that knows it, such as a test
+    /// on a wallet it deployed itself. The daemon and `finalize-one` do not:
+    /// they learn it from [`Self::check_wallet`] before anything is signed.
+    pub fn with_version(self, version: WalletVersion) -> Self {
+        *self.version.write().unwrap_or_else(|e| e.into_inner()) = Some(version);
+        self
+    }
+
+    /// The wallet's version, once [`Self::check_wallet`] has told it.
+    pub fn version(&self) -> Option<WalletVersion> {
+        *self.version.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The account is active and is a multisig of one custodian whose key is
+    /// `keys`, of either [`WalletVersion`]. The account state is read from the
+    /// node; the version is told by running its `getVersion` on its own code
+    /// (it must answer `UpdateCustodianMultisigWallet` and a version 1, or
+    /// `UpdateCustodianMultisigWallet_v2` and a version 2) and kept for
+    /// signing; the custodians by running its `getCustodians`. Every refusal
+    /// names the address and the reason.
     pub async fn check_wallet(&self) -> Result<(), RelayerError> {
         let wallet = &self.wallet;
         let refuse = |reason: String| {
@@ -1206,24 +1274,25 @@ impl<C: IAckiNacki> SdkWalletIo<C> {
             Ok(boc) => boc,
             Err(e) => return refuse(format!("its state could not be read: {e}")),
         };
-        let version = match self.getter(&boc, "getVersion").await {
+        let answer = match self.getter(&boc, "getVersion").await {
             Ok(v) => v,
             Err(e) => {
                 return refuse(format!(
-                    "it is not an {WALLET_CONTRACT}: its getVersion does not answer by the v2 ABI \
-                     ({e})"
+                    "it is not an UpdateCustodianMultisigWallet 1.x or 2.x: its getVersion does \
+                     not answer as theirs ({e})"
                 ))
             },
         };
         let (number, name) = (
-            version["value0"].as_str().unwrap_or_default(),
-            version["value1"].as_str().unwrap_or_default(),
+            answer["value0"].as_str().unwrap_or_default(),
+            answer["value1"].as_str().unwrap_or_default(),
         );
-        if name != WALLET_CONTRACT || !number.starts_with("2.") {
+        let Some(version) = WalletVersion::of(number, name) else {
             return refuse(format!(
-                "it is not an {WALLET_CONTRACT}: its getVersion answers {name:?} {number:?}"
+                "it is not an UpdateCustodianMultisigWallet 1.x or 2.x: its getVersion answers \
+                 {name:?} {number:?}"
             ));
-        }
+        };
         let custodians = match self.getter(&boc, "getCustodians").await {
             Ok(v) => v["custodians"].as_array().cloned().unwrap_or_default(),
             Err(e) => return refuse(format!("its getCustodians does not answer ({e})")),
@@ -1244,10 +1313,12 @@ impl<C: IAckiNacki> SdkWalletIo<C> {
                 custodians[0], self.keys.public
             ));
         }
+        *self.version.write().unwrap_or_else(|e| e.into_inner()) = Some(version);
         Ok(())
     }
 
-    /// A getter of the wallet, run on `boc` with the v2 ABI.
+    /// A getter of the wallet, run on `boc` with the v2 ABI, whose `getVersion`
+    /// and `getCustodians` are v1's too.
     async fn getter(&self, boc: &str, function: &str) -> Result<Value, RelayerError> {
         let ctx = &self.read.ctx;
         let message = encode_message(ctx.clone(), ParamsOfEncodeMessage {
@@ -1343,6 +1414,12 @@ impl<C: IAckiNacki + 'static> WalletIo for SdkWalletIo<C> {
     async fn sign(&self, witness: &DepositWitness, value: u64) -> Result<SignedSend, RelayerError> {
         let ctx = &self.read.ctx;
         let bridge = &self.read.bridge;
+        let version = self.version().ok_or_else(|| {
+            RelayerError::other(format!(
+                "the wallet {} was not checked, so its version and the call it takes are not known",
+                self.wallet
+            ))
+        })?;
         let payload = finalize_body(ctx, &self.read.bridge_abi, witness).await?;
         let expire_unix = unix_now_secs() + WALLET_MESSAGE_LIFETIME_SECS;
         let expire = u32::try_from(expire_unix)
@@ -1350,8 +1427,20 @@ impl<C: IAckiNacki + 'static> WalletIo for SdkWalletIo<C> {
         // Set here, not left to the SDK: the wallet keeps it as `_timestamp`
         // once it runs the message, and `absence` compares the two.
         let time_ms = unix_now_millis();
+        let mut input = json!({
+            "dest": bridge.workchain_address(),
+            "value": value.to_string(),
+            "cc": {},
+            "bounce": true,
+            "flags": SEND_FLAGS,
+            "payload": payload,
+        });
+        if version == WalletVersion::V2 {
+            // Only reported in v2's event; v1 has no such parameter.
+            input["dapp_id"] = json!(format!("0x{}", bridge.dapp_id()));
+        }
         let encoded = encode_message(ctx.clone(), ParamsOfEncodeMessage {
-            abi: wallet_abi(),
+            abi: version.abi(),
             address: Some(self.wallet.workchain_address()),
             call_set: Some(CallSet {
                 function_name: "sendTransaction".to_owned(),
@@ -1360,15 +1449,7 @@ impl<C: IAckiNacki + 'static> WalletIo for SdkWalletIo<C> {
                     time: Some(time_ms),
                     ..Default::default()
                 }),
-                input: Some(json!({
-                    "dest": bridge.workchain_address(),
-                    "value": value.to_string(),
-                    "cc": {},
-                    "bounce": true,
-                    "flags": SEND_FLAGS,
-                    "payload": payload,
-                    "dapp_id": format!("0x{}", bridge.dapp_id()),
-                })),
+                input: Some(input),
             }),
             signer: Signer::Keys {
                 keys: self.keys.clone(),

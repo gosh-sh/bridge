@@ -15,7 +15,7 @@ use deposit_relayer_daemon::{
     bridge_abi,
     wallet::sdk::{
         finalize_body, internal_message, node_blockchain_config, run_locally, wallet_abi, Judge,
-        SdkWalletIo, SdkWalletRead,
+        SdkWalletIo, SdkWalletRead, WalletVersion,
     },
     DepositWitness, LocalRun, SignedSend, WalletIo,
 };
@@ -422,6 +422,7 @@ async fn signed_send(wallet_boc: &str, keys: &KeyPair, w: &DepositWitness) -> Si
     .unwrap();
     SdkWalletIo::new(read, address(&id), keys.clone())
         .unwrap()
+        .with_version(WalletVersion::V2)
         .sign(w, w.wallet_value())
         .await
         .unwrap()

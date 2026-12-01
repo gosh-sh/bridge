@@ -93,8 +93,9 @@ struct DirArgs {
 /// spend, and pays for it.
 #[derive(clap::Args, Debug, Clone)]
 struct WalletArgs {
-    /// The operator's wallet, an `UpdateCustodianMultisigWallet_v2` of one
-    /// custodian (`dapp_id::account_id`). Given with `--an-wallet-keys`;
+    /// The operator's wallet, an `UpdateCustodianMultisigWallet` (1.x) or
+    /// `UpdateCustodianMultisigWallet_v2` (2.x) of one custodian
+    /// (`dapp_id::account_id`). Given with `--an-wallet-keys`;
     /// checked at start. Without it a deposit that needs a wallet waits in
     /// `wallet_deposit_ids`. Ignored by `--dry-run`.
     #[arg(long, env = "AN_WALLET", requires = "an_wallet_keys")]
@@ -114,8 +115,9 @@ struct WalletArgs {
 #[derive(clap::Args, Debug, Clone)]
 struct OneSendWalletArgs {
     /// A wallet to send `finalizeDeposit` from when an external message
-    /// cannot carry the deposit: an `UpdateCustodianMultisigWallet_v2` of one
-    /// custodian (`dapp_id::account_id`), anyone's. Given with
+    /// cannot carry the deposit: an `UpdateCustodianMultisigWallet` (1.x) or
+    /// `UpdateCustodianMultisigWallet_v2` (2.x) of one custodian
+    /// (`dapp_id::account_id`), anyone's. Given with
     /// `--an-wallet-keys`, on the command line only; checked before anything
     /// is sent. It attaches the value `prove-one` names and pays the fees on
     /// top.
@@ -615,7 +617,8 @@ async fn send_one<C: IAckiNacki + 'static>(
         io.check_wallet().await?;
         info!(
             wallet = %io.wallet(),
-            "the wallet is a v2 multisig of one custodian with the given key",
+            version = ?io.version(),
+            "the wallet is a multisig of one custodian with the given key",
         );
     }
     Ok(manual::finalize_one(
@@ -888,8 +891,9 @@ async fn live_paid_path<C: IAckiNacki + 'static>(
             io.check_wallet().await?;
             info!(
                 wallet = %io.wallet(),
+                version = ?io.version(),
                 max_sends_per_day,
-                "the operator's wallet is a v2 multisig of one custodian with the given key{}",
+                "the operator's wallet is a multisig of one custodian with the given key{}",
                 if max_sends_per_day == 0 {
                     "; sends from it are off (--wallet-max-sends-per-day 0)"
                 } else {

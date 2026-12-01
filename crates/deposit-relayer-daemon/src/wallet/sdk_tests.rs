@@ -574,6 +574,8 @@ fn a_taken_message_is_accepted_by_its_transaction_and_one_without_it_is_in_doubt
 // Signing and the message's length
 // ─────────────────────────────────────────────────────────────────────
 
+/// An IO for a v2 wallet, as if checked; [`SdkWalletIo::check_wallet`] tells
+/// the version anew.
 fn io_with(
     client: &Arc<FakeClient>,
     node: &Arc<FakeNode>,
@@ -583,6 +585,7 @@ fn io_with(
     SdkWalletIo::new(reader(client), wallet_address(account), keys)
         .unwrap()
         .with_node(node.clone())
+        .with_version(WalletVersion::V2)
 }
 
 fn io(client: &Arc<FakeClient>, node: &Arc<FakeNode>) -> SdkWalletIo<FakeClient> {
@@ -1557,11 +1560,11 @@ fn data_of(account_boc: &str) -> String {
     tvm_types::base64_encode(tvm_types::write_boc(&account.get_data().unwrap()).unwrap())
 }
 
-/// `_timestamp` of a wallet's data, read with the wallet's whole ABI.
-fn timestamp_of(data: &str) -> u64 {
+/// `_timestamp` of a wallet's data, read with the whole ABI of its version.
+fn timestamp_of(data: &str, abi: Abi) -> u64 {
     let decoded =
         tvm_client::abi::decode_account_data(ctx(), tvm_client::abi::ParamsOfDecodeAccountData {
-            abi: wallet_abi(),
+            abi,
             data: data.to_owned(),
             allow_partial: false,
         })
@@ -1579,7 +1582,7 @@ async fn wallet_data() -> (String, u64) {
     let keys = generate_random_sign_keys(ctx()).unwrap();
     let (_, boc) = deployed_wallet(&keys, &[&keys], 1_000_000_000).await;
     let data = data_of(&boc);
-    let timestamp = timestamp_of(&data);
+    let timestamp = timestamp_of(&data, wallet_abi());
     assert!(timestamp > 0);
     (data, timestamp)
 }
@@ -1615,7 +1618,10 @@ async fn a_message_the_wallet_ran_leaves_its_time_as_the_wallets_timestamp() {
     let (account, boc) = deployed_wallet(&keys, &[&keys], 10 * value).await;
     let io = io_with(&client, &node, &account, keys);
     let msg = io.sign(&witness, value).await.unwrap();
-    assert!(msg.time_ms > timestamp_of(&data_of(&boc)), "{msg:?}");
+    assert!(
+        msg.time_ms > timestamp_of(&data_of(&boc), wallet_abi()),
+        "{msg:?}"
+    );
     let ran = run_executor(ctx(), ParamsOfRunExecutor {
         message: msg.boc_base64.clone(),
         account: AccountForExecutor::Account {
@@ -1628,7 +1634,10 @@ async fn a_message_the_wallet_ran_leaves_its_time_as_the_wallets_timestamp() {
     })
     .await
     .unwrap();
-    assert_eq!(timestamp_of(&data_of(&ran.account)), msg.time_ms);
+    assert_eq!(
+        timestamp_of(&data_of(&ran.account), wallet_abi()),
+        msg.time_ms
+    );
 }
 
 #[tokio::test]
@@ -1762,6 +1771,8 @@ async fn await_sent_passes_the_signed_message_and_the_answers_tx_hash() {
 
 const WALLET_TVC: &[u8] =
     include_bytes!("../../tests/fixtures/UpdateCustodianMultisigWallet_v2.tvc");
+const WALLET_V1_TVC: &[u8] =
+    include_bytes!("../../tests/fixtures/UpdateCustodianMultisigWallet.tvc");
 const BRIDGE_TVC: &[u8] =
     include_bytes!("../../../../contracts/an/0.80.1_compiled/exchange/eccBridge.tvc");
 
@@ -1912,6 +1923,86 @@ async fn a_v2_wallet_of_one_custodian_passes_the_check_only_with_its_key() {
     );
 }
 
+/// A v1 wallet of one custodian: no `minBalance`, `targetBalance` or
+/// `dapp_id`.
+async fn deployed_v1_wallet(deployer: &KeyPair, grams: u64) -> (String, String) {
+    let input = json!({
+        "owners_pubkey": [format!("0x{}", deployer.public)],
+        "owners_address": [],
+        "reqConfirms": 1,
+        "reqConfirmsData": 1,
+        "value": 0,
+    });
+    deployed(WALLET_V1_TVC, wallet_v1_abi(), input, deployer, grams).await
+}
+
+/// A v1 wallet of one custodian passes the check, and the call signed for it
+/// is its own `sendTransaction`, without `dapp_id`: it runs on the wallet, and
+/// leaves the message's time as the wallet's `_timestamp`, as v2 does.
+#[tokio::test]
+async fn a_v1_wallet_of_one_custodian_passes_the_check_and_runs_its_own_call() {
+    let (client, node) = (
+        Arc::new(FakeClient::default()),
+        Arc::new(FakeNode::default()),
+    );
+    let keys = generate_random_sign_keys(ctx()).unwrap();
+    let value = 1_000_000_000;
+    let (account, boc) = deployed_v1_wallet(&keys, 10 * value).await;
+    active(&client, &account, true);
+    node.bocs
+        .lock()
+        .unwrap()
+        .insert(account.clone(), boc.clone());
+    let io = SdkWalletIo::new(reader(&client), wallet_address(&account), keys)
+        .unwrap()
+        .with_node(node.clone());
+    assert_eq!(io.version(), None);
+    io.check_wallet().await.unwrap();
+    assert_eq!(io.version(), Some(WalletVersion::V1));
+
+    let (_, witness) = event(2, 600);
+    let msg = io.sign(&witness, value).await.unwrap();
+    assert!(io.dry_run_wallet(&msg).await.unwrap().ok);
+    let ran = run_executor(ctx(), ParamsOfRunExecutor {
+        message: msg.boc_base64.clone(),
+        account: AccountForExecutor::Account {
+            boc,
+            unlimited_balance: Some(false),
+        },
+        execution_options: Some(node_options().unwrap()),
+        return_updated_account: Some(true),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        timestamp_of(&data_of(&ran.account), wallet_v1_abi()),
+        msg.time_ms
+    );
+    // The relayer's own reading of `_timestamp`, which decodes only the fields
+    // both versions share, reads it too.
+    assert_eq!(
+        super::wallet_timestamp(&ctx(), &data_of(&ran.account)).unwrap(),
+        msg.time_ms
+    );
+}
+
+/// Nothing is signed for a wallet whose version was not told by the check:
+/// a call by the wrong ABI would not be its `sendTransaction`.
+#[tokio::test]
+async fn a_wallet_that_was_not_checked_signs_nothing() {
+    let client = Arc::new(FakeClient::default());
+    let io = SdkWalletIo::new(
+        reader(&client),
+        wallet_address(&"dd".repeat(32)),
+        generate_random_sign_keys(ctx()).unwrap(),
+    )
+    .unwrap();
+    let (_, witness) = event(2, 600);
+    let err = io.sign(&witness, 1).await.unwrap_err().to_string();
+    assert!(err.contains("not checked"), "{err}");
+}
+
 #[tokio::test]
 async fn an_account_that_is_not_a_v2_wallet_is_reported_at_start() {
     let (client, node) = (
@@ -1935,7 +2026,7 @@ async fn an_account_that_is_not_a_v2_wallet_is_reported_at_start() {
         .to_string();
     assert!(
         err.contains(&account)
-            && err.contains("not an UpdateCustodianMultisigWallet_v2")
+            && err.contains("not an UpdateCustodianMultisigWallet 1.x or 2.x")
             && err.contains("\"eccBridge\""),
         "{err}"
     );

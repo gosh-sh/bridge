@@ -249,6 +249,23 @@ pub struct WithdrawProofFlags {
     #[arg(long, value_enum)]
     pub token: Token,
 
+    /// GraphQL endpoint the blocks of the proof's witness are read from,
+    /// instead of `--gql-endpoint`: the burn's block, the blocks of its
+    /// window and the layer roots above them, by height. A block manager
+    /// keeps them in its history proofs store after its archive has
+    /// rotated, so this can be a server that has nothing else.
+    ///
+    /// Everything but those blocks still comes from `--gql-endpoint`: the
+    /// bridge account and the burn's WithdrawalInitiated. An empty value
+    /// is refused rather than read as "not given".
+    #[arg(
+        long,
+        env = "BRIDGE_PROOF_GQL_ENDPOINT",
+        hide_env_values = true,
+        value_name = "URL"
+    )]
+    pub proof_gql_endpoint: Option<String>,
+
     #[command(flatten)]
     pub prove: ProveFlags,
 }
@@ -381,6 +398,9 @@ pub struct WithdrawProofArgs {
     pub tx_hash: String,
     /// The ECC currency id of `--token`.
     pub token_id: u32,
+    /// `--proof-gql-endpoint`, trimmed: where the witness blocks are read
+    /// from when it is given.
+    pub proof_gql_endpoint: Option<String>,
     pub prove: ProveArgs,
 }
 
@@ -467,9 +487,36 @@ impl WithdrawProofFlags {
                 got: redact(raw),
             });
         }
+        let proof_gql_endpoint = match self.proof_gql_endpoint.as_deref().map(str::trim) {
+            None => None,
+            // Not "not given": a run meant to read the history store would
+            // read `--gql-endpoint` instead and say nothing.
+            Some("") => {
+                return Err(CliError::ArgInvalid {
+                    flag: "proof-gql-endpoint",
+                    expected: "a GraphQL endpoint; leave the flag and BRIDGE_PROOF_GQL_ENDPOINT \
+                               out to read the witness blocks from --gql-endpoint"
+                        .into(),
+                    got: redact("<empty>"),
+                });
+            },
+            Some(endpoint) => {
+                if let Some(c) = endpoint.chars().find(|c| c.is_control()) {
+                    return Err(CliError::ArgInvalid {
+                        flag: "proof-gql-endpoint",
+                        expected: "an endpoint with no control characters — printed into the log, \
+                                   one forges lines the CLI never wrote"
+                            .into(),
+                        got: redact(&format!("{endpoint} (contains {})", c.escape_debug())),
+                    });
+                }
+                Some(endpoint.to_string())
+            },
+        };
         Ok(WithdrawProofArgs {
             tx_hash: hex.to_ascii_lowercase(),
             token_id: self.token.ecc_id(),
+            proof_gql_endpoint,
             prove: self.prove.into_args()?,
         })
     }
@@ -1415,6 +1462,129 @@ mod tests {
             assert!(
                 msg.contains("chmod 400"),
                 "mode {mode:04o} must be refused with the exact remedy, got: {msg}",
+            );
+        }
+    }
+
+    /// `withdraw proof` with the flags every run needs, then `extra`.
+    fn proof_flags(extra: &[&str]) -> Result<WithdrawProofFlags, clap::Error> {
+        use clap::Parser;
+        let tx = "ab".repeat(32);
+        let account = "1a".repeat(32);
+        let mut argv = vec![
+            "ackinacki-bridge",
+            "withdraw",
+            "proof",
+            "--tx-hash",
+            &tx,
+            "--token",
+            "usdc",
+            "--gql-endpoint",
+            "https://example.invalid/graphql",
+            "--usdc-bridge-account",
+            &account,
+            "--rpc-url",
+            "https://example.invalid/rpc",
+            "--bridge-address",
+            "0x0F4F8b7EF2E40587ff1cC5d3393b9c1Fb8f02fc7",
+        ];
+        argv.extend_from_slice(extra);
+        let cli = Cli::try_parse_from(argv)?;
+        let Command::Withdraw(cmd) = cli.cmd else {
+            panic!("expected withdraw")
+        };
+        let Some(WithdrawStep::Proof(flags)) = cmd.step else {
+            panic!("expected withdraw proof")
+        };
+        Ok(flags)
+    }
+
+    #[test]
+    fn the_proof_endpoint_is_optional_and_trimmed() {
+        let args = proof_flags(&[]).unwrap().into_args().unwrap();
+        assert_eq!(args.proof_gql_endpoint, None);
+        let args = proof_flags(&["--proof-gql-endpoint", " http://qhistory/graphql "])
+            .unwrap()
+            .into_args()
+            .unwrap();
+        assert_eq!(
+            args.proof_gql_endpoint.as_deref(),
+            Some("http://qhistory/graphql")
+        );
+    }
+
+    #[test]
+    fn an_empty_proof_endpoint_is_refused() {
+        for empty in ["", "  "] {
+            let err = proof_flags(&["--proof-gql-endpoint", empty])
+                .unwrap()
+                .into_args()
+                .expect_err("an empty endpoint must not fall back to --gql-endpoint");
+            assert!(
+                matches!(err, CliError::ArgInvalid {
+                    flag: "proof-gql-endpoint",
+                    ..
+                }),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_proof_endpoint_with_a_control_character_is_refused() {
+        let err = proof_flags(&["--proof-gql-endpoint", "http://h/\u{1b}[2J"])
+            .unwrap()
+            .into_args()
+            .expect_err("a control character must be refused");
+        assert!(
+            matches!(err, CliError::ArgInvalid {
+                flag: "proof-gql-endpoint",
+                ..
+            }),
+            "{err}"
+        );
+        assert!(!format!("{err}").contains('\u{1b}'), "{err:?}");
+    }
+
+    #[test]
+    fn withdraw_and_withdraw_send_do_not_take_the_proof_endpoint() {
+        use clap::Parser;
+        let from = format!("{}::{}", "ab".repeat(32), "cd".repeat(32));
+        let account = "1a".repeat(32);
+        for step in [&[][..], &["send"][..]] {
+            let mut argv = vec!["ackinacki-bridge", "withdraw"];
+            argv.extend_from_slice(step);
+            argv.extend_from_slice(&[
+                "--token",
+                "usdc",
+                "--from",
+                &from,
+                "--from-keys",
+                "/dev/null",
+                "--to",
+                "0x742d35Cc6634C0532925a3b844Bc454e4438f44e",
+                "--to-chain",
+                "11155111",
+                "--amount",
+                "1.000000",
+                "--gql-endpoint",
+                "https://example.invalid/graphql",
+                "--usdc-bridge-account",
+                &account,
+                "--rpc-url",
+                "https://example.invalid/rpc",
+                "--bridge-address",
+                "0x0F4F8b7EF2E40587ff1cC5d3393b9c1Fb8f02fc7",
+            ]);
+            assert!(
+                Cli::try_parse_from(argv.clone()).is_ok(),
+                "the flags without the proof endpoint must parse: {step:?}"
+            );
+            argv.extend_from_slice(&["--proof-gql-endpoint", "http://qhistory/graphql"]);
+            let err = Cli::try_parse_from(argv).expect_err("only `withdraw proof` takes it");
+            assert!(
+                err.to_string().contains("--proof-gql-endpoint"),
+                "{step:?}: {err}"
             );
         }
     }

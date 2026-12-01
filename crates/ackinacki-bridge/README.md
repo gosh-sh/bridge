@@ -189,6 +189,7 @@ export BRIDGE_CONFIG=./config/bridge_config.mainnet   # placeholder (unfilled)
 | Flag                    | Env var / profile key       | Purpose |
 |-------------------------|-----------------------------|---------|
 | `--gql-endpoint`        | `BRIDGE_GQL_ENDPOINT`       | AN GraphQL for account queries + event capture |
+| `--proof-gql-endpoint`  | `BRIDGE_PROOF_GQL_ENDPOINT` | `withdraw proof` only, optional: AN GraphQL the blocks of the proof's witness are read from instead of `--gql-endpoint` (the burn's block, its window and the layer roots, by height) — a server that has a block manager's history proofs store is enough. The burn and the bridge account still come from `--gql-endpoint`. An empty value is refused |
 | `--usdc-bridge-account` | `USDC_BRIDGE_ACCOUNT_ID`    | On-chain USDCBridge acc id (required in profile) |
 | `--anchor-layer`        | `BRIDGE_ANCHOR_LAYER`       | `auto` (default), `1`, or `2` — must match the deploy's anchoring mode |
 | `--i-know-the-wait`     | `BRIDGE_I_KNOW_THE_WAIT`    | Acknowledge L2's ~91 min chain-time budget when `--anchor-layer 2` |

@@ -47,7 +47,7 @@ from datetime import datetime, timezone
 
 from conftest import (ARB_AAVE_POOL, ARB_AUSDC, ARB_CHAIN, ARB_ROLLUP, ARB_USDC, PERIOD_SLOTS, REPO,
                       SEPOLIA_BEACON_GENESIS, SEPOLIA_CHAIN, SLOT_SECS, deposit_log, env, evm_address, field,
-                      given_up, keccak256, kv, log_lines, tail, unsettled, wait_for)
+                      given_up, keccak256, kv, log_lines, tail, unsettled, usdc_owed, wait_for)
 
 AMOUNT = 2_000_000          # base units: the CLI's USDC deposit, 2 USDC
 NACKL = 1_000_000_000
@@ -65,6 +65,9 @@ WITHDRAW_AMOUNT = AMOUNT + 2 * BURST_AMOUNT   # what the three USDC deposits bri
 BURSTS = (("external", EVENTS_EXTERNAL), ("wallet", EVENTS_WALLET))
 # deposit-relayer's log line for a finalizeDeposit it sent from the wallet.
 HANDED = "handed finalizeDeposit from the operator's wallet to the node"
+# How long burst-deposit may run: it bounds each transaction it sends (cast send --timeout 300) and
+# sends four, the contract's deployment included.
+BURST_JOB_SECS = 1500
 GENESIS_SECS = 600          # the genesis at seq_no 0 reads only the BK set from the chain
 ANCHOR_SECS = 7200          # one or two Arbitrum Sepolia assertion intervals, plus the parent block
 COVERAGE_SECS = 7800        # the next 16384-block boundary (~90 min) and its proof
@@ -370,7 +373,7 @@ def test_41_deposit_event_received(run, arb, ctx):
     ctx.update(supplied=supplied)
 
 
-def test_41a_burst_deposits_sent(run, ctx):
+def test_41a_burst_deposits_sent(run, arb, ctx):
     """Two more deposits through EventBurst, each with its Deposit log behind a burst of other
     logs in the receipt: 110 for the one an external message still finalizes, 200 for the one
     that needs the operator's wallet. They leave from the deployer's key, so only now, with the
@@ -379,23 +382,32 @@ def test_41a_burst_deposits_sent(run, ctx):
     This step never fails. The CLI's 2 USDC are in the bridge already, and a run stopped here
     would leave them and whatever these deposits added there: what went wrong is kept for
     test_80, after the withdrawal, and the withdrawal takes back what was really deposited. The
-    job writes a deposit's transaction to burst.env only once it is mined and did not revert."""
+    job writes a deposit's transaction to burst.env only once it is mined and did not revert, so
+    the amount is not taken from it: a deposit mined after its receipt read failed is in the bridge
+    but not in burst.env. It is the bridge's USDC liabilities, read once the job has ended."""
     txs, error = {}, None
     try:
         run.job("burst-deposit", stdin=env("ARBITRUM_SEPOLIA_E2E_PRIVATE_KEY"),
                 TO_EXTERNAL=ctx["external_account"], TO_WALLET=ctx["wallet_account"], AMOUNT=BURST_AMOUNT,
                 EVENTS_EXTERNAL=EVENTS_EXTERNAL, EVENTS_WALLET=EVENTS_WALLET)
-        code = run.wait("burst-deposit", 900)
+        code = run.wait("burst-deposit", BURST_JOB_SECS)
         sent = kv(run.get("burst.env"))
         txs = {kind: sent[f"BURST_TX_{kind.upper()}"] for kind, _ in BURSTS if f"BURST_TX_{kind.upper()}" in sent}
-        if code != 0:
-            error = (f"the burst-deposit job exited {code} (None: still running after 900 s)\n"
+        if code is None:
+            error = (f"the burst-deposit job still runs after {BURST_JOB_SECS} s, past the bound of its "
+                     "transactions: a deposit it makes later is not in the withdrawal\n"
                      + tail(run.log("burst-deposit", 60)))
+        elif code != 0:
+            error = f"the burst-deposit job exited {code}\n" + tail(run.log("burst-deposit", 60))
         elif len(txs) != len(BURSTS):
             error = f"burst.env names the deposits {sorted(txs)}, not both"
     except Exception as e:  # nothing here may stop the run before the withdrawal
         error = f"{type(e).__name__}: {e}"
-    deposited = AMOUNT + BURST_AMOUNT * len(txs)
+    try:
+        deposited = usdc_owed(arb, ctx["bridge"])
+    except Exception as e:  # the job's record is the next best count
+        deposited = AMOUNT + BURST_AMOUNT * len(txs)
+        error = (error + "\n" if error else "") + f"the bridge's USDC liabilities could not be read: {e}"
     ctx.update(burst_txs=txs, burst_error=error, withdraw_amount=deposited)
     for kind, tx in txs.items():
         print(f"  the {kind} deposit https://sepolia.arbiscan.io/tx/{tx}")

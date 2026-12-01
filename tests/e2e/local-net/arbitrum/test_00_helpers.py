@@ -4,7 +4,7 @@ second, and not hours into a run."""
 
 import pytest
 
-from conftest import DEPOSIT_TOPIC, deposit_log, field, given_up, log_lines, plain, unsettled
+from conftest import DEPOSIT_TOPIC, deposit_log, field, given_up, log_lines, plain, unsettled, usdc_owed
 
 # A line as the deposit relayer prints it to a job's log: tracing's colour codes included.
 LINE = ("\x1b[2m2026-11-21T01:52:29.140484Z\x1b[0m \x1b[32m INFO\x1b[0m \x1b[2mdeposit_relayer_daemon\x1b[0m"
@@ -84,3 +84,20 @@ def test_deposit_log_finds_the_bridges_deposit():
     assert deposit_log(receipt, bridge) == (2, 7)
     with pytest.raises(AssertionError):
         deposit_log({"logs": receipt["logs"][:2]}, bridge)
+
+
+class WordsOf:
+    """An Arbitrum reader that answers `words` with the words given, and keeps what it was asked."""
+
+    def __init__(self, words):
+        self.words_given, self.asked = words, []
+
+    def words(self, to, signature, args=b"", block="latest"):
+        self.asked.append((to, signature, args))
+        return self.words_given
+
+
+def test_usdc_owed_is_the_liabilities_of_the_bridges_usdc():
+    arb = WordsOf([0xAA, 6, 1, 10**10, 10**10, 2_020_000])
+    assert usdc_owed(arb, "0xbridge") == 2_020_000
+    assert arb.asked == [("0xbridge", "tokenInfo(uint32)", (3).to_bytes(32, "big"))]

@@ -164,6 +164,16 @@ class Run:
         assert code == 0, f"job {name} exited {code} (None: still running after {secs} s)\n" + tail(self.log(name, 60))
 
 
+# The run's bridge lists USDC under this id (USDC_TOKEN_ID in prover-host/jobs/deploy.sh).
+USDC_TOKEN_ID = 3
+
+
+def usdc_owed(arb, bridge):
+    """What `bridge` owes in USDC, base units: the `liabilities` of its `tokenInfo`. Every USDC
+    deposit mined in the bridge adds to it, whatever a job managed to record of it."""
+    return arb.words(bridge, "tokenInfo(uint32)", USDC_TOKEN_ID.to_bytes(32, "big"))[5]
+
+
 def tail(text, n=40):
     lines = text.rstrip("\n").splitlines()
     return "\n".join(["--- last lines ---", *lines[-n:]])

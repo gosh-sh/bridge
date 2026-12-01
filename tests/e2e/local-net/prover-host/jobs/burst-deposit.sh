@@ -8,8 +8,9 @@
 # Sent from the deployer's key, so the runner starts this job only once the CLI's own deposit is
 # mined: the two never share a nonce.
 # Input: the deployer's private key. Writes burst.env: BURST_ADDRESS, then BURST_TX_EXTERNAL and
-# BURST_TX_WALLET, each only once its deposit is mined and did not revert: the runner counts what
-# is in the bridge by them, also when this job fails halfway.
+# BURST_TX_WALLET, each only once its deposit is mined and did not revert: the runner checks the
+# deposits by them. What the withdrawal takes back it reads from the bridge (its USDC
+# liabilities) once this job has ended, so a deposit mined after a failed receipt read counts too.
 . /src/tests/e2e/local-net/prover-host/jobs/common.sh
 load evm.env
 pk=$(tr -d '[:space:]' </run/input)
@@ -23,11 +24,12 @@ rm -rf "$WORK/burst-evm" && cp -r /bin-ci/evm "$WORK/burst-evm" && cd "$WORK/bur
 # One field of the JSON object on stdin.
 field() { python3 -c 'import json, sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"; }
 # Sends a transaction and prints its hash; `cast send --json` prints the receipt, and a mined
-# revert has status 0x0.
+# revert has status 0x0. Each send waits at most 300 seconds, so the job ends within the bound the
+# runner waits for (BURST_JOB_SECS in test_arbitrum_e2e.py).
 sent() { # <what> <cast send arguments…>
   local what=$1 receipt
   shift
-  receipt=$(cast send --rpc-url "$ARB_RPC" --private-key "$pk" --json "$@") || {
+  receipt=$(cast send --rpc-url "$ARB_RPC" --private-key "$pk" --timeout 300 --json "$@") || {
     echo "$what was not sent" >&2
     exit 1
   }
@@ -38,8 +40,8 @@ sent() { # <what> <cast send arguments…>
   field transactionHash <<<"$receipt"
 }
 
-burst=$(forge create test/helpers/EventBurst.sol:EventBurst --rpc-url "$ARB_RPC" --private-key "$pk" \
-  --broadcast --json | field deployedTo)
+burst=$(timeout 300 forge create test/helpers/EventBurst.sol:EventBurst --rpc-url "$ARB_RPC" \
+  --private-key "$pk" --broadcast --json | field deployedTo)
 log "EventBurst at $burst"
 emit burst.env "BURST_ADDRESS=$burst"
 approval=$(sent "the USDC approval" "$ARB_USDC" "approve(address,uint256)" "$burst" "$((2 * AMOUNT))")

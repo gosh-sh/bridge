@@ -1206,7 +1206,7 @@ under `--json`:
 | 6 | block anchor on Acki Nacki | `isAcceptedBlockHash(chainId, blockHash)` every 30 s. The status line says whom it waits for and, for the bridge owner, the exact call to make. It moves on only when the block is anchored, finalized on the EVM side with the same receipt, and the Acki Nacki bridge is not paused. A reorg sends the run back to step 5. Every poll, once the receipt is read and before the anchor and the pause, it also looks whether the deposit is finalized already — by the operator's relayer, say: then it tries to build the receipt proof (step 7), sends nothing (step 8) and goes to step 9, even while the bridge is paused or the anchor is gone. The voucher shows it while the bridge keeps the voucher code; after a code change, or when the voucher cannot be read, the bridge's `DepositFinalized` events do. Only when nothing could be read is it not known, and the wait goes on. |
 | 7 | proof | The **receipt proof**, built in seconds from the RPC: the block header and every receipt of the deposit's block (`eth_getBlockReceipts`). The CLI checks that the header hashes to the anchored block hash, that the receipts rebuild the header's `receiptsRoot`, and that the log is the bridge's `Deposit`, then writes it to `<work-dir>/<op-id>/receipt_proof.json`. The Acki Nacki bridge checks the same against the anchored block itself. A receipt proof already on disk for the same block and log — after a 224, or on a resume — is sent again. An RPC failure, or receipts that do not match the header, is exit 32 and is retried by `--resume`. Whenever the proof cannot be built, written, or placed (no work directory), the run first looks whether the deposit is finalized already: from step 6, or with one read of each source now: the voucher code, the voucher, and the bridge's `DepositFinalized` events when the voucher code moved or either read fails. If it is, the run skips the proof and step 8 and goes to step 9; if that cannot be read, the run exits 32 (34 once a `finalizeDeposit` was sent) and the operation stays open, also for a proof that could never be built. A proof the Acki Nacki bridge could not check within the 500 000 gas an external message may spend before the bridge accepts it — about 65 to 88 or more other events before the `Deposit` in its transaction, depending on the size of its block — is exit 35, not retried (34 once a `finalizeDeposit` was sent), once the look above has read that the deposit is not finalized. The CLI sends `deposit` as a transaction of its own, which never comes near that. |
 | 8 | `finalizeDeposit` | Before every send the CLI checks that the deposit is not finalized already and that the bridge is not paused, and waits while it is. A deposit finalized already is not sent again: the run goes to step 9 and ends with `finalize: "already_finalized"`, as does a deposit someone else finalized after this run's send was refused. A refusal with code 231 (paused) is waited out too; 224 (the anchor is gone) goes back to step 6. |
-| 9 | credit | Confirmed only by the deposit's identity `(chainId, EVM bridge, depositId)`: the voucher's deployment, its `confirmDeposit`, the bridge transaction that sends ECC[3] to the recipient and emits `DepositFinalized`, and that transfer's delivery. The recipient's balance before and after is printed as a diagnostic and decides nothing: another deposit or a spend moves it too. |
+| 9 | credit | Confirmed only by the deposit's identity `(chainId, EVM bridge, depositId)`: the voucher's deployment, its `confirmDeposit`, the bridge transaction that sends ECC[3] to the recipient and emits `DepositFinalized`, and that transfer's delivery. The recipient's balance before and after is printed as a diagnostic and decides nothing: another deposit or a spend moves it too. When the bridge refuses the confirmation instead (`DepositRefused`: another deposit took the locked NACKL first) it releases the voucher; the CLI waits for the voucher to go away, returns to step 8 and sends `finalizeDeposit` again, at most twice a run, and ends with exit 38 when that does not help. |
 
 Preflight, in order:
 
@@ -1302,7 +1302,7 @@ transfer creates it, and its dapp becomes known only when it is deployed.
 | `--pair-timeout-s` | 300 | pairing with the wallet; and the wait for an `approve` to show on chain — its receipt once the wallet returned a hash, or the allowance once the QR code is shown (`eip681`) — with the allowance read back after it, every read, retry and pause included: an RPC that keeps failing ends the wait too | exit 20 for pairing, exit 21 for an `approve` |
 | `--recovery-window-s` | 600 | the search for the deposit transaction when the wallet did not return its hash, the session dropped, or the node does not show the hash the wallet returned | exit 30 |
 | `--anchor-timeout-s` | 0 = no limit | the anchor wait and the whole of step 8, pauses and sends included | exit 31; exit 34 if a `finalizeDeposit` was in doubt |
-| `--credit-timeout-s` | 300 | the credit confirmation of step 9 | exit 34 |
+| `--credit-timeout-s` | 300 | the credit confirmation of step 9, and after a refused confirmation the wait for the released voucher to go away | exit 34; exit 38 when the voucher stays |
 
 Each limit takes at most 315360000 s (ten years), `--pair-timeout-s` at most
 2592000 s (30 days, the longest the WalletConnect relay keeps a message); a
@@ -1548,8 +1548,8 @@ without them it is refused with exit 2.
 | 33 | The Acki Nacki bridge refused `finalizeDeposit` | in the EVM bridge | 222: `--resume <op-id>` once the owner restores the allowlist; 244, 300–305, 307, 308: the bridge does not accept this receipt or its log — keep the work directory (`receipt_proof.json`) and report it; other codes: report them |
 | 34 | `finalizeDeposit` was sent and the credit was not confirmed in time; or step 8 ran out of time with a send in doubt; or a `--resume` could not open the state directory or read the operation's record | unknown | `--resume <op-id>`; never make a new deposit instead |
 | **35** | **The deposit is on chain but the Acki Nacki bridge cannot finalize it from its receipt, or it is not the deposit that was requested** | **in the EVM bridge** | [hand it to the operator](#handing-a-deposit-to-the-operator) |
-| **37** | **The voucher exists and the bridge transaction that should have minted (USDC) or unlocked (NACKL) the credit aborted** | **USDC: in the EVM bridge, beyond a retry; only the operator can pay it out. NACKL: burned on the EVM chain and still locked on the AN bridge; no call in this version pays it out** | [hand it to the operator](#handing-a-deposit-to-the-operator) |
-| **38** | **The deposit is proven, but the AN bridge could not pay it when its voucher confirmed it: less NACKL was locked for its chain (236) or the token is not registered (241)** | **nothing paid; the bridge released the voucher** | `--resume <op-id>` once the bridge has room sends `finalizeDeposit` again and confirms the credit |
+| **37** | **The voucher exists and the bridge transaction that should have minted (USDC) or unlocked (NACKL) the credit aborted. A bridge in working order pays a confirmation or refuses it (38): an abort means the bridge or the network is misconfigured** | **USDC: in the EVM bridge, beyond a retry. NACKL: burned on the EVM chain and still locked on the AN bridge** | [hand it to the operator](#handing-a-deposit-to-the-operator) |
+| **38** | **The deposit is proven, but the AN bridge could not pay it when its voucher confirmed it: less NACKL was locked for its chain (236) or the token is not registered (241). The CLI finalized it again, twice at most, and it was refused each time; or the released voucher did not go away within `--credit-timeout-s`** | **nothing paid; the bridge released the voucher** | `--resume <op-id>` sends `finalizeDeposit` again and confirms the credit |
 
 `--resume <op-id>` continues 30–34 and 38. 22, 35 and 37 close the operation for
 good, and it blocks no new deposit. The withdrawal codes 10–13 never come from
@@ -1575,16 +1575,16 @@ record.
   through its own contract. The CLI does not finalize a deposit you did not
   ask for. The operator or the operator's relayer can finalize it to the
   recipient in its call data.
-- **Exit 37, NACKL** — the voucher is spent and the NACKL stays locked on the AN
-  bridge. `mintAndSendBridged` mints USDC and `mintAndSendTokenBridged` refuses
-  id 1, so neither pays it out: only the bridge owner can release it, with new
-  bridge code, for this deposit's recipient and amount.
-- **Exit 37, USDC** — the voucher is spent, so the deposit cannot be finalized again.
-  The operator pays it out (`mintAndSendBridged`) once, for this deposit's
-  recipient, amount and source `chainId`. That call credits bridged inventory the way
-  `confirmDeposit` would have; ordinary `mintAndSend` does not. The call
-  is not bound to the deposit id, so a second recovery (or a mistyped
-  amount) invents headroom the Ethereum treasury does not hold.
+- **Exit 37, an aborted confirmation** — the voucher is spent, so the deposit
+  cannot be finalized again, and nothing was paid. This is not an outcome the
+  bridge reaches on its own: it pays a confirmation, or refuses it and releases
+  the voucher, and the CLI finalizes a refused deposit again. An abort means the
+  bridge or the network is misconfigured — the owner replaced the voucher code
+  while this confirmation was on its way, the network stopped listing the bridge
+  as a special account, or the bridge has no SHELL for the payout. The operator
+  fixes the cause, which otherwise aborts every later deposit too, and then
+  settles this one: `contracts/an/README.md`, *An aborted confirmation*, says
+  how for USDC and why NACKL needs new bridge code.
 
 Give the operator the deposit's transaction hash, its `depositId`, the amount
 and recipient actually deposited, the EVM bridge address and the operation id;
@@ -1661,7 +1661,7 @@ build reads (`getWithdrawalWindow`, six-field token configs, `getDepositLimits`
 as `(maxTvl, dailyLimit, outstanding)`); 1.18.0 and older answer them in another
 shape. `withdraw` preflight refuses an older bridge as well. A bridge newer than
 the newest this build was checked against (`NEWEST_KNOWN_BRIDGE_VERSION`,
-`1.19.0`) is refused by a released CLI too, since its `finalizeDeposit` may
+`1.20.0`) is refused by a released CLI too, since its `finalizeDeposit` may
 take other arguments. A source build with `--features dev-unfixed-bridge`
 turns the refusal of a newer bridge into a warning.
 

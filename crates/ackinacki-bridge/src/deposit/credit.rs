@@ -533,37 +533,27 @@ pub async fn confirm(
                     bridge_tx,
                 },
             ) => {
-                if id.token_id == 1 {
-                    return Err(CliError::deposit(
-                        ExitCode::CreditAborted,
-                        Stage::Credit,
-                        Some(op_id),
-                        format!(
-                            "the deposit voucher exists, but the bridge transaction {bridge_tx} \
-                             that should have unlocked the NACKL aborted. The voucher is spent \
-                             and the deposit cannot be finalized again (CLI exit 37). The NACKL \
-                             stays locked on the bridge, and this bridge has no call that pays it \
-                             out: mintAndSendTokenBridged refuses ECC[1]. Only the bridge owner \
-                             can release it, with new bridge code. Give them depositId {}, {} \
-                             base units of ECC[1] to account {:#x}, EVM bridge {:#x}, chain {}, \
-                             operation {op_id}, Acki Nacki transaction {bridge_tx}",
-                            id.deposit_id,
-                            id.amount,
-                            B256::from(id.account),
-                            id.contract,
-                            id.chain_id,
-                        ),
-                    ));
-                }
-                let recovery = if id.token_id == 3 {
-                    "mintAndSendBridged"
+                // A bridge in working order pays a confirmation or refuses
+                // it; neither message sends the reader to an owner mint.
+                let (should_have, left, units) = if id.token_id == 1 {
+                    (
+                        "unlocked the NACKL",
+                        "The NACKL stays locked on the bridge, and this bridge version has no \
+                         call that pays it out: the owner releases it with new bridge code.",
+                        "base units of ECC[1]".to_owned(),
+                    )
+                } else if id.token_id == 3 {
+                    (
+                        "minted the credit",
+                        "The USDC stays in the EVM bridge.",
+                        "USDC units".to_owned(),
+                    )
                 } else {
-                    "mintAndSendTokenBridged"
-                };
-                let units = if id.token_id == 3 {
-                    "USDC units".to_owned()
-                } else {
-                    format!("base units of ECC[{}]", id.token_id)
+                    (
+                        "minted the credit",
+                        "The tokens stay in the EVM bridge.",
+                        format!("base units of ECC[{}]", id.token_id),
+                    )
                 };
                 return Err(CliError::deposit(
                     ExitCode::CreditAborted,
@@ -571,13 +561,14 @@ pub async fn confirm(
                     Some(op_id),
                     format!(
                         "the deposit voucher exists, but the bridge transaction {bridge_tx} that \
-                         should have minted the credit aborted. The voucher is spent and the \
-                         deposit cannot be finalized again; only the bridge operator can pay it \
-                         out ({recovery}, CLI exit 37). That call credits bridged inventory the \
-                         way deposit confirmation would have; ordinary mintAndSend does not. It \
-                         is not bound to this deposit: paying twice or the wrong amount invents \
-                         headroom the Ethereum treasury does not hold. Match the aborted \
-                         deposit's recipient, amount and source chainId, once. Give them \
+                         should have {should_have} aborted (CLI exit 37). The voucher is spent, \
+                         so the deposit cannot be finalized again, and nothing was paid. {left} A \
+                         bridge in working order pays a confirmation or refuses it: an abort \
+                         means the bridge or the network is misconfigured (the owner replaced the \
+                         voucher code while this confirmation was on its way, the network stopped \
+                         listing the bridge as a special account, or the bridge has no SHELL for \
+                         the payout). Only the bridge operator can settle it, after fixing the \
+                         cause: contracts/an/README.md, \"An aborted confirmation\". Give them \
                          depositId {}, {} {units} to account {:#x}, EVM bridge {:#x}, chain {}, \
                          operation {op_id}, Acki Nacki transaction {bridge_tx}",
                         id.deposit_id,
@@ -612,7 +603,7 @@ pub async fn confirm(
                              registered). Nothing was paid and nothing is lost: the bridge told \
                              the deposit voucher to delete itself, so the same deposit can be \
                              finalized again. Continue with --resume {op_id} once the bridge has \
-                             room for it.",
+                             room for it: that sends finalizeDeposit again.",
                             id.chain_id, id.amount,
                         ),
                     ));
@@ -977,6 +968,38 @@ mod tests {
         assert!(m.contains("stays locked"), "{m}");
         assert!(!m.contains("pay it out (mintAndSendTokenBridged"), "{m}");
         assert!(!m.contains("mintAndSendBridged"), "{m}");
+    }
+
+    #[tokio::test]
+    async fn an_aborted_confirm_is_reported_as_a_fault_of_the_bridge_setup() {
+        for token_id in [3, 1] {
+            let an = FakeAn::default();
+            let deposit = Identity {
+                token_id,
+                ..id(0)
+            };
+            chain(&an, &deposit, false, true);
+            let ui = crate::deposit::ui::RecordingUi::new(true);
+            let e = confirm(
+                &an,
+                BRIDGE,
+                VOUCHER,
+                &deposit,
+                false,
+                0,
+                std::time::Duration::from_secs(5),
+                std::time::Duration::from_secs(1),
+                "OP",
+                &ui,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(e.exit_code(), crate::errors::ExitCode::CreditAborted);
+            let m = e.to_string();
+            assert!(m.contains("misconfigured"), "{m}");
+            assert!(m.contains("An aborted confirmation"), "{m}");
+            assert!(!m.contains("mintAndSend"), "{m}");
+        }
     }
 
     #[tokio::test]

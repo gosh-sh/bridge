@@ -23,7 +23,7 @@ use tokio::time::Instant;
 use crate::{
     args::UsdcAmount,
     deposit::{
-        an::AnRead,
+        an::{AccStatus, AnRead},
         anchor_wait::{self, WaitCtx, WaitExit},
         args::{an_network_id, AnTarget, DepositParams, DepositPart, Network, OpRef, RunMode},
         binding::{check_explicit, claims_of_others, decide, Binding, Candidate},
@@ -1259,6 +1259,35 @@ pub async fn drive(
     board.answer(r)
 }
 
+/// How many times one run sends `finalizeDeposit` again after the bridge
+/// refused the confirmation and released the voucher. The bridge refuses a
+/// confirmation it accepted the send for only when another deposit took the
+/// room in between; more refusals than this in a row mean it accepts what it
+/// then cannot pay, and every round costs it gas.
+const REFINALIZATIONS_PER_RUN: u32 = 2;
+
+/// Whether the voucher at `voucher` is gone before `deadline`. The bridge
+/// told it to delete itself, and until it has, a new `finalizeDeposit` ends
+/// at the old voucher. A read that fails says nothing either way.
+async fn voucher_released(
+    an: &dyn AnRead,
+    voucher: [u8; 32],
+    deadline: Option<Instant>,
+    poll: Duration,
+) -> bool {
+    loop {
+        if let Some(account) = once(deadline, an.account(voucher)).await {
+            if !account.is_some_and(|a| a.status == AccStatus::Active) {
+                return true;
+            }
+        }
+        match deadline {
+            Some(end) if Instant::now() + poll < end => tokio::time::sleep(poll).await,
+            _ => return false,
+        }
+    }
+}
+
 /// The steps of [`drive`], one [`Phase`] at a time.
 #[allow(clippy::too_many_arguments)]
 async fn walk(
@@ -1273,6 +1302,7 @@ async fn walk(
 ) -> CliResult<DepositSuccess> {
     let ui = d.ui.as_ref();
     let op = rec.op_id.clone();
+    let mut refinalized = 0;
     let mut phase = match rec.stage {
         // A finished operation is reported from its record alone.
         OpStage::Credited => return Ok(summary(rec, None, (None, None))),
@@ -1848,7 +1878,27 @@ async fn walk(
                         if forget_a_refused_send(rec, &e) {
                             persist(store, rec)?;
                         }
-                        return Err(e);
+                        // A refused deposit is finalized again, here and
+                        // not by the user, once its voucher is gone.
+                        let again = e.exit_code() == ExitCode::CreditRefused
+                            && refinalized < REFINALIZATIONS_PER_RUN
+                            && voucher_released(
+                                d.an.as_ref(),
+                                voucher,
+                                started.checked_add(p.credit_timeout),
+                                d.polls.credit,
+                            )
+                            .await;
+                        if !again {
+                            return Err(e);
+                        }
+                        refinalized += 1;
+                        ui.warn(
+                            "the bridge could not pay the deposit when its voucher confirmed it \
+                             and released the voucher; sending finalizeDeposit again",
+                        );
+                        board.again(StepId::Credit, "");
+                        Phase::Finalize
                     },
                 }
             },
@@ -3853,6 +3903,60 @@ mod tests {
         let s = resume(&p, &w.deps(), &target, None).await.unwrap();
         assert_eq!(*w.an.sent.lock().unwrap(), 0);
         assert_eq!(s.finalize, Some("already_finalized"), "{s:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_confirmation_is_finalized_again_without_a_resume() {
+        let mut w = World::healthy();
+        let op = w.finalizing_operation();
+        w.refused_confirmations_then_credit(1);
+        let target = OpRef::Op(op);
+        let p = w.params(RunMode::Resume {
+            target: target.clone(),
+            tx_hash: None,
+        });
+        let s = resume(&p, &w.deps(), &target, None).await.unwrap();
+        assert!(s.confirmation.is_some());
+        assert_eq!(
+            *w.an.sent.lock().unwrap(),
+            2,
+            "the released deposit was finalized again"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_deposit_refused_every_time_is_exit_38_after_two_more_finalizations() {
+        let mut w = World::healthy();
+        let op = w.finalizing_operation();
+        w.every_confirmation_refused(5);
+        let target = OpRef::Op(op.clone());
+        let p = w.params(RunMode::Resume {
+            target: target.clone(),
+            tx_hash: None,
+        });
+        let e = resume(&p, &w.deps(), &target, None).await.unwrap_err();
+        assert_eq!(e.exit_code(), ExitCode::CreditRefused, "{e}");
+        assert_eq!(*w.an.sent.lock().unwrap(), 3, "the first send and two more");
+        let rec = Store::open(w.state.path()).unwrap().load(&op).unwrap();
+        assert!(
+            !rec.finalize.unwrap().accepted,
+            "a resume sends finalizeDeposit again"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_confirmation_whose_voucher_stays_is_exit_38_without_another_send() {
+        let mut w = World::healthy();
+        let op = w.finalizing_operation();
+        w.refused_confirmation_with_the_voucher_left();
+        let target = OpRef::Op(op);
+        let p = w.params(RunMode::Resume {
+            target: target.clone(),
+            tx_hash: None,
+        });
+        let e = resume(&p, &w.deps(), &target, None).await.unwrap_err();
+        assert_eq!(e.exit_code(), ExitCode::CreditRefused, "{e}");
+        assert_eq!(*w.an.sent.lock().unwrap(), 1);
     }
 
     #[test]

@@ -478,6 +478,7 @@ pub async fn by_events(
 /// is stale) only the events are read. The timeout covers every read and
 /// every pause; a read that fails is reported and counts as "not visible",
 /// never as a verdict.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn confirm(
     an: &dyn AnRead,
@@ -490,6 +491,41 @@ pub async fn confirm(
     poll: Duration,
     op_id: &str,
     ui: &dyn Ui,
+) -> CliResult<CreditInfo> {
+    confirm_after(
+        an,
+        bridge,
+        voucher,
+        id,
+        via_events_only,
+        not_before,
+        timeout,
+        poll,
+        op_id,
+        ui,
+        &mut Vec::new(),
+    )
+    .await
+}
+
+/// [`confirm`] for a deposit that may have been refused before. `refused`
+/// names the bridge transactions whose refusal a run acted on already: the
+/// index can go on showing one after the next `finalizeDeposit` was sent,
+/// and it is then waited out like a credit not visible yet. A refusal this
+/// call ends with (exit 38) is added to the list.
+#[allow(clippy::too_many_arguments)]
+pub async fn confirm_after(
+    an: &dyn AnRead,
+    bridge: [u8; 32],
+    voucher: [u8; 32],
+    id: &Identity,
+    via_events_only: bool,
+    not_before: u64,
+    timeout: Duration,
+    poll: Duration,
+    op_id: &str,
+    ui: &dyn Ui,
+    refused: &mut Vec<String>,
 ) -> CliResult<CreditInfo> {
     // One attempt per path per round, both bounded by one deadline: a path
     // that keeps failing (or hangs) must neither hide the other's answer nor
@@ -586,12 +622,17 @@ pub async fn confirm(
                 },
                 _,
             ) => {
-                let unpaid = matches!(
-                    tokio::time::timeout_at(deadline, finalized_event(an, bridge, id, not_before))
+                let unpaid = !refused.contains(&bridge_tx)
+                    && matches!(
+                        tokio::time::timeout_at(
+                            deadline,
+                            finalized_event(an, bridge, id, not_before)
+                        )
                         .await,
-                    Ok(Ok(None))
-                );
+                        Ok(Ok(None))
+                    );
                 if unpaid {
+                    refused.push(bridge_tx.clone());
                     return Err(CliError::deposit(
                         ExitCode::CreditRefused,
                         Stage::Credit,

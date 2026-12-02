@@ -1356,6 +1356,9 @@ pub struct FakeAn {
     /// What each send changes on the chain, one change a send, in order;
     /// applied after the two lists above.
     pub after_send: Mutex<VecDeque<SendChange>>,
+    /// A change the index shows late: applied once, on the `transactions`
+    /// call that follows this many more of them.
+    pub after_tx_reads: Mutex<Option<(u32, SendChange)>>,
     /// Getter name → how many more calls answer before every call hangs.
     pub hang_getter_after: Mutex<HashMap<String, u32>>,
     /// `isAcceptedBlockHash` by block: how many calls answer `false`
@@ -1551,6 +1554,20 @@ impl AnRead for FakeAn {
     ) -> anyhow::Result<Page<TxListItem>> {
         if self.fail_transactions.load(Ordering::SeqCst) {
             anyhow::bail!("GraphQL timeout");
+        }
+        let due = {
+            let mut pending = self.after_tx_reads.lock().unwrap();
+            match pending.as_mut() {
+                Some((left, _)) if *left > 0 => {
+                    *left -= 1;
+                    None
+                },
+                Some(_) => pending.take().map(|(_, change)| change),
+                None => None,
+            }
+        };
+        if let Some(change) = due {
+            change(self);
         }
         let all = self
             .txs
@@ -2487,6 +2504,62 @@ impl World {
         self.script_refusals(sends, true, false);
     }
 
+    /// The bridge refuses the confirmation of the first send and releases the
+    /// voucher; every `finalizeDeposit` after that is refused before accept
+    /// with 236, the lock still short.
+    pub fn refused_confirmation_then_a_short_lock(&self) {
+        self.script_refusals(1, true, false);
+        let mut sends = self.an.sends.lock().unwrap();
+        for _ in 0..500 {
+            sends.push_back(FinalizeSend::Rejected {
+                exit_code: Some(236),
+                message: "the lock is short".into(),
+            });
+        }
+    }
+
+    /// The bridge refuses the confirmation of the first send and releases the
+    /// voucher; the second send is paid, but the index goes on showing the
+    /// refused confirmation and no voucher for the next `reads` reads of the
+    /// voucher's transactions.
+    pub fn refused_confirmation_then_a_credit_the_index_shows_late(&self, reads: u32) {
+        self.script_refusals(1, true, false);
+        self.credit_the_index_shows_late(reads);
+    }
+
+    /// The next send is paid, but the index goes on showing what it showed
+    /// before — the last refused confirmation, no voucher — for the next
+    /// `reads` reads of the voucher's transactions.
+    pub fn credit_the_index_shows_late(&self, reads: u32) {
+        use crate::deposit::an::AccStatus;
+        let (voucher, fields) = self.voucher_and_fields();
+        self.an
+            .sends
+            .lock()
+            .unwrap()
+            .push_back(FinalizeSend::Executed {
+                tx_id: "fin".into(),
+                aborted: false,
+                exit_code: Some(0),
+            });
+        self.an
+            .after_send
+            .lock()
+            .unwrap()
+            .push_back(Box::new(move |an: &FakeAn| {
+                let shown: SendChange = Box::new(move |an: &FakeAn| {
+                    paid_chain(an, voucher, fields);
+                    an.accounts.lock().unwrap().insert(voucher, AccountInfo {
+                        status: AccStatus::Active,
+                        dapp_id: Some([0; 32]),
+                        ecc3: 0,
+                        ecc: vec![(3, 0)],
+                    });
+                });
+                *an.after_tx_reads.lock().unwrap() = Some((reads, shown));
+            }));
+    }
+
     /// The bridge refuses the confirmation of the next send, and the voucher
     /// stays deployed: the `release` never arrives.
     pub fn refused_confirmation_with_the_voucher_left(&self) {
@@ -2651,6 +2724,7 @@ impl World {
             voucher_account: info.voucher_account.clone(),
             sends: 1,
             accepted: false,
+            refused_txs: vec![],
         });
         r.deposit = Some(info);
         r.anchor_writer = Some("owner".into());

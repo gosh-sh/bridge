@@ -208,6 +208,7 @@ pub mod tests_support {
             voucher_account: "ee".repeat(32),
             sends: 1,
             accepted: true,
+            refused_txs: vec![],
         });
         rec.credit = Some(CreditInfo {
             confirm_tx: "c1".repeat(32),

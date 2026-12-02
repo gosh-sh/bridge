@@ -99,6 +99,11 @@ pub struct FinalizeInfo {
     pub sends: u32,
     #[serde(default)]
     pub accepted: bool,
+    /// The bridge transactions that refused this deposit's confirmation and
+    /// that a run has acted on already. The index can go on showing one after
+    /// the next `finalizeDeposit` was sent: it is not a second refusal.
+    #[serde(default)]
+    pub refused_txs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -598,6 +603,7 @@ mod tests {
             voucher_account: String::new(),
             sends: 1,
             accepted: true,
+            refused_txs: vec![],
         });
         assert!(!r.is_unresolved(), "Finalizing does not block new deposits");
     }

@@ -107,6 +107,27 @@ pub struct FinCtx {
     pub deadline: Option<tokio::time::Instant>,
     /// How often a paused bridge is looked at again.
     pub poll: Duration,
+    /// The most sends the operation's record may count, set once the bridge
+    /// refused this deposit's confirmation: every send after that counts,
+    /// whatever the bridge answers. `None` before any refusal.
+    pub send_limit: Option<u32>,
+}
+
+/// The sends allowed after a refused confirmation are spent, and the deposit
+/// is still unpaid: exit 38, resumable.
+fn refused_again(op: &str) -> CliError {
+    CliError::deposit(
+        ExitCode::CreditRefused,
+        Stage::Finalize,
+        Some(op),
+        format!(
+            "the Acki Nacki bridge refused to pay this deposit when its voucher confirmed it and \
+             released the voucher, and the finalizeDeposit sent again since did not get it paid: \
+             the bridge still holds less NACKL locked for the chain than the deposit (236), or \
+             refused the confirmation again. Nothing was paid and nothing is lost. Continue with \
+             --resume {op} once the bridge has room for it: that sends finalizeDeposit again."
+        ),
+    )
 }
 
 /// What the deadline leaves behind. With a send in flight, or one that
@@ -330,6 +351,12 @@ async fn attempts(
                  will be confirmed by the bridge's DepositFinalized event",
             );
         }
+        if cx
+            .send_limit
+            .is_some_and(|limit| rec.finalize.as_ref().is_some_and(|f| f.sends >= limit))
+        {
+            return Err(refused_again(&op));
+        }
         if rec.stage != OpStage::Finalizing {
             rec.stage = OpStage::Finalizing;
             rec.finalize = Some(FinalizeInfo {
@@ -337,6 +364,7 @@ async fn attempts(
                 voucher_account: hex::encode(cx.voucher),
                 sends: 0,
                 accepted: false,
+                refused_txs: vec![],
             });
         }
         if let Some(f) = rec.finalize.as_mut() {
@@ -564,6 +592,7 @@ mod tests {
             not_before: 0,
             deadline: None,
             poll: std::time::Duration::from_secs(30),
+            send_limit: None,
         };
         let ui = crate::deposit::ui::RecordingUi::new(true);
         let out = finalize(&an, &an, &store, &mut rec, &cx, &witness(), &ui)
@@ -635,6 +664,7 @@ mod tests {
             not_before: 0,
             deadline: Some(tokio::time::Instant::now() + std::time::Duration::from_secs(600)),
             poll: std::time::Duration::from_secs(30),
+            send_limit: None,
         };
         let ui = crate::deposit::ui::RecordingUi::new(true);
         let t0 = tokio::time::Instant::now();
@@ -706,6 +736,7 @@ mod tests {
             not_before: 0,
             deadline: Some(tokio::time::Instant::now() + std::time::Duration::from_secs(1)),
             poll: std::time::Duration::from_secs(30),
+            send_limit: None,
         };
         let ui = crate::deposit::ui::RecordingUi::new(true);
         let t0 = tokio::time::Instant::now();
@@ -748,6 +779,7 @@ mod tests {
             not_before: 0,
             deadline: Some(tokio::time::Instant::now() + std::time::Duration::from_secs(60)),
             poll: std::time::Duration::from_secs(1),
+            send_limit: None,
         };
         let ui = crate::deposit::ui::RecordingUi::new(true);
         let exit = finalize(&an, &an, &store, &mut rec, &cx, &witness(), &ui)
@@ -790,6 +822,7 @@ mod tests {
             not_before: 0,
             deadline: Some(tokio::time::Instant::now() + std::time::Duration::from_secs(1)),
             poll: std::time::Duration::from_secs(30),
+            send_limit: None,
         };
         let ui = crate::deposit::ui::RecordingUi::new(true);
         let t0 = tokio::time::Instant::now();
@@ -838,6 +871,7 @@ mod tests {
                 tokio::time::Instant::now() + std::time::Duration::from_secs(deadline_s),
             ),
             poll: std::time::Duration::from_secs(30),
+            send_limit: None,
         };
         (an, cx)
     }
@@ -1244,6 +1278,7 @@ mod tests {
             voucher_account: hex::encode([0xee; 32]),
             sends: 1,
             accepted: true,
+            refused_txs: vec![],
         });
         store.write(&mut rec).unwrap();
         rec

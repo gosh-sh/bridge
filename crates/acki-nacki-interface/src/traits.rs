@@ -113,7 +113,9 @@ pub trait IAckiNacki: Send + Sync {
 
     /// The account's state, read strictly as [`Self::get_account_info_strict`]
     /// does, and the index time (unix seconds) of the node that answered, in
-    /// one document: the state is at least as fresh as that time.
+    /// one document. The index time is that of the newest block of any thread
+    /// ([`Self::index_time_unix`]); the account's own thread may not be
+    /// indexed that far, so the state can be older.
     async fn account_state_at_index(
         &self,
         _address: &ExtendedAddress,

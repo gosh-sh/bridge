@@ -47,13 +47,6 @@ use crate::{
 /// handed to the node: one signed anew takes its place.
 const MIN_SECS_BEFORE_EXPIRY: u64 = 30;
 
-/// After a send was given back (its message was confirmed never to have
-/// run), the deposit's next send waits at least this long, doubled for each
-/// further release in a row: a node that stays overloaded costs one send a
-/// period, not one a tick, and the daily cap stays for the other deposits.
-const RELEASED_SEND_WAIT_SECS: u64 = 60;
-/// The longest wait after a release.
-const RELEASED_SEND_MAX_WAIT_SECS: u64 = 15 * 60;
 /// A deposit held by the daily cap is looked at again no sooner than this:
 /// the cap lasts hours, and each look builds a witness and reads Acki Nacki.
 const DAILY_CAP_WAIT_SECS: u64 = 5 * 60;
@@ -73,14 +66,6 @@ const IN_DOUBT_WAIT_SECS: u64 = 30;
 /// at again no sooner than this: each look builds a witness or reads Acki
 /// Nacki.
 const NO_VERDICT_WAIT_SECS: u64 = 60;
-
-/// The wait before the next send after `releases` sends given back in a row.
-fn wait_after_releases(releases: u32) -> u64 {
-    let doublings = releases.saturating_sub(1).min(16);
-    RELEASED_SEND_WAIT_SECS
-        .saturating_mul(1u64 << doublings)
-        .min(RELEASED_SEND_MAX_WAIT_SECS)
-}
 
 /// Why a relayer without a reader leaves a recorded send as it is.
 const NO_READER: &str = "no access to Acki Nacki in this mode";
@@ -192,7 +177,7 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
             AttemptFate::Credited {
                 bridge_tx,
             } => {
-                self.state.close_wallet_attempt(id, None, false)?;
+                self.state.close_wallet_attempt(id, None)?;
                 self.mark_finalized_block(event.block_number);
                 self.state.record_progress(id);
                 self.persist_state()?;
@@ -242,7 +227,7 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
             AttemptFate::Voucher(outcome) => {
                 // The send's fate is known: it met a voucher that exists. From
                 // here on that voucher's callback decides, read every turn.
-                self.state.close_wallet_attempt(id, None, false)?;
+                self.state.close_wallet_attempt(id, None)?;
                 self.voucher_verdict(event, outcome)
             },
             AttemptFate::NotTaken {
@@ -252,9 +237,9 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
                 // the same message again after a transport error, and an
                 // earlier delivery may have run: the wallet may have paid and
                 // sent the bridge its message. So the send stays open and is
-                // settled by its message id, as one in doubt is; it is given
-                // back only once the message is confirmed never to have run
-                // ([`AttemptFate::AbsenceConfirmed`]).
+                // settled by its message id, as one in doubt is; it is closed,
+                // still counted, once the message is confirmed never to have
+                // run ([`AttemptFate::AbsenceConfirmed`]).
                 self.wallet_wait(
                     event,
                     format!(
@@ -266,12 +251,26 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
                 )
             },
             AttemptFate::AbsenceConfirmed => {
-                // Confirmed only once the index is past the message's expiry.
-                let reason = "the recorded message was confirmed never to have run; the deposit's \
-                              send is given back";
+                // Confirmed from an index past the message's expiry, which
+                // tells the newest block of any thread, not of the wallet's:
+                // the send stays counted, so that a message that did run after
+                // all costs no send past the caps. At the deposit's last send
+                // its voucher is read before it is parked.
+                let reason =
+                    "the recorded message was confirmed never to have run; the send stays counted";
                 self.state
-                    .close_wallet_attempt(id, Some(reason.to_owned()), true)?;
-                self.after_release(event, reason.to_owned(), 0)
+                    .close_wallet_attempt(id, Some(reason.to_owned()))?;
+                let next = if self.state.wallet_sends_for(id) >= WALLET_SENDS_PER_DEPOSIT {
+                    format!(
+                        "the deposit is at its {WALLET_SENDS_PER_DEPOSIT} sends from the wallet, \
+                         and its voucher decides in {NO_VERDICT_WAIT_SECS} seconds"
+                    )
+                } else {
+                    format!(
+                        "the next send goes out in {NO_VERDICT_WAIT_SECS} seconds at the earliest"
+                    )
+                };
+                self.wallet_wait(event, format!("{reason}; {next}"), NO_VERDICT_WAIT_SECS)
             },
             AttemptFate::InDoubt {
                 reason,
@@ -286,24 +285,6 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
             .open_wallet_attempt(id)
             .map(|a| a.expire_unix.saturating_add(PAST_EXPIRY_SECS))
             .unwrap_or(0)
-    }
-
-    /// A send was given back: the deposit's next send waits out the run of
-    /// releases it is in, so that a node that keeps refusing costs one send a
-    /// period and not one a tick, and no sooner than `not_before_unix`.
-    fn after_release(
-        &mut self,
-        event: &DepositEvent,
-        reason: String,
-        not_before_unix: u64,
-    ) -> Result<TickOutcome, RelayerError> {
-        let wait = wait_after_releases(self.state.wallet_releases_for(event.deposit_id))
-            .max(not_before_unix.saturating_sub(self.now()));
-        self.wallet_wait(
-            event,
-            format!("{reason}; the next send goes out in {wait} seconds at the earliest"),
-            wait,
-        )
     }
 
     /// A send that reached the network and ended without a credit: it stays
@@ -330,8 +311,7 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
         let reason = match &refusal {
             Refusal::Failed(reason) | Refusal::Waits(reason) => reason.clone(),
         };
-        self.state
-            .close_wallet_attempt(id, Some(reason.clone()), false)?;
+        self.state.close_wallet_attempt(id, Some(reason.clone()))?;
         if self.state.wallet_sends_for(id) >= WALLET_SENDS_PER_DEPOSIT {
             // A message that may still run (one the wallet refused, which a
             // node can run again until it expires) parks nothing yet: the

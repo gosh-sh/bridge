@@ -370,9 +370,9 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
                     debug!(deposit_id, reason = %reason, "daemon: wallet-path deposit waits");
                     // Like a repeated anchor wait: not a failure, and an
                     // active failure backoff is held, not reset. The deposit's
-                    // own retry deadline holds it (a minute and more after a
-                    // send was given back, five minutes at the daily cap), so
-                    // the next tick serves the other deposits.
+                    // own retry deadline holds it (a minute after a send
+                    // confirmed never to have run, five minutes at the daily
+                    // cap), so the next tick serves the other deposits.
                     let reset = !failure_backoff_active;
                     hold_backoff = !reset;
                     (reset, LastOutcome::WalletWaiting {
@@ -771,11 +771,13 @@ mod tests {
         assert_eq!(relayer.state().wallet_deposit_ids, vec![0]);
     }
 
-    /// The daemon's own short delay after a wallet wait does not bring a
-    /// given-back send back early: the deposit's own deadline holds it, and
-    /// other deposits are served meanwhile.
+    /// The daemon's own short delay after a wallet wait does not bring the
+    /// next send of a deposit whose send was confirmed never to have run back
+    /// early: the deposit's own deadline holds it, and other deposits are
+    /// served meanwhile.
     #[tokio::test(start_paused = true)]
-    async fn daemon_holds_a_released_wallet_send_for_its_delay_and_serves_others_meanwhile() {
+    async fn daemon_holds_the_send_after_one_that_never_ran_for_its_delay_and_serves_others_meanwhile(
+    ) {
         use crate::wallet::{fake::FakeWalletIo, Absence, SendAnswer, SignedSend};
 
         const START: u64 = 1_800_000_000;
@@ -796,9 +798,9 @@ mod tests {
                 .wallet_value(),
             time_ms: 1_700_000_000_000,
         };
-        // The node takes nothing, and no message ever ran: every send is given
-        // back, the first one 30 seconds in, when it is looked at again; the
-        // next send waits a minute after that.
+        // The node takes nothing, and no message ever ran: the first send is
+        // closed 30 seconds in, when it is looked at again, and the next send
+        // waits a minute after that.
         io.answer_sign(Ok(message(1, START + 600)))
             .answer_sign(Ok(message(2, START + 600)))
             .answer_send(SendAnswer::NotTaken {
@@ -821,7 +823,7 @@ mod tests {
                 assert_eq!(
                     io.sent_message_ids().len(),
                     1,
-                    "sent again before the given-back send's delay was over"
+                    "sent again before the closed send's delay was over"
                 );
                 tokio::time::sleep(Duration::from_secs(2)).await;
             })

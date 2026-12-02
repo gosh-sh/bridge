@@ -178,9 +178,10 @@ pub enum TickOutcome {
     Unprovable { deposit_id: u64, reason: String },
     /// The deposit is on the wallet path and nothing new was sent for it in
     /// this tick: the daily cap is reached, the wallet's local run fails, the
-    /// outcome of an earlier send is not known yet, a send was given back and
-    /// waits for its delay, or the deposit's voucher exists and its callback
-    /// is not found. Not a failure; retried after the deposit's delay.
+    /// outcome of an earlier send is not known yet, the next send after one
+    /// confirmed never to have run waits for its delay, or the deposit's
+    /// voucher exists and its callback is not found. Not a failure; retried
+    /// after the deposit's delay.
     WalletWaiting { deposit_id: u64, reason: String },
     /// The deposit needs a send from a wallet, and no wallet is configured or
     /// sending is off. Recorded in `wallet_deposit_ids`; the cursor moves on.

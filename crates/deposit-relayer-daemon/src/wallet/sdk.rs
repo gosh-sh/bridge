@@ -381,9 +381,9 @@ const REPLAY_OR_EXPIRY: [i32; 2] = [
 ///
 /// No answer frees the attempt by itself. [`SendAnswer::NotTaken`] is an
 /// answer for which the node's own code shows that this delivery cannot run;
-/// an earlier delivery of the same message may have, so the daemon gives the
-/// send back only once the message is confirmed never to have run. The
-/// wallet's exit code (but its replay and expiry codes), or an answer with
+/// an earlier delivery of the same message may have, so the daemon closes the
+/// send, still counted, only once the message is confirmed never to have run.
+/// The wallet's exit code (but its replay and expiry codes), or an answer with
 /// `aborted = true`, is the wallet refusing it. Everything else, known or
 /// unknown, is in doubt.
 ///
@@ -1136,8 +1136,9 @@ impl<C: IAckiNacki + 'static> WalletRead for SdkWalletRead<C> {
     async fn absence(&self, attempt: &WalletAttempt) -> Result<Absence, RelayerError> {
         let past = attempt.expire_unix.saturating_add(PAST_EXPIRY_SECS);
         let wallet = ExtendedAddress::parse(&attempt.wallet)?;
-        // The state and the index time in one document: the state is at least
-        // as fresh as that time.
+        // The index time is the newest block of any thread, read with the state
+        // but not tied to the wallet's thread: what this confirms can be wrong
+        // (`WalletRead::absence`).
         let (info, index_time) = match self.client.account_state_at_index(&wallet).await {
             Ok(read) => read,
             Err(e) => {

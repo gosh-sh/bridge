@@ -95,19 +95,14 @@ pub struct OutstandingDeposit {
     /// Receipt-local log index, with `tx_hash`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_index: Option<u64>,
-    /// Sends from the operator's wallet made for this deposit and not given
-    /// back. Kept while the deposit waits in `wallet_deposit_ids`, so a
-    /// requeue does not reset it.
+    /// Sends from the operator's wallet made for this deposit, each counted
+    /// however it ended. Kept while the deposit waits in `wallet_deposit_ids`,
+    /// so a requeue does not reset it.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub wallet_sends: u32,
     /// Why the last wallet send for this deposit was closed without a mint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wallet_last_refusal: Option<String>,
-    /// Wallet sends for this deposit given back in a row: each was confirmed
-    /// never to have run. The wait before the next send grows with it. A send
-    /// that ends any other way starts it over.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub wallet_releases: u32,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -457,18 +452,14 @@ impl RelayerState {
         Ok(())
     }
 
-    /// Close the open attempt. `release` gives back the deposit's attempt; the
-    /// daily one always stays counted. `reason` is kept on the deposit. A
-    /// release adds one to the deposit's run of releases
-    /// ([`OutstandingDeposit::wallet_releases`]); any other close ends the run.
+    /// Close the open attempt. The send stays counted in both caps, however
+    /// it ended. `reason` is kept on the deposit.
     ///
-    /// Fails, changing nothing, if the deposit has no open attempt, so that a
-    /// repeated or misplaced close cannot lower the per-deposit count.
+    /// Fails, changing nothing, if the deposit has no open attempt.
     pub fn close_wallet_attempt(
         &mut self,
         deposit_id: u64,
         reason: Option<String>,
-        release: bool,
     ) -> Result<(), RelayerError> {
         if self.open_wallet_attempt(deposit_id).is_none() {
             return Err(RelayerError::other(format!(
@@ -481,25 +472,11 @@ impl RelayerState {
             .iter_mut()
             .find(|o| o.deposit_id == deposit_id)
         {
-            if release {
-                o.wallet_sends = o.wallet_sends.saturating_sub(1);
-                o.wallet_releases = o.wallet_releases.saturating_add(1);
-            } else {
-                o.wallet_releases = 0;
-            }
             if reason.is_some() {
                 o.wallet_last_refusal = reason;
             }
         }
         Ok(())
-    }
-
-    /// Wallet sends for `deposit_id` given back in a row. Zero for a deposit
-    /// that is not outstanding.
-    pub fn wallet_releases_for(&self, deposit_id: u64) -> u32 {
-        self.outstanding(deposit_id)
-            .map(|o| o.wallet_releases)
-            .unwrap_or(0)
     }
 
     /// Keep an outstanding deposit from being retried before `until_unix`.
@@ -838,7 +815,6 @@ impl RelayerState {
             log_index: log.map(|l| l.log_index),
             wallet_sends: 0,
             wallet_last_refusal: None,
-            wallet_releases: 0,
         });
         self.outstanding_deposits.sort_by_key(|o| o.deposit_id);
     }
@@ -1410,18 +1386,16 @@ mod tests {
         let mut s = RelayerState::default();
         s.reserve_wallet_attempt(attempt(7), 1_000_000).unwrap();
         s.mark_wallet_attempt_sent(7).unwrap();
-        s.close_wallet_attempt(7, Some("refused".to_owned()), false)
+        s.close_wallet_attempt(7, Some("refused".to_owned()))
             .unwrap();
         let before = s.clone();
-        for release in [true, false] {
-            let err = s
-                .close_wallet_attempt(7, Some("again".to_owned()), release)
-                .unwrap_err();
-            assert!(err.to_string().contains("deposit 7"), "{err}");
-            assert_eq!(s, before);
-            assert_eq!(s.wallet_sends_for(7), 1);
-        }
-        assert!(s.close_wallet_attempt(99, None, true).is_err());
+        let err = s
+            .close_wallet_attempt(7, Some("again".to_owned()))
+            .unwrap_err();
+        assert!(err.to_string().contains("deposit 7"), "{err}");
+        assert_eq!(s, before);
+        assert_eq!(s.wallet_sends_for(7), 1);
+        assert!(s.close_wallet_attempt(99, None).is_err());
         assert_eq!(s, before);
     }
 
@@ -1472,31 +1446,22 @@ mod tests {
             .is_err());
     }
 
+    /// However the send ended, even with its message confirmed never to have
+    /// run, it stays counted in both caps.
     #[test]
-    fn closing_with_release_frees_the_deposit_attempt_and_keeps_the_day() {
+    fn closing_keeps_both_counters_and_the_reason() {
         let mut s = RelayerState::default();
         s.reserve_wallet_attempt(attempt(7), 1_000_000).unwrap();
         s.mark_wallet_attempt_sent(7).unwrap();
-        s.close_wallet_attempt(7, Some("absent".to_owned()), true)
+        s.close_wallet_attempt(7, Some("absent".to_owned()))
             .unwrap();
         assert!(s.open_wallet_attempt(7).is_none());
-        assert_eq!(s.wallet_sends_for(7), 0);
+        assert_eq!(s.wallet_sends_for(7), 1);
         assert_eq!(s.wallet_sends_last_day(1_000_000), 1);
         assert_eq!(
             s.outstanding(7).unwrap().wallet_last_refusal.as_deref(),
             Some("absent")
         );
-    }
-
-    #[test]
-    fn closing_without_release_keeps_both_counters() {
-        let mut s = RelayerState::default();
-        s.reserve_wallet_attempt(attempt(7), 1_000_000).unwrap();
-        s.mark_wallet_attempt_sent(7).unwrap();
-        s.close_wallet_attempt(7, None, false).unwrap();
-        assert!(s.open_wallet_attempt(7).is_none());
-        assert_eq!(s.wallet_sends_for(7), 1);
-        assert_eq!(s.wallet_sends_last_day(1_000_000), 1);
     }
 
     #[test]
@@ -1601,53 +1566,6 @@ mod tests {
         assert_eq!(o.log_index, Some(3));
         assert_eq!(o.wallet_sends, 0);
         assert_eq!(o.wallet_last_refusal, None);
-        assert_eq!(o.wallet_releases, 0);
-    }
-
-    #[test]
-    fn a_release_is_counted_in_a_row_and_any_other_close_starts_the_count_over() {
-        let mut s = RelayerState::default();
-        for n in 1..=2 {
-            s.reserve_wallet_attempt(attempt(4), 1_000_000).unwrap();
-            s.mark_wallet_attempt_sent(4).unwrap();
-            s.close_wallet_attempt(4, None, true).unwrap();
-            assert_eq!(s.wallet_releases_for(4), n);
-        }
-        // A cancelled reservation never left the process: the run goes on.
-        s.reserve_wallet_attempt(attempt(4), 1_000_000).unwrap();
-        s.cancel_unsent_wallet_attempt(4).unwrap();
-        assert_eq!(s.wallet_releases_for(4), 2);
-        s.reserve_wallet_attempt(attempt(4), 1_000_000).unwrap();
-        s.close_wallet_attempt(4, Some("refused".to_owned()), false)
-            .unwrap();
-        assert_eq!(s.wallet_releases_for(4), 0);
-        assert_eq!(s.wallet_releases_for(9), 0);
-    }
-
-    #[test]
-    fn a_run_of_releases_survives_save_and_load_and_is_not_written_when_zero() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("state.json");
-        let entry = |path: &Path| -> serde_json::Value {
-            let raw: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-            raw["outstanding_deposits"][0].clone()
-        };
-        let mut s = RelayerState::default();
-        s.reserve_wallet_attempt(attempt(4), 1_000_000).unwrap();
-        s.close_wallet_attempt(4, None, true).unwrap();
-        s.save_durable(&path).unwrap();
-        assert_eq!(entry(&path)["wallet_releases"], 1);
-        assert_eq!(
-            RelayerState::load(&path)
-                .unwrap()
-                .unwrap()
-                .wallet_releases_for(4),
-            1
-        );
-        s.reserve_wallet_attempt(attempt(4), 1_000_000).unwrap();
-        s.close_wallet_attempt(4, None, false).unwrap();
-        s.save_durable(&path).unwrap();
-        assert!(entry(&path).get("wallet_releases").is_none());
     }
 
     #[test]
@@ -1811,7 +1729,7 @@ mod tests {
         let mut s = RelayerState::default();
         s.reserve_wallet_attempt(attempt(4), 1_000_000).unwrap();
         s.mark_wallet_attempt_sent(4).unwrap();
-        s.close_wallet_attempt(4, None, false).unwrap();
+        s.close_wallet_attempt(4, None).unwrap();
         s.record_wallet_needed(4);
         assert_eq!(s.wallet_sends_for(4), 1);
         assert_eq!(s.ready_outstanding(u64::MAX), None);

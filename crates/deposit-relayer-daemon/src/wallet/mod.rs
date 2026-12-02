@@ -33,7 +33,7 @@ pub mod sdk;
 /// A message is taken to be past running this many seconds after its expiry.
 /// The one margin of three rules that must not drift apart: a message's
 /// absence is confirmed only from an index this far past its expiry
-/// ([`WalletRead::absence_confirmed`]), the daemon holds the deposit's next
+/// ([`WalletRead::absence`]), the daemon holds the deposit's next
 /// send until then after a send that may still run, and `finalize-one` names
 /// that time as the earliest for a next run.
 pub const PAST_EXPIRY_SECS: u64 = 60;
@@ -75,8 +75,8 @@ pub enum Absence {
     /// Nothing is decided yet: the node that answered has not indexed past
     /// the message's expiry plus [`PAST_EXPIRY_SECS`], or could not be read.
     NotYet,
-    /// The message never ran: past its expiry, the wallet's `_timestamp` is
-    /// below the message's time.
+    /// The message never ran, as far as the index shows: past its expiry, the
+    /// wallet's `_timestamp` is below the message's time.
     Confirmed,
     /// Past its expiry, the wallet's state cannot tell whether the message
     /// ran: its `_timestamp` is at or past the message's time (this message
@@ -213,18 +213,20 @@ pub enum AttemptFate {
     Voucher(VoucherOutcome),
     /// The node did not take the last delivery of the message. An earlier
     /// one may have run, so the daemon keeps the attempt and settles it by its
-    /// message id, as one in doubt; it is released only as
+    /// message id, as one in doubt; it is closed, still counted, only as
     /// [`AttemptFate::AbsenceConfirmed`].
     NotTaken { reason: String },
     /// Unknown: the attempt stays taken and nothing new is sent for the
     /// deposit.
     InDoubt { reason: String },
-    /// The message was confirmed never to have executed; the deposit's attempt
-    /// is released.
+    /// The message was confirmed never to have executed
+    /// ([`Absence::Confirmed`]): the attempt is closed and the deposit may
+    /// be sent again, the send still counted, since the confirmation can be
+    /// wrong.
     AbsenceConfirmed,
     /// The message is past running, its transaction is not found, and the
     /// wallet's state cannot tell whether it ran ([`Absence::Unknown`]): the
-    /// attempt is closed as spent, counted and not given back.
+    /// attempt is closed as spent.
     Unresolved { reason: String },
 }
 
@@ -394,16 +396,21 @@ pub trait WalletRead: Send + Sync {
 
     /// Whether `attempt`'s message ran, from the state of `attempt.wallet` (the
     /// wallet saved with the attempt, whatever wallet is configured now) and
-    /// the index time of the node that answered, read in one document. The
-    /// wallet's replay protection keeps in `_timestamp` the time of the last
-    /// external message it accepted and accepts none at or before it, and an
-    /// account's state does not depend on how much history the node keeps:
+    /// the index time of the node that answered. The wallet's replay
+    /// protection keeps in `_timestamp` the time of the last external message
+    /// it accepted and accepts none at or before it, and an account's state
+    /// does not depend on how much history the node keeps:
     ///
     /// - [`Absence::NotYet`] while that index time is not more than
     ///   [`PAST_EXPIRY_SECS`] past `attempt.expire_unix`, and for a read that
     ///   fails;
     /// - [`Absence::Confirmed`] when `_timestamp` is below `attempt.time_ms`;
     /// - [`Absence::Unknown`] otherwise.
+    ///
+    /// The index time is the newest block of any thread, and nothing ties the
+    /// wallet's state to it: a block of the wallet's thread that ran the
+    /// message may not be indexed yet. [`Absence::Confirmed`] can therefore be
+    /// wrong, and the send it closes stays counted.
     async fn absence(&self, attempt: &WalletAttempt) -> Result<Absence, RelayerError>;
 }
 

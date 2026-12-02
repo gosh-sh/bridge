@@ -440,8 +440,7 @@ impl Stand {
             )
             .unwrap();
             s.mark_wallet_attempt_sent(deposit.deposit_id).unwrap();
-            s.close_wallet_attempt(deposit.deposit_id, None, false)
-                .unwrap();
+            s.close_wallet_attempt(deposit.deposit_id, None).unwrap();
         }
         assert_eq!(s.wallet_sends_for(deposit.deposit_id), 2);
         s.save(&self.path).unwrap();
@@ -898,7 +897,7 @@ async fn an_attempt_saved_with_wallet_a_is_resolved_by_wallet_a_after_the_wallet
     assert!(io.sent_message_ids().is_empty());
     assert!(r.state().open_wallet_attempt(0).is_some());
 
-    // Only the history of A can release the attempt; then B sends a message
+    // Only the history of A can close the attempt; then B sends a message
     // of its own. A send in doubt is looked at again 30 seconds later.
     io.answer_absence(Ok(Absence::Confirmed));
     stand.advance(30);
@@ -914,9 +913,9 @@ async fn an_attempt_saved_with_wallet_a_is_resolved_by_wallet_a_after_the_wallet
         &format!("{saved} deposit 0")
     );
     assert!(r.state().open_wallet_attempt(0).is_none());
-    assert_eq!(r.state().wallet_sends_for(0), 0);
+    assert_eq!(r.state().wallet_sends_for(0), 1, "still counted");
     assert_eq!(r.state().wallet_sends_last_day(NOW), 1);
-    // A send given back waits a minute before the next one.
+    // The next send waits a minute.
     stand.advance(60);
     credits(&io);
     assert!(matches!(r.tick().await.unwrap(), TickOutcome::Finalized {
@@ -1039,7 +1038,7 @@ async fn a_failed_wallet_dry_run_after_resigning_releases_the_reservation() {
     )
     .unwrap();
     s.mark_wallet_attempt_sent(0).unwrap();
-    s.close_wallet_attempt(0, Some("the wallet refused".to_owned()), false)
+    s.close_wallet_attempt(0, Some("the wallet refused".to_owned()))
         .unwrap();
     s.save(&stand.path).unwrap();
     let before = stand.on_disk();
@@ -1182,14 +1181,14 @@ async fn a_reconciliation_that_errs_blocks_further_sends_for_that_deposit_only()
 }
 
 /// The reader confirms, from now on, that a message it is asked about never
-/// ran: what gives back a send the node did not take.
+/// ran: what closes a send the node did not take.
 fn never_ran(io: &FakeWalletIo) {
     io.answer_absence(Ok(Absence::Confirmed));
 }
 
 /// One look at the send in doubt, 30 seconds after it was left open: with its
-/// absence confirmed it is given back.
-async fn give_back(stand: &Stand, r: &mut R) {
+/// absence confirmed it is closed, still counted.
+async fn close_never_ran(stand: &Stand, r: &mut R) {
     stand.advance(30);
     assert!(matches!(
         r.tick().await.unwrap(),
@@ -1201,12 +1200,59 @@ async fn give_back(stand: &Stand, r: &mut R) {
     assert!(r.state().open_wallet_attempt(0).is_none());
 }
 
+/// A message confirmed never to have run is closed, still counted: the index
+/// that confirms it tells the newest block of any thread, so the message may
+/// have run after all, and a send past the deposit's two would then cost the
+/// wallet what the caps do not allow. Two queue overflows use the deposit's
+/// sends up; its voucher, read once the second is closed, parks it.
 #[tokio::test]
-async fn a_queue_overflow_twice_does_not_park_the_deposit() {
+async fn a_queue_overflow_twice_uses_the_deposits_sends_up_and_its_voucher_parks_it() {
     let stand = Stand::with_deposits([deposit(0, WALLET_LOG)]);
     let io = Arc::new(FakeWalletIo::new(WALLET_A));
     io.answer_send(not_taken()).answer_send(not_taken());
-    credits(&io);
+    never_ran(&io);
+    let mut r = stand.sending(&io, CAP);
+    r.tick().await.unwrap();
+    assert_eq!(r.state().wallet_sends_for(0), 1, "open");
+    close_never_ran(&stand, &mut r).await;
+    assert_eq!(r.state().wallet_sends_for(0), 1, "closed, still counted");
+    // The next send waits a minute.
+    stand.advance(59);
+    tick_until_sent(&mut r, &io, 2, 3).await;
+    assert_eq!(io.sent_message_ids().len(), 1);
+    stand.advance(1);
+    tick_until_sent(&mut r, &io, 2, 2).await;
+    assert_eq!(io.sent_message_ids().len(), 2);
+    close_never_ran(&stand, &mut r).await;
+    let s = r.state();
+    assert_eq!(s.wallet_sends_for(0), 2);
+    assert!(s.parked_deposit_ids.is_empty(), "the voucher is read first");
+    // A minute later the voucher, read and absent, parks the deposit.
+    let voucher_reads = io.args("voucher_active").len();
+    stand.advance(60);
+    assert!(matches!(r.tick().await.unwrap(), TickOutcome::Skipped {
+        deposit_id: 0,
+        ..
+    }));
+    assert_eq!(io.args("voucher_active").len(), voucher_reads + 1);
+    assert_eq!(io.sent_message_ids(), [message_id(1), message_id(2)]);
+    let s = stand.on_disk();
+    assert_eq!(s.parked_deposit_ids, [0]);
+    assert_eq!(s.wallet_sends_last_day(NOW), 2);
+}
+
+/// The message confirmed never to have run did run, and credited the
+/// deposit: at the deposit's last send its voucher, read before anything is
+/// parked or sent, finalizes it.
+#[tokio::test]
+async fn a_last_send_confirmed_never_to_have_run_is_settled_by_a_voucher_that_paid() {
+    let d = deposit(0, WALLET_LOG);
+    let stand = Stand::with_deposits([d.clone()]);
+    stand.save_open_attempt(&d, WALLET_A);
+    let mut s = stand.on_disk();
+    s.outstanding_deposits[0].wallet_sends = 2;
+    s.save(&stand.path).unwrap();
+    let io = Arc::new(FakeWalletIo::new(WALLET_A));
     never_ran(&io);
     let mut r = stand.sending(&io, CAP);
     assert!(matches!(
@@ -1216,38 +1262,26 @@ async fn a_queue_overflow_twice_does_not_park_the_deposit() {
             ..
         }
     ));
-    // Each send is given back once its message is confirmed never to have
-    // run, and the next waits a minute, then two.
-    for (sends, wait) in [(1, 60), (2, 120)] {
-        assert_eq!(r.state().wallet_sends_for(0), 1, "open, not given back yet");
-        give_back(&stand, &mut r).await;
-        let s = r.state();
-        assert_eq!(s.wallet_sends_for(0), 0);
-        assert_eq!(s.wallet_sends_last_day(NOW), sends as u32);
-        assert!(s.parked_deposit_ids.is_empty());
-        stand.advance(wait - 1);
-        tick_until_sent(&mut r, &io, sends + 1, 3).await;
-        assert_eq!(io.sent_message_ids().len(), sends, "{wait}");
-        stand.advance(1);
-        tick_until_sent(&mut r, &io, sends + 1, 2).await;
-        assert_eq!(io.sent_message_ids().len(), sends + 1, "{wait}");
-    }
-    assert_eq!(io.sent_message_ids(), [
-        message_id(1),
-        message_id(2),
-        message_id(3)
-    ]);
-    let s = stand.on_disk();
-    assert_eq!(s.last_finalized_deposit_id, Some(0));
-    assert!(s.parked_deposit_ids.is_empty());
-    assert_eq!(s.wallet_sends_last_day(NOW), 3);
+    assert!(r.state().open_wallet_attempt(0).is_none());
+    assert_eq!(r.state().wallet_sends_for(0), 2);
+    io.answer_voucher_active(Ok(true))
+        .answer_voucher_callback(Ok(Some(callback(&d, true))));
+    stand.advance(60);
+    assert!(matches!(
+        r.tick().await.unwrap(),
+        TickOutcome::AlreadyFinalized {
+            deposit_id: 0
+        }
+    ));
+    assert!(io.sent_message_ids().is_empty());
+    assert!(stand.on_disk().parked_deposit_ids.is_empty());
 }
 
 /// A saved send past running, whose transaction the index does not show and
 /// that its wallet's state cannot rule out, is closed as spent: it stays
-/// counted against the deposit's two sends, and is not given back.
+/// counted against the deposit's two sends.
 #[tokio::test]
-async fn a_send_the_wallet_cannot_rule_out_is_closed_as_spent_not_given_back() {
+async fn a_send_the_wallet_cannot_rule_out_is_closed_as_spent() {
     let d = deposit(0, WALLET_LOG);
     let stand = Stand::with_deposits([d.clone()]);
     stand.save_open_attempt(&d, WALLET_A);
@@ -1266,74 +1300,6 @@ async fn a_send_the_wallet_cannot_rule_out_is_closed_as_spent_not_given_back() {
         .unwrap()
         .contains("cannot tell"));
     assert!(io.sent_message_ids().is_empty());
-}
-
-#[tokio::test]
-async fn a_released_send_waits_a_minute_doubling_with_each_release_up_to_15_minutes() {
-    let stand = Stand::with_deposits([deposit(0, WALLET_LOG)]);
-    // The node takes nothing, and no message ever ran: every send is given
-    // back.
-    let io = Arc::new(FakeWalletIo::new(WALLET_A));
-    io.answer_send(not_taken());
-    never_ran(&io);
-    let mut r = stand.sending(&io, CAP);
-    r.tick().await.unwrap();
-    for (sends, wait) in [(1, 60), (2, 120), (3, 240), (4, 480), (5, 900), (6, 900)] {
-        give_back(&stand, &mut r).await;
-        stand.advance(wait - 1);
-        tick_until_sent(&mut r, &io, sends + 1, 3).await;
-        assert_eq!(io.sent_message_ids().len(), sends, "before {wait} s");
-        stand.advance(1);
-        tick_until_sent(&mut r, &io, sends + 1, 2).await;
-        assert_eq!(io.sent_message_ids().len(), sends + 1, "at {wait} s");
-    }
-    assert!(r.state().parked_deposit_ids.is_empty());
-    assert_eq!(
-        r.state().wallet_sends_for(0),
-        1,
-        "the last send is still open"
-    );
-}
-
-#[tokio::test]
-async fn a_refused_send_starts_the_run_of_releases_over() {
-    let stand = Stand::with_deposits([deposit(0, WALLET_LOG)]);
-    let io = Arc::new(FakeWalletIo::new(WALLET_A));
-    // Messages of 30 seconds: a refused one is past running 90 seconds after
-    // its signing.
-    io.expire_after(stand.clock.clone(), 30)
-        .answer_send(not_taken())
-        .answer_send(not_taken())
-        .answer_send(SendAnswer::WalletRefused {
-            reason: "aborted".to_owned(),
-        })
-        .answer_send(not_taken());
-    never_ran(&io);
-    let mut r = stand.sending(&io, CAP);
-    r.tick().await.unwrap();
-    give_back(&stand, &mut r).await;
-    stand.advance(60);
-    tick_until_sent(&mut r, &io, 2, 2).await;
-    give_back(&stand, &mut r).await;
-    stand.advance(120);
-    tick_until_sent(&mut r, &io, 3, 2).await;
-    assert_eq!(io.sent_message_ids().len(), 3);
-    assert_eq!(r.state().wallet_sends_for(0), 1, "the refused send counts");
-    // The refused message is waited out.
-    stand.advance(89);
-    tick_until_sent(&mut r, &io, 4, 3).await;
-    assert_eq!(io.sent_message_ids().len(), 3);
-    stand.advance(1);
-    tick_until_sent(&mut r, &io, 4, 2).await;
-    assert_eq!(io.sent_message_ids().len(), 4);
-    // The release after it waits as the first one did, not four minutes.
-    give_back(&stand, &mut r).await;
-    stand.advance(59);
-    tick_until_sent(&mut r, &io, 5, 3).await;
-    assert_eq!(io.sent_message_ids().len(), 4);
-    stand.advance(1);
-    tick_until_sent(&mut r, &io, 5, 2).await;
-    assert_eq!(io.sent_message_ids().len(), 5);
 }
 
 #[tokio::test]
@@ -2366,8 +2332,7 @@ async fn after_a_wallet_refusal_the_next_send_waits_until_the_refused_message_ex
 /// queue is full" answers for the last delivery alone: an earlier one may have
 /// run in the wallet. So a send the node did not take stays open and is
 /// settled by its message id, as a send in doubt is. Here the earlier delivery
-/// ran, the wallet paid for it and the bridge refused it: the send is spent,
-/// not given back.
+/// ran, the wallet paid for it and the bridge refused it: the send is spent.
 #[tokio::test]
 async fn a_send_the_node_did_not_take_stays_open_and_an_earlier_delivery_that_ran_is_counted() {
     let stand = Stand::with_deposits([deposit(0, WALLET_LOG)]);
@@ -2383,7 +2348,7 @@ async fn a_send_the_node_did_not_take_stays_open_and_an_earlier_delivery_that_ra
     }
     let s = stand.on_disk();
     assert_eq!(s.open_wallet_attempt(0).unwrap().message_id, message_id(1));
-    assert_eq!(s.wallet_sends_for(0), 1, "not given back");
+    assert_eq!(s.wallet_sends_for(0), 1, "open");
 
     io.answer_wallet_tx(Ok(Some(WALLET_TX)))
         .answer_bridge_tx(Ok(Some(bridge_tx(231))));
@@ -2402,11 +2367,11 @@ async fn a_send_the_node_did_not_take_stays_open_and_an_earlier_delivery_that_ra
     assert_eq!(io.sent_message_ids(), [message_id(1)]);
 }
 
-/// A send the node did not take is given back only once its message is
-/// confirmed never to have run; until then nothing new is sent for the
-/// deposit. Given back, the next send waits out the run of releases.
+/// A send the node did not take is closed only once its message is confirmed
+/// never to have run, and stays counted; until then nothing new is sent for
+/// the deposit. The next send waits a minute.
 #[tokio::test]
-async fn a_send_the_node_did_not_take_is_given_back_only_once_its_absence_is_confirmed() {
+async fn a_send_the_node_did_not_take_is_closed_only_once_its_absence_is_confirmed() {
     let stand = Stand::with_deposits([deposit(0, WALLET_LOG)]);
     let io = Arc::new(FakeWalletIo::new(WALLET_A));
     io.answer_send(not_taken());
@@ -2439,9 +2404,8 @@ async fn a_send_the_node_did_not_take_is_given_back_only_once_its_absence_is_con
     ));
     let s = stand.on_disk();
     assert!(s.wallet_attempts.is_empty());
-    assert_eq!(s.wallet_sends_for(0), 0, "given back");
-    assert_eq!(s.wallet_sends_last_day(NOW), 1, "the day keeps it");
-    // The first release of a run waits a minute.
+    assert_eq!(s.wallet_sends_for(0), 1, "still counted");
+    assert_eq!(s.wallet_sends_last_day(NOW), 1);
     stand.advance(59);
     tick_until_sent(&mut r, &io, 2, 3).await;
     assert_eq!(io.sent_message_ids(), [message_id(1)]);

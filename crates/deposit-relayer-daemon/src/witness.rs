@@ -15,7 +15,7 @@
 
 use alloy::{
     network::Ethereum,
-    primitives::{Address, Bytes},
+    primitives::{Address, Bytes, U256},
     providers::Provider,
 };
 use async_trait::async_trait;
@@ -50,7 +50,8 @@ pub fn check_gas_credit(witness: &DepositWitness) -> Result<(), RelayerError> {
 
 /// Refuses a witness of another deposit: another chain, another block (the
 /// deposit was reorganised into a different block since it was found) or
-/// another log.
+/// another log. Which deposit the log at that place is, the proof itself
+/// tells; [`check_witness_proves`] reads it when the witness is built.
 pub fn check_witness_matches(
     event: &DepositEvent,
     witness: &DepositWitness,
@@ -80,6 +81,31 @@ pub fn check_witness_matches(
             witness.log_index.to_string(),
             event.log_index.to_string(),
         );
+    }
+    Ok(())
+}
+
+/// [`check_witness_matches`], and the deposit the proof leads to is the
+/// event's: the log it proves, checked as the bridge will check it
+/// ([`DepositWitness::verify`]), is the `Deposit` of the event's `depositId`
+/// from the event's bridge. After a send, what the bridge credited is read
+/// from the bridge's own transactions, so a proof of another deposit would be
+/// taken for the event's credit. The event comes from the RPC's logs and the
+/// proof from the block's receipts, checked against its header: only an RPC
+/// whose answers disagree tells them apart, and that is retried. A proven log
+/// the bridge would refuse is [`RelayerError::Unprovable`].
+pub fn check_witness_proves(
+    event: &DepositEvent,
+    witness: &DepositWitness,
+) -> Result<(), RelayerError> {
+    check_witness_matches(event, witness)?;
+    let proven = witness.verify().map_err(RelayerError::Unprovable)?;
+    if proven.emitter != event.source_contract || proven.deposit_id != U256::from(event.deposit_id)
+    {
+        return Err(RelayerError::ProofGeneration(format!(
+            "the receipt proof proves depositId {} of {}, not the deposit's depositId {} of {}",
+            proven.deposit_id, proven.emitter, event.deposit_id, event.source_contract
+        )));
     }
     Ok(())
 }
@@ -142,7 +168,7 @@ where
         )
         .await
         .map_err(classify)?;
-        check_witness_matches(event, &witness)?;
+        check_witness_proves(event, &witness)?;
         Ok(witness)
     }
 }
@@ -346,5 +372,121 @@ mod tests {
         ] {
             assert!(matches!(classify(e), RelayerError::ProofGeneration(_)));
         }
+    }
+
+    fn word(v: u64) -> B256 {
+        B256::left_padding_from(&v.to_be_bytes())
+    }
+
+    /// `emitter`'s `Deposit` of `deposit_id` and `amount`.
+    fn deposit_log(emitter: Address, deposit_id: u64, amount: u64) -> deposit_receipt::RpcLog {
+        deposit_receipt::RpcLog {
+            address: emitter,
+            topics: vec![
+                deposit_receipt::DEPOSIT_TOPIC0,
+                word(deposit_id),
+                word(0xab),
+            ],
+            data: [
+                word(amount),
+                word(0x77),
+                word(1_760_000_000),
+                B256::left_padding_from(Address::repeat_byte(0x55).as_slice()),
+            ]
+            .map(|w| w.0)
+            .concat()
+            .into(),
+        }
+    }
+
+    /// A block of one transaction whose receipt holds `log` alone, and the
+    /// witness of that log, which verifies; `ev` moved to that block and log.
+    fn proven(ev: &DepositEvent, log: deposit_receipt::RpcLog) -> (DepositEvent, DepositWitness) {
+        use alloy::primitives::{keccak256, Bloom, U64};
+        let value = deposit_receipt::RpcReceipt {
+            ty: Some(U64::from(2)),
+            status: Some(U64::from(1)),
+            cumulative_gas_used: U64::from(50_000),
+            logs_bloom: Bloom::ZERO,
+            logs: vec![log],
+            transaction_hash: B256::ZERO,
+            transaction_index: U64::ZERO,
+            block_hash: B256::ZERO,
+            deposit_nonce: None,
+            deposit_receipt_version: None,
+        }
+        .trie_value();
+        let (root, receipt_proof) = deposit_receipt::receipt_proof(&[value], 0);
+        let header = alloy::rlp::encode(&alloy::consensus::Header {
+            number: ev.block_number,
+            receipts_root: root,
+            ..Default::default()
+        });
+        let witness = DepositWitness {
+            chain_id: ev.source_chain_id,
+            block_number: ev.block_number,
+            block_hash: keccak256(&header),
+            header: header.into(),
+            tx_index: 0,
+            receipt_proof,
+            log_index: 0,
+        };
+        let ev = DepositEvent {
+            block_hash: witness.block_hash,
+            log_index: 0,
+            ..ev.clone()
+        };
+        (ev, witness)
+    }
+
+    #[test]
+    fn a_proof_of_the_events_deposit_passes() {
+        let ev = event(7);
+        let (ev, w) = proven(&ev, deposit_log(ev.source_contract, 7, 1_000_000));
+        assert!(w.verify().is_ok());
+        check_witness_proves(&ev, &w).unwrap();
+    }
+
+    /// The event comes from the RPC's logs and the proof from the block's
+    /// receipts: an RPC whose answers disagree makes the proof lead to
+    /// another deposit at the event's block and log. That is retried, never
+    /// sent: the bridge would credit the deposit the proof leads to.
+    #[test]
+    fn a_proof_of_another_deposit_id_or_emitter_is_retried() {
+        let ev = event(7);
+        for log in [
+            deposit_log(ev.source_contract, 8, 1_000_000),
+            deposit_log(Address::repeat_byte(0x23), 7, 1_000_000),
+        ] {
+            let (ev, w) = proven(&ev, log);
+            assert!(w.verify().is_ok());
+            let got = check_witness_proves(&ev, &w);
+            assert!(
+                matches!(&got, Err(RelayerError::ProofGeneration(m)) if m.contains("proves depositId")),
+                "{got:?}"
+            );
+        }
+    }
+
+    /// What the bridge would refuse in the proven log cannot be finalized
+    /// from it, now or later; the event's block, chain and log are still
+    /// checked first.
+    #[test]
+    fn a_proven_log_the_bridge_refuses_is_unprovable_and_another_block_is_retried() {
+        let ev = event(7);
+        let (ev, w) = proven(&ev, deposit_log(ev.source_contract, 7, 0));
+        assert!(matches!(
+            check_witness_proves(&ev, &w),
+            Err(RelayerError::Unprovable(m)) if m.contains("amount is zero")
+        ));
+        let (ev, w) = proven(&ev, deposit_log(ev.source_contract, 7, 1_000_000));
+        let other_block = DepositEvent {
+            block_hash: B256::repeat_byte(0x01),
+            ..ev
+        };
+        assert!(matches!(
+            check_witness_proves(&other_block, &w),
+            Err(RelayerError::ProofGeneration(m)) if m.contains("block hash")
+        ));
     }
 }

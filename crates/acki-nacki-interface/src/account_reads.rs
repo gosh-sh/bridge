@@ -58,10 +58,10 @@ pub(crate) fn validate_index_time(value: &Value, local_now_unix: u64) -> Result<
     Ok(seconds)
 }
 
-/// `index_time_unix` from the `data` of `{ info { lastBlockTime } }`.
 /// An account's state and the index time of the node that answered, from
 /// one document with `info { lastBlockTime }` and the account's `info`, read
-/// strictly ([`AccountInfo::from_blockchain_api_strict`]).
+/// strictly ([`AccountInfo::from_blockchain_api_strict`]). The index time is
+/// the newest block of any thread; the state is not tied to it.
 pub(crate) fn parse_account_state_at_index(
     data: &Value,
     local_now_unix: u64,
@@ -533,7 +533,7 @@ mod tests {
     }
 
     /// An account's state and the index time of the node that answered, read
-    /// in one document: the state is at least as fresh as that time.
+    /// in one document.
     #[test]
     fn an_account_state_comes_with_the_index_time_of_its_answer() {
         let answer = |info: Value, last_block_time: Value| {

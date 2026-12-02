@@ -102,12 +102,13 @@ assigns it when the release is tagged.
   looked at again no sooner than 30 seconds while its send is in doubt, and 60 seconds while its voucher has
   no callback found or a read or check before its send fails (the other waits: operator runbook §10).
 - `deposit-relayer` tells a send from the wallet that never ran by the wallet's `_timestamp`, not by its
-  history, which a node keeps only so far back: past the message's expiry, a send the wallet's state cannot
-  rule out and the node does not show is counted as spent, not given back. A deposit whose second send the
-  wallet refused is parked only once that message is past running and the voucher shows none.
+  history, which a node keeps only so far back. Every send counts against both caps however it ended, one
+  found never to have run too: two sends the node did not take park the deposit unless its voucher shows a
+  credit. A deposit whose second send the wallet refused is parked only once that message is past running
+  and the voucher shows none.
 - `deposit-relayer` `state.json` gains `wallet_deposit_ids`, `wallet_attempts`,
-  `wallet_send_times_unix` and, in each entry of `outstanding_deposits`, `wallet_sends`,
-  `wallet_last_refusal` and `wallet_releases`: do not downgrade the relayer while a wallet attempt is
+  `wallet_send_times_unix` and, in each entry of `outstanding_deposits`, `wallet_sends` and
+  `wallet_last_refusal`: do not downgrade the relayer while a wallet attempt is
   open or a deposit waits for a wallet.
 - `deposit-relayer finalize-one --an-wallet <addr> --an-wallet-keys <file>` (command line only) sends
   from any `UpdateCustodianMultisigWallet` (1.x) or `UpdateCustodianMultisigWallet_v2` (2.x) of one
@@ -236,6 +237,9 @@ assigns it when the release is tagged.
 
 ### Fixes
 
+- `deposit-relayer` (`daemon`, `prove-one`) builds nothing from a receipt proof whose `Deposit` log is
+  another deposit than the one the RPC's logs named, and retries it: a credit of the other deposit is no
+  longer taken for this one's.
 - `deposit-relayer finalize-one` checks the witness and the deposit's voucher before it sends, and
   exits 0 only for a credit the voucher's callback confirms, after an external send too.
 - The `bridge-cli` image ships `BridgeWithdrawalAggregatorVerifier_calldata.bin`: `withdraw` from the

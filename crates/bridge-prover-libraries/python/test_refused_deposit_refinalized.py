@@ -1,0 +1,368 @@
+"""
+A NACKL deposit the bridge refuses when its voucher confirms it, and its second
+finalization, on a live Acki Nacki network (local devnet or shellnet).
+
+No Ethereum node: every deposit is a synthetic block whose receipt trie holds
+the `Deposit` log (`scripts/deposit-receipt/vectors.py`), and the owner admits
+its block hash, standing in for the anchor writer. What this runs on the
+network is what the TVM tests cannot: the voucher account, the bridge's
+`release` deleting it, and a new voucher deployed at the same address.
+
+  1. the owner registers NACKL for a test chain, trusts a test EVM bridge and
+     names it as the chain's payout bridge; a multisig gets NACKL from the
+     giver and locks 5 NACKL for that chain;
+  2. two deposits from that chain, 5 and 3 NACKL, are finalized at the same
+     moment. Each fits the lock, both do not: the bridge pays the one whose
+     voucher confirms first and refuses the other — `DepositRefused`, nothing
+     paid, the voucher account gone. Two sends that did not overlap end
+     differently: the bridge refuses the later one before accept with 236 and
+     deploys no voucher. The step is then repeated with two new deposits, up
+     to RACE_ATTEMPTS times;
+  3. while the lock is short, `finalizeDeposit` of the refused deposit is
+     refused with 236;
+  4. the multisig locks what is missing, the same proof is finalized again,
+     the deposit is paid and its voucher stays;
+  5. with its amount locked once more, another `finalizeDeposit` of it ends at
+     the existing voucher and pays nothing.
+
+Env vars: MODE (local|shellnet), NETWORK, GRAPHQL_URL, PROVER_DIR, WORK_DIR,
+USDC_BRIDGE_KEY_PATH, BRIDGE_READY_TIMEOUT_SECS, SETTLE_TIMEOUT_SECS,
+RACE_ATTEMPTS, REFUSAL_TEST_CHAIN_ID.
+"""
+
+import hashlib
+import json
+import os
+import sys
+import threading
+import time
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, _HERE)
+os.environ["PATH"] = os.path.join(_HERE, "bin") + os.pathsep + os.environ.get("PATH", "")
+
+from helper import common  # noqa: E402
+from helper import bridge_e2e as be  # noqa: E402
+from helper.bridge_e2e import (  # noqa: E402
+    GIVER_ABI, GIVER_ADDRESS, GIVER_KEY_PATH, MSIG_ABI,
+    USDC_BRIDGE_ABI, USDC_BRIDGE_ADDRESS, USDC_BRIDGE_ADDRESS_LEGACY, USDC_BRIDGE_KEYS,
+    USDC_BRIDGE_KEYS_SHELLNET, encode_initiate_withdrawal_body,
+    materialize_usdc_bridge_key_from_node_config, validate_usdc_bridge_key,
+)
+from helper.msig import deploy_multisig  # noqa: E402
+
+REPO = os.path.abspath(os.path.join(_HERE, "..", "..", ".."))
+sys.path.insert(0, os.path.join(REPO, "scripts", "deposit-receipt"))
+import vectors  # noqa: E402
+
+VOUCHER_STEM = os.path.join(REPO, "contracts/an/0.81.0_compiled/exchange/DepositVoucher")
+
+MODE = os.environ.get("MODE", "local").lower()
+if MODE not in ("local", "shellnet"):
+    raise SystemExit(f"MODE must be 'local' or 'shellnet', got {MODE!r}")
+IS_SHELLNET = MODE == "shellnet"
+DEFAULT_NETWORK = "shellnet.ackinacki.org" if IS_SHELLNET else "http://127.0.0.1:80"
+PROVER_DIR = os.environ.get("PROVER_DIR", os.path.dirname(_HERE))
+WORK_DIR = os.environ.get("WORK_DIR", os.path.join(PROVER_DIR, "work-shellnet" if IS_SHELLNET else "work-local"))
+GRAPHQL_URL = os.environ.get("GRAPHQL_URL", "http://localhost/graphql")
+USDC_BRIDGE_KEY_PATH_OVERRIDE = os.environ.get("USDC_BRIDGE_KEY_PATH")
+USDC_BRIDGE_KEY_PATH = USDC_BRIDGE_KEY_PATH_OVERRIDE or (USDC_BRIDGE_KEYS_SHELLNET if IS_SHELLNET else USDC_BRIDGE_KEYS)
+BRIDGE_READY_TIMEOUT_SECS = float(os.environ.get("BRIDGE_READY_TIMEOUT_SECS", "180"))
+# An owner call, a lock, a payout or a release each wait for a block to finalize.
+SETTLE_TIMEOUT_SECS = float(os.environ.get("SETTLE_TIMEOUT_SECS", "180"))
+RACE_ATTEMPTS = int(os.environ.get("RACE_ATTEMPTS", "5"))
+
+# A chain id and addresses nothing else on the network uses: the lock counted
+# for this chain is this test's alone.
+CHAIN = int(os.environ.get("REFUSAL_TEST_CHAIN_ID", "153153"))
+EVM_BRIDGE = 0x1530000000000000000000000000000000000153
+EVM_NACKL = 0x1530000000000000000000000000000000000001
+EVM_RECIPIENT = "15" * 20
+NACKL_ID = 1
+NACKL = 1_000_000_000
+LOCK = 5 * NACKL
+FIRST, SECOND = 5 * NACKL, 3 * NACKL
+FUNDING = 20 * NACKL
+DEPOSIT_REFUSED_DST = ":000000000000000000000000000000000000000000000000000000000000026d"
+ERR_CHAIN_BALANCE_EXCEEDED = 236
+
+tracer: be.Tracer
+
+
+def fail(what: str):
+    tracer.log_phase("FAIL")
+    tracer.log(f"  {what}")
+    sys.exit(1)
+
+
+def wait_for(what: str, check, timeout: float = SETTLE_TIMEOUT_SECS):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        value = check()
+        if value:
+            return value
+        time.sleep(3)
+    fail(f"{what}: not within {timeout:.0f} s")
+
+
+def uint(v) -> int:
+    return int(str(v or "0"), 0)
+
+
+def bridge_getter(method: str, params: dict) -> dict:
+    out = common.run_getter(USDC_BRIDGE_ADDRESS, USDC_BRIDGE_ABI, method, params)
+    if not isinstance(out, dict):
+        raise RuntimeError(f"{method} answered {out!r}")
+    return out
+
+
+def owner_call(method: str, params: dict):
+    result = common.call_contract(USDC_BRIDGE_ADDRESS, USDC_BRIDGE_ABI, USDC_BRIDGE_KEY_PATH, method, params)
+    if not common.is_ok(result):
+        fail(f"{method}: {result}")
+
+
+def accepted(block_hash: str) -> bool:
+    out = bridge_getter("isAcceptedBlockHash", {"chainId": str(CHAIN), "blockHash": block_hash})
+    return out.get("value0") in (True, "true")
+
+
+def locked() -> int:
+    """The NACKL the bridge counts as locked for the test chain."""
+    return uint(bridge_getter("getTokenWithdrawalConfig",
+                              {"chainId": str(CHAIN), "tokenId": NACKL_ID}).get("outstanding"))
+
+
+def nackl_of(address: str) -> int:
+    return int(((common.get_account(address) or {}).get("ecc_balance") or {}).get(str(NACKL_ID), 0))
+
+
+def deposit_hash(deposit_id: int) -> int:
+    """`tvm.hash(abi.encode(depositId, contractAddr, dappId = 0, chainId))`, the hash the voucher
+    address is derived from: three words in the root cell, the fourth in the cell it references."""
+    w = [v.to_bytes(32, "big") for v in (deposit_id, EVM_BRIDGE, 0, CHAIN)]
+    tail = hashlib.sha256(bytes([0, 64]) + w[3]).digest()
+    root = hashlib.sha256(bytes([1, 192]) + w[0] + w[1] + w[2] + (0).to_bytes(2, "big") + tail).digest()
+    return int.from_bytes(root, "big")
+
+
+def voucher_address(deposit_id: int, zero_key: str) -> str:
+    """Where the bridge deploys the voucher of `deposit_id`: the tracked voucher code, a zero
+    public key and the deposit hash, as `abi.encodeStateInit` builds it. `genaddr` without
+    `--save` leaves the tracked `.tvc` alone."""
+    data = json.dumps({"_depositHash": f"0x{deposit_hash(deposit_id):064x}"})
+    out = common.execute_cli_cmd(
+        f"genaddr --abi {VOUCHER_STEM}.abi.json --setkey {zero_key} --data '{data}' {VOUCHER_STEM}.tvc")
+    return common.to_dapp_address(out["raw_address"])
+
+
+class Deposit:
+    """A `Deposit` log of the test EVM bridge in a block of its own, and its `finalizeDeposit`."""
+
+    def __init__(self, deposit_id: int, amount: int, recipient: int, zero_key: str):
+        self.id, self.amount = deposit_id, amount
+        log = vectors.deposit_log(EVM_BRIDGE, deposit_id, amount, recipient, EVM_NACKL)
+        v = vectors.synthetic(vectors.receipt([log]), number=9_000_000 + deposit_id)
+        self.block_hash = v["blockHash"]
+        self.params = os.path.join(WORK_DIR, f"finalizeDeposit.refusal.{deposit_id}.json")
+        with open(self.params, "w") as f:
+            json.dump({"chainId": str(CHAIN), "header": v["header"], "txIndex": v["txIndex"],
+                       "receiptProof": v["receiptProof"], "logIndex": 0}, f)
+        self.voucher = voucher_address(deposit_id, zero_key)
+
+    def finalize(self) -> dict:
+        """Unsigned: `finalizeDeposit` is permissionless. The proof goes in a file; it is too
+        long for a command line on some hosts."""
+        result = common.execute_cli_cmd_without_exit(
+            f"callx --abi {USDC_BRIDGE_ABI} --addr {USDC_BRIDGE_ADDRESS} -m finalizeDeposit {self.params}")
+        return result if isinstance(result, dict) else {"Error": {"message": "no JSON answer"}}
+
+    def name(self) -> str:
+        return f"deposit {self.id} of {self.amount // NACKL} NACKL"
+
+
+def refused_before_accept(result: dict) -> bool:
+    return common.is_error(result) and (
+        common.is_tvm_error(result, ERR_CHAIN_BALANCE_EXCEEDED)
+        or f'"exit_code": {ERR_CHAIN_BALANCE_EXCEEDED}' in json.dumps(result))
+
+
+def finalize_together(deposits: list) -> list:
+    """Sends every deposit's `finalizeDeposit` at the same moment; the answers, in order."""
+    start = threading.Barrier(len(deposits))
+    answers = [None] * len(deposits)
+
+    def send(i: int):
+        start.wait()
+        answers[i] = deposits[i].finalize()
+    threads = [threading.Thread(target=send, args=(i,)) for i in range(len(deposits))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return answers
+
+
+def refusals(gql: be.GqlClient) -> set:
+    """The ids of the bridge's `DepositRefused` messages."""
+    return {n["id"] for n in gql.fetch_bridge_extouts(limit=500) if n.get("dst") == DEPOSIT_REFUSED_DST}
+
+
+def lock(msig: str, msig_keys: str, amount: int):
+    """The multisig locks `amount` NACKL on the bridge for the test chain."""
+    before = locked()
+    result = common.call_contract(msig, MSIG_ABI, msig_keys, "sendTransaction", {
+        "dest": USDC_BRIDGE_ADDRESS_LEGACY,
+        "value": "1000000000",
+        "cc": {str(NACKL_ID): str(amount)},
+        "bounce": True,
+        "flags": 1,
+        "payload": encode_initiate_withdrawal_body(CHAIN, EVM_RECIPIENT),
+    })
+    if not common.is_ok(result):
+        fail(f"locking {amount} NACKL: {result}")
+    wait_for(f"the bridge counts {amount} more NACKL locked", lambda: locked() == before + amount)
+
+
+def main():
+    global tracer
+    tracer = be.Tracer()
+    os.makedirs(WORK_DIR, exist_ok=True)
+    network = os.getenv("NETWORK", DEFAULT_NETWORK)
+    os.environ["NETWORK"] = network
+    common.NETWORK = network
+    common.set_config({"async_call": "false"})
+    common.setup()
+    gql = be.GqlClient(GRAPHQL_URL)
+
+    tracer.log_phase(f"Prechecks ({MODE})")
+    tracer.log(f"  NETWORK: {network}, test chain {CHAIN}")
+    wait_for(f"USDCBridge active at {USDC_BRIDGE_ADDRESS}",
+             lambda: common.is_account_active(USDC_BRIDGE_ADDRESS), BRIDGE_READY_TIMEOUT_SECS)
+    tracer.log(f"  USDCBridge {bridge_getter('getVersion', {})}")
+    if not IS_SHELLNET and USDC_BRIDGE_KEY_PATH_OVERRIDE is None:
+        materialize_usdc_bridge_key_from_node_config(tracer, PROVER_DIR, USDC_BRIDGE_KEY_PATH)
+    validate_usdc_bridge_key(tracer, USDC_BRIDGE_KEY_PATH, overridden=USDC_BRIDGE_KEY_PATH_OVERRIDE is not None)
+    if locked() != 0:
+        raise SystemExit(f"NACKL is already locked for chain {CHAIN}: this network has run the test before")
+    zero_key = os.path.join(WORK_DIR, "zero.keys.json")
+    with open(zero_key, "w") as f:
+        json.dump({"public": "0" * 64, "secret": "0" * 64}, f)
+
+    tracer.log_phase(f"The owner opens the NACKL lane of chain {CHAIN}")
+    owner_call("setBridgeToken", {"chainId": str(CHAIN), "evmToken": str(EVM_NACKL), "tokenId": NACKL_ID,
+                                  "maxTvl": str(1000 * NACKL), "dailyLimit": str(1000 * NACKL),
+                                  "depositsEnabled": True})
+    owner_call("setTrustedL1Bridge", {"chainId": str(CHAIN), "l1Bridge": str(EVM_BRIDGE), "allowed": True})
+    owner_call("setEvmBridge", {"dstChainId": str(CHAIN), "evmBridge": str(EVM_BRIDGE)})
+    wait_for("the lane registered, trusted and bound", lambda: (
+        bridge_getter("getTokenDepositConfig", {"chainId": str(CHAIN), "evmToken": str(EVM_NACKL)})
+        .get("listed") in (True, "true")
+        and bridge_getter("isTrustedL1Bridge", {"chainId": str(CHAIN), "l1Bridge": str(EVM_BRIDGE)})
+        .get("value0") in (True, "true")
+        and uint(bridge_getter("getEvmBridge", {"dstChainId": str(CHAIN)}).get("value0")) == EVM_BRIDGE))
+
+    msig_keys = os.path.join(WORK_DIR, "msig_refused_deposit.keys.json")
+    address, _abi = deploy_multisig(
+        tracer, gql, work_dir=WORK_DIR, msig_key_path=msig_keys,
+        usdc_bridge_key_path=USDC_BRIDGE_KEY_PATH, is_shellnet=IS_SHELLNET,
+        verbose_faucet=False, mint=False,
+    )
+    # A multisig lives in its own dapp: keep the address the helper returns.
+    msig = address if "::" in address else common.to_dapp_address(address)
+    account = msig.split("::")[1]
+    recipient = int(account, 16)
+    common.call_contract(GIVER_ADDRESS, GIVER_ABI, GIVER_KEY_PATH, "sendCurrencyWithFlag",
+                         {"dest": "0:" + account, "value": "1000000000",
+                          "ecc": {str(NACKL_ID): str(FUNDING)}, "flag": "1", "bounce": False})
+    wait_for("the giver's NACKL on the multisig", lambda: nackl_of(msig) >= FUNDING)
+
+    tracer.log_phase(f"The multisig locks {LOCK // NACKL} NACKL for chain {CHAIN}")
+    lock(msig, msig_keys, LOCK)
+
+    paid = refused = None
+    for attempt in range(RACE_ATTEMPTS):
+        tracer.log_phase(f"Two deposits finalized at the same moment (attempt {attempt + 1} of {RACE_ATTEMPTS})")
+        if locked() != LOCK:
+            lock(msig, msig_keys, LOCK - locked())
+        pair = [Deposit(2 * attempt + 1, FIRST, recipient, zero_key),
+                Deposit(2 * attempt + 2, SECOND, recipient, zero_key)]
+        for d in pair:
+            owner_call("setAcceptedBlockHash", {"chainId": str(CHAIN), "blockHash": d.block_hash,
+                                                "accepted": True})
+        wait_for("both blocks accepted", lambda: all(accepted(d.block_hash) for d in pair))
+        held, seen = nackl_of(msig), refusals(gql)
+        answers = finalize_together(pair)
+        for d, a in zip(pair, answers):
+            tracer.log(f"  {d.name()}: {'accepted' if common.is_ok(a) else a}")
+        late = [d for d, a in zip(pair, answers) if refused_before_accept(a)]
+        if any(common.is_error(a) and not refused_before_accept(a) for a in answers):
+            fail(f"finalizeDeposit failed otherwise than with {ERR_CHAIN_BALANCE_EXCEEDED}: {answers}")
+        if len(late) == 2:
+            fail("both deposits were refused before accept although each fits the lock")
+        # Exactly one of them is paid either way: the lock holds one and not both.
+        wait_for("one deposit paid", lambda: nackl_of(msig) - held in (FIRST, SECOND))
+        got = nackl_of(msig) - held
+        paid, other = (pair[0], pair[1]) if got == FIRST else (pair[1], pair[0])
+        if locked() != LOCK - paid.amount:
+            fail(f"{paid.name()} was paid, but {locked()} is locked, not {LOCK - paid.amount}")
+        if late:
+            tracer.log(f"  the sends did not overlap: {other.name()} was refused before accept, "
+                       "no voucher was deployed; again with new deposits")
+            if common.is_account_active(other.voucher):
+                fail(f"{other.name()} was refused before accept, yet its voucher {other.voucher} exists")
+            continue
+        new = wait_for(f"DepositRefused for {other.name()}", lambda: refusals(gql) - seen)
+        if len(new) != 1:
+            fail(f"{len(new)} DepositRefused messages for one refused deposit: {new}")
+        refused = other
+        break
+    if refused is None:
+        fail(f"the two sends never overlapped in {RACE_ATTEMPTS} attempts: the refusal was not reached")
+
+    tracer.log_phase(f"{refused.name()} was refused and its voucher released")
+    wait_for(f"the released voucher {refused.voucher} gone",
+             lambda: not common.is_account_active(refused.voucher))
+    if not common.is_account_active(paid.voucher):
+        fail(f"the voucher {paid.voucher} of the paid {paid.name()} is gone too")
+    held, lock_left = nackl_of(msig), locked()
+    tracer.log(f"  nothing paid for it; {lock_left} locked, it needs {refused.amount}")
+
+    tracer.log_phase("finalizeDeposit while the lock is short")
+    answer = refused.finalize()
+    if not refused_before_accept(answer):
+        fail(f"expected {ERR_CHAIN_BALANCE_EXCEEDED} before accept, got {answer}")
+    if common.is_account_active(refused.voucher):
+        fail("a finalizeDeposit refused before accept deployed a voucher")
+
+    tracer.log_phase(f"The multisig locks the missing {(refused.amount - lock_left) // NACKL} NACKL")
+    lock(msig, msig_keys, refused.amount - lock_left)
+    held = nackl_of(msig)
+
+    tracer.log_phase("The same proof is finalized again")
+    answer = refused.finalize()
+    if not common.is_ok(answer):
+        fail(f"finalizeDeposit of the released deposit: {answer}")
+    wait_for(f"{refused.name()} paid", lambda: nackl_of(msig) - held == refused.amount)
+    wait_for("its voucher deployed again and kept", lambda: common.is_account_active(refused.voucher))
+    if locked() != 0:
+        fail(f"{locked()} NACKL still locked after both deposits were paid")
+
+    tracer.log_phase("One more finalizeDeposit of the paid deposit")
+    # With nothing locked the bridge would refuse it before accept (236) and prove nothing
+    # about the voucher: lock its amount again, so the send reaches the existing voucher.
+    lock(msig, msig_keys, refused.amount)
+    held, seen = nackl_of(msig), refusals(gql)
+    answer = refused.finalize()
+    if not common.is_ok(answer):
+        fail(f"a repeated finalizeDeposit must end at the existing voucher, got {answer}")
+    time.sleep(30)
+    if nackl_of(msig) != held or locked() != refused.amount or refusals(gql) != seen:
+        fail("a repeated finalizeDeposit of a paid deposit changed the books")
+
+    tracer.log_phase("PASS — a refused deposit loses its voucher, is finalized again and is paid once")
+    tracer.log(f"  paid first: {paid.name()}; refused, then paid: {refused.name()}")
+
+
+if __name__ == "__main__":
+    main()

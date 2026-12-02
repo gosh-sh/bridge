@@ -8,12 +8,18 @@ its block hash, standing in for the anchor writer. What this runs on the
 network is what the TVM tests cannot: the voucher account, the bridge's
 `release` deleting it, and a new voucher deployed at the same address.
 
+  0. before the first owner call the test chain must be one the bridge has
+     never been told about — no payout bridge, no trusted source, neither
+     token registered, nothing outstanding: the calls of step 1 would otherwise
+     redirect a live chain's withdrawals. Choose another REFUSAL_TEST_CHAIN_ID
+     on a network that has run the test;
   1. the owner registers NACKL for a test chain, trusts a test EVM bridge and
      names it as the chain's payout bridge; a multisig gets NACKL from the
      giver and locks 5 NACKL for that chain;
   2. two deposits from that chain, 5 and 3 NACKL, are finalized at the same
      moment. Each fits the lock, both do not: the bridge pays the one whose
-     voucher confirms first and refuses the other — `DepositRefused`, nothing
+     voucher confirms first and refuses the other — `DepositRefused` from the
+     bridge transaction that ran that deposit's own confirmation, nothing
      paid, the voucher account gone. Two sends that did not overlap end
      differently: the bridge refuses the later one before accept with 236 and
      deploys no voucher. The step is then repeated with two new deposits, up
@@ -82,12 +88,14 @@ SETTLE_TIMEOUT_SECS = float(os.environ.get("SETTLE_TIMEOUT_SECS", "180"))
 RACE_ATTEMPTS = int(os.environ.get("RACE_ATTEMPTS", "5"))
 
 # A chain id and addresses nothing else on the network uses: the lock counted
-# for this chain is this test's alone.
+# for this chain is this test's alone. `chain_in_use` checks it before the
+# first owner call.
 CHAIN = int(os.environ.get("REFUSAL_TEST_CHAIN_ID", "153153"))
 EVM_BRIDGE = 0x1530000000000000000000000000000000000153
 EVM_NACKL = 0x1530000000000000000000000000000000000001
 EVM_RECIPIENT = "15" * 20
 NACKL_ID = 1
+USDC_ID = 3
 NACKL = 1_000_000_000
 LOCK = 5 * NACKL
 FIRST, SECOND = 5 * NACKL, 3 * NACKL
@@ -140,6 +148,31 @@ def locked() -> int:
     """The NACKL the bridge counts as locked for the test chain."""
     return uint(bridge_getter("getTokenWithdrawalConfig",
                               {"chainId": str(CHAIN), "tokenId": NACKL_ID}).get("outstanding"))
+
+
+def chain_in_use() -> list:
+    """What the bridge already holds for the test chain; empty for a chain it has never been
+    told about. `setEvmBridge` redirects every later withdrawal to the chain, `setBridgeToken`
+    replaces a token's lane and `setTrustedL1Bridge` admits a source: none of them may touch
+    a chain somebody uses."""
+    found = []
+    payout = uint(bridge_getter("getEvmBridge", {"dstChainId": str(CHAIN)}).get("value0"))
+    if payout:
+        found.append(f"payout bridge {payout:#042x}")
+    trusted = bridge_getter("getTrustedL1Bridges", {"chainId": str(CHAIN)}).get("value0")
+    if not isinstance(trusted, dict):
+        raise RuntimeError(f"getTrustedL1Bridges answered {trusted!r}")
+    if trusted:
+        found.append(f"trusted source bridges {sorted(trusted)}")
+    for name, token in (("NACKL", NACKL_ID), ("USDC", USDC_ID)):
+        lane = bridge_getter("getTokenWithdrawalConfig", {"chainId": str(CHAIN), "tokenId": token})
+        if lane.get("listed") not in (False, "false"):
+            found.append(f"{name} registered (EVM token {lane.get('evmToken')})")
+        if uint(lane.get("outstanding")):
+            found.append(f"{lane.get('outstanding')} of {name} outstanding")
+    if uint(bridge_getter("getDepositLimits", {"chainId": str(CHAIN)}).get("outstanding")):
+        found.append("USDC principal counted for the chain")
+    return found
 
 
 def nackl_of(address: str) -> int:
@@ -212,18 +245,30 @@ def finalize_together(deposits: list) -> list:
     return answers
 
 
-def refusals(gql: be.GqlClient) -> set:
-    """The ids of the bridge's `DepositRefused` messages."""
-    return {n["id"] for n in gql.fetch_bridge_extouts(limit=500) if n.get("dst") == DEPOSIT_REFUSED_DST}
-
-
 def gql_blockchain(gql: be.GqlClient, what: str) -> dict:
     """`{ blockchain { <what> } }`; an answer without `blockchain` is an error, never "nothing"."""
     answer = gql._gql("{ blockchain { %s } }" % what)
     try:
-        return answer["data"]["blockchain"]
+        found = answer["data"]["blockchain"]
     except (KeyError, TypeError):
+        found = None
+    if not isinstance(found, dict):
         raise RuntimeError(f"GraphQL: unexpected answer to `{what}`: {answer}")
+    return found
+
+
+def out_messages(gql: be.GqlClient, tx: str):
+    """The messages transaction `tx` sent, or None while the index does not show it."""
+    found = gql_blockchain(gql, 'transaction(hash: "%s") { hash: id out_messages { hash: id dst } }'
+                           % tx).get("transaction")
+    return None if not found else found.get("out_messages") or []
+
+
+def handled_by(gql: be.GqlClient, message: str):
+    """The transaction that handled `message`, or None while the index does not show it."""
+    found = gql_blockchain(gql, 'message(hash: "%s") { hash: id dst_transaction { hash: id aborted } }'
+                           % message).get("message")
+    return (found or {}).get("dst_transaction")
 
 
 def bridge_transaction(answer: dict) -> str:
@@ -235,23 +280,51 @@ def bridge_transaction(answer: dict) -> str:
     return tx
 
 
+def next_transaction(gql: be.GqlClient, tx: str, to: str):
+    """The transaction of account `to` for the message transaction `tx` sent it — that message
+    and no other — or None while the index does not show it yet. The queries are the ones the
+    CLI follows a confirmation with."""
+    account = to.replace("::", ":").split(":")[-1]
+    sent = out_messages(gql, tx)
+    if sent is None:
+        return None
+    ours = [m["hash"] for m in sent if (m.get("dst") or "").endswith(account)]
+    if not ours:
+        return None
+    if len(ours) != 1:
+        fail(f"transaction {tx} sent {to} {len(ours)} messages, not one")
+    return handled_by(gql, ours[0])
+
+
 def voucher_transaction_for(gql: be.GqlClient, bridge_tx: str, voucher: str):
-    """The voucher's transaction for the message the bridge transaction `bridge_tx` sent it —
-    that message and no other — or None while the index does not show it yet. The queries are
-    the ones the CLI follows a confirmation with."""
-    account = voucher.split("::")[1]
-    tx = gql_blockchain(gql, 'transaction(hash: "%s") { hash: id out_messages { hash: id dst } }'
-                        % bridge_tx).get("transaction")
-    if not tx:
+    """The voucher's transaction for the deploy the `finalizeDeposit` transaction `bridge_tx`
+    sent it, or None while the index does not show it yet."""
+    return next_transaction(gql, bridge_tx, voucher)
+
+
+def refusal_of(gql: be.GqlClient, bridge_tx: str, voucher: str):
+    """The `DepositRefused` this deposit's own confirmation ended with, or None while the
+    index does not show it yet: the `finalizeDeposit` transaction `bridge_tx` deployed the
+    voucher, the voucher's deploy sent the bridge the confirmation, and the bridge transaction
+    that ran it emitted the event. Another deposit's refusal is on none of these."""
+    deploy = voucher_transaction_for(gql, bridge_tx, voucher)
+    if not deploy:
         return None
-    sent = [m["hash"] for m in tx.get("out_messages") or [] if (m.get("dst") or "").endswith(account)]
-    if not sent:
+    if deploy.get("aborted") is not False:
+        fail(f"the voucher {voucher} was not deployed: transaction {deploy}")
+    confirmation = next_transaction(gql, deploy["hash"], USDC_BRIDGE_ADDRESS_LEGACY)
+    if not confirmation:
         return None
-    if len(sent) != 1:
-        fail(f"the bridge transaction {bridge_tx} sent the voucher {len(sent)} messages, not one")
-    message = gql_blockchain(gql, 'message(hash: "%s") { hash: id dst_transaction { hash: id aborted } }'
-                             % sent[0]).get("message")
-    return (message or {}).get("dst_transaction")
+    if confirmation.get("aborted") is not False:
+        fail(f"the bridge transaction that ran the confirmation aborted: {confirmation}")
+    sent = out_messages(gql, confirmation["hash"])
+    if sent is None:
+        return None
+    events = [m["hash"] for m in sent if (m.get("dst") or "").endswith(DEPOSIT_REFUSED_DST)]
+    if len(events) != 1:
+        fail(f"the confirmation {confirmation['hash']} emitted {len(events)} DepositRefused, "
+             f"not one: {sent}")
+    return events[0]
 
 
 def lock(msig: str, msig_keys: str, amount: int):
@@ -284,10 +357,12 @@ def main():
     tracer.log_phase(f"Prechecks ({MODE})")
     tracer.log(f"  NETWORK: {network}, GRAPHQL_URL: {GRAPHQL_URL}, test chain {CHAIN}")
     # Before anything is registered or locked: the refusal and the voucher's transactions are
-    # read from this endpoint, and a test that cannot read them must not change the network.
+    # read from this endpoint, with these two queries, and a test that cannot read them must
+    # not change the network.
     try:
         answers = gql.fetch_latest_block_seq_no() >= 0
-        refusals(gql)
+        out_messages(gql, "0" * 64)
+        handled_by(gql, "0" * 64)
     except Exception as e:  # noqa: BLE001 — any failure to read is the same refusal to start
         raise SystemExit(f"GraphQL at {GRAPHQL_URL} cannot be read: {e}")
     if not answers:
@@ -298,8 +373,11 @@ def main():
     if not IS_SHELLNET and USDC_BRIDGE_KEY_PATH_OVERRIDE is None:
         materialize_usdc_bridge_key_from_node_config(tracer, PROVER_DIR, USDC_BRIDGE_KEY_PATH)
     validate_usdc_bridge_key(tracer, USDC_BRIDGE_KEY_PATH, overridden=USDC_BRIDGE_KEY_PATH_OVERRIDE is not None)
-    if locked() != 0:
-        raise SystemExit(f"NACKL is already locked for chain {CHAIN}: this network has run the test before")
+    in_use = chain_in_use()
+    if in_use:
+        raise SystemExit(f"chain {CHAIN} is not this test's to configure, the bridge already holds for it: "
+                         f"{'; '.join(in_use)}. A network that has run the test needs another "
+                         "REFUSAL_TEST_CHAIN_ID")
     zero_key = os.path.join(WORK_DIR, "zero.keys.json")
     with open(zero_key, "w") as f:
         json.dump({"public": "0" * 64, "secret": "0" * 64}, f)
@@ -346,7 +424,7 @@ def main():
             owner_call("setAcceptedBlockHash", {"chainId": str(CHAIN), "blockHash": d.block_hash,
                                                 "accepted": True})
         wait_for("both blocks accepted", lambda: all(accepted(d.block_hash) for d in pair))
-        held, seen = nackl_of(msig), refusals(gql)
+        held = nackl_of(msig)
         answers = finalize_together(pair)
         for d, a in zip(pair, answers):
             tracer.log(f"  {d.name()}: {'accepted' if common.is_ok(a) else a}")
@@ -359,6 +437,7 @@ def main():
         wait_for("one deposit paid", lambda: nackl_of(msig) - held in (FIRST, SECOND))
         got = nackl_of(msig) - held
         paid, other = (pair[0], pair[1]) if got == FIRST else (pair[1], pair[0])
+        sent = answers[pair.index(other)]
         if locked() != LOCK - paid.amount:
             fail(f"{paid.name()} was paid, but {locked()} is locked, not {LOCK - paid.amount}")
         if late:
@@ -367,9 +446,10 @@ def main():
             if common.is_account_active(other.voucher):
                 fail(f"{other.name()} was refused before accept, yet its voucher {other.voucher} exists")
             continue
-        new = wait_for(f"DepositRefused for {other.name()}", lambda: refusals(gql) - seen)
-        if len(new) != 1:
-            fail(f"{len(new)} DepositRefused messages for one refused deposit: {new}")
+        # The event of this deposit and no other: followed from its own finalizeDeposit.
+        event = wait_for(f"DepositRefused for {other.name()}",
+                         lambda: refusal_of(gql, bridge_transaction(sent), other.voucher))
+        tracer.log(f"  DepositRefused {event}")
         refused = other
         break
     if refused is None:
@@ -407,7 +487,7 @@ def main():
     # With nothing locked the bridge would refuse it before accept (236) and prove nothing
     # about the voucher: lock its amount again, so the send reaches the existing voucher.
     lock(msig, msig_keys, refused.amount)
-    held, seen = nackl_of(msig), refusals(gql)
+    held = nackl_of(msig)
     answer = refused.finalize()
     if not common.is_ok(answer):
         fail(f"a repeated finalizeDeposit must end at the existing voucher, got {answer}")
@@ -419,10 +499,10 @@ def main():
     outcome = wait_for("the voucher's transaction for the repeated finalizeDeposit",
                        lambda: voucher_transaction_for(gql, bridge_tx, refused.voucher))
     # The constructor of an existing voucher does not run again: its transaction aborts, and an
-    # aborted transaction sends no confirmation.
+    # aborted transaction sends no confirmation — the bridge has nothing to pay or refuse.
     if outcome.get("aborted") is not True:
         fail(f"the existing voucher ran the repeated deploy: transaction {outcome}")
-    if nackl_of(msig) != held or locked() != refused.amount or refusals(gql) != seen:
+    if nackl_of(msig) != held or locked() != refused.amount:
         fail("a repeated finalizeDeposit of a paid deposit changed the books")
 
     tracer.log_phase("PASS — a refused deposit loses its voucher, is finalized again and is paid once")

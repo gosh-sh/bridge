@@ -114,24 +114,26 @@ pub struct FinCtx {
     /// refused this deposit's confirmation: every send after that counts,
     /// whatever the bridge answers. `None` before any refusal.
     pub send_limit: Option<u32>,
-    /// Whether a send of this operation may still execute, kept by the
-    /// caller across the steps of one run. `None` leaves the step to its own
-    /// rule: in doubt when the record already says Finalizing.
+    /// Whether a send of this operation got no answer and may still execute,
+    /// kept by the caller across the steps of one run. `None` leaves the
+    /// step to its own rule: in doubt when the record already says
+    /// Finalizing.
     pub doubt: Option<Arc<AtomicBool>>,
 }
 
-/// The sends allowed after a refused confirmation are spent while one of
-/// this operation's sends has no known outcome: it may have executed, so
-/// this is exit 34 and never "nothing was paid".
-fn limit_in_doubt(op: &str) -> CliError {
+/// The run stops after a refused confirmation — the sends allowed after it
+/// are spent, or the voucher was not seen gone in time — while one of this
+/// operation's sends has no known outcome: it may have executed, so this is
+/// exit 34 and never "nothing was paid".
+pub(crate) fn refused_in_doubt(op: &str, stage: Stage) -> CliError {
     CliError::deposit(
         ExitCode::CreditUnconfirmed,
-        Stage::Finalize,
+        stage,
         Some(op),
         format!(
             "the Acki Nacki bridge refused to pay this deposit when its voucher confirmed it, and \
-             a finalizeDeposit sent since has no known outcome: it may have executed. Continue \
-             with --resume {op}"
+             a finalizeDeposit of this operation has no known outcome: it may have executed. \
+             Continue with --resume {op}"
         ),
     )
 }
@@ -269,12 +271,21 @@ pub async fn finalize(
     // message cannot settle that earlier attempt.
     let own = AtomicBool::new(rec.stage == OpStage::Finalizing);
     let in_doubt: &AtomicBool = cx.doubt.as_deref().unwrap_or(&own);
-    let steps = attempts(an, send, store, rec, cx, witness, ui, in_doubt);
+    // The caller's flag is about sends without an answer. A send that was
+    // accepted, and that no run saw credited or refused since, is not one of
+    // them — and may be credited yet: nothing this step ends with may say
+    // that nothing ran or nothing was paid.
+    let unconfirmed =
+        rec.stage == OpStage::Finalizing && rec.finalize.as_ref().is_some_and(|f| f.accepted);
+    let steps = attempts(an, send, store, rec, cx, witness, ui, in_doubt, unconfirmed);
     match cx.deadline {
         None => steps.await,
         Some(d) => match tokio::time::timeout_at(d, steps).await {
             Ok(r) => r,
-            Err(_) => Err(out_of_time(&op, in_doubt.load(Ordering::SeqCst))),
+            Err(_) => Err(out_of_time(
+                &op,
+                unconfirmed || in_doubt.load(Ordering::SeqCst),
+            )),
         },
     }
 }
@@ -283,7 +294,9 @@ pub async fn finalize(
 /// whether a send may have executed: set on entry from Finalizing and when
 /// a send starts, kept after an answer without a verdict and through a
 /// pause or capacity refusal. A refusal settles only its own send; an older
-/// unindexed attempt remains in doubt.
+/// unindexed attempt remains in doubt. `unconfirmed` says that an accepted
+/// send of an earlier run has no outcome on record: it counts as in doubt
+/// for everything this call ends with.
 #[allow(clippy::too_many_arguments)]
 async fn attempts(
     an: &dyn AnRead,
@@ -294,10 +307,12 @@ async fn attempts(
     witness: &DepositWitness,
     ui: &dyn Ui,
     in_doubt: &AtomicBool,
+    unconfirmed: bool,
 ) -> CliResult<FinalizeExit> {
     let op = rec.op_id.clone();
     let deadline = cx.deadline;
-    let timed_out = || out_of_time(&op, in_doubt.load(Ordering::SeqCst));
+    let doubtful = || unconfirmed || in_doubt.load(Ordering::SeqCst);
+    let timed_out = || out_of_time(&op, doubtful());
     let mut retries = 0u32;
     let mut warned = false;
     loop {
@@ -368,23 +383,14 @@ async fn attempts(
                     via_events: true,
                 })
             },
-            PreSend::Paused => {
-                // The deadline around the whole step ends this wait.
-                ui.status("the bridge is paused by its owner; deposits finalize once it is lifted");
-                tokio::time::sleep(cx.poll).await;
-                continue;
-            },
+            PreSend::Paused => None,
             PreSend::Send {
                 via_events,
-            } => via_events,
+            } => Some(via_events),
         };
-        if via_events && !warned {
-            warned = true;
-            ui.warn(
-                "the bridge's voucher code changed since this deposit was checked; the credit \
-                 will be confirmed by the bridge's DepositFinalized event",
-            );
-        }
+        // After the look for a deposit finalized already, and before the
+        // wait for a pause: with the sends spent, the end of the pause would
+        // only bring this same exit.
         if cx
             .send_limit
             .is_some_and(|limit| rec.finalize.as_ref().is_some_and(|f| f.sends >= limit))
@@ -397,20 +403,43 @@ async fn attempts(
                      the last sends for sends that may have executed"
                 ));
             }
-            return Err(if in_doubt.load(Ordering::SeqCst) {
-                limit_in_doubt(&op)
+            return Err(if doubtful() {
+                refused_in_doubt(&op, Stage::Finalize)
             } else {
                 refused_again(&op)
             });
         }
+        let Some(via_events) = via_events else {
+            // The deadline around the whole step ends this wait.
+            ui.status("the bridge is paused by its owner; deposits finalize once it is lifted");
+            tokio::time::sleep(cx.poll).await;
+            continue;
+        };
+        if via_events && !warned {
+            warned = true;
+            ui.warn(
+                "the bridge's voucher code changed since this deposit was checked; the credit \
+                 will be confirmed by the bridge's DepositFinalized event",
+            );
+        }
         if rec.stage != OpStage::Finalizing {
             rec.stage = OpStage::Finalizing;
+            let voucher_account = hex::encode(cx.voucher);
+            // A refusal of somebody else's finalization, recorded before this
+            // operation sent anything, stays on record: the next run takes
+            // its send limit from it.
+            let refused_txs = rec
+                .finalize
+                .take()
+                .filter(|f| f.voucher_account == voucher_account)
+                .map(|f| f.refused_txs)
+                .unwrap_or_default();
             rec.finalize = Some(FinalizeInfo {
                 voucher_code_hash: hex::encode(cx.stored_code_hash),
-                voucher_account: hex::encode(cx.voucher),
+                voucher_account,
                 sends: 0,
                 accepted: false,
-                refused_txs: vec![],
+                refused_txs,
                 settled_sends: 0,
             });
         }
@@ -422,11 +451,13 @@ async fn attempts(
         store.write(rec).map_err(|e| {
             not_sent(
                 &op,
-                in_doubt.load(Ordering::SeqCst),
+                doubtful(),
                 format!("cannot record the finalize attempt: {e}"),
             )
         })?;
         let earlier = in_doubt.swap(true, Ordering::SeqCst);
+        // What a refusal of this send before accept leaves in doubt.
+        let unsettled = unconfirmed || earlier;
         let outcome = send.send_finalize(cx.bridge, cx.bridge_dapp, witness).await;
         match react(&outcome) {
             Reaction::ToCredit => {
@@ -449,7 +480,7 @@ async fn attempts(
             Reaction::BackToAnchor => return Ok(FinalizeExit::BackToAnchor),
             Reaction::WaitCapacity => {
                 in_doubt.store(earlier, Ordering::SeqCst);
-                settle(rec, earlier);
+                settle(rec, unsettled);
                 ui.status(
                     "the source chain's TVL cap is reached; waiting for withdrawals before \
                      retrying",
@@ -458,7 +489,7 @@ async fn attempts(
             },
             Reaction::WaitLock => {
                 in_doubt.store(earlier, Ordering::SeqCst);
-                settle(rec, earlier);
+                settle(rec, unsettled);
                 ui.status(
                     "the bridge holds less NACKL locked for this chain than the deposit; waiting \
                      for NACKL withdrawals to lock more before retrying",
@@ -468,7 +499,7 @@ async fn attempts(
             Reaction::WaitPaused => {
                 // This refusal settles only this send; an earlier one may still be unindexed.
                 in_doubt.store(earlier, Ordering::SeqCst);
-                settle(rec, earlier);
+                settle(rec, unsettled);
                 ui.status("the bridge is paused by its owner; deposits finalize once it is lifted");
                 tokio::time::sleep(cx.poll).await;
             },
@@ -489,7 +520,7 @@ async fn attempts(
             } => {
                 return Err(not_sent(
                     &op,
-                    earlier,
+                    unsettled,
                     format!("finalizeDeposit could not be sent: {message}"),
                 ));
             },
@@ -1397,6 +1428,122 @@ mod tests {
         );
         assert_eq!(*an.sent.lock().unwrap(), 1);
         assert_eq!(store.load(&rec.op_id).unwrap().finalize.unwrap().sends, 2);
+    }
+
+    /// A record whose sends after a refused confirmation are spent, every
+    /// one of them settled, and the step's context for it: no deadline, as
+    /// with `--anchor-timeout-s 0`.
+    fn at_the_limit(
+        store: &crate::deposit::store::Store,
+    ) -> (
+        crate::deposit::store::OpRecord,
+        crate::deposit::testkit::FakeAn,
+        FinCtx,
+    ) {
+        let mut rec = finalizing(store);
+        if let Some(f) = rec.finalize.as_mut() {
+            f.sends = 3;
+            f.accepted = false;
+            f.refused_txs = vec!["r".into()];
+            f.settled_sends = 3;
+        }
+        store.write(&mut rec).unwrap();
+        let (an, mut cx) = plain([], 600);
+        cx.deadline = None;
+        cx.send_limit = Some(3);
+        cx.doubt = Some(Arc::new(AtomicBool::new(false)));
+        (rec, an, cx)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pause_is_not_waited_out_once_the_sends_after_a_refusal_are_spent() {
+        let d = tempfile::tempdir().unwrap();
+        let store = crate::deposit::store::Store::open(d.path()).unwrap();
+        let (mut rec, an, cx) = at_the_limit(&store);
+        an.getter([0x1a; 32], "isPaused", vec![
+            serde_json::json!({"value0": true}),
+        ]);
+        let ui = crate::deposit::ui::RecordingUi::new(true);
+        let proof = witness();
+        let step = finalize(&an, &an, &store, &mut rec, &cx, &proof, &ui);
+        let e = tokio::time::timeout(Duration::from_secs(86_400), step)
+            .await
+            .expect("the step ends without a deadline")
+            .unwrap_err();
+        assert_eq!(e.exit_code(), ExitCode::CreditRefused, "{e}");
+        assert_eq!(*an.sent.lock().unwrap(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_deposit_finalized_already_is_seen_before_the_spent_sends() {
+        let d = tempfile::tempdir().unwrap();
+        let store = crate::deposit::store::Store::open(d.path()).unwrap();
+        let (mut rec, an, cx) = at_the_limit(&store);
+        an.accounts.lock().unwrap().insert([0xee; 32], AccountInfo {
+            status: AccStatus::Active,
+            dapp_id: Some([0; 32]),
+            ecc3: 0,
+            ecc: vec![(3, 0)],
+        });
+        let ui = crate::deposit::ui::RecordingUi::new(true);
+        let out = finalize(&an, &an, &store, &mut rec, &cx, &witness(), &ui)
+            .await
+            .unwrap();
+        assert_eq!(out, FinalizeExit::ToCredit {
+            via_events: false
+        });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_accepted_send_no_run_saw_the_outcome_of_keeps_the_spent_sends_in_doubt() {
+        // The caller's flag says no send went without an answer; the record
+        // says the last one was accepted and nobody saw it credited or
+        // refused. It may be paid yet.
+        let d = tempfile::tempdir().unwrap();
+        let store = crate::deposit::store::Store::open(d.path()).unwrap();
+        let mut rec = finalizing(&store);
+        let (an, mut cx) = plain([], 600);
+        cx.send_limit = Some(1);
+        cx.doubt = Some(Arc::new(AtomicBool::new(false)));
+        let ui = crate::deposit::ui::RecordingUi::new(true);
+        let e = finalize(&an, &an, &store, &mut rec, &cx, &witness(), &ui)
+            .await
+            .unwrap_err();
+        assert_eq!(e.exit_code(), ExitCode::CreditUnconfirmed, "{e}");
+        assert_eq!(*an.sent.lock().unwrap(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_recorded_before_the_first_send_stays_on_record() {
+        use crate::deposit::{refusals::FinalizeSend, store::*};
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::open(d.path()).unwrap();
+        let mut rec = proved(&store);
+        // Somebody else's finalization was refused before this operation
+        // sent anything.
+        rec.finalize = Some(FinalizeInfo {
+            voucher_code_hash: hex::encode(H),
+            voucher_account: hex::encode([0xee; 32]),
+            sends: 0,
+            accepted: false,
+            refused_txs: vec!["r".into()],
+            settled_sends: 0,
+        });
+        store.write(&mut rec).unwrap();
+        let (an, cx) = plain(
+            [FinalizeSend::Executed {
+                tx_id: "t".into(),
+                aborted: false,
+                exit_code: Some(0),
+            }],
+            600,
+        );
+        let ui = crate::deposit::ui::RecordingUi::new(true);
+        finalize(&an, &an, &store, &mut rec, &cx, &witness(), &ui)
+            .await
+            .unwrap();
+        let f = store.load(&rec.op_id).unwrap().finalize.unwrap();
+        assert_eq!((f.sends, f.refused_txs), (1, vec!["r".to_owned()]));
     }
 
     #[tokio::test(start_paused = true)]

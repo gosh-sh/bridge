@@ -2647,6 +2647,25 @@ impl World {
         self.script_refusals(1, false, false);
     }
 
+    /// Somebody else — the operator's relayer — finalized the deposit before
+    /// this operation sent anything, and the bridge refused that
+    /// confirmation: the chain shows it, and the voucher still stands.
+    pub fn somebody_elses_confirmation_was_refused(&self) {
+        let (voucher, fields) = self.voucher_and_fields();
+        refused_chain(&self.an, voucher, &fields, 236, 0);
+        self.voucher_deployed();
+    }
+
+    /// The next send gets no answer and changes nothing on the chain.
+    pub fn next_send_gets_no_answer(&self) {
+        self.no_answer_to_the_next_sends(1);
+        self.an
+            .after_send
+            .lock()
+            .unwrap()
+            .push_back(Box::new(|_: &FakeAn| {}));
+    }
+
     /// The mined deposit's voucher address and the fields the bridge's
     /// `confirmDeposit`, `DepositFinalized` and `DepositRefused` carry for it.
     fn voucher_and_fields(&self) -> ([u8; 32], serde_json::Value) {

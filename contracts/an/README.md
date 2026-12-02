@@ -410,14 +410,38 @@ are on the operator's side:
   *Upgrading the bridge* says to check the counters before deposits resume.
 
 Fix the cause first: until then every confirmation ends the same way. The
-aborted deposit itself has no call bound to it. For USDC the owner settles it
-with `mintAndSendBridged(recipient, value, nonce, chainId)`, which credits the
-deposit's source chain as well as the global bridged total. It has no transfer
-limit, only the `uint64` width guard, and no deposit-id deduplication: match
-the deposit's recipient, amount and EIP-155 chain id exactly, once. A second
-call, or a wrong amount, credits bridged inventory the EVM treasury does not
-hold. For NACKL no call pays it out — `mintAndSendTokenBridged` refuses id 1 —
-so the locked NACKL is released only by new bridge code.
+aborted deposit itself has no call bound to it, and the owner's mint below
+knows nothing of deposits, so the owner has to rule out a second payout by
+hand. The abort shows one thing only: the voucher at the address the deposit
+had under the voucher code of that moment paid nothing. Under any other voucher
+code the same deposit has another, unoccupied address, and while its EVM bridge
+is a trusted source anyone can finalize it there and get it paid. That is the
+case after the first cause above, and after any later change of the voucher
+code. So, before paying the deposit by hand, in this order:
+
+1. Close the deposit's source. If `getDepositVoucherCodeHash()` is no longer
+   the code the aborted voucher was deployed with, the deposit's EVM bridge
+   must not be a trusted source of its chain: `isTrustedL1Bridge(chainId,
+   l1Bridge)` has to answer `false` (`setTrustedL1Bridge(chainId, l1Bridge,
+   false)` otherwise), and it stays untrusted from now on — the rule *Upgrading
+   the bridge* gives for every EVM bridge whose deposits were finalized under
+   the old code, which a deposit paid by hand now is. While the voucher code is
+   unchanged, the spent voucher itself keeps the deposit from being finalized
+   again, and the source may stay trusted.
+2. Then check that the bridge has not paid the deposit meanwhile: none of its
+   `DepositFinalized` events (external messages to `:…026b`) carries the
+   deposit's `chainId`, `contractAddr` and `depositId`. If one does, the
+   deposit is paid and there is nothing left to settle.
+
+Only then, for USDC, the owner settles it with `mintAndSendBridged(recipient,
+value, nonce, chainId)`, which credits the deposit's source chain as well as
+the global bridged total. It has no transfer limit, only the `uint64` width
+guard, and no deposit-id deduplication: match the deposit's recipient, amount
+and EIP-155 chain id exactly, once. A second call, a wrong amount, or a mint
+for a deposit that is finalized as well, credits bridged inventory the EVM
+treasury does not hold. For NACKL no call pays it out —
+`mintAndSendTokenBridged` refuses id 1 — so the locked NACKL is released only
+by new bridge code; the first step applies to it all the same.
 
 ### Which EVM bridge pays a withdrawal
 

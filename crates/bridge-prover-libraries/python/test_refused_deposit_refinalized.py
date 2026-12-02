@@ -217,18 +217,41 @@ def refusals(gql: be.GqlClient) -> set:
     return {n["id"] for n in gql.fetch_bridge_extouts(limit=500) if n.get("dst") == DEPOSIT_REFUSED_DST}
 
 
-def voucher_transactions(gql: be.GqlClient, address: str) -> list:
-    """The transactions of the voucher at `address`, in the query the CLI follows a voucher
-    with. An answer without the list is an error, never "no transactions"."""
-    account = address.split("::")[1]
-    answer = gql._gql(
-        '{ blockchain { account(account_id: "%s", dapp_id: "%s") { transactions(first: 50, archive: true) '
-        '{ edges { node { hash: id aborted out_msgs } } } } } }' % (account, account))
+def gql_blockchain(gql: be.GqlClient, what: str) -> dict:
+    """`{ blockchain { <what> } }`; an answer without `blockchain` is an error, never "nothing"."""
+    answer = gql._gql("{ blockchain { %s } }" % what)
     try:
-        edges = answer["data"]["blockchain"]["account"]["transactions"]["edges"]
+        return answer["data"]["blockchain"]
     except (KeyError, TypeError):
-        raise RuntimeError(f"transactions of {address}: unexpected answer {answer}")
-    return [e["node"] for e in edges or []]
+        raise RuntimeError(f"GraphQL: unexpected answer to `{what}`: {answer}")
+
+
+def bridge_transaction(answer: dict) -> str:
+    """The bridge transaction a `finalizeDeposit` answer names: `tx_hash` in the answer tvm-cli
+    prints for a sent message."""
+    tx = answer.get("tx_hash") or answer.get("transaction_id")
+    if not tx:
+        fail(f"the finalizeDeposit answer names no transaction: {answer}")
+    return tx
+
+
+def voucher_transaction_for(gql: be.GqlClient, bridge_tx: str, voucher: str):
+    """The voucher's transaction for the message the bridge transaction `bridge_tx` sent it —
+    that message and no other — or None while the index does not show it yet. The queries are
+    the ones the CLI follows a confirmation with."""
+    account = voucher.split("::")[1]
+    tx = gql_blockchain(gql, 'transaction(hash: "%s") { hash: id out_messages { hash: id dst } }'
+                        % bridge_tx).get("transaction")
+    if not tx:
+        return None
+    sent = [m["hash"] for m in tx.get("out_messages") or [] if (m.get("dst") or "").endswith(account)]
+    if not sent:
+        return None
+    if len(sent) != 1:
+        fail(f"the bridge transaction {bridge_tx} sent the voucher {len(sent)} messages, not one")
+    message = gql_blockchain(gql, 'message(hash: "%s") { hash: id dst_transaction { hash: id aborted } }'
+                             % sent[0]).get("message")
+    return (message or {}).get("dst_transaction")
 
 
 def lock(msig: str, msig_keys: str, amount: int):
@@ -385,20 +408,20 @@ def main():
     # about the voucher: lock its amount again, so the send reaches the existing voucher.
     lock(msig, msig_keys, refused.amount)
     held, seen = nackl_of(msig), refusals(gql)
-    before = {t["hash"] for t in voucher_transactions(gql, refused.voucher)}
-    if not before:
-        fail(f"GraphQL shows no transaction of the paid voucher {refused.voucher}")
     answer = refused.finalize()
     if not common.is_ok(answer):
         fail(f"a repeated finalizeDeposit must end at the existing voucher, got {answer}")
     # That answer is the bridge's own transaction. The voucher handles the bridge's message in
     # another one, later: until it has, the books cannot have moved, whatever the bridge does.
-    new = wait_for("the voucher's transaction for the repeated finalizeDeposit",
-                   lambda: [t for t in voucher_transactions(gql, refused.voucher) if t["hash"] not in before])
-    # The constructor of an existing voucher does not run again: the transaction aborts, and an
-    # aborted transaction sends nothing but the bounce of the message that started it.
-    if len(new) != 1 or new[0].get("aborted") is not True or len(new[0].get("out_msgs") or []) > 1:
-        fail(f"the existing voucher must reject the repeated deploy in one aborted transaction, got {new}")
+    # The message is followed by its hash, from this bridge transaction: a transaction the
+    # index shows late — the deploy that was paid — cannot be taken for it.
+    bridge_tx = bridge_transaction(answer)
+    outcome = wait_for("the voucher's transaction for the repeated finalizeDeposit",
+                       lambda: voucher_transaction_for(gql, bridge_tx, refused.voucher))
+    # The constructor of an existing voucher does not run again: its transaction aborts, and an
+    # aborted transaction sends no confirmation.
+    if outcome.get("aborted") is not True:
+        fail(f"the existing voucher ran the repeated deploy: transaction {outcome}")
     if nackl_of(msig) != held or locked() != refused.amount or refusals(gql) != seen:
         fail("a repeated finalizeDeposit of a paid deposit changed the books")
 

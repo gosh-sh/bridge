@@ -504,15 +504,18 @@ pub async fn confirm(
         op_id,
         ui,
         &mut Vec::new(),
+        true,
     )
     .await
 }
 
 /// [`confirm`] for a deposit that may have been refused before. `refused`
-/// names the bridge transactions whose refusal a run acted on already: the
-/// index can go on showing one after the next `finalizeDeposit` was sent,
-/// and it is then waited out like a credit not visible yet. A refusal this
-/// call ends with (exit 38) is added to the list.
+/// names the bridge transactions whose refusal a run acted on already; a
+/// refusal this call ends with (exit 38) is added to it. A refusal on that
+/// list is reported again while `resend_pending`: nothing was accepted
+/// since, so the deposit still has to be finalized again. Once a send was
+/// accepted, the index showing that refusal is the index lagging behind the
+/// send, and it is waited out like a credit not visible yet.
 #[allow(clippy::too_many_arguments)]
 pub async fn confirm_after(
     an: &dyn AnRead,
@@ -526,6 +529,7 @@ pub async fn confirm_after(
     op_id: &str,
     ui: &dyn Ui,
     refused: &mut Vec<String>,
+    resend_pending: bool,
 ) -> CliResult<CreditInfo> {
     // One attempt per path per round, both bounded by one deadline: a path
     // that keeps failing (or hangs) must neither hide the other's answer nor
@@ -622,7 +626,8 @@ pub async fn confirm_after(
                 },
                 _,
             ) => {
-                let unpaid = !refused.contains(&bridge_tx)
+                let known = refused.contains(&bridge_tx);
+                let unpaid = (!known || resend_pending)
                     && matches!(
                         tokio::time::timeout_at(
                             deadline,
@@ -632,7 +637,9 @@ pub async fn confirm_after(
                         Ok(Ok(None))
                     );
                 if unpaid {
-                    refused.push(bridge_tx.clone());
+                    if !known {
+                        refused.push(bridge_tx.clone());
+                    }
                     return Err(CliError::deposit(
                         ExitCode::CreditRefused,
                         Stage::Credit,

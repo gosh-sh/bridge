@@ -6,7 +6,10 @@
 //! passed the version check: it cannot mint one deposit twice.
 
 use std::{
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
@@ -111,6 +114,36 @@ pub struct FinCtx {
     /// refused this deposit's confirmation: every send after that counts,
     /// whatever the bridge answers. `None` before any refusal.
     pub send_limit: Option<u32>,
+    /// Whether a send of this operation may still execute, kept by the
+    /// caller across the steps of one run. `None` leaves the step to its own
+    /// rule: in doubt when the record already says Finalizing.
+    pub doubt: Option<Arc<AtomicBool>>,
+}
+
+/// The sends allowed after a refused confirmation are spent while one of
+/// this operation's sends has no known outcome: it may have executed, so
+/// this is exit 34 and never "nothing was paid".
+fn limit_in_doubt(op: &str) -> CliError {
+    CliError::deposit(
+        ExitCode::CreditUnconfirmed,
+        Stage::Finalize,
+        Some(op),
+        format!(
+            "the Acki Nacki bridge refused to pay this deposit when its voucher confirmed it, and \
+             a finalizeDeposit sent since has no known outcome: it may have executed. Continue \
+             with --resume {op}"
+        ),
+    )
+}
+
+/// A send the bridge refused before accept ran nothing. With no earlier
+/// send in doubt, every send so far is known to have ended without a credit.
+fn settle(rec: &mut OpRecord, earlier_in_doubt: bool) {
+    if !earlier_in_doubt {
+        if let Some(f) = rec.finalize.as_mut() {
+            f.settled_sends = f.sends;
+        }
+    }
 }
 
 /// The sends allowed after a refused confirmation are spent, and the deposit
@@ -234,8 +267,9 @@ pub async fn finalize(
     // A record already in Finalizing means an earlier run may have sent, and
     // its send may have executed without showing yet. A refusal of another
     // message cannot settle that earlier attempt.
-    let in_doubt = AtomicBool::new(rec.stage == OpStage::Finalizing);
-    let steps = attempts(an, send, store, rec, cx, witness, ui, &in_doubt);
+    let own = AtomicBool::new(rec.stage == OpStage::Finalizing);
+    let in_doubt: &AtomicBool = cx.doubt.as_deref().unwrap_or(&own);
+    let steps = attempts(an, send, store, rec, cx, witness, ui, in_doubt);
     match cx.deadline {
         None => steps.await,
         Some(d) => match tokio::time::timeout_at(d, steps).await {
@@ -355,7 +389,19 @@ async fn attempts(
             .send_limit
             .is_some_and(|limit| rec.finalize.as_ref().is_some_and(|f| f.sends >= limit))
         {
-            return Err(refused_again(&op));
+            // What the refusals before accept settled goes on record with
+            // the exit; a write that fails only leaves the next run in doubt.
+            if let Err(e) = store.write(rec) {
+                ui.warn(&format!(
+                    "the operation record could not be updated ({e}); the next --resume will take \
+                     the last sends for sends that may have executed"
+                ));
+            }
+            return Err(if in_doubt.load(Ordering::SeqCst) {
+                limit_in_doubt(&op)
+            } else {
+                refused_again(&op)
+            });
         }
         if rec.stage != OpStage::Finalizing {
             rec.stage = OpStage::Finalizing;
@@ -365,6 +411,7 @@ async fn attempts(
                 sends: 0,
                 accepted: false,
                 refused_txs: vec![],
+                settled_sends: 0,
             });
         }
         if let Some(f) = rec.finalize.as_mut() {
@@ -383,6 +430,9 @@ async fn attempts(
         let outcome = send.send_finalize(cx.bridge, cx.bridge_dapp, witness).await;
         match react(&outcome) {
             Reaction::ToCredit => {
+                // Accepted: this send's outcome is known, and whether it is
+                // credited is step 9's question. An earlier one stays in doubt.
+                in_doubt.store(earlier, Ordering::SeqCst);
                 if let Some(f) = rec.finalize.as_mut() {
                     f.accepted = true;
                 }
@@ -399,6 +449,7 @@ async fn attempts(
             Reaction::BackToAnchor => return Ok(FinalizeExit::BackToAnchor),
             Reaction::WaitCapacity => {
                 in_doubt.store(earlier, Ordering::SeqCst);
+                settle(rec, earlier);
                 ui.status(
                     "the source chain's TVL cap is reached; waiting for withdrawals before \
                      retrying",
@@ -407,6 +458,7 @@ async fn attempts(
             },
             Reaction::WaitLock => {
                 in_doubt.store(earlier, Ordering::SeqCst);
+                settle(rec, earlier);
                 ui.status(
                     "the bridge holds less NACKL locked for this chain than the deposit; waiting \
                      for NACKL withdrawals to lock more before retrying",
@@ -416,6 +468,7 @@ async fn attempts(
             Reaction::WaitPaused => {
                 // This refusal settles only this send; an earlier one may still be unindexed.
                 in_doubt.store(earlier, Ordering::SeqCst);
+                settle(rec, earlier);
                 ui.status("the bridge is paused by its owner; deposits finalize once it is lifted");
                 tokio::time::sleep(cx.poll).await;
             },
@@ -593,6 +646,7 @@ mod tests {
             deadline: None,
             poll: std::time::Duration::from_secs(30),
             send_limit: None,
+            doubt: None,
         };
         let ui = crate::deposit::ui::RecordingUi::new(true);
         let out = finalize(&an, &an, &store, &mut rec, &cx, &witness(), &ui)
@@ -665,6 +719,7 @@ mod tests {
             deadline: Some(tokio::time::Instant::now() + std::time::Duration::from_secs(600)),
             poll: std::time::Duration::from_secs(30),
             send_limit: None,
+            doubt: None,
         };
         let ui = crate::deposit::ui::RecordingUi::new(true);
         let t0 = tokio::time::Instant::now();
@@ -737,6 +792,7 @@ mod tests {
             deadline: Some(tokio::time::Instant::now() + std::time::Duration::from_secs(1)),
             poll: std::time::Duration::from_secs(30),
             send_limit: None,
+            doubt: None,
         };
         let ui = crate::deposit::ui::RecordingUi::new(true);
         let t0 = tokio::time::Instant::now();
@@ -780,6 +836,7 @@ mod tests {
             deadline: Some(tokio::time::Instant::now() + std::time::Duration::from_secs(60)),
             poll: std::time::Duration::from_secs(1),
             send_limit: None,
+            doubt: None,
         };
         let ui = crate::deposit::ui::RecordingUi::new(true);
         let exit = finalize(&an, &an, &store, &mut rec, &cx, &witness(), &ui)
@@ -823,6 +880,7 @@ mod tests {
             deadline: Some(tokio::time::Instant::now() + std::time::Duration::from_secs(1)),
             poll: std::time::Duration::from_secs(30),
             send_limit: None,
+            doubt: None,
         };
         let ui = crate::deposit::ui::RecordingUi::new(true);
         let t0 = tokio::time::Instant::now();
@@ -872,6 +930,7 @@ mod tests {
             ),
             poll: std::time::Duration::from_secs(30),
             send_limit: None,
+            doubt: None,
         };
         (an, cx)
     }
@@ -1279,6 +1338,7 @@ mod tests {
             sends: 1,
             accepted: true,
             refused_txs: vec![],
+            settled_sends: 0,
         });
         store.write(&mut rec).unwrap();
         rec

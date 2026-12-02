@@ -104,6 +104,11 @@ pub struct FinalizeInfo {
     /// the next `finalizeDeposit` was sent: it is not a second refusal.
     #[serde(default)]
     pub refused_txs: Vec<String>,
+    /// How many of `sends` are known to have ended without a credit: refused
+    /// before accept, or their confirmation refused. A send past this count
+    /// may still execute.
+    #[serde(default)]
+    pub settled_sends: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -604,6 +609,7 @@ mod tests {
             sends: 1,
             accepted: true,
             refused_txs: vec![],
+            settled_sends: 0,
         });
         assert!(!r.is_unresolved(), "Finalizing does not block new deposits");
     }

@@ -2509,6 +2509,11 @@ impl World {
     /// with 236, the lock still short.
     pub fn refused_confirmation_then_a_short_lock(&self) {
         self.script_refusals(1, true, false);
+        self.every_send_refused_before_accept();
+    }
+
+    /// Every further `finalizeDeposit` is refused before accept with 236.
+    pub fn every_send_refused_before_accept(&self) {
         let mut sends = self.an.sends.lock().unwrap();
         for _ in 0..500 {
             sends.push_back(FinalizeSend::Rejected {
@@ -2516,6 +2521,82 @@ impl World {
                 message: "the lock is short".into(),
             });
         }
+    }
+
+    /// The next `n` sends get no answer: nobody knows whether they ran.
+    pub fn no_answer_to_the_next_sends(&self, n: usize) {
+        let mut sends = self.an.sends.lock().unwrap();
+        for _ in 0..n {
+            sends.push_back(FinalizeSend::Unknown {
+                message: "the answer was lost".into(),
+            });
+        }
+    }
+
+    /// The next send is paid.
+    pub fn next_send_is_paid(&self) {
+        self.script_refusals(0, true, true);
+    }
+
+    /// The mined deposit's voucher account id.
+    pub fn voucher_id(&self) -> [u8; 32] {
+        self.voucher_and_fields().0
+    }
+
+    /// Changes the chain `after` this much of the test's clock.
+    pub fn later(&self, after: std::time::Duration, change: SendChange) {
+        let an = self.an.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            change(&an);
+        });
+    }
+
+    /// Somebody else finalizes the deposit `after` this much of the test's
+    /// clock: a paid voucher stands at the address from then on.
+    pub fn somebody_pays_after(&self, after: std::time::Duration) {
+        use crate::deposit::an::AccStatus;
+        let (voucher, fields) = self.voucher_and_fields();
+        self.later(
+            after,
+            Box::new(move |an: &FakeAn| {
+                paid_chain(an, voucher, fields);
+                an.accounts.lock().unwrap().insert(voucher, AccountInfo {
+                    status: AccStatus::Active,
+                    dapp_id: Some([0; 32]),
+                    ecc3: 0,
+                    ecc: vec![(3, 0)],
+                });
+            }),
+        );
+    }
+
+    /// Operation `op` ended an earlier run with the bridge's refusal on
+    /// record, every send of it settled; the chain shows that refused
+    /// confirmation, and the voucher either still stands or is gone.
+    pub fn a_refusal_on_record(&self, op: &str, voucher_stays: bool) {
+        use crate::deposit::an::AccStatus;
+        let (voucher, fields) = self.voucher_and_fields();
+        refused_chain(&self.an, voucher, &fields, 236, 0);
+        if voucher_stays {
+            self.an
+                .accounts
+                .lock()
+                .unwrap()
+                .insert(voucher, AccountInfo {
+                    status: AccStatus::Active,
+                    dapp_id: Some([0; 32]),
+                    ecc3: 0,
+                    ecc: vec![(3, 0)],
+                });
+        }
+        let store = crate::deposit::store::Store::open(self.state.path()).unwrap();
+        let mut rec = store.load(op).unwrap();
+        let f = rec.finalize.as_mut().expect("an operation that sent");
+        f.accepted = false;
+        f.refused_txs = vec!["btx-r0".into()];
+        f.settled_sends = f.sends;
+        store.write(&mut rec).unwrap();
     }
 
     /// The bridge refuses the confirmation of the first send and releases the
@@ -2725,6 +2806,7 @@ impl World {
             sends: 1,
             accepted: false,
             refused_txs: vec![],
+            settled_sends: 0,
         });
         r.deposit = Some(info);
         r.anchor_writer = Some("owner".into());

@@ -209,6 +209,7 @@ pub mod tests_support {
             sends: 1,
             accepted: true,
             refused_txs: vec![],
+            settled_sends: 0,
         });
         rec.credit = Some(CreditInfo {
             confirm_tx: "c1".repeat(32),

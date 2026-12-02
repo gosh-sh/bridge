@@ -23,7 +23,8 @@ network is what the TVM tests cannot: the voucher account, the bridge's
   4. the multisig locks what is missing, the same proof is finalized again,
      the deposit is paid and its voucher stays;
   5. with its amount locked once more, another `finalizeDeposit` of it ends at
-     the existing voucher and pays nothing.
+     the existing voucher: the voucher's transaction for it aborts, and nothing
+     is paid.
 
 Env vars: MODE (local|shellnet), NETWORK, GRAPHQL_URL, PROVER_DIR, WORK_DIR,
 USDC_BRIDGE_KEY_PATH, BRIDGE_READY_TIMEOUT_SECS, SETTLE_TIMEOUT_SECS,
@@ -61,10 +62,18 @@ MODE = os.environ.get("MODE", "local").lower()
 if MODE not in ("local", "shellnet"):
     raise SystemExit(f"MODE must be 'local' or 'shellnet', got {MODE!r}")
 IS_SHELLNET = MODE == "shellnet"
-DEFAULT_NETWORK = "shellnet.ackinacki.org" if IS_SHELLNET else "http://127.0.0.1:80"
+# The calls and the reads go to one network: both defaults follow MODE.
+if IS_SHELLNET:
+    DEFAULT_NETWORK = "shellnet.ackinacki.org"
+    DEFAULT_GRAPHQL = "https://shellnet.ackinacki.org/graphql"
+    GQL_KWARGS = {"user_agent": "bridge-e2e-orchestrator-shellnet/1.0", "timeout": 30}
+else:
+    DEFAULT_NETWORK = "http://127.0.0.1:80"
+    DEFAULT_GRAPHQL = "http://localhost/graphql"
+    GQL_KWARGS = {}
 PROVER_DIR = os.environ.get("PROVER_DIR", os.path.dirname(_HERE))
 WORK_DIR = os.environ.get("WORK_DIR", os.path.join(PROVER_DIR, "work-shellnet" if IS_SHELLNET else "work-local"))
-GRAPHQL_URL = os.environ.get("GRAPHQL_URL", "http://localhost/graphql")
+GRAPHQL_URL = os.environ.get("GRAPHQL_URL", DEFAULT_GRAPHQL)
 USDC_BRIDGE_KEY_PATH_OVERRIDE = os.environ.get("USDC_BRIDGE_KEY_PATH")
 USDC_BRIDGE_KEY_PATH = USDC_BRIDGE_KEY_PATH_OVERRIDE or (USDC_BRIDGE_KEYS_SHELLNET if IS_SHELLNET else USDC_BRIDGE_KEYS)
 BRIDGE_READY_TIMEOUT_SECS = float(os.environ.get("BRIDGE_READY_TIMEOUT_SECS", "180"))
@@ -208,6 +217,20 @@ def refusals(gql: be.GqlClient) -> set:
     return {n["id"] for n in gql.fetch_bridge_extouts(limit=500) if n.get("dst") == DEPOSIT_REFUSED_DST}
 
 
+def voucher_transactions(gql: be.GqlClient, address: str) -> list:
+    """The transactions of the voucher at `address`, in the query the CLI follows a voucher
+    with. An answer without the list is an error, never "no transactions"."""
+    account = address.split("::")[1]
+    answer = gql._gql(
+        '{ blockchain { account(account_id: "%s", dapp_id: "%s") { transactions(first: 50, archive: true) '
+        '{ edges { node { hash: id aborted out_msgs } } } } } }' % (account, account))
+    try:
+        edges = answer["data"]["blockchain"]["account"]["transactions"]["edges"]
+    except (KeyError, TypeError):
+        raise RuntimeError(f"transactions of {address}: unexpected answer {answer}")
+    return [e["node"] for e in edges or []]
+
+
 def lock(msig: str, msig_keys: str, amount: int):
     """The multisig locks `amount` NACKL on the bridge for the test chain."""
     before = locked()
@@ -233,10 +256,19 @@ def main():
     common.NETWORK = network
     common.set_config({"async_call": "false"})
     common.setup()
-    gql = be.GqlClient(GRAPHQL_URL)
+    gql = be.GqlClient(GRAPHQL_URL, **GQL_KWARGS)
 
     tracer.log_phase(f"Prechecks ({MODE})")
-    tracer.log(f"  NETWORK: {network}, test chain {CHAIN}")
+    tracer.log(f"  NETWORK: {network}, GRAPHQL_URL: {GRAPHQL_URL}, test chain {CHAIN}")
+    # Before anything is registered or locked: the refusal and the voucher's transactions are
+    # read from this endpoint, and a test that cannot read them must not change the network.
+    try:
+        answers = gql.fetch_latest_block_seq_no() >= 0
+        refusals(gql)
+    except Exception as e:  # noqa: BLE001 — any failure to read is the same refusal to start
+        raise SystemExit(f"GraphQL at {GRAPHQL_URL} cannot be read: {e}")
+    if not answers:
+        raise SystemExit(f"GraphQL at {GRAPHQL_URL} does not answer with the network's blocks")
     wait_for(f"USDCBridge active at {USDC_BRIDGE_ADDRESS}",
              lambda: common.is_account_active(USDC_BRIDGE_ADDRESS), BRIDGE_READY_TIMEOUT_SECS)
     tracer.log(f"  USDCBridge {bridge_getter('getVersion', {})}")
@@ -353,10 +385,20 @@ def main():
     # about the voucher: lock its amount again, so the send reaches the existing voucher.
     lock(msig, msig_keys, refused.amount)
     held, seen = nackl_of(msig), refusals(gql)
+    before = {t["hash"] for t in voucher_transactions(gql, refused.voucher)}
+    if not before:
+        fail(f"GraphQL shows no transaction of the paid voucher {refused.voucher}")
     answer = refused.finalize()
     if not common.is_ok(answer):
         fail(f"a repeated finalizeDeposit must end at the existing voucher, got {answer}")
-    time.sleep(30)
+    # That answer is the bridge's own transaction. The voucher handles the bridge's message in
+    # another one, later: until it has, the books cannot have moved, whatever the bridge does.
+    new = wait_for("the voucher's transaction for the repeated finalizeDeposit",
+                   lambda: [t for t in voucher_transactions(gql, refused.voucher) if t["hash"] not in before])
+    # The constructor of an existing voucher does not run again: the transaction aborts, and an
+    # aborted transaction sends nothing but the bounce of the message that started it.
+    if len(new) != 1 or new[0].get("aborted") is not True or len(new[0].get("out_msgs") or []) > 1:
+        fail(f"the existing voucher must reject the repeated deploy in one aborted transaction, got {new}")
     if nackl_of(msig) != held or locked() != refused.amount or refusals(gql) != seen:
         fail("a repeated finalizeDeposit of a paid deposit changed the books")
 

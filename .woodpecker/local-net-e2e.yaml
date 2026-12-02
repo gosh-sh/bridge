@@ -23,6 +23,10 @@ variables:
   # a block-manager that keeps the bkSetUpdates history: daemon-live's cold start and
   # compute_bridge_anchors build the starting BK set from them. Its nodes must have the
   # KECCAK256 instruction ArbitrumBlockVerifier needs (tvm-sdk v3.1.0.an has it).
+  # Its block-manager must also write the history proofs store (bm-history-proofs.db) from
+  # the network's first blocks, and its gql-server serve blockByHeight from that store
+  # alone: the Arbitrum e2e proves a withdrawal from a GraphQL server that has nothing else
+  # (tests/e2e/local-net/history-gql-on-host.sh).
   # acki-nacki's CI tags a push build of dev latest-dev (and its commit sha); br_<branch>,
   # with "/" as "_", marks the source branch of a pull request, so br_dev is the build of
   # some pull request from dev, not dev's latest commit.
@@ -324,6 +328,8 @@ steps:
         echo '===== the first blocks node0 built and the block manager stored ====='; grep -m 3 'finish block: seq_no' logs/node0/node.log 2>/dev/null; grep -m 3 'database:.*Block seq_no' logs/bm0/bm.log 2>/dev/null;
         echo '===== block_manager (logs/bm0/bm.log, non-trace head 60) ====='; grep -vE ' TRACE |msquic' logs/bm0/bm.log 2>/dev/null | head -n 60;
         echo '===== q_server0 (docker logs, tail 80) ====='; docker compose -f docker/dexdo-e2e.compose.yaml logs --tail=80 q_server0 2>/dev/null;
+        echo '===== q_server_history (logs/q_server_history/qserver.log, tail 80) ====='; tail -n 80 logs/q_server_history/qserver.log 2>/dev/null;
+        echo \"===== q_server_history: \$(docker inspect dexdo_e2e-q_server_history-1 --format '{{.State.Status}} since {{.State.StartedAt}}' 2>/dev/null) =====\";
         echo '===== test work dir ====='; ls -la ~/$WORK_ROOT/work_dir 2>/dev/null; true"
 
   # Runs after success and after failure (not after a cancel or a timeout: Woodpecker runs no

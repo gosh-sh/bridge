@@ -46,8 +46,9 @@ import urllib.request
 from datetime import datetime, timezone
 
 from conftest import (ARB_AAVE_POOL, ARB_AUSDC, ARB_CHAIN, ARB_ROLLUP, ARB_USDC, PERIOD_SLOTS, REPO,
-                      SEPOLIA_BEACON_GENESIS, SEPOLIA_CHAIN, SLOT_SECS, deposit_log, env, evm_address, field,
-                      given_up, keccak256, kv, log_lines, tail, unsettled, usdc_owed, wait_for)
+                      SEPOLIA_BEACON_GENESIS, SEPOLIA_CHAIN, SLOT_SECS, VERIFY_WITHDRAWAL, Attempts,
+                      abi_bool, deposit_log, env, evm_address, field, given_up, keccak256, kv, log_lines,
+                      tail, tampered, unsettled, usdc_owed, verify_withdrawal_args, wait_for, withdrawal_pub)
 
 AMOUNT = 2_000_000          # base units: the CLI's USDC deposit, 2 USDC
 NACKL = 1_000_000_000
@@ -78,6 +79,18 @@ RUN_SECS = 2 * 3600         # how long a run may take, for the committee-period 
 PERIOD_ENDED = "committee period advanced"
 # The local network's GraphQL behind nginx0, on this runner's end of the tunnels fixture.
 GRAPHQL = "http://127.0.0.1:18080/graphql"
+# The history-only GraphQL server (history-gql-on-host.sh), on this runner's end of the tunnels:
+# the block manager's history proofs store and an empty main database.
+GRAPHQL_HISTORY = "http://127.0.0.1:18081/graphql"
+HISTORY_SECS = 300          # the history-only server's start, and the store reaching block 128
+# Thread 0, as the prover names it (DEFAULT_THREAD_ID_HEX).
+THREAD0 = "0" * 68
+# Block 128 with its history proofs: the first L1 root, which the witness of a withdrawal
+# anchored at layer 2 reads; the store has to hold the chain from there.
+Q_BLOCK_128 = ('{ blockchain { blockByHeight(thread_id: "%s", height: 128) '
+               '{ height history_proofs { layer root_hash } } } }' % THREAD0)
+# The latest block of the main database: none on the history-only server.
+Q_LAST_BLOCK = "{ blockchain { blocks(last: 1) { edges { node { seq_no } } } } }"
 
 
 # ── 0 · the run ─────────────────────────────────────────────────────────────
@@ -133,8 +146,31 @@ def test_11_build_on_prover_host(ph, sha):
     print("  " + ph("build", sha, timeout=3600).strip().splitlines()[-1])
 
 
+def test_11b_history_only_graphql_serves_the_store(an, tunnels):
+    """A second GraphQL server on the local network has only the block manager's history proofs
+    store: it serves block 128 with its history proofs, and its main database holds no block,
+    while the network's own server has them. A block it returns can only come from the store."""
+    got = an.history_gql()
+    assert got.get("HISTORY_GQL") == "started", got
+    print(f"  q_server_history from {got.get('HISTORY_GQL_IMAGE')}")
+    # `docker compose up -d` returns before the server listens: a refused connection is "not yet".
+    block = Attempts(lambda: graphql(Q_BLOCK_128, GRAPHQL_HISTORY), block_128_served)
+    # q_server_history starts its GraphQL server only once the block manager has written the
+    # store: a block manager that never writes one leaves the port answering nothing.
+    wait_for("the history-only GraphQL serves block 128 from the store", block, HISTORY_SECS,
+             log=lambda: (f"{block.last}\nq_server_history serves nothing until the block manager has "
+                          "written bm-history-proofs.db; its log on the local-network host is "
+                          "logs/q_server_history/qserver.log"))
+    empty = Attempts(lambda: graphql(Q_LAST_BLOCK, GRAPHQL_HISTORY), lambda a: last_block_edges(a) == [])
+    assert empty(), ("the history-only server has a main database with blocks, or does not answer "
+                     f"the question: it is not history-only\n{empty.last}")
+    main = graphql(Q_LAST_BLOCK)
+    assert last_block_edges(main), f"the network's own GraphQL serves no block: {main}"
+
+
 def test_12_prover_host_reaches_the_network(ph, run, tunnels):
-    """Through the tunnels and the proxies, the jobs see GraphQL and every node."""
+    """Through the tunnels and the proxies, the jobs see GraphQL and every node; and behind
+    qhistory they see the history-only server, not the network's own."""
     print("  " + ph("net-up", run.name, run.sha).strip())
     run.job("probe")
     run.finish("probe", 120)
@@ -142,14 +178,26 @@ def test_12_prover_host_reaches_the_network(ph, run, tunnels):
     assert got.get("GRAPHQL_OK") == "true", "GraphQL behind nginx0 does not answer\n" + tail(run.log("probe"))
     closed = [n for n in range(5) if got.get(f"NODE{n}_8600") != "open"]
     assert not closed, f"node REST ports closed: {closed}"
+    block = probe_answer(run, "probe-history-128.json")
+    assert block is not None and block_128_served(block), (
+        "the jobs do not reach qhistory, or it does not serve block 128: install the current "
+        "tests/e2e/local-net/prover-host/ci-entry on the prover host\n"
+        f"{run.get('probe-history-128.json')[:500]}\n" + tail(run.log("probe")))
+    blocks = probe_answer(run, "probe-history-blocks.json")
+    assert blocks is not None and last_block_edges(blocks) == [], (
+        "qhistory leads to a server with a main database: the proxy points at the wrong port\n"
+        f"{run.get('probe-history-blocks.json')[:500]}")
+    blocks = probe_answer(run, "probe-nginx0-blocks.json")
+    assert blocks is not None and last_block_edges(blocks), (
+        f"nginx0 serves no blocks\n{run.get('probe-nginx0-blocks.json')[:500]}")
 
 
 # ── 2 · contracts ───────────────────────────────────────────────────────────
 
 
-def graphql(query):
-    """The local network's GraphQL answer to `query`, errors included."""
-    req = urllib.request.Request(GRAPHQL, json.dumps({"query": query}).encode(),
+def graphql(query, url=GRAPHQL):
+    """The answer of the local network's GraphQL at `url` to `query`, errors included."""
+    req = urllib.request.Request(url, json.dumps({"query": query}).encode(),
                                  {"content-type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=30) as answer:
@@ -311,6 +359,30 @@ def test_32_recipient_multisig(an, ctx):
 
 
 # ── 4 · deposits: ackinacki-bridge deposit send ─────────────────────────────
+
+
+def block_128_served(answer):
+    """Whether `answer` to Q_BLOCK_128 is block 128 with its history proofs."""
+    if not isinstance(answer, dict):
+        return False
+    block = ((answer.get("data") or {}).get("blockchain") or {}).get("blockByHeight") or {}
+    return block.get("height") == 128 and bool(block.get("history_proofs"))
+
+
+def last_block_edges(answer):
+    """The edges of `answer` to Q_LAST_BLOCK; None when it carries no such list."""
+    if not isinstance(answer, dict):
+        return None
+    edges = (((answer.get("data") or {}).get("blockchain") or {}).get("blocks") or {}).get("edges")
+    return edges if isinstance(edges, list) else None
+
+
+def probe_answer(run, file):
+    """A raw GraphQL answer the probe job left in `file`; None when it is empty or not JSON."""
+    try:
+        return json.loads(run.get(file))
+    except ValueError:
+        return None
 
 
 def steps(run, log):
@@ -731,19 +803,104 @@ def test_72a_withdrawal_pulled_from_aave(arb, ctx):
         f"{ctx['supplied'] / 1e6} USDC were supplied; the payout left some booked"
 
 
+# The ECC currency id of each token the CLI proves a burn of: the tokenId its proof commits to.
+PROVEN_TOKENS = {"usdc": 3, "nackl": 1}
+
+
 def test_73_withdraw_proofs_find_them_paid(run, ctx):
     """`withdraw proof --tx-hash` of each burn `withdraw send` made, once daemon-withdraw-live paid both:
     the CLI builds the Circuit 4 proof, finds the burn paid out when it sends and ends in
-    success, submit.status already_paid."""
+    success, submit.status already_paid. The USDC proof reads the blocks of its witness from the
+    history-only GraphQL server (`--proof-gql-endpoint`), the NACKL proof from the network's own:
+    nothing but the block manager's history proofs store stands behind the first."""
     burns = {"usdc": ctx["usdc_burn_tx"], "nackl": ctx["nackl_burn_tx"]}
+    assert set(burns) == set(PROVEN_TOKENS)
     run.job("cli-withdraw", stdin=env("ARBITRUM_SEPOLIA_E2E_PRIVATE_KEY"),
-            BURNS="+".join(f"{t}:{tx}" for t, tx in burns.items()))
-    run.finish("cli-withdraw", 3600)
+            BURNS="+".join(f"{t}:{tx}" for t, tx in burns.items()), HISTORY="usdc")
+    code = run.wait("cli-withdraw", 3600)
+    # Each proof logs to a file of its own: a witness the history-only server could not serve
+    # is named there ("enrich the witness"), not in the job's log.
+    assert code == 0, f"job cli-withdraw exited {code} (None: still running after 3600 s)\n" + "\n".join(
+        f"----- {log}\n{tail(run.log(log, 80))}" for log in ("cli-withdraw", "cli-withdraw-usdc", "cli-withdraw-nackl"))
+    ctx["cli_proofs"] = {}
     for token, tx in burns.items():
         got = summary(run, f"cli-withdraw-{token}", "submit")
         assert got["burn"]["an_tx"] == tx.removeprefix("0x").lower(), got
         assert got["proof"] and got["proof"]["calldata_bytes"] > 0, f"{token}: no proof built: {got}"
         assert got["submit"]["status"] == "already_paid" and got["submit"]["eth_tx"] is None, got
+        ctx["cli_proofs"][token] = got
+
+
+def test_73a_proof_files_belong_to_their_runs(run, ctx):
+    """The proof each run left for the runner is that run's own: its nullifier is the one the run
+    reported, its token the run's, its anchor layer 2. One file left twice would not pass. And it
+    pays what the burn withdrew: the amount, to ARBITRUM_SEPOLIA_E2E_ADDRESS, on 421614, from this
+    run's bridge."""
+    # What each burn withdrew, in base units: the amount its proof commits to.
+    amounts = {"usdc": ctx["withdraw_amount"], "nackl": NACKL_OUT}
+    files = {}
+    for token, token_id in PROVEN_TOKENS.items():
+        left = run.get(f"withdraw-proof-{token}.json")
+        try:
+            proof = json.loads(left)
+        except ValueError:
+            raise AssertionError(f"{token}: the job left no proof file: {left[:300]!r}\n"
+                                 + tail(run.log("cli-withdraw"))) from None
+        pub = withdrawal_pub(proof["public_instances_hex"])
+        reported = ctx["cli_proofs"][token]["submit"]["nullifier"]
+        assert pub["nullifier"] == int(reported, 16), \
+            f"{token}: the proof's nullifier is {pub['nullifier']:#066x}, the run reported {reported}"
+        assert pub["tokenId"] == token_id, f"{token}: the proof commits to token {pub['tokenId']}"
+        assert pub["anchorLayer"] == 2, f"{token}: the proof is anchored at layer {pub['anchorLayer']}"
+        assert pub["amount"] == amounts[token], f"{token}: the proof pays {pub['amount']}"
+        recipient = (pub["recipientHi"] << 80) | pub["recipientLo"]
+        assert recipient == int(ctx["address"], 16), f"{token}: the proof pays {recipient:#042x}"
+        assert pub["dstChainId"] == ARB_CHAIN, f"{token}: the proof is for chain {pub['dstChainId']}"
+        assert pub["dstBridge"] == int(ctx["bridge"], 16), f"{token}: the proof is for bridge {pub['dstBridge']:#042x}"
+        files[token] = (bytes.fromhex(proof["proof_hex"].removeprefix("0x")), pub)
+    assert files["usdc"][1]["nullifier"] != files["nackl"][1]["nullifier"], "the two proofs are one withdrawal"
+    ctx["cli_proof_files"] = files
+
+
+def test_73b_cli_proofs_verify_on_chain(arb, ctx):
+    """The bridge would pay both proofs but for their spent nullifiers. The payout never got this
+    far: a burn already paid is refused on its nullifier before the rest is looked at. So the
+    rest is asked here, with the bridge's own views. Each proof names the Acki Nacki bridge this
+    bridge trusts, ends at a layer-2 root the bridge holds (the root the witness blocks, read
+    from the history store for USDC, led to), and its own withdrawal verifier accepts it."""
+    bridge = ctx["bridge"]
+    verifier = "0x%040x" % arb.call(bridge, "bridgeWithdrawalVerifier()")
+    assert arb.code(verifier) != "0x", f"no code at the bridge's withdrawal verifier {verifier}"
+    ctx["withdrawal_verifier"] = verifier
+    dapp, acc = arb.call(bridge, "bridgeWithdrawalDappFr()"), arb.call(bridge, "bridgeWithdrawalAccFr()")
+    for token, (proof, pub) in ctx["cli_proof_files"].items():
+        assert (pub["dappFr"], pub["accFr"]) == (dapp, acc), \
+            f"{token}: the proof names another Acki Nacki bridge than the one {bridge} trusts"
+        known = arb.call(bridge, "isKnownLayerAnchor(uint8,uint256)",
+                         (2).to_bytes(32, "big") + pub["finalRoot"].to_bytes(32, "big"))
+        assert known == 1, f"{token}: the proof ends at {pub['finalRoot']:#066x}, not in the bridge's layer-2 window"
+        answer = arb.raw(verifier, VERIFY_WITHDRAWAL, verify_withdrawal_args(proof, pub))
+        assert abi_bool(answer) is True, f"{token}: the bridge's verifier {verifier} refuses the CLI's proof"
+        print(f"  verifyWithdrawal accepts the {token} proof ({len(proof)} bytes)")
+
+
+def test_73c_a_tampered_proof_is_rejected(arb, ctx):
+    """The same call with one bit of the USDC proof flipped past its public inputs and key digest
+    answers false: what test_73b saw accepted was the proof, checked. A revert, a timeout or an
+    RPC error is not that answer and fails the step."""
+    proof, pub = ctx["cli_proof_files"]["usdc"]
+    answer = arb.raw(ctx["withdrawal_verifier"], VERIFY_WITHDRAWAL, verify_withdrawal_args(tampered(proof), pub))
+    assert abi_bool(answer) is False, "the bridge's verifier accepts a proof with a flipped bit"
+
+
+def test_73d_usdc_witness_came_from_the_history_store(run):
+    """The CLI names the endpoint it read the USDC witness from, the history-only server, and
+    names none for NACKL. test_12 showed what stands behind that name."""
+    named = [l for l in run.log("cli-withdraw-usdc", 999999).splitlines() if "--proof-gql-endpoint" in l]
+    assert any("qhistory" in l for l in named), \
+        "the USDC proof did not read its witness from qhistory:\n" + "\n".join(named[-5:])
+    named = [l for l in run.log("cli-withdraw-nackl", 999999).splitlines() if "--proof-gql-endpoint" in l]
+    assert not named, "the NACKL proof was given a proof endpoint:\n" + "\n".join(named[-5:])
 
 
 def test_74_usdc_delivered(arb, an, ctx):

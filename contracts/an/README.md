@@ -405,6 +405,9 @@ are on the operator's side:
 - The bridge has no SHELL for the payout. `ensureBalance()` mints it against
   the credit of dapp 0, which is unlimited on mainnet; on a network where that
   credit is limited and spent, the action phase fails for lack of funds.
+- The chain's outstanding amount was written near `2^128` before 1.20.0 and an
+  upgrade carried it over: adding the deposit to it overflows (exit 4).
+  *Upgrading the bridge* says to check the counters before deposits resume.
 
 Fix the cause first: until then every confirmation ends the same way. The
 aborted deposit itself has no call bound to it. For USDC the owner settles it
@@ -633,6 +636,16 @@ the source allowlist, which `updateCode` empties: after the upgrade trust only
 the new EVM bridge (`setTrustedL1Bridge`), whose deposits were never finalized
 under the old code, and never trust again an EVM bridge whose deposits were.
 Finish every deposit of the old EVM bridge before the upgrade.
+
+**An upgrade carries each chain's outstanding amount over as it is.** Before
+1.20.0 `setOutstandingByChain` took any `uint128`, and `onCodeUpgrade` copies
+what it is given. A counter near `2^128` makes the next USDC confirmation
+overflow after its voucher is spent: an aborted confirmation (above). So before
+deposits resume after an upgrade — before `setTrustedL1Bridge` admits a source
+bridge again — read `getDepositLimits(chainId)` for every chain in use, compare
+`outstanding` with the figure *Restoring a chain's outstanding amount* derives
+from the EVM treasury, and write the right one with `setOutstandingByChain`,
+which from 1.20.0 refuses a figure above `2^64 - 1`.
 
 The voucher's code can also change by accident: rebuilding `DepositVoucher.tvc`
 with a different compiler yields a different code hash.

@@ -36,7 +36,10 @@ assigns it when the release is tagged.
   clients: upgrade a 1.17.0 or 1.18.0 bridge with `updateCode` and the 1.6.0 voucher code in
   `userCell`. That moves every voucher address: finish the old EVM bridge's deposits first, and
   afterwards trust only the new EVM bridge. Upgrade a 1.19.0 bridge with an empty `userCell`.
-- `eccBridge`: `setOutstandingByChain` refuses an amount above `2^64 - 1` with 214.
+- `eccBridge`: `setOutstandingByChain` refuses an amount above `2^64 - 1` with 214. `updateCode`
+  carries the counters over unchecked: before deposits resume on an upgraded bridge, read
+  `getDepositLimits(chainId)` for every chain in use and write the chain's real principal where
+  `outstanding` differs.
 - `AckiNackiBridge` links the external library `NacklMint`: deploy with `forge script --broadcast`.
 - `AckiNackiBridge` storage: `TokenInfo` is three words (`token`/`decimals`/`depositsEnabled`,
   `tvlCap`, `liabilities`); `_nackl` takes slots 19–20 and `_withdrawalWindows` slot 21.

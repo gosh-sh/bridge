@@ -784,8 +784,9 @@ fn aborted_confirm(c: ChildOutcome, voucher: &str) -> SubmitOutcome {
     SubmitOutcome::Rejected {
         reason: format!(
             "confirmDeposit failed (exit_code={:?}, aborted={}) after voucher {voucher} was \
-             deployed; nothing was minted and the voucher stays spent, so this deposit needs the \
-             bridge owner",
+             deployed; nothing was minted and the voucher stays spent. A bridge in working order \
+             pays a confirmation or refuses it, so the bridge or the network is misconfigured: \
+             contracts/an/README.md, \"An aborted confirmation\"",
             c.exit_code, c.aborted,
         ),
     }
@@ -1110,7 +1111,13 @@ mod tests {
         match submit_with_chain(Some(0), Some(214)).await {
             SubmitOutcome::Rejected {
                 reason,
-            } => assert!(reason.contains("confirmDeposit failed"), "{reason}"),
+            } => {
+                assert!(reason.contains("confirmDeposit failed"), "{reason}");
+                // Not a state the bridge reaches by itself, and no owner mint is named.
+                assert!(reason.contains("misconfigured"), "{reason}");
+                assert!(reason.contains("An aborted confirmation"), "{reason}");
+                assert!(!reason.contains("needs the bridge owner"), "{reason}");
+            },
             other => panic!("expected Rejected, got {other:?}"),
         }
     }

@@ -340,8 +340,10 @@ enum Seen {
 /// details when it failed, because the voucher is spent then and no later send
 /// can mint for the deposit; the bridge owner needs those details. A callback
 /// not found, one that released the voucher, no voucher, and a read of it that
-/// fails leave the attempt in doubt.
-/// Reads that disagree stay in doubt without this look.
+/// fails leave the attempt in doubt. A message past running that the wallet's
+/// state cannot rule out ([`Absence::Unknown`]) is closed as spent
+/// ([`AttemptFate::Unresolved`]) only once the voucher was read; a read that
+/// fails then is an `Err`. Reads that disagree stay in doubt without this look.
 pub async fn resolve(
     io: &dyn WalletRead,
     id: &DepositIdentity,
@@ -390,6 +392,9 @@ pub async fn resolve(
         // A released voucher deletes itself and a later send may mint:
         // whether this attempt's message ran is still open.
         Ok(VoucherOutcome::Absent | VoucherOutcome::Unconfirmed | VoucherOutcome::Released) => {},
+        // Past running, the attempt is closed as spent on what the voucher
+        // says: a read that fails decides nothing, and the attempt stays open.
+        Err(e) if past_running => return Err(e),
         Err(e) => debug!(
             deposit_id = attempt.deposit_id,
             error = %e,

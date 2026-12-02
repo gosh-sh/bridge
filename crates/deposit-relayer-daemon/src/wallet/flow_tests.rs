@@ -662,7 +662,8 @@ async fn resolve_without_a_transaction_is_in_doubt_until_absence_is_confirmed() 
 
 /// Past running, a message whose transaction the index does not show and that
 /// the wallet's state cannot rule out is closed as spent, unless the voucher's
-/// own callback decides first.
+/// own callback decides first. The voucher is read for that: a read that
+/// fails decides nothing, and the attempt stays open.
 #[tokio::test]
 async fn resolve_closes_an_attempt_the_wallet_cannot_rule_out_as_spent() {
     let read = FakeWalletRead::new();
@@ -683,6 +684,25 @@ async fn resolve_closes_an_attempt_the_wallet_cannot_rule_out_as_spent() {
         resolve(&read, &id(), &attempt(WALLET_A)).await.unwrap(),
         AttemptFate::Voucher(VoucherOutcome::Credited)
     );
+
+    for unread in [
+        |r: &FakeWalletRead| {
+            r.answer_voucher_active(Err("the voucher could not be read"));
+        },
+        |r: &FakeWalletRead| {
+            r.answer_voucher_active(Ok(true))
+                .answer_voucher_callback(Err("the callback could not be read"));
+        },
+    ] {
+        let read = FakeWalletRead::new();
+        read.answer_absence(Ok(Absence::Unknown));
+        unread(&read);
+        let got = resolve(&read, &id(), &attempt(WALLET_A)).await;
+        assert!(
+            matches!(&got, Err(e) if e.to_string().contains("could not be read")),
+            "{got:?}"
+        );
+    }
 }
 
 /// An attempt that stays in doubt because the index does not show the

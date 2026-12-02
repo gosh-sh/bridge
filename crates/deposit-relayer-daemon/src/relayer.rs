@@ -26,6 +26,7 @@
 //! backoff + shutdown wrapper.
 
 use std::{
+    collections::HashSet,
     ops::ControlFlow,
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -866,11 +867,12 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
             .set(waits.into_iter().min().unwrap_or(0) as f64);
         // An entry kept for a deposit set aside for a wallet only carries its
         // send count: that deposit is not being retried.
+        let set_aside: HashSet<u64> = self.state.wallet_deposit_ids.iter().copied().collect();
         let retried = self
             .state
             .outstanding_deposits
             .iter()
-            .filter(|o| !self.state.wallet_deposit_ids.contains(&o.deposit_id))
+            .filter(|o| !set_aside.contains(&o.deposit_id))
             .count();
         prom::set_state_gauges(
             target,

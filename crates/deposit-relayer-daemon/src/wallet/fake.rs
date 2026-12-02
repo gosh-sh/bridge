@@ -85,6 +85,8 @@ struct ReadScripts {
     bridge_tx: Script<Answer<Option<BridgeTx>>>,
     settle: Script<Answer<Option<Settled>>>,
     absence: Script<Answer<Absence>>,
+    /// How long `bridge_tx` and `settle` take to answer.
+    delay: std::time::Duration,
 }
 
 /// A reader with no wallet and no keys.
@@ -104,6 +106,7 @@ impl Default for FakeWalletRead {
                 bridge_tx: Script::new(Ok(None)),
                 settle: Script::new(Ok(None)),
                 absence: Script::new(Ok(Absence::NotYet)),
+                delay: std::time::Duration::ZERO,
             }),
         }
     }
@@ -181,6 +184,20 @@ impl FakeWalletRead {
         self.with(|s| s.absence.queue.push_back(a));
         self
     }
+
+    /// `bridge_tx` and `settle` answer `delay` after they are called, on the
+    /// tokio clock.
+    pub(crate) fn answer_after(&self, delay: std::time::Duration) -> &Self {
+        self.with(|s| s.delay = delay);
+        self
+    }
+
+    async fn wait(&self) {
+        let delay = self.with(|s| s.delay);
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+    }
 }
 
 #[async_trait]
@@ -213,11 +230,13 @@ impl WalletRead for FakeWalletRead {
 
     async fn bridge_tx(&self, wallet_tx: &TxHash) -> Result<Option<BridgeTx>, RelayerError> {
         self.record("bridge_tx", hex::encode(wallet_tx));
+        self.wait().await;
         reply(self.with(|s| s.bridge_tx.next()))
     }
 
     async fn settle(&self, bridge_tx: &TxHash) -> Result<Option<Settled>, RelayerError> {
         self.record("settle", hex::encode(bridge_tx));
+        self.wait().await;
         reply(self.with(|s| s.settle.next()))
     }
 

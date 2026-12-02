@@ -28,6 +28,7 @@
 //! from sharing one state file.
 
 use std::{
+    collections::HashSet,
     fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -842,14 +843,19 @@ impl RelayerState {
     /// Next outstanding id that is due, walking past `after` so a stuck low
     /// id does not take every idle tick.
     pub fn ready_outstanding_after(&self, now: u64, after: Option<u64>) -> Option<u64> {
+        // Looked up once per outstanding deposit: a set, not a scan of each
+        // list per deposit.
+        let not_retried: HashSet<u64> = self
+            .parked_deposit_ids
+            .iter()
+            .chain(&self.unprovable_deposit_ids)
+            .chain(&self.wallet_deposit_ids)
+            .copied()
+            .collect();
         let mut ready: Vec<u64> = self
             .outstanding_deposits
             .iter()
-            .filter(|o| {
-                o.retry_after_unix <= now
-                    && !self.is_skipped(o.deposit_id)
-                    && !self.wallet_deposit_ids.contains(&o.deposit_id)
-            })
+            .filter(|o| o.retry_after_unix <= now && !not_retried.contains(&o.deposit_id))
             .map(|o| o.deposit_id)
             .collect();
         ready.sort_unstable();

@@ -378,31 +378,24 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
         })
     }
 
-    /// The verdict of an existing voucher, read before the deposit is set
-    /// aside for a wallet or waits for room in the daily cap: a voucher whose
+    /// The deposit's existing voucher, read before the deposit is set aside
+    /// for a wallet or waits for room in the daily cap: a voucher whose
     /// callback failed needs the bridge owner, and no wallet or send changes
-    /// that. `None` without a reader, for no voucher, and for a read that
-    /// fails: the deposit then goes the way it was going, and [`flow::prepare`]
-    /// reads the voucher again before any send.
+    /// that. `None` without a reader and for no voucher; a read that fails is
+    /// an `Err`. [`flow::prepare`] reads the voucher again before any send.
     async fn existing_voucher(
-        &mut self,
+        &self,
         event: &DepositEvent,
-    ) -> Result<Option<TickOutcome>, RelayerError> {
+    ) -> Result<Option<VoucherOutcome>, RelayerError> {
         let Some(reader) = self.wallet_reader() else {
             return Ok(None);
         };
-        match flow::voucher_outcome(reader.as_ref(), &deposit_identity(event)).await {
-            Ok(VoucherOutcome::Absent) => Ok(None),
-            Ok(outcome) => self.voucher_verdict(event, outcome).map(Some),
-            Err(e) => {
-                debug!(
-                    deposit_id = event.deposit_id,
-                    error = %e,
-                    "the deposit's voucher could not be read before it waits for a wallet",
-                );
-                Ok(None)
+        Ok(
+            match flow::voucher_outcome(reader.as_ref(), &deposit_identity(event)).await? {
+                VoucherOutcome::Absent => None,
+                outcome => Some(outcome),
             },
-        }
+        )
     }
 
     /// What an existing voucher means for the deposit; nothing is sent in any
@@ -492,10 +485,20 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
             return Ok(outcome);
         }
         let Some((io, max_sends_per_day)) = self.wallet_sender() else {
-            if let Some(outcome) = self.existing_voucher(event).await? {
-                return Ok(outcome);
-            }
-            return self.wallet_needed(event);
+            // Set aside, the deposit waits for a start with a wallet: only a
+            // voucher read and found absent sends it there.
+            return match self.existing_voucher(event).await {
+                Ok(Some(outcome)) => self.voucher_verdict(event, outcome),
+                Ok(None) => self.wallet_needed(event),
+                Err(e) => self.wallet_wait(
+                    event,
+                    format!(
+                        "the deposit needs a send from a wallet, and its voucher could not be \
+                         read: {e}; it is read again before the deposit is set aside"
+                    ),
+                    NO_VERDICT_WAIT_SECS,
+                ),
+            };
         };
         if self.state.wallet_sends_for(id) >= WALLET_SENDS_PER_DEPOSIT {
             return self.at_send_cap(event, io.as_ref()).await;
@@ -503,8 +506,16 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
         let now = self.now();
         let sent_today = self.state.wallet_sends_last_day(now);
         if sent_today >= max_sends_per_day {
-            if let Some(outcome) = self.existing_voucher(event).await? {
-                return Ok(outcome);
+            // A read that fails holds the deposit at the cap all the same, and
+            // the voucher is read again before any send.
+            match self.existing_voucher(event).await {
+                Ok(Some(outcome)) => return self.voucher_verdict(event, outcome),
+                Ok(None) => {},
+                Err(e) => debug!(
+                    deposit_id = id,
+                    error = %e,
+                    "the deposit's voucher could not be read at the daily cap",
+                ),
             }
             return self.wallet_wait(
                 event,

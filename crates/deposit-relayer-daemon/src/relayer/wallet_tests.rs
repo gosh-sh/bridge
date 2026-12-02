@@ -587,6 +587,46 @@ async fn without_a_wallet_it_goes_to_wallet_deposit_ids_and_the_cursor_moves_on(
     }
 }
 
+/// Without a sender, a voucher that could not be read decides nothing: the
+/// deposit is not set aside in `wallet_deposit_ids`, where it would wait for a
+/// start with a wallet, but read again a minute later. A voucher whose
+/// callback failed needs the owner, and a credited one needs nothing.
+#[tokio::test]
+async fn without_a_wallet_a_voucher_that_could_not_be_read_is_read_again_not_set_aside() {
+    for max_sends_per_day in [None, Some(0)] {
+        let stand = Stand::with_deposits([deposit(0, WALLET_LOG)]);
+        let reader = Arc::new(FakeWalletRead::new());
+        reader
+            .answer_voucher_active(Err("the voucher could not be read"))
+            .answer_voucher_active(Ok(false));
+        let mut r = stand.reading(reader.clone());
+        if let Some(cap) = max_sends_per_day {
+            r = r.with_wallet(Arc::new(FakeWalletIo::new(WALLET_A)), cap);
+        }
+        match r.tick().await.unwrap() {
+            TickOutcome::WalletWaiting {
+                deposit_id: 0,
+                reason,
+            } => assert!(reason.contains("could not be read"), "{reason}"),
+            other => panic!("expected WalletWaiting(0), got {other:?}"),
+        }
+        assert!(
+            r.state().wallet_deposit_ids.is_empty(),
+            "{max_sends_per_day:?}"
+        );
+        assert_eq!(r.state().ready_outstanding(NOW + 59), None);
+        stand.advance(60);
+        assert!(matches!(
+            r.tick().await.unwrap(),
+            TickOutcome::WalletNeeded {
+                deposit_id: 0
+            }
+        ));
+        assert_eq!(reader.calls(), ["voucher_active", "voucher_active"]);
+        assert_eq!(stand.on_disk().wallet_deposit_ids, [0]);
+    }
+}
+
 /// A deposit no message can carry is unprovable whether or not a wallet is
 /// configured: its length is known without one. Without a wallet, or with
 /// sends off, it is not set aside in `wallet_deposit_ids`, where it would wait

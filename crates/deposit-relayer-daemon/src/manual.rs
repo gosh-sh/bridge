@@ -594,7 +594,9 @@ impl<'a> Deposit<'a> {
     /// What the wallet's transaction `wallet_tx` led to. While that is in
     /// doubt it is looked at again every [`SETTLE_POLL`] until `settle` is
     /// over, as the external path waits for the outcome of its own send; then
-    /// the last answer stands. A read that fails ends the looking.
+    /// the last answer stands. Neither a read nor the pause before the next
+    /// runs past `settle`: a read cut short changes nothing. A read that fails
+    /// ends the looking.
     async fn follow_wallet_tx(
         &self,
         read: &dyn WalletRead,
@@ -602,13 +604,30 @@ impl<'a> Deposit<'a> {
         settle: Duration,
     ) -> Result<AttemptFate, RelayerError> {
         let deadline = Instant::now() + settle;
+        let mut last = None;
         loop {
-            let fate = flow::after_wallet_tx(read, &self.id, wallet_tx).await?;
-            if !matches!(fate, AttemptFate::InDoubt { .. }) || Instant::now() >= deadline {
+            let look = flow::after_wallet_tx(read, &self.id, wallet_tx);
+            let Ok(fate) = tokio::time::timeout_at(deadline, look).await else {
+                break;
+            };
+            let fate = fate?;
+            if !matches!(fate, AttemptFate::InDoubt { .. }) {
                 return Ok(fate);
             }
-            tokio::time::sleep(SETTLE_POLL).await;
+            last = Some(fate);
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            tokio::time::sleep_until((now + SETTLE_POLL).min(deadline)).await;
         }
+        Ok(last.unwrap_or_else(|| AttemptFate::InDoubt {
+            reason: format!(
+                "what wallet transaction {} led to could not be read within {} seconds",
+                hex::encode(wallet_tx),
+                settle.as_secs()
+            ),
+        }))
     }
 
     /// The daemon's checks before a send from the wallet, the send, and what

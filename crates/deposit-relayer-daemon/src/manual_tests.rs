@@ -678,6 +678,37 @@ async fn a_wallet_send_whose_outcome_shows_late_is_waited_for() {
     assert_eq!(io.sent_message_ids().len(), 1);
 }
 
+/// Reads that answer slowly do not stretch the settle time: neither a read
+/// under way nor the pause before the next one runs past it, and the command
+/// ends when it is over, the outcome not confirmed.
+#[tokio::test(start_paused = true)]
+async fn slow_reads_end_the_wait_for_a_wallet_send_at_the_settle_time() {
+    let w = wallet_witness(8);
+    let io = FakeWalletIo::new(WALLET);
+    io.answer_send(SendAnswer::Accepted {
+        tx_hash: "ee".repeat(32),
+    })
+    .answer_await_sent(Ok(Some(WALLET_TX)));
+    // 7 seconds a read and 2 between them: the eighth look starts at 63 s,
+    // and the seventh, which ends at 61 s, would run past the 60 s too.
+    io.answer_after(std::time::Duration::from_secs(7));
+    let started = tokio::time::Instant::now();
+    let err = run(&w, &io, Some(&io), &FakeExternal::new())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        started.elapsed(),
+        std::time::Duration::from_secs(CONFIRM_TIMEOUT_SECS)
+    );
+    assert_eq!(io.args("bridge_tx").len(), 7);
+    let t = text(&err);
+    assert!(
+        t.contains("is not settled") && t.contains("The credit is not confirmed"),
+        "{t}"
+    );
+    assert_eq!(io.sent_message_ids().len(), 1);
+}
+
 /// What the wallet's message led to stays out of sight for the whole settle
 /// time: the command ends non-zero, says the wallet sent the message and to run
 /// it again later, and sends nothing more.

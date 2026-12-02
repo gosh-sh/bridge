@@ -18,7 +18,12 @@ use tvm_client::{
 };
 
 use super::*;
-use crate::{an_config::bridge_abi, types::DepositEvent, witness::MockWitnessBuilder};
+use crate::{
+    an_config::bridge_abi,
+    submitter::{DEPOSIT_FINALIZED_DST, DEPOSIT_REFUSED_DST},
+    types::DepositEvent,
+    witness::MockWitnessBuilder,
+};
 
 // ─────────────────────────────────────────────────────────────────────
 // A client and a node that answer from a script and record the calls
@@ -37,6 +42,9 @@ struct Script {
     messages: HashMap<String, Answer<Option<MessageInfo>>>,
     /// By transaction; `None`: the client cannot read child transactions.
     children: Option<HashMap<TxHash, Vec<ChildTransaction>>>,
+    /// The destinations of each transaction's events; a transaction missing
+    /// here emitted none.
+    events: HashMap<TxHash, Vec<String>>,
     /// By account id; an account missing here does not exist.
     accounts: HashMap<String, Answer<AccountInfo>>,
     getter: Option<Value>,
@@ -208,6 +216,38 @@ impl IAckiNacki for FakeClient {
             None => Err(net("unknown account")),
             Some(answer) => answer.clone().map_err(|e| net(&e)),
         }
+    }
+
+    /// The newest deploy that was not aborted in the account's scripted
+    /// history.
+    async fn get_last_deploy_strict(
+        &self,
+        address: &ExtendedAddress,
+    ) -> acki_nacki_interface::Result<Option<TxHash>> {
+        self.record(format!("get_last_deploy_strict {}", address.account_id()));
+        match self.script().histories.get(address.account_id()) {
+            None => Err(net("unknown account")),
+            Some(Err(e)) => Err(net(e)),
+            Some(Ok(history)) => Ok(history
+                .transactions
+                .iter()
+                .rev()
+                .find(|t| t.deploy && !t.aborted)
+                .map(|t| t.tx_hash)),
+        }
+    }
+
+    async fn get_events_strict(
+        &self,
+        tx_hash: &TxHash,
+    ) -> acki_nacki_interface::Result<Vec<String>> {
+        self.record(format!("get_events {}", hex::encode(tx_hash)));
+        Ok(self
+            .script()
+            .events
+            .get(tx_hash)
+            .cloned()
+            .unwrap_or_default())
     }
 
     async fn get_message(
@@ -850,7 +890,8 @@ async fn confirm_body(name: &str, evm_token: Option<&str>) -> String {
 /// The voucher's history: a transfer to its address before the deploy
 /// (aborted), then the deploy, whose message to the bridge is `body`; the
 /// bridge's transaction ended with `outcome` and, when it has one, paid the
-/// recipient. The bridge registers the callback's token as USDC.
+/// recipient and emitted `DepositFinalized`. The bridge registers the
+/// callback's token as USDC.
 fn voucher_chain(client: &FakeClient, body: String, outcome: Option<ChildOutcome>) {
     let account_tx = |n: u8, aborted: bool, deploy: bool| AccountTransaction {
         tx_hash: tx(n),
@@ -873,12 +914,15 @@ fn voucher_chain(client: &FakeClient, body: String, outcome: Option<ChildOutcome
         dst: format!("0:{BRIDGE}"),
         outcome: outcome.clone(),
     }])]);
+    s.events.clear();
     if let Some(o) = &outcome {
         children.insert(o.tx_hash, vec![ChildTransaction {
             message_id: "fa".repeat(32),
             dst: format!("0:{}", "77".repeat(32)),
             outcome: None,
         }]);
+        s.events
+            .insert(o.tx_hash, vec![DEPOSIT_FINALIZED_DST.to_owned()]);
     }
     s.children = Some(children);
     s.getter = Some(json!({ "listed": true, "tokenId": "3" }));
@@ -932,7 +976,7 @@ async fn the_callback_details_come_from_the_callback_message() {
     // Followed from the voucher's own account, from its deploy; the token is
     // the one the bridge registers for the callback's EVM token.
     assert_eq!(client.calls(), [
-        format!("account_transactions {VOUCHER} 0 {}", u64::MAX),
+        format!("get_last_deploy_strict {VOUCHER}"),
         format!("get_internal_children {}", hex::encode(tx(2))),
         format!("get_message {}", "ca".repeat(32)),
         format!(
@@ -998,11 +1042,13 @@ async fn a_callback_is_judged_only_once_its_transaction_is_found() {
 }
 
 /// A voucher's history across a release: deployed (`deploy`), its callback
-/// in the bridge's transaction `callback`, and what that transaction sent.
+/// in the bridge's transaction `callback`, what that transaction sent and the
+/// events it emitted.
 struct Incarnation {
     deploy: u8,
     callback: u8,
     sent: Vec<String>,
+    events: Vec<&'static str>,
 }
 
 /// The voucher's history: each incarnation's deploy, its callback (a
@@ -1025,7 +1071,12 @@ fn voucher_lives(client: &FakeClient, body: &str, lives: &[Incarnation]) {
     let mut transactions = vec![];
     let mut children = HashMap::new();
     let mut s = client.script();
+    s.events.clear();
     for (i, life) in lives.iter().enumerate() {
+        s.events.insert(
+            tx(life.callback),
+            life.events.iter().map(|e| e.to_string()).collect(),
+        );
         transactions.push(account_tx(life.deploy, true));
         children.insert(tx(life.deploy), vec![to_bridge(
             life.deploy,
@@ -1098,11 +1149,13 @@ async fn the_latest_deploy_of_the_voucher_decides_and_a_release_is_no_callback()
         deploy: 10,
         callback: 20,
         sent: vec![format!("0:{VOUCHER}")],
+        events: vec![DEPOSIT_REFUSED_DST],
     };
     let paid = Incarnation {
         deploy: 30,
         callback: 40,
         sent: vec![recipient],
+        events: vec![DEPOSIT_FINALIZED_DST],
     };
     let read = with_voucher_code(reader(&client));
     voucher_lives(&client, &body, &[released, paid]);
@@ -1115,10 +1168,13 @@ async fn the_latest_deploy_of_the_voucher_decides_and_a_release_is_no_callback()
     assert_eq!(callback.details.callback_tx, Some(hex::encode(tx(40))));
 }
 
-/// A successful callback paid the deposit, or released the voucher (a
-/// message back to it), or is not judged while nothing it sent is visible.
+/// A successful callback paid the deposit or released the voucher as the
+/// bridge's event in it says, whatever it sent: a deposit may name its own
+/// voucher's address as its recipient, and then the payout goes where a
+/// release goes. A callback whose event is not seen, or with both, is not
+/// judged.
 #[tokio::test]
-async fn a_successful_callback_is_paid_or_released_by_what_it_sent() {
+async fn a_successful_callback_is_paid_or_released_by_the_bridges_event() {
     let client = Arc::new(FakeClient::default());
     let body = confirm_body(
         "confirmTokenDeposit",
@@ -1126,25 +1182,36 @@ async fn a_successful_callback_is_paid_or_released_by_what_it_sent() {
     )
     .await;
     let read = with_voucher_code(reader(&client));
-    for (sent, outcome) in [
+    let recipient = format!("0:{}", "77".repeat(32));
+    let voucher = format!("0:{VOUCHER}");
+    for (sent, events, outcome) in [
         (
-            vec![format!("0:{}", "77".repeat(32))],
+            &recipient,
+            vec![DEPOSIT_FINALIZED_DST],
             Some(CallbackOutcome::Paid),
         ),
         (
-            vec![format!("0:{VOUCHER}")],
+            &voucher,
+            vec![DEPOSIT_REFUSED_DST],
             Some(CallbackOutcome::Released),
         ),
         (
-            vec![format!("0:{}", VOUCHER.to_ascii_uppercase())],
-            Some(CallbackOutcome::Released),
+            &voucher,
+            vec![DEPOSIT_FINALIZED_DST],
+            Some(CallbackOutcome::Paid),
         ),
-        (vec![], None),
+        (&recipient, vec![], None),
+        (
+            &recipient,
+            vec![DEPOSIT_FINALIZED_DST, DEPOSIT_REFUSED_DST],
+            None,
+        ),
     ] {
         voucher_lives(&client, &body, &[Incarnation {
             deploy: 10,
             callback: 20,
-            sent: sent.clone(),
+            sent: vec![sent.clone()],
+            events: events.clone(),
         }]);
         assert_eq!(
             read.voucher_callback(&shellnet_identity())
@@ -1152,7 +1219,7 @@ async fn a_successful_callback_is_paid_or_released_by_what_it_sent() {
                 .unwrap()
                 .map(|c| c.outcome),
             outcome,
-            "{sent:?}"
+            "{sent} {events:?}"
         );
     }
 }
@@ -1340,44 +1407,59 @@ async fn settle_tells_a_failed_callback_from_a_failed_deploy_and_cannot_settle_w
             aborted: c != 0,
         }),
     };
-    // What the callback's transaction sent: the payout to the recipient, or
-    // the voucher's `release`.
-    let chain = |deploy: Option<i32>, confirm: Option<i32>, sent: &[&str]| {
-        HashMap::from([
+    // The callback's transaction emitted `events`, and sent what goes with
+    // each: the payout to the recipient, or the voucher's `release`.
+    let recipient = format!("0:{}", "43".repeat(32));
+    let chain = |deploy: Option<i32>, confirm: Option<i32>, events: &[&str]| {
+        let mut s = client.script();
+        s.children = Some(HashMap::from([
             (tx(1), vec![child(2, "0:voucher", deploy)]),
             (tx(2), vec![child(3, "0:bridge", confirm)]),
-            (tx(3), sent.iter().map(|d| child(4, d, None)).collect()),
-        ])
+            (
+                tx(3),
+                events
+                    .iter()
+                    .map(|e| {
+                        let dst = if *e == DEPOSIT_REFUSED_DST {
+                            "0:voucher"
+                        } else {
+                            &recipient
+                        };
+                        child(4, dst, None)
+                    })
+                    .collect(),
+            ),
+        ]));
+        s.events = HashMap::from([(tx(3), events.iter().map(|e| e.to_string()).collect())]);
     };
-    let recipient = format!("0:{}", "43".repeat(32));
-    for (deploy, confirm, sent, settled) in [
+    for (deploy, confirm, events, settled) in [
         (
             Some(0),
             Some(0),
-            vec![recipient.as_str()],
+            vec![DEPOSIT_FINALIZED_DST],
             Some(Settled::Credited),
         ),
         (Some(0), Some(241), vec![], Some(Settled::CallbackFailed)),
         (Some(51), None, vec![], Some(Settled::VoucherExisted)),
-        // A callback whose payout is not visible yet is not a credit.
+        // A callback whose event is not visible yet is not a credit.
         (Some(0), Some(0), vec![], None),
         (Some(0), None, vec![], None),
         (None, None, vec![], None),
     ] {
-        client.script().children = Some(chain(deploy, confirm, &sent));
+        chain(deploy, confirm, &events);
         assert_eq!(
             read.settle(&tx(1)).await.unwrap(),
             settled,
-            "{deploy:?} {confirm:?} {sent:?}"
+            "{deploy:?} {confirm:?} {events:?}"
         );
     }
-    // A callback that sent its voucher `release` minted nothing.
-    client.script().children = Some(chain(Some(0), Some(0), &["0:voucher"]));
+    // A callback that released its voucher minted nothing.
+    chain(Some(0), Some(0), &[DEPOSIT_REFUSED_DST]);
     assert!(matches!(
         read.settle(&tx(1)).await.unwrap(),
         Some(Settled::Released { reason }) if reason.contains("released voucher 0:voucher")
     ));
-    client.script().children = Some(chain(Some(9), None, &[]));
+    chain(Some(9), None, &[]);
     assert!(matches!(
         read.settle(&tx(1)).await.unwrap(),
         Some(Settled::VoucherNotDeployed { reason }) if reason.contains("nothing was minted")

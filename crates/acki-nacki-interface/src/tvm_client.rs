@@ -23,13 +23,14 @@ use tvm_client::{
 
 use crate::{
     account_reads::{
-        normalize_message_id, parse_account_state_at_index, parse_history_page, parse_index_time,
-        parse_message, HistoryReader,
+        last_deploy_strict, normalize_message_id, parse_account_state_at_index, parse_history_page,
+        parse_index_time, parse_message, HistoryReader,
     },
     address::ExtendedAddress,
     children::{
-        last_deploy, parse_ext_out_page, parse_internal_children, parse_internal_children_strict,
-        parse_message_dst_transaction, parse_message_dst_transaction_strict,
+        last_deploy, parse_events, parse_events_strict, parse_ext_out_page,
+        parse_internal_children, parse_internal_children_strict, parse_message_dst_transaction,
+        parse_message_dst_transaction_strict,
     },
     error::{AckiNackiError, Result},
     traits::IAckiNacki,
@@ -389,19 +390,32 @@ impl IAckiNacki for TvmAckiNacki {
                 .next_cursor()
                 .map(|c| format!(", before: {}", Value::String(c.to_owned())))
                 .unwrap_or_default();
-            let gql = format!(
-                "{{ info {{ lastBlockTime }} blockchain {{ account(account_id:\"{}\", \
-                 dapp_id:\"{}\") {{ info {{ acc_type }} transactions(last: 50, archive: \
-                 true{before}) {{ edges {{ node {{ id now aborted in_msg out_msgs \
-                 orig_status_name end_status_name }} }} pageInfo {{ hasPreviousPage startCursor \
-                 }} }} }} }} }}",
-                address.account_id(),
-                address.dapp_id()
-            );
-            let data = self.gql(gql).await?;
+            let data = self.gql(history_page_query(address, &before)).await?;
             reader.push(parse_history_page(&data, local_unix_time())?)?;
         }
         reader.finish()
+    }
+
+    async fn get_last_deploy_strict(&self, address: &ExtendedAddress) -> Result<Option<TxHash>> {
+        last_deploy_strict(
+            |before| {
+                let before = before
+                    .map(|c| format!(", before: {}", Value::String(c)))
+                    .unwrap_or_default();
+                let query = history_page_query(address, &before);
+                async move { self.gql(query).await }
+            },
+            local_unix_time(),
+        )
+        .await
+    }
+
+    async fn get_events(&self, tx_hash: &TxHash) -> Result<Vec<String>> {
+        Ok(parse_events(&self.gql(events_query(tx_hash)).await?))
+    }
+
+    async fn get_events_strict(&self, tx_hash: &TxHash) -> Result<Vec<String>> {
+        parse_events_strict(&self.gql(events_query(tx_hash)).await?)
     }
 
     async fn get_message(&self, message_id: &str) -> Result<Option<MessageInfo>> {
@@ -477,6 +491,30 @@ impl IAckiNacki for TvmAckiNacki {
         );
         Ok(parse_ext_out_page(&self.gql(gql).await?))
     }
+}
+
+/// One page of `address`'s transactions, the newest before the cursor
+/// clause `before` (empty for the newest page), with the index time: what
+/// [`parse_history_page`] reads.
+fn history_page_query(address: &ExtendedAddress, before: &str) -> String {
+    format!(
+        "{{ info {{ lastBlockTime }} blockchain {{ account(account_id:\"{}\", dapp_id:\"{}\") {{ \
+         info {{ acc_type }} transactions(last: 50, archive: true{before}) {{ edges {{ node {{ id \
+         now aborted in_msg out_msgs orig_status_name end_status_name }} }} pageInfo {{ \
+         hasPreviousPage startCursor }} }} }} }} }}",
+        address.account_id(),
+        address.dapp_id()
+    )
+}
+
+/// The out-messages of `tx_hash` with their type and destination: what
+/// [`parse_events`] reads.
+fn events_query(tx_hash: &TxHash) -> String {
+    format!(
+        "{{ blockchain {{ transaction(hash:\"{}\") {{ out_messages {{ msg_type_name dst }} }} }} \
+         }}",
+        hex::encode(tx_hash)
+    )
 }
 
 /// The query `get_account_info` sends, for its strict variant.

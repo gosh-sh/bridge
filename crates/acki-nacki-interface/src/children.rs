@@ -200,6 +200,63 @@ pub(crate) fn parse_internal_children_strict(res: &Value) -> Result<Vec<ChildTra
     Ok(children)
 }
 
+/// Whether an out-message of the answer is an external outbound one, an
+/// event: `ExtOut`, or `ExtOutV2` from a node that writes the second form.
+fn is_event(kind: &str) -> bool {
+    matches!(kind, "ExtOut" | "ExtOutV2")
+}
+
+/// The destinations of the external outbound messages of a `blockchain {
+/// transaction { out_messages } }` response, in send order: where the
+/// transaction's events went. A message without its type or destination is
+/// passed over.
+pub(crate) fn parse_events(res: &Value) -> Vec<String> {
+    res.pointer("/blockchain/transaction/out_messages")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter(|m| {
+            m.get("msg_type_name")
+                .and_then(Value::as_str)
+                .is_some_and(is_event)
+        })
+        .filter_map(|m| Some(m.get("dst")?.as_str()?.to_owned()))
+        .collect()
+}
+
+/// [`parse_events`] for callers that decide on the answer: a message without
+/// its type, or an event without its destination, is an error. No transaction
+/// in the answer (not indexed yet) is no events.
+pub(crate) fn parse_events_strict(res: &Value) -> Result<Vec<String>> {
+    let what = "transaction out_messages";
+    let tx = match res.pointer("/blockchain/transaction") {
+        Some(Value::Null) => return Ok(vec![]),
+        Some(tx) if tx.is_object() => tx,
+        _ => return Err(unreadable(what, "no blockchain.transaction in the answer")),
+    };
+    let messages = tx
+        .get("out_messages")
+        .and_then(Value::as_array)
+        .ok_or_else(|| unreadable(what, "no out_messages list"))?;
+    let mut events = Vec::new();
+    for m in messages {
+        let kind = m
+            .get("msg_type_name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| unreadable(what, &format!("a message without its type: {m}")))?;
+        if !is_event(kind) {
+            continue;
+        }
+        let dst = m
+            .get("dst")
+            .and_then(Value::as_str)
+            .ok_or_else(|| unreadable(what, &format!("an event without dst: {m}")))?;
+        events.push(dst.to_owned());
+    }
+    Ok(events)
+}
+
 /// [`parse_message_dst_transaction`], refusing a destination transaction it
 /// cannot read. `None` for a message the node does not know, or one with no
 /// transaction yet.
@@ -249,6 +306,42 @@ mod tests {
 
         let unexecuted = json!({ "blockchain": { "message": { "dst_transaction": null } } });
         assert_eq!(parse_message_dst_transaction(&unexecuted), None);
+    }
+
+    /// The events of a transaction are the destinations of its external
+    /// outbound messages, of either form, in send order; internal messages
+    /// are not events.
+    #[test]
+    fn the_events_of_a_transaction_are_its_external_messages() {
+        let finalized = format!(":{:064x}", 619);
+        let answer = json!({ "blockchain": { "transaction": { "out_messages": [
+            { "dst": "0:01", "msg_type_name": "Internal" },
+            { "dst": finalized, "msg_type_name": "ExtOut" },
+            { "dst": ":02", "msg_type_name": "ExtOutV2" },
+        ] } } });
+        let want = vec![finalized.clone(), ":02".to_owned()];
+        assert_eq!(parse_events(&answer), want);
+        assert_eq!(parse_events_strict(&answer).unwrap(), want);
+        let unindexed = json!({ "blockchain": { "transaction": null } });
+        assert!(parse_events(&unindexed).is_empty());
+        assert!(parse_events_strict(&unindexed).unwrap().is_empty());
+    }
+
+    /// What the strict reading cannot read is an error; the lenient one
+    /// passes it over.
+    #[test]
+    fn the_strict_reading_refuses_events_it_cannot_read() {
+        for unreadable in [
+            json!({ "blockchain": {} }),
+            json!({ "blockchain": { "transaction": {} } }),
+            json!({ "blockchain": { "transaction": { "out_messages": [{ "dst": ":01" }] } } }),
+            json!({ "blockchain": { "transaction": { "out_messages": [
+                { "msg_type_name": "ExtOut", "dst": null },
+            ] } } }),
+        ] {
+            assert!(parse_events_strict(&unreadable).is_err(), "{unreadable}");
+            assert!(parse_events(&unreadable).is_empty(), "{unreadable}");
+        }
     }
 
     #[test]

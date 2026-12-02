@@ -237,6 +237,9 @@ assigns it when the release is tagged.
 
 ### Fixes
 
+- `deposit-relayer` tells a voucher's payout from its release by the event the AN bridge emits in the
+  callback (`DepositFinalized`, `DepositRefused`), not by where the callback's messages go: a deposit whose
+  recipient is its own voucher's address is no longer taken for released and sent again for ever.
 - `deposit-relayer` (`daemon`, `prove-one`) builds nothing from a receipt proof whose `Deposit` log is
   another deposit than the one the RPC's logs named, and retries it: a credit of the other deposit is no
   longer taken for this one's.

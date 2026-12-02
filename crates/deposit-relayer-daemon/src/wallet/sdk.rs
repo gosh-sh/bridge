@@ -49,7 +49,7 @@ use super::{
 use crate::{
     error::RelayerError,
     state::{unix_now_secs, WalletAttempt},
-    submitter::{finalize_verdict, ChildReads, FinalizeVerdict},
+    submitter::{callback_event, finalize_verdict, CallbackEvent, ChildReads, FinalizeVerdict},
     voucher::{self, DepositIdentity},
     witness::DepositWitness,
 };
@@ -962,35 +962,26 @@ impl<C: IAckiNacki + 'static> WalletRead for SdkWalletRead<C> {
         Ok(info.is_some_and(|i| i.active))
     }
 
-    /// The voucher's history, newest first, to its latest deploy that was not
-    /// aborted; that transaction's internal message to the bridge, the
-    /// constructor's callback (a voucher's `release` also sends the bridge
-    /// what it holds, but is no deploy); the bridge transaction that took it,
-    /// read strictly; for a successful one, the messages it sent, read
-    /// strictly, one back to the voucher being its `release`; and the
-    /// message's body. The callback is judged only on a transaction with an
-    /// exit code or an abort.
+    /// The voucher's latest deploy that was not aborted, read back from its
+    /// newest transaction and no further; that transaction's internal message
+    /// to the bridge, the constructor's callback (a voucher's `release` also
+    /// sends the bridge what it holds, but is no deploy); the bridge
+    /// transaction that took it, read strictly; for a successful one, the
+    /// event the bridge emitted in it, `DepositFinalized` for the payout and
+    /// `DepositRefused` for the voucher's release ([`callback_event`]); and
+    /// the message's body. Every read is strict. The callback is judged only
+    /// on a transaction with an exit code or an abort, and a successful one
+    /// only by its event: a deposit may name its own voucher as its recipient,
+    /// and then the payout goes where a release goes.
     async fn voucher_callback(
         &self,
         id: &DepositIdentity,
     ) -> Result<Option<Callback>, RelayerError> {
         let voucher = self.voucher_address(id).await?;
-        let history = self
-            .client
-            .account_transactions(&voucher, 0, u64::MAX)
-            .await?;
-        let Some(deploy) = history
-            .transactions
-            .iter()
-            .rev()
-            .find(|t| t.deploy && !t.aborted)
-        else {
+        let Some(deploy) = self.client.get_last_deploy_strict(&voucher).await? else {
             return Ok(None);
         };
-        let children = self
-            .client
-            .get_internal_children_strict(&deploy.tx_hash)
-            .await?;
+        let children = self.client.get_internal_children_strict(&deploy).await?;
         let Some(callback) = children.iter().find(|c| self.is_bridge(&c.dst)) else {
             return Ok(None);
         };
@@ -1001,20 +992,11 @@ impl<C: IAckiNacki + 'static> WalletRead for SdkWalletRead<C> {
             None => return Ok(None),
             Some(false) => CallbackOutcome::Failed,
             Some(true) => {
-                let sent = self
-                    .client
-                    .get_internal_children_strict(&outcome.tx_hash)
-                    .await?;
-                if sent.is_empty() {
-                    return Ok(None);
-                }
-                if sent
-                    .iter()
-                    .any(|m| is_account(&m.dst, voucher.account_id()))
-                {
-                    CallbackOutcome::Released
-                } else {
-                    CallbackOutcome::Paid
+                let events = self.client.get_events_strict(&outcome.tx_hash).await?;
+                match callback_event(&events) {
+                    Some(CallbackEvent::Finalized) => CallbackOutcome::Paid,
+                    Some(CallbackEvent::Refused) => CallbackOutcome::Released,
+                    None => return Ok(None),
                 }
             },
         };

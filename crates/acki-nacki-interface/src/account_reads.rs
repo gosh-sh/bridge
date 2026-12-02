@@ -7,6 +7,8 @@
 //! error, never an empty history and never "no such message". Only an answer
 //! that is well formed and says there is nothing is read as nothing.
 
+use std::future::Future;
+
 use serde_json::Value;
 
 use crate::{
@@ -195,6 +197,46 @@ pub(crate) fn parse_history_page(data: &Value, local_now_unix: u64) -> Result<Hi
         index_time_unix,
         next_cursor,
     })
+}
+
+/// The account's latest deploy that was not aborted, read page by page back
+/// from its newest transaction, each page as [`parse_history_page`] reads it,
+/// and no page past the one that holds it: any number of later transactions
+/// can sit on top of it, and none before it is read. A page that cannot be
+/// read, or a cursor the node gives back unmoved, is an error; a history that
+/// ends without such a deploy is `None`. `page` fetches the transactions
+/// before a cursor, the newest without one.
+pub(crate) async fn last_deploy_strict<F, Fut>(
+    mut page: F,
+    local_now_unix: u64,
+) -> Result<Option<TxHash>>
+where
+    F: FnMut(Option<String>) -> Fut,
+    Fut: Future<Output = Result<Value>>,
+{
+    let mut before: Option<String> = None;
+    loop {
+        let read = parse_history_page(&page(before.clone()).await?, local_now_unix)?;
+        // A page is in the node's order, oldest first.
+        if let Some(deploy) = read
+            .transactions
+            .iter()
+            .rev()
+            .find(|t| t.deploy && !t.aborted)
+        {
+            return Ok(Some(deploy.tx_hash));
+        }
+        match read.next_cursor {
+            None => return Ok(None),
+            Some(cursor) if before.as_ref() == Some(&cursor) => {
+                return Err(unreadable(
+                    "account history",
+                    &format!("the node gave the cursor {cursor} back unmoved"),
+                ))
+            },
+            Some(cursor) => before = Some(cursor),
+        }
+    }
 }
 
 /// Collects the pages of one history, read newest first. The node orders an
@@ -430,6 +472,106 @@ mod tests {
             reader.push(parse_history_page(p, LOCAL_NOW)?)?;
         }
         reader.finish()
+    }
+
+    fn status_node(n: u8, aborted: bool, orig: &str, end: &str) -> Value {
+        json!({ "node": {
+            "id": format!("{n:02x}").repeat(32),
+            "now": 1_791_000_000u64 + u64::from(n),
+            "aborted": aborted,
+            "in_msg": format!("{n:02x}").repeat(32),
+            "out_msgs": [],
+            "orig_status_name": orig,
+            "end_status_name": end,
+        } })
+    }
+
+    /// The pages `last_deploy_strict` reads, each checked against the cursor
+    /// it is asked for; the deploy found and the pages read.
+    async fn walk_strict(pages: Vec<(Option<&str>, Value)>) -> (Result<Option<TxHash>>, usize) {
+        let mut reads = 0;
+        let found = last_deploy_strict(
+            |before| {
+                let (expected, answer) = pages[reads].clone();
+                reads += 1;
+                assert_eq!(before.as_deref(), expected);
+                async move { Ok(answer) }
+            },
+            LOCAL_NOW,
+        )
+        .await;
+        (found, reads)
+    }
+
+    /// The newest deploy that was not aborted is the one: on the first page,
+    /// older pages are not read; behind a full page of later transactions, the
+    /// next page is.
+    #[tokio::test]
+    async fn the_latest_deploy_is_read_strictly_and_no_page_past_it() {
+        let time = json!(1_791_000_000u64);
+        let (found, reads) = walk_strict(vec![(
+            None,
+            page(
+                vec![
+                    status_node(1, false, "NonExist", "Active"),
+                    status_node(2, false, "Active", "NonExist"),
+                    status_node(3, false, "NonExist", "Active"),
+                    status_node(4, true, "NonExist", "Active"),
+                    status_node(5, false, "Active", "Active"),
+                ],
+                time.clone(),
+                Some("c1"),
+            ),
+        )])
+        .await;
+        assert_eq!(found.unwrap(), Some([3; 32]));
+        assert_eq!(reads, 1);
+
+        let later = (0..50)
+            .map(|_| status_node(9, false, "Active", "Active"))
+            .collect();
+        let (found, reads) = walk_strict(vec![
+            (None, page(later, time.clone(), Some("c1"))),
+            (
+                Some("c1"),
+                page(
+                    vec![status_node(1, false, "Uninit", "Active")],
+                    time.clone(),
+                    None,
+                ),
+            ),
+        ])
+        .await;
+        assert_eq!(found.unwrap(), Some([1; 32]));
+        assert_eq!(reads, 2);
+
+        let (found, _) = walk_strict(vec![(
+            None,
+            page(vec![status_node(1, true, "NonExist", "Active")], time, None),
+        )])
+        .await;
+        assert_eq!(found.unwrap(), None);
+    }
+
+    /// A page that cannot be read, or a cursor the node gives back unmoved,
+    /// is an error, never "no deploy".
+    #[tokio::test]
+    async fn an_unreadable_page_or_an_unmoved_cursor_is_an_error() {
+        let time = json!(1_791_000_000u64);
+        let mut no_status = status_node(1, false, "NonExist", "Active");
+        no_status["node"]
+            .as_object_mut()
+            .unwrap()
+            .remove("orig_status_name");
+        let (found, _) = walk_strict(vec![(None, page(vec![no_status], time.clone(), None))]).await;
+        assert!(found.is_err());
+        let (found, reads) = walk_strict(vec![
+            (None, page(vec![], time.clone(), Some("c1"))),
+            (Some("c1"), page(vec![], time, Some("c1"))),
+        ])
+        .await;
+        assert!(found.unwrap_err().to_string().contains("unmoved"));
+        assert_eq!(reads, 2);
     }
 
     /// The pages come newest first; the history is in the order of time.

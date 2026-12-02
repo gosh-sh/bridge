@@ -69,6 +69,19 @@ pub trait IAckiNacki: Send + Sync {
         Err(AckiNackiError::NotImplemented)
     }
 
+    /// The destinations of the external outbound messages `tx_hash` sent, in
+    /// send order: where its events went. No transaction in the answer (not
+    /// indexed yet) is no events.
+    async fn get_events(&self, _tx_hash: &TxHash) -> Result<Vec<String>> {
+        Err(AckiNackiError::NotImplemented)
+    }
+
+    /// [`Self::get_events`] for callers that decide on the answer: a message
+    /// without its type, or an event without its destination, is an error.
+    async fn get_events_strict(&self, _tx_hash: &TxHash) -> Result<Vec<String>> {
+        Err(AckiNackiError::NotImplemented)
+    }
+
     /// State of the account at `address`; `None` when no such account exists.
     async fn get_account_info(&self, _address: &ExtendedAddress) -> Result<Option<AccountInfo>> {
         Err(AckiNackiError::NotImplemented)
@@ -134,6 +147,13 @@ pub trait IAckiNacki: Send + Sync {
     }
 
     async fn get_last_deploy(&self, _address: &ExtendedAddress) -> Result<Option<TxHash>> {
+        Err(AckiNackiError::NotImplemented)
+    }
+
+    /// The account's latest deploy that was not aborted, read back from its
+    /// newest transaction and no further. A page that cannot be read is an
+    /// error, never "no deploy"; `None` for a history without one.
+    async fn get_last_deploy_strict(&self, _address: &ExtendedAddress) -> Result<Option<TxHash>> {
         Err(AckiNackiError::NotImplemented)
     }
 

@@ -173,7 +173,7 @@ interval. Per-deposit retry deadlines and age-based delays (§3) still apply.
 | `unprovable` | the deposit cannot be finalized by any message: the transaction failed, the log is not a `Deposit` in the one shape the AN bridge reads (3 topics, 4 data words), the transaction or log index is over 65535, the AN bridge's check of the receipt takes more gas than one transaction may spend (`deposit_receipt::AN_TX_GAS_LIMIT`, 10 000 000), or the message is longer than one request to a node takes (`MAX_MESSAGE_BASE64`, 64 916 base64 characters: a node's 64 KiB request less the fields tvm-sdk sends beside the message; about 260 ERC-20 transfers of 157 bytes by calculation), judged first by the header and proof alone (`DepositWitness::check_payload_size`: over 48 687 bytes no message can carry them), before anything is encoded | recorded in `unprovable_deposit_ids` and skipped at once; nothing is sent. For a deposit over one transaction's gas or too long for one request no command helps, and **no mint is made for it**: its voucher is unspent, and a message that later gets through would credit it a second time (§11). An entry written by the previous relayer for the 500 000 gas credit alone is different: finish it by hand with `prove-one` and `finalize-one`, with `--an-wallet` when the witness needs a wallet (§10) | no |
 | `wallet_needed` | the deposit's check costs more than the 500 000 gas of an external message, and no wallet is set or sending is off (`WALLET_MAX_SENDS_PER_DAY=0`); a deposit whose message is too long for any request is `unprovable` instead, wallet or not | recorded in `wallet_deposit_ids` and the cursor moves on; a start with a wallet queues it again (§10) | no |
 | `wallet_waiting` | a deposit on the wallet path was not sent in this tick: the daily cap is reached, the wallet is short of funds, a send is not settled, the next send after one that never ran waits, its voucher exists and the callback is not found yet, or a read it needs failed | retried after the deposit's own delay, no sooner than its wait in §10; not a failure | no |
-| `needs_owner` | a deposit on the wallet path: its voucher exists and its callback failed, so nothing was minted and no new `finalizeDeposit` can mint. The daemon reads callbacks only on the wallet path; for a deposit an external message carries, an active voucher counts as `already_finalized` whatever its callback did (run `finalize-one` on it, which judges an existing voucher on either path) | recorded in `parked_deposit_ids`; the log carries the text for the bridge owner (§11). `finalize-one` cannot help | resets the count |
+| `needs_owner` | a deposit on the wallet path: its voucher exists and its callback failed, so nothing was minted and no new `finalizeDeposit` can mint. A deposit an external message carries ends otherwise: each retry sends its `finalizeDeposit` again, meets the existing voucher and ends `an_rejected` ("confirmDeposit failed … needs the bridge owner"), counted, until the deposit is `skipped`. That text carries no payout details; `finalize-one` on the deposit sends nothing and prints them for the owner | recorded in `parked_deposit_ids`; the log carries the text for the bridge owner (§11). `finalize-one` cannot help | resets the count |
 | `skipped` | parked after N failures, or after two sends from the wallet that ended without a credit | next deposit; manual finish (§3) | resets the count |
 | `error` | the tick itself failed (RPC down, state file unwritable) | retried with backoff | no |
 
@@ -261,7 +261,7 @@ deposit, so parking will not help; fix the setting, and parked deposits then fin
 | 231 `ERR_PAUSED` | `finalizeDeposit` | the lane is paused | pending until `setPaused(false)` |
 | 401 | message header | expiry is at least five minutes ahead of block time | use the matching client and check clock synchronization; this build caps finalization expiry at 240 seconds |
 | 9 | voucher deploy | the bridge's `_depositVoucherCode` predates the voucher ABI (the 2026-07-02 outage) | recompile and redeploy the bridge and voucher as a pair |
-| 51 | voucher deploy | already finalized | none; reported as `already_finalized` |
+| 51 | voucher deploy | the deposit's voucher exists: its callback decides | paid: `already_finalized`; released: pending, sent again once the voucher is gone; failed: `an_rejected` until parked (the `needs_owner` row) |
 | `DepositRefused` | voucher confirmation | the bridge could not pay the deposit when its voucher confirmed it (236 or 241) and released the voucher | pending; `finalizeDeposit` is sent again on a later attempt |
 
 Settings 222 and 224 do not survive an AN bridge code upgrade. After every deploy or
@@ -528,16 +528,20 @@ callback failed closes it too and parks the deposit for the bridge owner (`needs
 voucher is spent and no later send can mint. A callback not found, one that released the voucher, no
 voucher, or a read of it that fails leaves the send open.
 
-**Without a wallet.** The deposit's voucher is read first, as at the daily cap: a voucher whose callback failed
-parks the deposit for the bridge owner (`needs_owner`), since no wallet can help it, and one with no callback found
-or a released one leaves it waiting. With no voucher the deposit goes to `wallet_deposit_ids` (`wallet_needed`,
+**Without a wallet.** The deposit's voucher is read first, as at the daily cap: a voucher whose callback
+failed parks the deposit for the bridge owner (`needs_owner`), since no wallet can help it, and one with no
+callback found, a released one, or a read of it that fails leaves it waiting (60 seconds,
+`NO_VERDICT_WAIT_SECS`). With no voucher the deposit goes to `wallet_deposit_ids` (`wallet_needed`,
 `deposit_relayer_wallet_deposits`), the cursor moves on, and the next start with a wallet and a non-zero cap
 queues it again.
 
 **What an existing voucher means.** Before a send, and in `finalize-one`, the deposit's voucher is read. A
-voucher alone is not a credit: its callback is read as well, the one of the voucher's latest deploy. The
-bridge deletes a voucher it releases, and a later `finalizeDeposit` deploys it at the same address again, so
-only the latest deploy speaks for the voucher there now. Four results:
+voucher alone is not a credit: its callback is read as well, the one of the voucher's latest deploy, found by
+reading the voucher's transactions back from the newest and no further. The bridge deletes a voucher it
+releases, and a later `finalizeDeposit` deploys it at the same address again, so only the latest deploy speaks
+for the voucher there now. Whether a callback that succeeded paid the deposit or released the voucher is read
+from the event the bridge emitted in it, `DepositFinalized` or `DepositRefused`, not from where its messages
+went: a deposit may name its own voucher's address as its recipient. Four results:
 
 1. *Credited*: the callback succeeded and paid the deposit. `finalize-one` exits 0 and prints that the deposit
    is credited.

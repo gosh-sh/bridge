@@ -259,13 +259,14 @@ pub const NACKL_ECC_ID: u32 = 1;
 /// What the bridge transaction that took a voucher's callback did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallbackOutcome {
-    /// It succeeded and paid the deposit: none of the messages it sent went
-    /// back to the voucher.
+    /// It succeeded and paid the deposit: the bridge emitted
+    /// `DepositFinalized` in it.
     Paid,
-    /// It succeeded and sent the voucher `release`: the bridge could not pay
-    /// the deposit (an unregistered token, 241, or less NACKL locked for the
-    /// chain than the deposit, 236). Nothing was minted; the voucher deletes
-    /// itself, and the deposit can be finalized again once it is gone.
+    /// It succeeded, emitted `DepositRefused` and sent the voucher `release`:
+    /// the bridge could not pay the deposit (an unregistered token, 241, or
+    /// less NACKL locked for the chain than the deposit, 236). Nothing was
+    /// minted; the voucher deletes itself, and the deposit can be finalized
+    /// again once it is gone.
     Released,
     /// It was aborted or has a non-zero exit code: nothing was paid, and the
     /// voucher stays spent.

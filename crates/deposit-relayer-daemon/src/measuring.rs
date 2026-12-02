@@ -195,6 +195,31 @@ impl IAckiNacki for MeasuringClient {
     async fn index_time_unix(&self) -> acki_nacki_interface::Result<u64> {
         self.inner.index_time_unix().await
     }
+
+    async fn get_events(&self, tx_hash: &TxHash) -> acki_nacki_interface::Result<Vec<String>> {
+        self.inner.get_events(tx_hash).await
+    }
+
+    async fn get_events_strict(
+        &self,
+        tx_hash: &TxHash,
+    ) -> acki_nacki_interface::Result<Vec<String>> {
+        self.inner.get_events_strict(tx_hash).await
+    }
+
+    async fn get_last_deploy(
+        &self,
+        address: &ExtendedAddress,
+    ) -> acki_nacki_interface::Result<Option<TxHash>> {
+        self.inner.get_last_deploy(address).await
+    }
+
+    async fn get_last_deploy_strict(
+        &self,
+        address: &ExtendedAddress,
+    ) -> acki_nacki_interface::Result<Option<TxHash>> {
+        self.inner.get_last_deploy_strict(address).await
+    }
 }
 
 #[cfg(test)]

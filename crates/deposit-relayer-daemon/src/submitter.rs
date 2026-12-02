@@ -740,7 +740,7 @@ pub(crate) async fn finalize_verdict<C: IAckiNacki + ?Sized>(
     };
     match &confirm.outcome {
         None => Ok(None),
-        Some(c) if c.is_success() => match payout(client, &c.tx_hash, &voucher.dst, reads).await? {
+        Some(c) if c.is_success() => match payout(client, &c.tx_hash, reads).await? {
             Verdict::Paid => Ok(Some(FinalizeVerdict::Credited {
                 callback: c.clone(),
             })),
@@ -768,32 +768,48 @@ enum Verdict {
     Unknown,
 }
 
-fn same_account(a: &str, b: &str) -> bool {
-    let id = |s: &str| {
-        s.rsplit(':')
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase()
-    };
-    id(a) == id(b)
-}
-
-/// What the successful callback transaction `confirm` sent: a message back to
-/// the voucher is its `release`, anything else the payout.
+/// What the successful callback transaction `confirm` did, by the event the
+/// bridge emitted in it ([`callback_event`]). No event seen (the transaction
+/// is not indexed yet) is [`Verdict::Unknown`].
 async fn payout<C: IAckiNacki + ?Sized>(
     client: &C,
     confirm: &TxHash,
-    voucher: &str,
     reads: ChildReads,
 ) -> Result<Verdict, AckiNackiError> {
-    let sent = children_of(client, confirm, reads).await?;
-    Ok(if sent.is_empty() {
-        Verdict::Unknown
-    } else if sent.iter().any(|m| same_account(&m.dst, voucher)) {
-        Verdict::Released
-    } else {
-        Verdict::Paid
+    let events = match reads {
+        ChildReads::Lenient => client.get_events(confirm).await?,
+        ChildReads::Strict => client.get_events_strict(confirm).await?,
+    };
+    Ok(match callback_event(&events) {
+        Some(CallbackEvent::Finalized) => Verdict::Paid,
+        Some(CallbackEvent::Refused) => Verdict::Released,
+        None => Verdict::Unknown,
     })
+}
+
+/// What a successful voucher callback did, as the bridge says it in the same
+/// transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CallbackEvent {
+    /// `DepositFinalized`: the deposit was paid.
+    Finalized,
+    /// `DepositRefused`: the bridge could not pay it and released the voucher.
+    Refused,
+}
+
+/// The event among `events` (the destinations of a callback transaction's
+/// external messages) that says what the callback did; `None` for neither,
+/// or for both. The messages the callback sent cannot tell: a deposit may
+/// name its own voucher's address as its recipient, and then the payout goes
+/// where a release goes.
+pub(crate) fn callback_event(events: &[String]) -> Option<CallbackEvent> {
+    let finalized = events.iter().any(|e| e == DEPOSIT_FINALIZED_DST);
+    let refused = events.iter().any(|e| e == DEPOSIT_REFUSED_DST);
+    match (finalized, refused) {
+        (true, false) => Some(CallbackEvent::Finalized),
+        (false, true) => Some(CallbackEvent::Refused),
+        _ => None,
+    }
 }
 
 async fn voucher_verdict<C: IAckiNacki>(
@@ -808,13 +824,18 @@ async fn voucher_verdict<C: IAckiNacki>(
     let confirms = client.get_internal_children(&deploy).await?;
     match confirms.first().and_then(|c| c.outcome.clone()) {
         None => Ok(Verdict::Unknown),
-        Some(c) if c.is_success() => payout(client, &c.tx_hash, voucher, ChildReads::Lenient).await,
+        Some(c) if c.is_success() => payout(client, &c.tx_hash, ChildReads::Lenient).await,
         Some(c) => Ok(Verdict::Aborted(c)),
     }
 }
 
-const DEPOSIT_FINALIZED_DST: &str =
+/// Where the bridge emits `DepositFinalized` (`DepositFinalizedEmit`, 619)
+/// and `DepositRefused` (`DepositRefusedEmit`, 621), as the index writes an
+/// external address.
+pub(crate) const DEPOSIT_FINALIZED_DST: &str =
     ":000000000000000000000000000000000000000000000000000000000000026b";
+pub(crate) const DEPOSIT_REFUSED_DST: &str =
+    ":000000000000000000000000000000000000000000000000000000000000026d";
 const EVENT_PAGES: usize = 40;
 
 fn event_u256(v: &serde_json::Value) -> Option<U256> {
@@ -1368,23 +1389,43 @@ mod tests {
     const EARLIER_DEPLOY: TxHash = [0x33; 32];
     const EARLIER_CONFIRM: TxHash = [0x44; 32];
 
-    fn earlier_attempt(client: &acki_nacki_interface::MockAckiNacki, sent: &str) {
+    /// The bridge's events, as the index writes their external addresses.
+    const FINALIZED: &str = DEPOSIT_FINALIZED_DST;
+    const REFUSED: &str = DEPOSIT_REFUSED_DST;
+
+    /// A callback transaction `confirm` that emitted `events`, and sent what
+    /// a callback sends with each: the payout to the recipient, or the
+    /// voucher's release.
+    fn callback_emits(
+        client: &acki_nacki_interface::MockAckiNacki,
+        confirm: TxHash,
+        events: &[&str],
+    ) {
+        let sent = events
+            .iter()
+            .map(|e| child(if *e == REFUSED { VOUCHER } else { RECIPIENT }, None))
+            .collect();
+        client.set_children(confirm, sent);
+        client.set_events(confirm, events.iter().map(|e| e.to_string()).collect());
+    }
+
+    fn earlier_attempt(client: &acki_nacki_interface::MockAckiNacki, event: &str) {
         client.set_deploy(&VOUCHER[2..], EARLIER_DEPLOY);
         client.set_children(EARLIER_DEPLOY, vec![child(
             BRIDGE_AT,
             Some((EARLIER_CONFIRM, 0)),
         )]);
-        client.set_children(EARLIER_CONFIRM, vec![child(sent, None)]);
+        callback_emits(client, EARLIER_CONFIRM, &[event]);
     }
 
     async fn submit_with_chain(voucher: Option<i32>, confirm: Option<i32>) -> SubmitOutcome {
-        submit_with(voucher, confirm, &[RECIPIENT], None).await
+        submit_with(voucher, confirm, &[FINALIZED], None).await
     }
 
     async fn submit_with(
         voucher: Option<i32>,
         confirm: Option<i32>,
-        sent: &[&str],
+        events: &[&str],
         earlier: Option<&str>,
     ) -> SubmitOutcome {
         use acki_nacki_interface::MockAckiNacki;
@@ -1398,7 +1439,7 @@ mod tests {
             BRIDGE_AT,
             confirm.map(|c| (CONFIRM_TX, c)),
         )]);
-        client.set_children(CONFIRM_TX, sent.iter().map(|d| child(d, None)).collect());
+        callback_emits(&client, CONFIRM_TX, events);
         if let Some(e) = earlier {
             earlier_attempt(&client, e);
         }
@@ -1430,10 +1471,10 @@ mod tests {
     #[tokio::test]
     async fn duplicate_is_read_from_the_voucher_deploy() {
         assert!(matches!(
-            submit_with(Some(51), None, &[], Some(RECIPIENT)).await,
+            submit_with(Some(51), None, &[], Some(FINALIZED)).await,
             SubmitOutcome::AlreadyFinalized
         ));
-        for earlier in [Some(VOUCHER), None] {
+        for earlier in [Some(REFUSED), None] {
             match submit_with(Some(51), None, &[], earlier).await {
                 SubmitOutcome::Pending {
                     reason,
@@ -1507,7 +1548,7 @@ mod tests {
             )
         );
         assert!(matches!(
-            submit_with(Some(51), None, &[], Some(RECIPIENT)).await,
+            submit_with(Some(51), None, &[], Some(FINALIZED)).await,
             SubmitOutcome::AlreadyFinalized
         ));
         assert!(matches!(
@@ -1520,12 +1561,51 @@ mod tests {
 
     #[tokio::test]
     async fn a_released_voucher_leaves_the_deposit_pending() {
-        match submit_with(Some(0), Some(0), &[VOUCHER], None).await {
+        match submit_with(Some(0), Some(0), &[REFUSED], None).await {
             SubmitOutcome::Pending {
                 reason,
             } => assert!(reason.contains("released voucher"), "{reason}"),
             other => panic!("expected Pending, got {other:?}"),
         }
+    }
+
+    /// A deposit may name its own voucher's address as its recipient: the
+    /// payout then goes where a release goes. The bridge's event in the
+    /// callback tells them apart, and the payout is a credit; a callback whose
+    /// event is not seen is not judged.
+    #[tokio::test]
+    async fn a_payout_to_the_vouchers_own_address_is_a_credit_by_the_bridges_event() {
+        use acki_nacki_interface::MockAckiNacki;
+
+        for (events, finalized) in [(vec![FINALIZED.to_owned()], true), (vec![], false)] {
+            let client = Arc::new(MockAckiNacki::new());
+            client.set_children(MockAckiNacki::CALL_TX_HASH, vec![child(
+                VOUCHER,
+                Some((VOUCHER_TX, 0)),
+            )]);
+            client.set_children(VOUCHER_TX, vec![child(BRIDGE_AT, Some((CONFIRM_TX, 0)))]);
+            client.set_children(CONFIRM_TX, vec![child(VOUCHER, None)]);
+            client.set_events(CONFIRM_TX, events);
+            let got = verdict(&client).await;
+            assert_eq!(
+                matches!(got, Some(FinalizeVerdict::Credited { .. })),
+                finalized,
+                "{got:?}"
+            );
+            if !finalized {
+                assert_eq!(got, None);
+            }
+        }
+    }
+
+    async fn verdict(client: &acki_nacki_interface::MockAckiNacki) -> Option<FinalizeVerdict> {
+        finalize_verdict(
+            client,
+            &acki_nacki_interface::MockAckiNacki::CALL_TX_HASH,
+            ChildReads::Strict,
+        )
+        .await
+        .unwrap()
     }
 
     #[tokio::test]
@@ -1737,7 +1817,7 @@ mod tests {
         let confirm: TxHash = [0x66; 32];
         client.set_deploy(voucher, deploy);
         client.set_children(deploy, vec![child(BRIDGE_AT, Some((confirm, 0)))]);
-        client.set_children(confirm, vec![child(RECIPIENT, None)]);
+        callback_emits(&client, confirm, &[FINALIZED]);
         assert!(matches!(
             sub.submit(&ev, &witness(&ev)).await.unwrap(),
             SubmitOutcome::AlreadyFinalized
@@ -1839,10 +1919,15 @@ mod tests {
         client.set_deploy(voucher, deploy);
         client.set_children(deploy, vec![child(BRIDGE_AT, Some((confirm, 0)))]);
         client.set_children(confirm, vec![child(&format!("0:{voucher}"), None)]);
+        client.set_events(confirm, vec![REFUSED.to_owned()]);
         assert!(
             !sub.is_finalized(&ev).await.unwrap(),
             "a voucher the bridge released is not finalized"
         );
+        // Paid to the voucher's own address: the event, not the message's
+        // destination, says it was paid.
+        client.set_events(confirm, vec![FINALIZED.to_owned()]);
+        assert!(sub.is_finalized(&ev).await.unwrap());
         client.set_children(confirm, vec![child(RECIPIENT, None)]);
         assert!(sub.is_finalized(&ev).await.unwrap());
         let other = DepositEvent {

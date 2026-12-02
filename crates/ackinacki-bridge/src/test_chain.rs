@@ -1383,7 +1383,7 @@ mod tests {
         .account;
         assert_eq!(
             getter(boc.clone(), "getVersion", json!({})).await["value0"],
-            "1.19.0"
+            "1.20.0"
         );
         assert_eq!(
             getter(
@@ -1513,7 +1513,7 @@ mod tests {
             .as_hex_string();
         assert_eq!(
             &hash[..8],
-            "46def3aa",
+            "e10a0196",
             "full code hash {hash} — put the first eight hex digits in CHANGELOG"
         );
     }

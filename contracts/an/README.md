@@ -1,7 +1,7 @@
 # Acki Nacki contracts
 
 The TVM side of the bridge, deployed on Acki Nacki. These are the contracts in
-`exchange/` — `eccBridge` at version 1.19.0, `DepositVoucher` at 1.6.0,
+`exchange/` — `eccBridge` at version 1.20.0, `DepositVoucher` at 1.6.0,
 `EthBeaconLightClient` at 1.8.1 and `ArbitrumBlockVerifier` at 1.0.0:
 
 - `eccBridge`, with the `EthTrie` library — premined into the zerostate. Mints USDC on a proven
@@ -386,6 +386,36 @@ expire; voucher identity remains the deposit double-mint protection. CLI and
 relayer finalizations cap expiry at 240 seconds; uncertain CLI sends reuse the
 same BOC while valid.
 
+### An aborted confirmation
+
+A voucher's confirmation has two outcomes: the bridge pays the deposit, or it
+refuses it and releases the voucher (above). It does not abort while the bridge
+and the network are set up as this document describes. When it does abort, the
+voucher is spent, nothing is paid, and the deposit cannot be finalized again;
+the CLI ends with exit 37 and `deposit-relayer` rejects the deposit. The causes
+are on the operator's side:
+
+- The owner replaced the voucher code (`updateCode` with a non-empty
+  `userCell`) while the confirmation was on its way. The bridge then expects
+  another voucher address and throws 207. *Upgrading the bridge* says to finish
+  every deposit first.
+- The network no longer lists the bridge among its special accounts. Minting
+  is an action of such an account only, so the transaction's action phase
+  fails.
+- The bridge has no SHELL for the payout. `ensureBalance()` mints it against
+  the credit of dapp 0, which is unlimited on mainnet; on a network where that
+  credit is limited and spent, the action phase fails for lack of funds.
+
+Fix the cause first: until then every confirmation ends the same way. The
+aborted deposit itself has no call bound to it. For USDC the owner settles it
+with `mintAndSendBridged(recipient, value, nonce, chainId)`, which credits the
+deposit's source chain as well as the global bridged total. It has no transfer
+limit, only the `uint64` width guard, and no deposit-id deduplication: match
+the deposit's recipient, amount and EIP-155 chain id exactly, once. A second
+call, or a wrong amount, credits bridged inventory the EVM treasury does not
+hold. For NACKL no call pays it out — `mintAndSendTokenBridged` refuses id 1 —
+so the locked NACKL is released only by new bridge code.
+
 ### Which EVM bridge pays a withdrawal
 
 `WithdrawalInitiated` names the EVM bridge that may pay it: `dstBridge`, the
@@ -427,7 +457,9 @@ an upgrade every withdrawal is refused with 239 until the owner calls
 ### Restoring a chain's outstanding amount
 
 `setOutstandingByChain(chainId, amount)` writes one chain's outstanding amount
-under the owner key. It exists because that counter can legitimately be empty
+under the owner key, at most `2^64 - 1` (214 above that): a deposit is added to
+the counter after its voucher is spent, and the bound keeps that addition from
+overflowing. It exists because that counter can legitimately be empty
 while the principal is still locked on L1. `onCodeUpgrade` does carry the field
 — `updateCode` hands it over as the tenth of eleven, and
 `test_upgrade_preserves_both_networks` covers it — but only between builds that
@@ -500,11 +532,9 @@ upgrade tuple adds chain balances and external-message hashes; the previous
 1.12.0 tuple cannot initialize it. `BridgeZerostateData` encodes the new tuple.
 Normal upgrades within this format retain balances and unexpired replay hashes.
 
-`mintAndSendBridged(recipient, value, nonce, chainId)` credits the aborted
-deposit's source chain as well as the global bridged total. It has no transfer
-limit, only the `uint64` width guard; the USDC TVL is checked on the EVM bridge only. Match the deposit's recipient,
-amount and EIP-155 chain id exactly, once; this owner call has no deposit-id
-deduplication.
+`mintAndSendBridged(recipient, value, nonce, chainId)` is the owner's mint for
+a deposit whose confirmation aborted; *An aborted confirmation* above says when
+that happens and how to use it. The USDC TVL is checked on the EVM bridge only.
 
 Before replacing a funded pair, stop new deposits, finish every pending deposit
 and withdrawal, and verify the old books are empty. Pause every old L1 bridge

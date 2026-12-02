@@ -963,6 +963,19 @@ class BridgeLimits(unittest.TestCase):
         bridged = self.call("getTotalBridged", {"tokenId": 3})["response"]
         self.assertEqual(int(bridged["burned"]), 1_000_000)
 
+    def test_a_chain_balance_the_owner_writes_cannot_make_a_confirmation_overflow(self):
+        # The voucher confirmation adds the deposit to this counter after its voucher is spent:
+        # a counter near 2^128 would abort it there, with nothing paid and nothing to retry.
+        ceiling = 2**64 - 1
+        for amount in (ceiling + 1, 2**128 - 1):
+            self.call("setOutstandingByChain", {"chainId": "1", "amount": str(amount)},
+                      signed=True, expect=214)
+        self.assertEqual(int(self.limits(1)["outstanding"]), TVL - TRANSFER)
+        self.call("setOutstandingByChain", {"chainId": "1", "amount": str(ceiling)}, signed=True)
+        self.deployed(self.finalize(deposit=5, amount=ceiling), 5)
+        self.confirm(deposit=5, amount=ceiling)
+        self.assertEqual(int(self.limits(1)["outstanding"]), 2 * ceiling)
+
     def test_daily_window_refuses_and_recovers_after_25_hours(self):
         start = (int(time.time()) // HOUR) * HOUR + 60
         self.seed(TVL, TVL)

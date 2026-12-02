@@ -33,9 +33,9 @@ assigns it when the release is tagged.
   `AckiNackiBridge` and upgrade `eccBridge`, `relayer`, `deposit-relayer` and `ackinacki-bridge`
   together.
 - `eccBridge` 1.20.0, code hash `e10a0196…`, with `DepositVoucher` 1.6.0 and the 1.8.1 light
-  clients: upgrade a 1.17.0 or 1.18.0 bridge with `updateCode` and the 1.6.0 voucher code in
-  `userCell`. That moves every voucher address: finish the old EVM bridge's deposits first, and
-  afterwards trust only the new EVM bridge. Upgrade a 1.19.0 bridge with an empty `userCell`.
+  clients. Support for `updateCode` is intended for future use. No upgrade of an existing
+  bridge is planned. See [Upgrading the bridge](contracts/an/README.md#upgrading-the-bridge)
+  for the replay-protection requirements when changing voucher code.
 - `eccBridge`: `setOutstandingByChain` refuses an amount above `2^64 - 1` with 214. `updateCode`
   carries the counters over unchecked: before deposits resume on an upgraded bridge, read
   `getDepositLimits(chainId)` for every chain in use and write the chain's real principal where

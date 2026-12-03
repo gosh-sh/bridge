@@ -1,6 +1,13 @@
 """
 A NACKL deposit the bridge refuses when its voucher confirms it, and its second
-finalization, on a live Acki Nacki network (local devnet or shellnet).
+finalization, on a live Acki Nacki network that is thrown away afterwards (the
+local devnet).
+
+The test leaves the bridge changed for good: a token registration cannot be
+taken back, the test chain stays open for withdrawals to an EVM bridge that
+does not exist, and what is left of the NACKL lock leaves the bridge only
+through a deposit. So it refuses to run on shellnet or any other network that
+is kept.
 
 No Ethereum node: every deposit is a synthetic block whose receipt trie holds
 the `Deposit` log (`scripts/deposit-receipt/vectors.py`), and the owner admits
@@ -32,7 +39,7 @@ network is what the TVM tests cannot: the voucher account, the bridge's
      the existing voucher: the voucher's transaction for it aborts, and nothing
      is paid.
 
-Env vars: MODE (local|shellnet), NETWORK, GRAPHQL_URL, PROVER_DIR, WORK_DIR,
+Env vars: MODE (local only), NETWORK, GRAPHQL_URL, PROVER_DIR, WORK_DIR,
 USDC_BRIDGE_KEY_PATH, BRIDGE_READY_TIMEOUT_SECS, SETTLE_TIMEOUT_SECS,
 RACE_ATTEMPTS, REFUSAL_TEST_CHAIN_ID.
 """
@@ -53,7 +60,7 @@ from helper import bridge_e2e as be  # noqa: E402
 from helper.bridge_e2e import (  # noqa: E402
     GIVER_ABI, GIVER_ADDRESS, GIVER_KEY_PATH, MSIG_ABI,
     USDC_BRIDGE_ABI, USDC_BRIDGE_ADDRESS, USDC_BRIDGE_ADDRESS_LEGACY, USDC_BRIDGE_KEYS,
-    USDC_BRIDGE_KEYS_SHELLNET, encode_initiate_withdrawal_body,
+    encode_initiate_withdrawal_body,
     materialize_usdc_bridge_key_from_node_config, validate_usdc_bridge_key,
 )
 from helper.msig import deploy_multisig  # noqa: E402
@@ -65,23 +72,17 @@ import vectors  # noqa: E402
 VOUCHER_STEM = os.path.join(REPO, "contracts/an/0.81.0_compiled/exchange/DepositVoucher")
 
 MODE = os.environ.get("MODE", "local").lower()
-if MODE not in ("local", "shellnet"):
-    raise SystemExit(f"MODE must be 'local' or 'shellnet', got {MODE!r}")
-IS_SHELLNET = MODE == "shellnet"
-# The calls and the reads go to one network: both defaults follow MODE.
-if IS_SHELLNET:
-    DEFAULT_NETWORK = "shellnet.ackinacki.org"
-    DEFAULT_GRAPHQL = "https://shellnet.ackinacki.org/graphql"
-    GQL_KWARGS = {"user_agent": "bridge-e2e-orchestrator-shellnet/1.0", "timeout": 30}
-else:
-    DEFAULT_NETWORK = "http://127.0.0.1:80"
-    DEFAULT_GRAPHQL = "http://localhost/graphql"
-    GQL_KWARGS = {}
+if MODE != "local":
+    raise SystemExit(f"MODE must be 'local', got {MODE!r}: this test leaves owner settings on the bridge that "
+                     "cannot be taken back, and runs only on a network that is thrown away")
+# The calls and the reads go to one network.
+DEFAULT_NETWORK = "http://127.0.0.1:80"
+DEFAULT_GRAPHQL = "http://localhost/graphql"
 PROVER_DIR = os.environ.get("PROVER_DIR", os.path.dirname(_HERE))
-WORK_DIR = os.environ.get("WORK_DIR", os.path.join(PROVER_DIR, "work-shellnet" if IS_SHELLNET else "work-local"))
+WORK_DIR = os.environ.get("WORK_DIR", os.path.join(PROVER_DIR, "work-local"))
 GRAPHQL_URL = os.environ.get("GRAPHQL_URL", DEFAULT_GRAPHQL)
 USDC_BRIDGE_KEY_PATH_OVERRIDE = os.environ.get("USDC_BRIDGE_KEY_PATH")
-USDC_BRIDGE_KEY_PATH = USDC_BRIDGE_KEY_PATH_OVERRIDE or (USDC_BRIDGE_KEYS_SHELLNET if IS_SHELLNET else USDC_BRIDGE_KEYS)
+USDC_BRIDGE_KEY_PATH = USDC_BRIDGE_KEY_PATH_OVERRIDE or USDC_BRIDGE_KEYS
 BRIDGE_READY_TIMEOUT_SECS = float(os.environ.get("BRIDGE_READY_TIMEOUT_SECS", "180"))
 # An owner call, a lock, a payout or a release each wait for a block to finalize.
 SETTLE_TIMEOUT_SECS = float(os.environ.get("SETTLE_TIMEOUT_SECS", "180"))
@@ -352,7 +353,7 @@ def main():
     common.NETWORK = network
     common.set_config({"async_call": "false"})
     common.setup()
-    gql = be.GqlClient(GRAPHQL_URL, **GQL_KWARGS)
+    gql = be.GqlClient(GRAPHQL_URL)
 
     tracer.log_phase(f"Prechecks ({MODE})")
     tracer.log(f"  NETWORK: {network}, GRAPHQL_URL: {GRAPHQL_URL}, test chain {CHAIN}")
@@ -370,7 +371,7 @@ def main():
     wait_for(f"USDCBridge active at {USDC_BRIDGE_ADDRESS}",
              lambda: common.is_account_active(USDC_BRIDGE_ADDRESS), BRIDGE_READY_TIMEOUT_SECS)
     tracer.log(f"  USDCBridge {bridge_getter('getVersion', {})}")
-    if not IS_SHELLNET and USDC_BRIDGE_KEY_PATH_OVERRIDE is None:
+    if USDC_BRIDGE_KEY_PATH_OVERRIDE is None:
         materialize_usdc_bridge_key_from_node_config(tracer, PROVER_DIR, USDC_BRIDGE_KEY_PATH)
     validate_usdc_bridge_key(tracer, USDC_BRIDGE_KEY_PATH, overridden=USDC_BRIDGE_KEY_PATH_OVERRIDE is not None)
     in_use = chain_in_use()
@@ -398,7 +399,7 @@ def main():
     msig_keys = os.path.join(WORK_DIR, "msig_refused_deposit.keys.json")
     address, _abi = deploy_multisig(
         tracer, gql, work_dir=WORK_DIR, msig_key_path=msig_keys,
-        usdc_bridge_key_path=USDC_BRIDGE_KEY_PATH, is_shellnet=IS_SHELLNET,
+        usdc_bridge_key_path=USDC_BRIDGE_KEY_PATH, is_shellnet=False,
         verbose_faucet=False, mint=False,
     )
     # A multisig lives in its own dapp: keep the address the helper returns.

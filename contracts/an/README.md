@@ -454,7 +454,14 @@ code. So, before paying the deposit by hand, in this order:
    one record for everybody who holds the owner key, keyed by the deposit's
    `(chainId, contractAddr, depositId)`, and write the nonce into it before the
    call is sent — `getNonces()` gives the last one used, and the call takes the
-   next. A deposit that has a record already is not paid with a new nonce:
+   next. A nonce stands in the record for one deposit only. Two operators
+   paying two deposits would otherwise both take the next nonce, and where
+   the recipient, the amount and the chain are the same the two calls are
+   one: it runs once, and each operator reads it as their payout. So manual
+   payouts are made one at a time, across all deposits: the next nonce is
+   chosen only when the record shows what became of every nonce before it,
+   and the next payout starts only after the transaction of this one is
+   read. A deposit that has a record already is not paid with a new nonce:
    find out what became of the recorded one first. The bridge takes
    `mintNonce + 1` and nothing else, so one transaction at most ever used that
    nonce. While `getNonces()` is still below it, the call did not run, and it

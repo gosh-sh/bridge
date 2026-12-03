@@ -19,9 +19,11 @@ network is what the TVM tests cannot: the voucher account, the bridge's
 
   0. before the first owner call the test chain must be one the bridge has
      never been told about — no payout bridge, no trusted source, neither
-     token registered, nothing outstanding: the calls of step 1 would otherwise
-     redirect a live chain's withdrawals. Choose another REFUSAL_TEST_CHAIN_ID
-     on a network that has run the test;
+     token registered, nothing outstanding, no light client and no L2 verifier,
+     and its anchors the owner's to write: the calls of step 1 would otherwise
+     redirect a live chain's withdrawals, or register a token for good before
+     the first anchor is refused. Choose another REFUSAL_TEST_CHAIN_ID on a
+     network that has run the test;
   1. the owner registers NACKL for a test chain, trusts a test EVM bridge and
      names it as the chain's payout bridge; a multisig gets NACKL from the
      giver and locks 5 NACKL for that chain;
@@ -75,11 +77,9 @@ import vectors  # noqa: E402
 
 VOUCHER_STEM = os.path.join(REPO, "contracts/an/0.81.0_compiled/exchange/DepositVoucher")
 
-# No default: the test is asked for by name, never started by an unset variable.
+# No default: the test is asked for by name, never started by an unset variable. `main` checks
+# it, so that importing this module — test discovery does — is not a run.
 MODE = os.environ.get("MODE", "").lower()
-if MODE != "local":
-    raise SystemExit(f"set MODE=local to run this test (got {MODE!r}): it leaves owner settings on the bridge "
-                     "that cannot be taken back, and runs only on a network that is thrown away")
 # The calls and the reads go to one network.
 DEFAULT_NETWORK = "http://127.0.0.1:80"
 DEFAULT_GRAPHQL = "http://localhost/graphql"
@@ -155,6 +155,20 @@ def uint(v) -> int:
     return int(str(v), 0)
 
 
+def no_account(address) -> bool:
+    """Whether `address`, as a getter answers it, names no contract: the empty address (`""`) or
+    the zero one. Anything that is neither that nor an account id is not an answer."""
+    if address == "":
+        return True
+    account = str(address).rsplit(":", 1)[-1]
+    if len(account) != 64:
+        raise Unread(f"{address!r} is not an address")
+    try:
+        return int(account, 16) == 0
+    except ValueError:
+        raise Unread(f"{address!r} is not an address") from None
+
+
 def bridge_getter(method: str, params: dict, *fields: str) -> dict:
     """The getter's answer, with every one of `fields` in it. A call that failed comes back from
     `tvm-cli -j` as a JSON object too, `{"Error": ...}`: it is not an answer, and neither is one
@@ -207,6 +221,18 @@ def chain_in_use() -> list:
     limits = bridge_getter("getDepositLimits", {"chainId": str(CHAIN)}, "outstanding")
     if uint(limits["outstanding"]):
         found.append("USDC principal counted for the chain")
+    # The test anchors its deposits' blocks as the owner. A chain with a light client or an L2
+    # verifier is somebody's, and one whose anchors the owner may no longer write would refuse
+    # the first `setAcceptedBlockHash` — after the token is registered for good.
+    light_client = bridge_getter("getLightClient", {"l1ChainId": str(CHAIN)}, "value0")["value0"]
+    if not no_account(light_client):
+        found.append(f"light client {light_client}")
+    verifier = bridge_getter("getL2Verifier", {"l2ChainId": str(CHAIN)}, "verifier")["verifier"]
+    if not no_account(verifier):
+        found.append(f"L2 verifier {verifier}")
+    owner_anchors = bridge_getter("isOwnerAnchorsEnabled", {"chainId": str(CHAIN)}, "value0")["value0"]
+    if owner_anchors not in (True, "true"):
+        found.append("the owner may not write its anchors")
     return found
 
 
@@ -380,6 +406,9 @@ def lock(msig: str, msig_keys: str, amount: int):
 
 def main():
     global tracer
+    if MODE != "local":
+        raise SystemExit(f"set MODE=local to run this test (got {MODE!r}): it leaves owner settings on the bridge "
+                         "that cannot be taken back, and runs only on a network that is thrown away")
     tracer = be.Tracer()
     os.makedirs(WORK_DIR, exist_ok=True)
     network = os.getenv("NETWORK", DEFAULT_NETWORK)

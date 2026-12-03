@@ -427,9 +427,24 @@ code. So, before paying the deposit by hand, in this order:
    the bridge* gives for every EVM bridge whose deposits were finalized under
    the old code, which a deposit paid by hand now is. While the voucher code is
    unchanged, the spent voucher itself keeps the deposit from being finalized
-   again, and the source may stay trusted.
-2. Then check that the bridge has not paid the deposit meanwhile: none of its
-   `DepositFinalized` events (external messages to `:…026b`) carries the
+   again, and the source may stay trusted: go on with step 3.
+2. Then let every finalization the bridge accepted before that run to its end.
+   `finalizeDeposit` checks the source when it accepts the call; the voucher's
+   confirmation that follows does not check it again. A call accepted just
+   before the source was closed therefore still pays, and can do so after the
+   events were looked at. List the bridge's transactions from the first change
+   of the voucher code after the aborted voucher was deployed up to the
+   transaction that closed the source: the `setTrustedL1Bridge` of step 1, or
+   the earlier call that left it untrusted (an `updateCode` empties the list
+   of trusted sources). For each `finalizeDeposit` among
+   them whose message to a voucher address carries this deposit's `depositId`,
+   `contractAddr` and `chainId`, follow that message to the transaction that
+   handled it, and that transaction's `confirmTokenDeposit` to the bridge
+   transaction that ran it. Wait until every one of these bridge transactions
+   exists. A message handled without deploying a voucher — one stood at the
+   address already — sends no confirmation, and its finalization is over.
+3. Only then check that the bridge has not paid the deposit meanwhile: none of
+   its `DepositFinalized` events (external messages to `:…026b`) carries the
    deposit's `chainId`, `contractAddr` and `depositId`. If one does, the
    deposit is paid and there is nothing left to settle.
 
@@ -441,7 +456,7 @@ and EIP-155 chain id exactly, once. A second call, a wrong amount, or a mint
 for a deposit that is finalized as well, credits bridged inventory the EVM
 treasury does not hold. For NACKL no call pays it out —
 `mintAndSendTokenBridged` refuses id 1 — so the locked NACKL is released only
-by new bridge code; the first step applies to it all the same.
+by new bridge code; the three steps apply to it all the same.
 
 ### Which EVM bridge pays a withdrawal
 

@@ -497,6 +497,11 @@ async fn attempts(
                 in_doubt.store(earlier, Ordering::SeqCst);
                 settle(rec, unsettled);
                 note(store, rec, ui);
+                // With the sends spent no anchor brings another send: the
+                // look for a deposit finalized already, then the exit.
+                if spent(cx, rec) {
+                    continue;
+                }
                 return Ok(FinalizeExit::BackToAnchor);
             },
             wait @ (Reaction::WaitCapacity | Reaction::WaitLock | Reaction::WaitPaused) => {
@@ -1736,5 +1741,22 @@ mod tests {
         assert_eq!(out, FinalizeExit::ToCredit {
             via_events: false
         });
+    }
+    #[tokio::test(start_paused = true)]
+    async fn a_224_to_the_last_send_allowed_ends_the_step_without_the_anchor_wait() {
+        let d = tempfile::tempdir().unwrap();
+        let store = crate::deposit::store::Store::open(d.path()).unwrap();
+        let mut rec = proved(&store);
+        let (an, mut cx) = plain([aborted_with(224)], 10);
+        cx.send_limit = Some(1);
+        cx.doubt = Some(Arc::new(AtomicBool::new(false)));
+        let ui = crate::deposit::ui::RecordingUi::new(true);
+        // No anchor brings another send: going back to wait for one would
+        // wait for nothing, without an end under `--anchor-timeout-s 0`.
+        let e = finalize(&an, &an, &store, &mut rec, &cx, &witness(), &ui)
+            .await
+            .unwrap_err();
+        assert_eq!(e.exit_code(), ExitCode::CreditRefused, "{e}");
+        assert_eq!(*an.sent.lock().unwrap(), 1);
     }
 }

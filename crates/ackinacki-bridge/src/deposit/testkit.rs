@@ -2693,13 +2693,13 @@ impl World {
         self.voucher_deployed();
     }
 
-    /// The operator's relayer finalized the deposit before this operation
-    /// sent anything; the bridge refused that confirmation and released the
-    /// voucher. This operation's next send is accepted as transaction `fin`,
-    /// and its message to the voucher is still on its way.
+    /// The operator's relayer finalizes the deposit just ahead of this
+    /// operation: from this operation's next send on, the chain shows the
+    /// bridge refusing the relayer's confirmation, and the voucher released.
+    /// The send itself is accepted as transaction `fin`, and its message to
+    /// the voucher is still on its way.
     pub fn a_send_on_its_way_after_somebody_elses_refusal(&self) {
         let (voucher, fields) = self.voucher_and_fields();
-        refused_chain(&self.an, voucher, &fields, 236, 0);
         self.an
             .sends
             .lock()
@@ -2714,8 +2714,28 @@ impl World {
             .lock()
             .unwrap()
             .push_back(Box::new(move |an: &FakeAn| {
+                refused_chain(an, voucher, &fields, 236, 0);
                 sent_to_voucher(an, "fin", voucher, None);
             }));
+    }
+
+    /// The bridge refused a confirmation of the deposit — the one the
+    /// `finalizeDeposit` transaction `fin-r0` led to — and released the
+    /// voucher, and no run of any operation has recorded it.
+    pub fn a_refusal_nobody_recorded(&self) {
+        let (voucher, fields) = self.voucher_and_fields();
+        refused_chain(&self.an, voucher, &fields, 236, 0);
+    }
+
+    /// Operation `op` names `sent` as the transaction of its accepted send,
+    /// or no transaction at all.
+    pub fn accepted_send_on_record(&self, op: &str, sent: Option<&str>) {
+        let store = crate::deposit::store::Store::open(self.state.path()).unwrap();
+        let mut rec = store.load(op).unwrap();
+        let f = rec.finalize.as_mut().expect("an operation that sent");
+        f.accepted = true;
+        f.accepted_tx = sent.map(String::from);
+        store.write(&mut rec).unwrap();
     }
 
     /// The next send gets no answer and changes nothing on the chain.

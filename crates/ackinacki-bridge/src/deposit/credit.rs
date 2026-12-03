@@ -72,6 +72,19 @@ impl Identity {
     }
 }
 
+/// The operation's accepted `finalizeDeposit` whose outcome no run has seen,
+/// as its record names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnSend<'a> {
+    /// No send of the operation is accepted and unaccounted for.
+    None,
+    /// The bridge transaction of the accepted send.
+    Tx(&'a str),
+    /// A send was accepted, and the record does not say in which
+    /// transaction: it cannot be followed to the voucher.
+    Untraced,
+}
+
 /// What one look at the chain says about the credit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Credit {
@@ -550,7 +563,7 @@ pub async fn confirm(
         ui,
         &mut Vec::new(),
         true,
-        None,
+        OwnSend::None,
     )
     .await
 }
@@ -561,11 +574,11 @@ pub async fn confirm(
 /// list is reported again while `resend_pending`: nothing was accepted
 /// since, so the deposit still has to be finalized again. Once a send was
 /// accepted, the index showing that refusal is the index lagging behind the
-/// send, and it is waited out like a credit not visible yet. `accepted_tx` is
-/// the bridge transaction of that accepted send, when the operation recorded
-/// it: a refusal not on the list is then waited out the same way until the
-/// voucher is seen to have handled that send's message — before that it is
+/// send, and it is waited out like a credit not visible yet. `own` is that
+/// accepted send: a refusal not on the list is waited out the same way until
+/// the voucher is seen to have handled the send's message — before that it is
 /// the refusal of somebody else's finalization, and this one may yet be paid.
+/// A send the record names no transaction for is never seen to arrive.
 #[allow(clippy::too_many_arguments)]
 pub async fn confirm_after(
     an: &dyn AnRead,
@@ -580,7 +593,7 @@ pub async fn confirm_after(
     ui: &dyn Ui,
     refused: &mut Vec<String>,
     resend_pending: bool,
-    accepted_tx: Option<&str>,
+    own: OwnSend<'_>,
 ) -> CliResult<CreditInfo> {
     // One attempt per path per round, both bounded by one deadline: a path
     // that keeps failing (or hangs) must neither hide the other's answer nor
@@ -680,17 +693,19 @@ pub async fn confirm_after(
             ) => {
                 let known = refused.contains(&bridge_tx);
                 // A read that fails says nothing: the send counts as on its way.
-                let on_its_way = match accepted_tx {
-                    Some(sent) if !known => !matches!(
-                        tokio::time::timeout_at(
-                            deadline,
-                            reached_voucher(an, sent, &voucher, &voucher_txs)
-                        )
-                        .await,
-                        Ok(Ok(true))
-                    ),
-                    _ => false,
-                };
+                let on_its_way = !known
+                    && match own {
+                        OwnSend::None => false,
+                        OwnSend::Untraced => true,
+                        OwnSend::Tx(sent) => !matches!(
+                            tokio::time::timeout_at(
+                                deadline,
+                                reached_voucher(an, sent, &voucher, &voucher_txs)
+                            )
+                            .await,
+                            Ok(Ok(true))
+                        ),
+                    };
                 let unpaid = !on_its_way
                     && (!known || resend_pending)
                     && matches!(

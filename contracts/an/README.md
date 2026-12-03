@@ -463,12 +463,17 @@ code. So, before paying the deposit by hand, in this order:
    and the next payout starts only after the transaction of this one is
    read. A deposit that has a record already is not paid with a new nonce:
    find out what became of the recorded one first. The bridge takes
-   `mintNonce + 1` and nothing else, so one transaction at most ever used that
-   nonce. While `getNonces()` is still below it, the call did not run, and it
-   is sent again with the same nonce. Otherwise read the owner call that
-   carried it: the recorded payout, and the deposit is settled; or another
-   mint that took the nonce first, and the payout did not run — record the
-   next nonce and send.
+   `mintNonce + 1` and nothing else, so one transaction at most ever moved the
+   counter to that nonce. Calls that carry it can be many: a call that aborted
+   left the counter where it was, and the next call took the same number. So a
+   call with the right arguments proves no payout, and a call that failed is
+   no reason to pay again. While `getNonces()` is still below the recorded
+   nonce, no call with it ran to the end, and it is sent again with the same
+   nonce. Otherwise find the one bridge transaction that did not abort and
+   moved `mintNonce` to it, and read what it paid: the currency, the amount
+   and the recipient of the transfer it sent, and the `chainId` of its call.
+   If that is the recorded payout, the deposit is settled. If it is another
+   mint, the payout did not run: record the next nonce and send.
 
 Only then, for USDC, the owner settles it with `mintAndSendBridged(recipient,
 value, nonce, chainId)`, which credits the deposit's source chain as well as

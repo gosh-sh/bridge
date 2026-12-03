@@ -447,6 +447,21 @@ code. So, before paying the deposit by hand, in this order:
    its `DepositFinalized` events (external messages to `:…026b`) carries the
    deposit's `chainId`, `contractAddr` and `depositId`. If one does, the
    deposit is paid and there is nothing left to settle.
+4. Then rule out a payout made by hand already. The owner's mint emits
+   `UsdcMinted(recipient, value)`, which names neither the deposit nor the
+   nonce, so step 3 does not see an earlier manual payout: one whose answer
+   was lost, or one another operator made from the same exit 37 report. Keep
+   one record for everybody who holds the owner key, keyed by the deposit's
+   `(chainId, contractAddr, depositId)`, and write the nonce into it before the
+   call is sent — `getNonces()` gives the last one used, and the call takes the
+   next. A deposit that has a record already is not paid with a new nonce:
+   find out what became of the recorded one first. The bridge takes
+   `mintNonce + 1` and nothing else, so one transaction at most ever used that
+   nonce. While `getNonces()` is still below it, the call did not run, and it
+   is sent again with the same nonce. Otherwise read the owner call that
+   carried it: the recorded payout, and the deposit is settled; or another
+   mint that took the nonce first, and the payout did not run — record the
+   next nonce and send.
 
 Only then, for USDC, the owner settles it with `mintAndSendBridged(recipient,
 value, nonce, chainId)`, which credits the deposit's source chain as well as
@@ -456,7 +471,7 @@ and EIP-155 chain id exactly, once. A second call, a wrong amount, or a mint
 for a deposit that is finalized as well, credits bridged inventory the EVM
 treasury does not hold. For NACKL no call pays it out —
 `mintAndSendTokenBridged` refuses id 1 — so the locked NACKL is released only
-by new bridge code; the three steps apply to it all the same.
+by new bridge code; the first three steps apply to it all the same.
 
 ### Which EVM bridge pays a withdrawal
 

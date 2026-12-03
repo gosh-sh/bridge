@@ -139,11 +139,14 @@ pub(crate) fn refused_in_doubt(op: &str, stage: Stage) -> CliError {
 }
 
 /// A send the bridge refused before accept ran nothing. With no earlier
-/// send in doubt, every send so far is known to have ended without a credit.
-fn settle(rec: &mut OpRecord, earlier_in_doubt: bool) {
-    if !earlier_in_doubt {
+/// send without an answer, every send so far is known to have ended without
+/// a credit — but for the accepted one whose outcome no run has seen, when
+/// there is one (`unconfirmed`): that one stays out of the count, and the
+/// record's `accepted` goes on saying so.
+fn settle(rec: &mut OpRecord, earlier_unanswered: bool, unconfirmed: bool) {
+    if !earlier_unanswered {
         if let Some(f) = rec.finalize.as_mut() {
-            f.settled_sends = f.sends;
+            f.settled_sends = f.sends.saturating_sub(u32::from(unconfirmed));
         }
     }
 }
@@ -378,6 +381,16 @@ async fn attempts(
             || voucher
                 .as_ref()
                 .is_some_and(|v| v.status == AccStatus::Active);
+        // After the look for a deposit finalized already, and before the
+        // pause flag is read or waited out: with the sends spent, neither
+        // could bring anything but this same exit.
+        if !finalized && spent(cx, rec) {
+            return Err(if doubtful() {
+                refused_in_doubt(&op, Stage::Finalize)
+            } else {
+                refused_again(&op)
+            });
+        }
         let paused = !finalized
             && until(ui, "reading the bridge pause flag", deadline, || {
                 is_paused(an, cx.bridge)
@@ -406,16 +419,6 @@ async fn attempts(
                 via_events,
             } => Some(via_events),
         };
-        // After the look for a deposit finalized already, and before the
-        // wait for a pause: with the sends spent, the end of the pause would
-        // only bring this same exit.
-        if spent(cx, rec) {
-            return Err(if doubtful() {
-                refused_in_doubt(&op, Stage::Finalize)
-            } else {
-                refused_again(&op)
-            });
-        }
         let Some(via_events) = via_events else {
             // The deadline around the whole step ends this wait.
             ui.status("the bridge is paused by its owner; deposits finalize once it is lifted");
@@ -495,7 +498,7 @@ async fn attempts(
             // this send; an earlier one may still be unindexed.
             Reaction::BackToAnchor => {
                 in_doubt.store(earlier, Ordering::SeqCst);
-                settle(rec, unsettled);
+                settle(rec, earlier, unconfirmed);
                 note(store, rec, ui);
                 // With the sends spent no anchor brings another send: the
                 // look for a deposit finalized already, then the exit.
@@ -506,7 +509,7 @@ async fn attempts(
             },
             wait @ (Reaction::WaitCapacity | Reaction::WaitLock | Reaction::WaitPaused) => {
                 in_doubt.store(earlier, Ordering::SeqCst);
-                settle(rec, unsettled);
+                settle(rec, earlier, unconfirmed);
                 note(store, rec, ui);
                 // With the sends spent there is nothing to wait for: the
                 // look for a deposit finalized already, then the exit.
@@ -532,7 +535,7 @@ async fn attempts(
                 hint,
             } => {
                 in_doubt.store(earlier, Ordering::SeqCst);
-                settle(rec, unsettled);
+                settle(rec, earlier, unconfirmed);
                 note(store, rec, ui);
                 return Err(CliError::deposit(
                     ExitCode::FinalizeRefused,
@@ -546,7 +549,7 @@ async fn attempts(
                 message,
             } => {
                 in_doubt.store(earlier, Ordering::SeqCst);
-                settle(rec, unsettled);
+                settle(rec, earlier, unconfirmed);
                 note(store, rec, ui);
                 return Err(not_sent(
                     &op,
@@ -1758,5 +1761,46 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.exit_code(), ExitCode::CreditRefused, "{e}");
         assert_eq!(*an.sent.lock().unwrap(), 1);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn a_send_refused_before_accept_is_settled_while_an_accepted_one_is_unconfirmed() {
+        use crate::deposit::refusals::FinalizeSend;
+        let d = tempfile::tempdir().unwrap();
+        let store = crate::deposit::store::Store::open(d.path()).unwrap();
+        // An earlier run's send was accepted, and nobody saw what it came to.
+        let mut rec = finalizing(&store);
+        let (an, mut cx) = plain(
+            [FinalizeSend::Rejected {
+                exit_code: Some(236),
+                message: "the lock is short".into(),
+            }],
+            10,
+        );
+        cx.doubt = Some(Arc::new(AtomicBool::new(false)));
+        let ui = crate::deposit::ui::RecordingUi::new(true);
+        let e = finalize(&an, &an, &store, &mut rec, &cx, &witness(), &ui)
+            .await
+            .unwrap_err();
+        assert_eq!(e.exit_code(), ExitCode::CreditUnconfirmed, "{e}");
+        // The refused send is over; the accepted one is the only one left out.
+        let f = store.load(&rec.op_id).unwrap().finalize.unwrap();
+        assert_eq!((f.sends, f.settled_sends, f.accepted), (2, 1, true));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_spent_sends_end_the_step_before_the_pause_flag_is_read() {
+        let d = tempfile::tempdir().unwrap();
+        let store = crate::deposit::store::Store::open(d.path()).unwrap();
+        let (mut rec, an, cx) = at_the_limit(&store);
+        // The node stops answering the pause flag, and the step has no deadline.
+        an.failing_getters.lock().unwrap().insert("isPaused".into());
+        let ui = crate::deposit::ui::RecordingUi::new(true);
+        let proof = witness();
+        let step = finalize(&an, &an, &store, &mut rec, &cx, &proof, &ui);
+        let e = tokio::time::timeout(Duration::from_secs(86_400), step)
+            .await
+            .expect("the step ends without the pause flag")
+            .unwrap_err();
+        assert_eq!(e.exit_code(), ExitCode::CreditRefused, "{e}");
     }
 }

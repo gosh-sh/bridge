@@ -1850,6 +1850,43 @@ async fn walk(
                     look,
                 )
                 .await;
+                // A refusal no run recorded — the run that sent stopped
+                // before the bridge answered, or somebody else's finalization
+                // was refused — is looked for before the first send, so that
+                // the sends after it are counted.
+                let refused_before = if already.is_none() && send_limit.is_none() {
+                    let read =
+                        credit::by_voucher(d.an.as_ref(), voucher, cx.bridge_acc, &check.identity);
+                    match once(look, read).await {
+                        Some(Credit::Refused {
+                            bridge_tx, ..
+                        }) => Some(bridge_tx),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                // Step 9 puts such a refusal on record and settles the send it
+                // belongs to. It cannot do that for an accepted send the
+                // record names no transaction for — it would wait for that
+                // send for good — so there the refusal goes on record here,
+                // for the limit alone, and whether that send was the refused
+                // one stays unknown.
+                let untraced = rec
+                    .finalize
+                    .as_ref()
+                    .filter(|f| f.accepted && f.accepted_tx.is_none())
+                    .map(|f| f.sends);
+                if let (Some(bridge_tx), Some(sends)) = (&refused_before, untraced) {
+                    if !refused.contains(bridge_tx) {
+                        refused.push(bridge_tx.clone());
+                    }
+                    if let Some(f) = rec.finalize.as_mut() {
+                        f.refused_txs.clone_from(&refused);
+                    }
+                    persist(store, rec)?;
+                    send_limit = Some(sends.saturating_add(REFINALIZATIONS_PER_RUN));
+                }
                 match already {
                     // Step 9 reads it again and answers for it: exit 0 or 37.
                     Some(via_events) => {
@@ -1858,32 +1895,7 @@ async fn walk(
                             via_events,
                         }
                     },
-                    // A refusal no run recorded — the run that sent stopped
-                    // before the bridge answered, or somebody else's
-                    // finalization was refused — is looked for before the
-                    // first send: step 9 puts it on record, and the sends
-                    // after it are counted. An accepted send the record names
-                    // no transaction for is left to step 8: step 9 could not
-                    // tell that refusal from somebody else's.
-                    None if send_limit.is_none()
-                        && !rec
-                            .finalize
-                            .as_ref()
-                            .is_some_and(|f| f.accepted && f.accepted_tx.is_none())
-                        && matches!(
-                            once(
-                                look,
-                                credit::by_voucher(
-                                    d.an.as_ref(),
-                                    voucher,
-                                    cx.bridge_acc,
-                                    &check.identity
-                                )
-                            )
-                            .await,
-                            Some(Credit::Refused { .. })
-                        ) =>
-                    {
+                    None if refused_before.is_some() && untraced.is_none() => {
                         board.skip(StepId::Finalize, REFUSED_BEFORE);
                         Phase::Credit {
                             via_events: false,
@@ -4577,6 +4589,63 @@ mod tests {
         ends_refused(&w, &op).await;
         assert_eq!(*w.an.sent.lock().unwrap(), 2);
         assert_eq!(finalize_record(&w, &op).refused_txs, ["btx-r0"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_in_the_vouchers_history_limits_the_sends_after_an_untraced_accepted_send() {
+        let mut w = World::healthy();
+        let op = w.finalizing_operation();
+        w.accepted_send_on_record(&op, None);
+        w.a_refusal_nobody_recorded();
+        w.every_send_refused_before_accept();
+        let target = OpRef::Op(op.clone());
+        let mut p = w.params(RunMode::Resume {
+            target: target.clone(),
+            tx_hash: None,
+        });
+        p.anchor_timeout = None;
+        let d = w.deps();
+        let e = tokio::time::timeout(Duration::from_secs(86_400), resume(&p, &d, &target, None))
+            .await
+            .expect("the run ends without a deadline on step 8")
+            .unwrap_err();
+        // Whether the refused confirmation was the accepted send's is not
+        // known, so neither is "nothing was paid".
+        assert_eq!(e.exit_code(), ExitCode::CreditUnconfirmed, "{e}");
+        assert_eq!(*w.an.sent.lock().unwrap(), 2);
+        let f = finalize_record(&w, &op);
+        assert_eq!(f.refused_txs, ["btx-r0"]);
+        assert!(f.accepted);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_send_refused_before_accept_leaves_no_doubt_once_the_accepted_one_is_refused() {
+        let mut w = World::healthy();
+        let op = w.finalizing_operation();
+        w.accepted_send_on_record(&op, Some("fin-r0"));
+        w.every_send_refused_before_accept();
+        // The accepted send's confirmation is not visible yet: this run
+        // sends again, gets 236 until its time is out, and ends with 34.
+        let target = OpRef::Op(op.clone());
+        let mut p = w.params(RunMode::Resume {
+            target: target.clone(),
+            tx_hash: None,
+        });
+        p.anchor_timeout = Some(Duration::from_secs(100));
+        let e = resume(&p, &w.deps(), &target, None).await.unwrap_err();
+        assert_eq!(e.exit_code(), ExitCode::CreditUnconfirmed, "{e}");
+        let sent = *w.an.sent.lock().unwrap();
+        assert!(sent >= 1, "{sent}");
+        let f = finalize_record(&w, &op);
+        assert_eq!(
+            (f.sends, f.settled_sends, f.accepted),
+            (sent + 1, sent, true)
+        );
+        // Now the chain shows that confirmation refused. Every send has its
+        // outcome: two more, and "nothing was paid".
+        w.a_refusal_nobody_recorded();
+        ends_refused(&w, &op).await;
+        assert_eq!(*w.an.sent.lock().unwrap(), sent + 2);
     }
 
     fn some_deposit() -> Identity {

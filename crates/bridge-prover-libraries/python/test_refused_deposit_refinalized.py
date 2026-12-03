@@ -236,8 +236,37 @@ def chain_in_use() -> list:
     return found
 
 
+def account(address: str):
+    """The account as `tvm-cli -j account` answers it, or `None` for one that does not exist.
+    `tvm-cli` reports both a missing account and a failed read as `{"Error": ...}`; the missing
+    one says `Not found`. Any other error is a read that failed, not an account that is gone."""
+    out = common.get_account(address)
+    if isinstance(out, dict) and "Error" not in out:
+        return out
+    if isinstance(out, dict) and "Not found" in str(out["Error"]):
+        return None
+    raise Unread(f"account {address} answered {out!r}")
+
+
+def is_active(address: str) -> bool:
+    return (account(address) or {}).get("acc_type") == "Active"
+
+
 def nackl_of(address: str) -> int:
-    return int(((common.get_account(address) or {}).get("ecc_balance") or {}).get(str(NACKL_ID), 0))
+    return int(((account(address) or {}).get("ecc_balance") or {}).get(str(NACKL_ID), 0))
+
+
+def read(fn):
+    """`fn()`, asked again while the network cannot be read, for SETTLE_TIMEOUT_SECS at most.
+    Unlike `wait_for`, a value that is false or zero is an answer."""
+    deadline = time.time() + SETTLE_TIMEOUT_SECS
+    while True:
+        try:
+            return fn()
+        except Unread as e:
+            if time.time() >= deadline:
+                fail(f"the network could not be read within {SETTLE_TIMEOUT_SECS:.0f} s: {e}")
+            time.sleep(3)
 
 
 def deposit_hash(deposit_id: int) -> int:
@@ -390,7 +419,7 @@ def refusal_of(gql: be.GqlClient, bridge_tx: str, voucher: str):
 
 def lock(msig: str, msig_keys: str, amount: int):
     """The multisig locks `amount` NACKL on the bridge for the test chain."""
-    before = locked()
+    before = read(locked)
     result = common.call_contract(msig, MSIG_ABI, msig_keys, "sendTransaction", {
         "dest": USDC_BRIDGE_ADDRESS_LEGACY,
         "value": "1000000000",
@@ -437,7 +466,7 @@ def main():
     if not answers:
         raise SystemExit(f"GraphQL at {GRAPHQL_URL} does not answer with the network's blocks")
     wait_for(f"USDCBridge active at {USDC_BRIDGE_ADDRESS}",
-             lambda: common.is_account_active(USDC_BRIDGE_ADDRESS), BRIDGE_READY_TIMEOUT_SECS)
+             lambda: is_active(USDC_BRIDGE_ADDRESS), BRIDGE_READY_TIMEOUT_SECS)
     tracer.log(f"  USDCBridge {bridge_getter('getVersion', {})}")
     if USDC_BRIDGE_KEY_PATH_OVERRIDE is None:
         materialize_usdc_bridge_key_from_node_config(tracer, PROVER_DIR, USDC_BRIDGE_KEY_PATH)
@@ -485,15 +514,16 @@ def main():
     paid = refused = None
     for attempt in range(RACE_ATTEMPTS):
         tracer.log_phase(f"Two deposits finalized at the same moment (attempt {attempt + 1} of {RACE_ATTEMPTS})")
-        if locked() != LOCK:
-            lock(msig, msig_keys, LOCK - locked())
+        left = read(locked)
+        if left != LOCK:
+            lock(msig, msig_keys, LOCK - left)
         pair = [Deposit(2 * attempt + 1, FIRST, recipient, zero_key),
                 Deposit(2 * attempt + 2, SECOND, recipient, zero_key)]
         for d in pair:
             owner_call("setAcceptedBlockHash", {"chainId": str(CHAIN), "blockHash": d.block_hash,
                                                 "accepted": True})
         wait_for("both blocks accepted", lambda: all(accepted(d.block_hash) for d in pair))
-        held = nackl_of(msig)
+        held = read(lambda: nackl_of(msig))
         answers = finalize_together(pair)
         for d, a in zip(pair, answers):
             tracer.log(f"  {d.name()}: {'accepted' if common.is_ok(a) else a}")
@@ -504,15 +534,16 @@ def main():
             fail("both deposits were refused before accept although each fits the lock")
         # Exactly one of them is paid either way: the lock holds one and not both.
         wait_for("one deposit paid", lambda: nackl_of(msig) - held in (FIRST, SECOND))
-        got = nackl_of(msig) - held
+        got = read(lambda: nackl_of(msig)) - held
         paid, other = (pair[0], pair[1]) if got == FIRST else (pair[1], pair[0])
         sent = answers[pair.index(other)]
-        if locked() != LOCK - paid.amount:
-            fail(f"{paid.name()} was paid, but {locked()} is locked, not {LOCK - paid.amount}")
+        left = read(locked)
+        if left != LOCK - paid.amount:
+            fail(f"{paid.name()} was paid, but {left} is locked, not {LOCK - paid.amount}")
         if late:
             tracer.log(f"  the sends did not overlap: {other.name()} was refused before accept, "
                        "no voucher was deployed; again with new deposits")
-            if common.is_account_active(other.voucher):
+            if read(lambda: is_active(other.voucher)):
                 fail(f"{other.name()} was refused before accept, yet its voucher {other.voucher} exists")
             continue
         # The event of this deposit and no other: followed from its own finalizeDeposit.
@@ -526,37 +557,38 @@ def main():
 
     tracer.log_phase(f"{refused.name()} was refused and its voucher released")
     wait_for(f"the released voucher {refused.voucher} gone",
-             lambda: not common.is_account_active(refused.voucher))
-    if not common.is_account_active(paid.voucher):
+             lambda: not is_active(refused.voucher))
+    if not read(lambda: is_active(paid.voucher)):
         fail(f"the voucher {paid.voucher} of the paid {paid.name()} is gone too")
-    held, lock_left = nackl_of(msig), locked()
+    held, lock_left = read(lambda: nackl_of(msig)), read(locked)
     tracer.log(f"  nothing paid for it; {lock_left} locked, it needs {refused.amount}")
 
     tracer.log_phase("finalizeDeposit while the lock is short")
     answer = refused.finalize()
     if not refused_before_accept(answer):
         fail(f"expected {ERR_CHAIN_BALANCE_EXCEEDED} before accept, got {answer}")
-    if common.is_account_active(refused.voucher):
+    if read(lambda: is_active(refused.voucher)):
         fail("a finalizeDeposit refused before accept deployed a voucher")
 
     tracer.log_phase(f"The multisig locks the missing {(refused.amount - lock_left) // NACKL} NACKL")
     lock(msig, msig_keys, refused.amount - lock_left)
-    held = nackl_of(msig)
+    held = read(lambda: nackl_of(msig))
 
     tracer.log_phase("The same proof is finalized again")
     answer = refused.finalize()
     if not common.is_ok(answer):
         fail(f"finalizeDeposit of the released deposit: {answer}")
     wait_for(f"{refused.name()} paid", lambda: nackl_of(msig) - held == refused.amount)
-    wait_for("its voucher deployed again and kept", lambda: common.is_account_active(refused.voucher))
-    if locked() != 0:
-        fail(f"{locked()} NACKL still locked after both deposits were paid")
+    wait_for("its voucher deployed again and kept", lambda: is_active(refused.voucher))
+    left = read(locked)
+    if left != 0:
+        fail(f"{left} NACKL still locked after both deposits were paid")
 
     tracer.log_phase("One more finalizeDeposit of the paid deposit")
     # With nothing locked the bridge would refuse it before accept (236) and prove nothing
     # about the voucher: lock its amount again, so the send reaches the existing voucher.
     lock(msig, msig_keys, refused.amount)
-    held = nackl_of(msig)
+    held = read(lambda: nackl_of(msig))
     answer = refused.finalize()
     if not common.is_ok(answer):
         fail(f"a repeated finalizeDeposit must end at the existing voucher, got {answer}")
@@ -571,7 +603,7 @@ def main():
     # aborted transaction sends no confirmation — the bridge has nothing to pay or refuse.
     if outcome.get("aborted") is not True:
         fail(f"the existing voucher ran the repeated deploy: transaction {outcome}")
-    if nackl_of(msig) != held or locked() != refused.amount:
+    if read(lambda: nackl_of(msig)) != held or read(locked) != refused.amount:
         fail("a repeated finalizeDeposit of a paid deposit changed the books")
 
     tracer.log_phase("PASS — a refused deposit loses its voucher, is finalized again and is paid once")

@@ -2727,6 +2727,16 @@ impl World {
         refused_chain(&self.an, voucher, &fields, 236, 0);
     }
 
+    /// As [`World::a_refusal_nobody_recorded`], from `after` of the test's
+    /// clock on.
+    pub fn a_refusal_nobody_recorded_after(&self, after: std::time::Duration) {
+        let (voucher, fields) = self.voucher_and_fields();
+        self.later(
+            after,
+            Box::new(move |an: &FakeAn| refused_chain(an, voucher, &fields, 236, 0)),
+        );
+    }
+
     /// Operation `op` names `sent` as the transaction of its accepted send,
     /// or no transaction at all.
     pub fn accepted_send_on_record(&self, op: &str, sent: Option<&str>) {
@@ -2734,7 +2744,7 @@ impl World {
         let mut rec = store.load(op).unwrap();
         let f = rec.finalize.as_mut().expect("an operation that sent");
         f.accepted = true;
-        f.accepted_tx = sent.map(String::from);
+        f.accepted_txs = sent.map(String::from).into_iter().collect();
         store.write(&mut rec).unwrap();
     }
 
@@ -2908,7 +2918,7 @@ impl World {
             accepted: false,
             refused_txs: vec![],
             settled_sends: 0,
-            accepted_tx: None,
+            accepted_txs: vec![],
         });
         r.deposit = Some(info);
         r.anchor_writer = Some("owner".into());

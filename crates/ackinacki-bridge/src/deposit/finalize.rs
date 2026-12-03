@@ -21,10 +21,10 @@ use serde_json::json;
 use crate::{
     deposit::{
         an::{AccStatus, AccountInfo, AnRead, AnSend},
-        credit::{finalized_event, Identity},
+        credit::{by_voucher, finalized_event, Credit, Identity},
         identity::BRIDGE_ABI,
         refusals::{react, FinalizeSend, Reaction},
-        retry::{base_delay, jittered, until},
+        retry::{base_delay, jittered, once, until},
         store::{FinalizeInfo, OpRecord, OpStage, Store},
         ui::Ui,
     },
@@ -78,7 +78,7 @@ pub fn pre_send(
 }
 
 /// Where the run goes after step 8.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FinalizeExit {
     /// Step 9; with `via_events` only the bridge's events can confirm it.
     ToCredit {
@@ -87,6 +87,13 @@ pub enum FinalizeExit {
     },
     /// The bridge does not know the anchored block: back to step 6.
     BackToAnchor,
+    /// Between two sends the voucher's history showed a refused confirmation
+    /// that the operation has not recorded: the caller puts it on record,
+    /// and the sends after it are counted.
+    RefusedMeanwhile {
+        /// The bridge transaction that refused.
+        bridge_tx: String,
+    },
 }
 
 /// What step 8 needs to know about the deposit and the bridge.
@@ -182,6 +189,23 @@ fn refused_again(op: &str) -> CliError {
              the bridge still holds less NACKL locked for the chain than the deposit (236), or \
              refused the confirmation again. Nothing was paid and nothing is lost. Continue with \
              --resume {op} once the bridge has room for it: that sends finalizeDeposit again."
+        ),
+    )
+}
+
+/// The sends allowed after a refused confirmation are spent, and the
+/// bridge's events could not be read: somebody else may have got the deposit
+/// paid since, so this is exit 34 and never "nothing was paid".
+fn spent_unread(op: &str) -> CliError {
+    CliError::deposit(
+        ExitCode::CreditUnconfirmed,
+        Stage::Finalize,
+        Some(op),
+        format!(
+            "the Acki Nacki bridge refused to pay this deposit when its voucher confirmed it, the \
+             finalizeDeposit sent again since did not get it paid, and the bridge's events could \
+             not be read after that: whether somebody has finalized the deposit since is not \
+             known. Continue with --resume {op}"
         ),
     )
 }
@@ -385,11 +409,27 @@ async fn attempts(
         // pause flag is read or waited out: with the sends spent, neither
         // could bring anything but this same exit.
         if !finalized && spent(cx, rec) {
-            return Err(if doubtful() {
-                refused_in_doubt(&op, Stage::Finalize)
+            // "Nothing was paid" needs the bridge's events too: the node can
+            // go on showing no voucher after somebody else got the deposit
+            // paid. With the code moved they were read above; otherwise one
+            // bounded read, and a read that fails leaves it unknown.
+            let event = if moved {
+                Some(None)
             } else {
-                refused_again(&op)
-            });
+                once(
+                    deadline,
+                    finalized_event(an, cx.bridge, &cx.identity, cx.not_before),
+                )
+                .await
+            };
+            return match event {
+                Some(Some(_)) => Ok(FinalizeExit::ToCredit {
+                    via_events: true,
+                }),
+                Some(None) if doubtful() => Err(refused_in_doubt(&op, Stage::Finalize)),
+                Some(None) => Err(refused_again(&op)),
+                None => Err(spent_unread(&op)),
+            };
         }
         let paused = !finalized
             && until(ui, "reading the bridge pause flag", deadline, || {
@@ -451,7 +491,7 @@ async fn attempts(
                 accepted: false,
                 refused_txs,
                 settled_sends: 0,
-                accepted_tx: None,
+                accepted_txs: vec![],
             });
         }
         if let Some(f) = rec.finalize.as_mut() {
@@ -476,13 +516,19 @@ async fn attempts(
                 // credited is step 9's question. An earlier one stays in doubt.
                 in_doubt.store(earlier, Ordering::SeqCst);
                 if let Some(f) = rec.finalize.as_mut() {
+                    // An accepted send nobody saw the outcome of stays on
+                    // the list: the bridge accepting this one says nothing
+                    // of what that one came to.
+                    if !f.accepted {
+                        f.accepted_txs.clear();
+                    }
                     f.accepted = true;
-                    f.accepted_tx = match &outcome {
-                        FinalizeSend::Executed {
-                            tx_id, ..
-                        } => Some(tx_id.clone()),
-                        _ => None,
-                    };
+                    if let FinalizeSend::Executed {
+                        tx_id, ..
+                    } = &outcome
+                    {
+                        f.accepted_txs.push(tx_id.clone());
+                    }
                 }
                 if let Err(e) = store.write(rec) {
                     ui.warn(&format!(
@@ -514,6 +560,20 @@ async fn attempts(
                 // With the sends spent there is nothing to wait for: the
                 // look for a deposit finalized already, then the exit.
                 if !spent(cx, rec) {
+                    // Before any refusal is on record this wait has no end
+                    // of its own. A confirmation refused meanwhile — the
+                    // relayer's, say — gives it one: the caller records it.
+                    if cx.send_limit.is_none() {
+                        let history = by_voucher(an, cx.voucher, cx.bridge, &cx.identity);
+                        if let Some(Credit::Refused {
+                            bridge_tx, ..
+                        }) = once(deadline, history).await
+                        {
+                            return Ok(FinalizeExit::RefusedMeanwhile {
+                                bridge_tx,
+                            });
+                        }
+                    }
                     ui.status(match wait {
                         Reaction::WaitCapacity => {
                             "the source chain's TVL cap is reached; waiting for withdrawals before \
@@ -911,7 +971,7 @@ mod tests {
         assert_eq!(back.stage, OpStage::Finalizing);
         let f = back.finalize.unwrap();
         assert!(f.accepted, "a resume must still say sent");
-        assert_eq!(f.accepted_tx.as_deref(), Some("t"));
+        assert_eq!(f.accepted_txs, ["t"]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1402,7 +1462,7 @@ mod tests {
             accepted: true,
             refused_txs: vec![],
             settled_sends: 0,
-            accepted_tx: None,
+            accepted_txs: vec![],
         });
         store.write(&mut rec).unwrap();
         rec
@@ -1561,7 +1621,7 @@ mod tests {
             accepted: false,
             refused_txs: vec!["r".into()],
             settled_sends: 0,
-            accepted_tx: None,
+            accepted_txs: vec![],
         });
         store.write(&mut rec).unwrap();
         let (an, cx) = plain(
@@ -1802,5 +1862,66 @@ mod tests {
             .expect("the step ends without the pause flag")
             .unwrap_err();
         assert_eq!(e.exit_code(), ExitCode::CreditRefused, "{e}");
+    }
+    #[tokio::test(start_paused = true)]
+    async fn a_deposit_paid_meanwhile_is_seen_in_the_events_before_the_spent_sends_say_unpaid() {
+        use crate::deposit::{credit::DEPOSIT_FINALIZED_DST, testkit::msg};
+        let d = tempfile::tempdir().unwrap();
+        let store = crate::deposit::store::Store::open(d.path()).unwrap();
+        let (mut rec, an, cx) = at_the_limit(&store);
+        // The node still shows no voucher, and the bridge's event is there.
+        let i = ident();
+        an.bodies.lock().unwrap().insert(
+            "B-ev".into(),
+            (
+                "DepositFinalized".into(),
+                serde_json::json!({
+                    "depositId": i.deposit_id.to_string(),
+                    "contractAddr": i.contract.to_string(),
+                    "dappId": "0",
+                    "chainId": i.chain_id.to_string(),
+                    "amount": i.amount.to_string(),
+                    "anAccount": format!("0x{}", hex::encode(i.account)),
+                }),
+            ),
+        );
+        an.ext_out
+            .lock()
+            .unwrap()
+            .entry([0x1a; 32])
+            .or_default()
+            .push(msg(
+                "ev",
+                "ExtOut",
+                &format!("0:{}", hex::encode([0x1a; 32])),
+                DEPOSIT_FINALIZED_DST,
+                Some("B-ev"),
+            ));
+        let ui = crate::deposit::ui::RecordingUi::new(true);
+        let out = finalize(&an, &an, &store, &mut rec, &cx, &witness(), &ui)
+            .await
+            .unwrap();
+        assert_eq!(out, FinalizeExit::ToCredit {
+            via_events: true
+        });
+        assert_eq!(*an.sent.lock().unwrap(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_spent_sends_with_events_that_cannot_be_read_are_exit_34() {
+        let d = tempfile::tempdir().unwrap();
+        let store = crate::deposit::store::Store::open(d.path()).unwrap();
+        let (mut rec, an, cx) = at_the_limit(&store);
+        an.fail_ext_messages.store(true, Ordering::SeqCst);
+        let ui = crate::deposit::ui::RecordingUi::new(true);
+        let proof = witness();
+        let step = finalize(&an, &an, &store, &mut rec, &cx, &proof, &ui);
+        let e = tokio::time::timeout(Duration::from_secs(86_400), step)
+            .await
+            .expect("one bounded read of the events, not a wait for them")
+            .unwrap_err();
+        // Somebody else may have got it paid: "nothing was paid" is not known.
+        assert_eq!(e.exit_code(), ExitCode::CreditUnconfirmed, "{e}");
+        assert!(e.to_string().contains("events could not be read"), "{e}");
     }
 }

@@ -109,11 +109,12 @@ pub struct FinalizeInfo {
     /// may still execute.
     #[serde(default)]
     pub settled_sends: u32,
-    /// The bridge transaction of the accepted `finalizeDeposit` whose outcome
-    /// no run has seen yet. A refusal counts as this send's only once the
-    /// voucher is seen to have handled this transaction's message.
+    /// The bridge transactions of the accepted `finalizeDeposit` sends whose
+    /// outcome no run has seen yet. A refusal counts as theirs only once the
+    /// voucher is seen to have handled the message of every one of them: the
+    /// bridge accepting a second send says nothing of what the first came to.
     #[serde(default)]
-    pub accepted_tx: Option<String>,
+    pub accepted_txs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -615,7 +616,7 @@ mod tests {
             accepted: true,
             refused_txs: vec![],
             settled_sends: 0,
-            accepted_tx: None,
+            accepted_txs: vec![],
         });
         assert!(!r.is_unresolved(), "Finalizing does not block new deposits");
     }

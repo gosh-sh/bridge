@@ -78,8 +78,8 @@ impl Identity {
 pub enum OwnSend<'a> {
     /// No send of the operation is accepted and unaccounted for.
     None,
-    /// The bridge transaction of the accepted send.
-    Tx(&'a str),
+    /// The bridge transactions of the accepted sends.
+    Tx(&'a [String]),
     /// A send was accepted, and the record does not say in which
     /// transaction: it cannot be followed to the voucher.
     Untraced,
@@ -697,14 +697,20 @@ pub async fn confirm_after(
                     && match own {
                         OwnSend::None => false,
                         OwnSend::Untraced => true,
-                        OwnSend::Tx(sent) => !matches!(
-                            tokio::time::timeout_at(
-                                deadline,
-                                reached_voucher(an, sent, &voucher, &voucher_txs)
-                            )
-                            .await,
-                            Ok(Ok(true))
-                        ),
+                        OwnSend::Tx(sent) => {
+                            let mut arrived = true;
+                            for tx in sent {
+                                let reached = reached_voucher(an, tx, &voucher, &voucher_txs);
+                                arrived = matches!(
+                                    tokio::time::timeout_at(deadline, reached).await,
+                                    Ok(Ok(true))
+                                );
+                                if !arrived {
+                                    break;
+                                }
+                            }
+                            !arrived
+                        },
                     };
                 let unpaid = !on_its_way
                     && (!known || resend_pending)

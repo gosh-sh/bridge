@@ -157,6 +157,9 @@ pub trait IAckiNacki: Send + Sync {
         Err(AckiNackiError::NotImplemented)
     }
 
+    /// One page of the account's events, its external outbound messages, the
+    /// newest before the cursor `before`: both forms a node writes, `ExtOut`
+    /// and `ExtOutV2`.
     async fn get_ext_out_page(
         &self,
         _address: &ExtendedAddress,

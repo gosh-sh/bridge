@@ -803,11 +803,20 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
     }
 
     /// A read of what a recorded send led to failed: the error ends the tick,
-    /// and the deposit is put back in memory by its delay, and no sooner than
+    /// and the deposit is put back by its delay, and no sooner than
     /// [`IN_DOUBT_WAIT_SECS`], so that a deposit whose reads keep failing does
-    /// not take every retry turn. The recorded send stays open.
+    /// not take every retry turn. The wait is saved, so a restart keeps it; if
+    /// saving fails, it holds in memory and the read's error still ends the
+    /// tick. The recorded send stays open.
     fn back_off(&mut self, event: &DepositEvent, e: RelayerError) -> RelayerError {
         self.defer(event, IN_DOUBT_WAIT_SECS);
+        if let Err(save) = self.persist_state() {
+            warn!(
+                deposit_id = event.deposit_id,
+                error = %save,
+                "saving the wait after a failed read of a wallet send failed",
+            );
+        }
         e
     }
 

@@ -1220,6 +1220,47 @@ async fn a_reconciliation_that_errs_blocks_further_sends_for_that_deposit_only()
     assert!(r.state().parked_deposit_ids.is_empty());
 }
 
+/// A read of what a send led to that fails puts the deposit off for 30
+/// seconds on disk as well: a restart does not read it again sooner. Both
+/// reads are covered, the one right after the send and the reconciliation of
+/// the recorded send.
+#[tokio::test]
+async fn a_failed_read_of_a_send_keeps_its_wait_across_a_restart() {
+    let stand = Stand::with_deposits([deposit(0, WALLET_LOG)]);
+    let io = Arc::new(FakeWalletIo::new(WALLET_A));
+    io.answer_send(accepted())
+        .answer_await_sent(Err("the index is down"));
+    io.answer_wallet_tx(Err("the index is down"));
+    let held = || stand.on_disk().outstanding(0).unwrap().retry_after_unix;
+    let mut r = stand.sending(&io, CAP);
+    let e = r.tick().await.unwrap_err();
+    assert!(e.to_string().contains("the index is down"), "{e}");
+    assert_eq!(io.sent_message_ids(), [message_id(1)]);
+    assert!(held() >= NOW + 30, "{}", held());
+
+    drop(r);
+    let mut r = stand.sending(&io, CAP);
+    let calls = io.calls().len();
+    stand.advance(29);
+    r.tick().await.unwrap();
+    assert_eq!(io.calls().len(), calls, "{:?}", io.calls());
+
+    stand.advance(1);
+    let e = r.tick().await.unwrap_err();
+    assert!(e.to_string().contains("the index is down"), "{e}");
+    assert!(io.calls().len() > calls, "{:?}", io.calls());
+    assert!(held() >= NOW + 60, "{}", held());
+
+    drop(r);
+    let mut r = stand.sending(&io, CAP);
+    let calls = io.calls().len();
+    stand.advance(29);
+    r.tick().await.unwrap();
+    assert_eq!(io.calls().len(), calls, "{:?}", io.calls());
+    assert_eq!(io.sent_message_ids(), [message_id(1)]);
+    assert_eq!(r.state().wallet_sends_for(0), 1);
+}
+
 /// The reader confirms, from now on, that a message it is asked about never
 /// ran: what closes a send the node did not take.
 fn never_ran(io: &FakeWalletIo) {

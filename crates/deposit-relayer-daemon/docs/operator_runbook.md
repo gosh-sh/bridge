@@ -488,7 +488,8 @@ the SDK may have delivered it more than once). After a send confirmed never to h
 
 Every wait below is a floor on the deposit's own retry time: nothing is read or built for the deposit before
 it has passed, the other deposits are served meanwhile, and of the floor and any other deadline the deposit
-has, the later one holds (`relayer/wallet_path.rs`).
+has, the later one holds. The floor is saved in the state file, so a restart keeps it
+(`relayer/wallet_path.rs`).
 
 | The deposit | Looked at again no sooner than |
 |---|---|

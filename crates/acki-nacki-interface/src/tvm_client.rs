@@ -482,6 +482,9 @@ impl IAckiNacki for TvmAckiNacki {
                 )
             })
             .unwrap_or_default();
+        // gql-server's `ExtOut` filter matches both forms of an event,
+        // `ExtOut` and `ExtOutV2`; its `ExtOutV2` filter matches the second
+        // alone.
         let gql = format!(
             "{{ blockchain {{ account(account_id:\"{}\", dapp_id:\"{}\") {{ messages(msg_type: \
              [ExtOut], archive: true, last: 50{before}) {{ edges {{ node {{ dst body created_at \

@@ -2084,6 +2084,43 @@ async fn an_existing_voucher_met_by_a_send_is_judged_by_its_own_callback() {
     }
 }
 
+/// The voucher a send met (exit 51) released the deposit and deleted itself
+/// before the send was settled: the send is closed, still counted, and once
+/// the wait is over the deposit is sent again and credited. It never stays
+/// open in doubt.
+#[tokio::test]
+async fn a_send_that_met_a_voucher_released_since_is_closed_and_the_deposit_is_sent_again() {
+    let stand = Stand::with_deposits([deposit(0, WALLET_LOG)]);
+    let io = Arc::new(FakeWalletIo::new(WALLET_A));
+    reaches_the_bridge(&io);
+    io.answer_settle(Ok(Some(Settled::VoucherExisted)))
+        .answer_settle(Ok(Some(Settled::Credited)))
+        .answer_voucher_active(Ok(false));
+    let mut r = stand.sending(&io, CAP);
+    assert!(matches!(
+        r.tick().await.unwrap(),
+        TickOutcome::WalletWaiting {
+            deposit_id: 0,
+            ..
+        }
+    ));
+    let s = stand.on_disk();
+    assert!(s.wallet_attempts.is_empty());
+    assert_eq!(s.wallet_sends_for(0), 1);
+    assert!(s.parked_deposit_ids.is_empty());
+
+    stand.advance(60);
+    assert!(matches!(r.tick().await.unwrap(), TickOutcome::Finalized {
+        deposit_id: 0,
+        ..
+    }));
+    assert_eq!(io.sent_message_ids().len(), 2);
+    let s = stand.on_disk();
+    assert!(s.wallet_attempts.is_empty());
+    assert_eq!(s.wallet_sends_last_day(NOW + 60), 2);
+    assert_eq!(s.last_finalized_deposit_id, Some(0));
+}
+
 #[tokio::test]
 async fn a_voucher_that_was_not_deployed_spends_the_send_and_parks_the_deposit_after_the_second() {
     let stand = Stand::with_deposits([deposit(0, WALLET_LOG)]);

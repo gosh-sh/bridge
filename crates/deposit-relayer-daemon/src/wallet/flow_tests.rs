@@ -594,13 +594,49 @@ async fn exit_51_is_judged_by_the_vouchers_own_callback() {
         assert_eq!(io.args("voucher_callback"), [identity_arg(&id())]);
     }
 
-    // Exit 51 with no active voucher contradicts itself: no verdict.
+    // Exit 51 and no voucher now: only a release deletes a voucher, so the
+    // one the send met released the deposit and is gone. The send is over,
+    // and the deposit may be sent again.
     let io = FakeWalletIo::new(WALLET_A);
     sent_and_taken(&io);
     io.answer_settle(Ok(Some(Settled::VoucherExisted)))
         .answer_voucher_active(Ok(false));
     let fate = after_send(&io, &id(), &signed(), accepted()).await.unwrap();
-    assert!(matches!(fate, AttemptFate::InDoubt { .. }), "{fate:?}");
+    assert_eq!(fate, AttemptFate::Voucher(VoucherOutcome::Released));
+    assert!(io.args("voucher_callback").is_empty());
+}
+
+/// A reconciliation that finds the send met a voucher deployed before which
+/// is gone by now ends on its release, every time it is asked: it never stays
+/// in doubt. A send whose own callback failed and whose voucher is not there
+/// is two reads that disagree: in doubt.
+#[tokio::test]
+async fn a_send_that_met_a_voucher_gone_since_ends_on_its_release() {
+    for (settled, ends) in [
+        (Settled::VoucherExisted, true),
+        (Settled::CallbackFailed, false),
+    ] {
+        let read = FakeWalletRead::new();
+        read.answer_wallet_tx(Ok(Some(WALLET_TX)))
+            .answer_bridge_tx(Ok(Some(bridge_tx(false, Some(0)))))
+            .answer_settle(Ok(Some(settled.clone())))
+            .answer_voucher_active(Ok(false));
+        for _ in 0..2 {
+            let fate = resolve(&read, &id(), &attempt(WALLET_A)).await.unwrap();
+            if ends {
+                assert_eq!(
+                    fate,
+                    AttemptFate::Voucher(VoucherOutcome::Released),
+                    "{settled:?}"
+                );
+            } else {
+                assert!(
+                    matches!(fate, AttemptFate::InDoubt { .. }),
+                    "{settled:?}: {fate:?}"
+                );
+            }
+        }
+    }
 }
 
 #[tokio::test]

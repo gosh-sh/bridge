@@ -203,9 +203,9 @@ pub(crate) fn parse_history_page(data: &Value, local_now_unix: u64) -> Result<Hi
 /// from its newest transaction, each page as [`parse_history_page`] reads it,
 /// and no page past the one that holds it: any number of later transactions
 /// can sit on top of it, and none before it is read. A page that cannot be
-/// read, or a cursor the node gives back unmoved, is an error; a history that
-/// ends without such a deploy is `None`. `page` fetches the transactions
-/// before a cursor, the newest without one.
+/// read, or a cursor the node gives back unmoved or after others, is an
+/// error; a history that ends without such a deploy is `None`. `page` fetches
+/// the transactions before a cursor, the newest without one.
 pub(crate) async fn last_deploy_strict<F, Fut>(
     mut page: F,
     local_now_unix: u64,
@@ -215,6 +215,7 @@ where
     Fut: Future<Output = Result<Value>>,
 {
     let mut before: Option<String> = None;
+    let mut seen_cursors: Vec<String> = Vec::new();
     loop {
         let read = parse_history_page(&page(before.clone()).await?, local_now_unix)?;
         // A page is in the node's order, oldest first.
@@ -234,7 +235,16 @@ where
                     &format!("the node gave the cursor {cursor} back unmoved"),
                 ))
             },
-            Some(cursor) => before = Some(cursor),
+            Some(cursor) if seen_cursors.contains(&cursor) => {
+                return Err(unreadable(
+                    "account history",
+                    &format!("the cursor {cursor:?} came back: the pages do not advance"),
+                ))
+            },
+            Some(cursor) => {
+                seen_cursors.push(cursor.clone());
+                before = Some(cursor);
+            },
         }
     }
 }
@@ -572,6 +582,21 @@ mod tests {
         .await;
         assert!(found.unwrap_err().to_string().contains("unmoved"));
         assert_eq!(reads, 2);
+    }
+
+    /// Cursors that come round again, A, B, A, are an error once the first
+    /// one repeats: the pages are not read forever.
+    #[tokio::test]
+    async fn a_cursor_that_comes_back_after_another_is_an_error() {
+        let time = json!(1_791_000_000u64);
+        let (found, reads) = walk_strict(vec![
+            (None, page(vec![], time.clone(), Some("a"))),
+            (Some("a"), page(vec![], time.clone(), Some("b"))),
+            (Some("b"), page(vec![], time, Some("a"))),
+        ])
+        .await;
+        assert!(found.unwrap_err().to_string().contains("came back"));
+        assert_eq!(reads, 3);
     }
 
     /// The pages come newest first; the history is in the order of time.

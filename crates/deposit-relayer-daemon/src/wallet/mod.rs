@@ -208,8 +208,10 @@ pub enum AttemptFate {
     /// send: the voucher's own callback decides. Also how a saved attempt
     /// that would stay in doubt ends when the voucher's own callback credited
     /// the deposit ([`flow::resolve`]). Never [`VoucherOutcome::Absent`]: a
-    /// voucher the transactions show and the account state does not is
-    /// [`AttemptFate::InDoubt`].
+    /// voucher deployed before that the account state no longer shows was
+    /// released, [`VoucherOutcome::Released`], since only a release deletes a
+    /// voucher; a voucher whose callback failed after our send and that the
+    /// account state does not show is [`AttemptFate::InDoubt`].
     Voucher(VoucherOutcome),
     /// The node did not take the last delivery of the message. An earlier
     /// one may have run, so the daemon keeps the attempt and settles it by its

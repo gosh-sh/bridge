@@ -91,19 +91,25 @@ fn parse_deploy_page(res: &Value) -> (Option<TxHash>, Option<String>) {
 /// The account's latest deploy, read page by page back from its newest
 /// transaction: any number of later transactions can sit on top of it.
 /// `page` fetches the transactions before a cursor, the newest without one.
+/// A cursor the node gives back, unmoved or after others, ends the walk with
+/// no deploy.
 pub(crate) async fn last_deploy<F, Fut>(mut page: F) -> Result<Option<TxHash>>
 where
     F: FnMut(Option<String>) -> Fut,
     Fut: Future<Output = Result<Value>>,
 {
     let mut before = None;
+    let mut seen_cursors: Vec<String> = Vec::new();
     loop {
         let (deploy, older) = parse_deploy_page(&page(before.clone()).await?);
         if deploy.is_some() {
             return Ok(deploy);
         }
         match older {
-            Some(cursor) if before.as_ref() != Some(&cursor) => before = Some(cursor),
+            Some(cursor) if !seen_cursors.contains(&cursor) => {
+                seen_cursors.push(cursor.clone());
+                before = Some(cursor);
+            },
             _ => return Ok(None),
         }
     }
@@ -506,6 +512,20 @@ mod tests {
         .await;
         assert_eq!(found, Some([1; 32]));
         assert_eq!(reads, 2);
+    }
+
+    /// Cursors that come round again, A, B, A, end the walk with no deploy,
+    /// as one given back unmoved does: the pages are not read forever.
+    #[tokio::test]
+    async fn a_cursor_that_comes_back_after_another_ends_the_walk() {
+        let (found, reads) = walk(vec![
+            (None, page(vec![], Some("a"))),
+            (Some("a"), page(vec![], Some("b"))),
+            (Some("b"), page(vec![], Some("a"))),
+        ])
+        .await;
+        assert_eq!(found, None);
+        assert_eq!(reads, 3);
     }
 
     #[tokio::test]

@@ -770,16 +770,28 @@ enum Verdict {
 
 /// What the successful callback transaction `confirm` did, by the event the
 /// bridge emitted in it ([`callback_event`]). No event seen (the transaction
-/// is not indexed yet) is [`Verdict::Unknown`].
+/// is not indexed yet) is [`Verdict::Unknown`]. A client that reads child
+/// transactions but not events is an error, never `NotImplemented`: that one
+/// tells [`AnInterfaceSubmitter::settle`] the client reads no child
+/// transactions at all, and it would count a callback that released the
+/// voucher as finalized.
 async fn payout<C: IAckiNacki + ?Sized>(
     client: &C,
     confirm: &TxHash,
     reads: ChildReads,
 ) -> Result<Verdict, AckiNackiError> {
     let events = match reads {
-        ChildReads::Lenient => client.get_events(confirm).await?,
-        ChildReads::Strict => client.get_events_strict(confirm).await?,
-    };
+        ChildReads::Lenient => client.get_events(confirm).await,
+        ChildReads::Strict => client.get_events_strict(confirm).await,
+    }
+    .map_err(|e| match e {
+        AckiNackiError::NotImplemented => AckiNackiError::Unsupported(format!(
+            "it reads child transactions but not their events, so the callback {} cannot be told \
+             a payout from a release",
+            hex::encode(confirm)
+        )),
+        e => e,
+    })?;
     Ok(match callback_event(&events) {
         Some(CallbackEvent::Finalized) => Verdict::Paid,
         Some(CallbackEvent::Refused) => Verdict::Released,
@@ -1454,6 +1466,104 @@ mod tests {
         let sub = AnInterfaceSubmitter::new(client, cfg);
         let ev = event(3);
         sub.submit(&ev, &witness(&ev)).await.unwrap()
+    }
+
+    /// A client that reads child transactions but not their events:
+    /// `get_events` keeps the trait's default.
+    struct NoEventsClient(acki_nacki_interface::MockAckiNacki);
+
+    #[async_trait]
+    impl IAckiNacki for NoEventsClient {
+        async fn send_transaction(
+            &self,
+            tx: acki_nacki_interface::AckiNackiTransaction,
+        ) -> acki_nacki_interface::Result<TxHash> {
+            self.0.send_transaction(tx).await
+        }
+
+        async fn call_contract(
+            &self,
+            call: ContractCallRequest,
+        ) -> acki_nacki_interface::Result<TxHash> {
+            self.0.call_contract(call).await
+        }
+
+        async fn get_transaction_status(
+            &self,
+            tx_hash: &TxHash,
+        ) -> acki_nacki_interface::Result<TransactionStatus> {
+            self.0.get_transaction_status(tx_hash).await
+        }
+
+        async fn get_transaction_receipt(
+            &self,
+            tx_hash: &TxHash,
+        ) -> acki_nacki_interface::Result<acki_nacki_interface::TransactionReceipt> {
+            self.0.get_transaction_receipt(tx_hash).await
+        }
+
+        async fn wait_for_confirmation(
+            &self,
+            tx_hash: &TxHash,
+            timeout_secs: u64,
+        ) -> acki_nacki_interface::Result<acki_nacki_interface::TransactionReceipt> {
+            self.0.wait_for_confirmation(tx_hash, timeout_secs).await
+        }
+
+        async fn get_block_number(&self) -> acki_nacki_interface::Result<u64> {
+            self.0.get_block_number().await
+        }
+
+        async fn get_balance(&self, address: &str) -> acki_nacki_interface::Result<u64> {
+            self.0.get_balance(address).await
+        }
+
+        async fn run_getter(
+            &self,
+            address: &str,
+            function: &str,
+            params: serde_json::Value,
+        ) -> acki_nacki_interface::Result<serde_json::Value> {
+            self.0.run_getter(address, function, params).await
+        }
+
+        async fn get_internal_children(
+            &self,
+            tx_hash: &TxHash,
+        ) -> acki_nacki_interface::Result<Vec<ChildTransaction>> {
+            self.0.get_internal_children(tx_hash).await
+        }
+    }
+
+    /// A successful callback is judged by the bridge's event in it. A client
+    /// that cannot read events judges nothing: the deposit stays pending and
+    /// is tried again, never counted as finalized, whether the callback paid
+    /// it or released its voucher.
+    #[tokio::test]
+    async fn a_client_that_cannot_read_events_leaves_a_settled_callback_pending() {
+        use acki_nacki_interface::MockAckiNacki;
+
+        for events in [[FINALIZED], [REFUSED]] {
+            let mock = MockAckiNacki::new();
+            mock.set_children(MockAckiNacki::CALL_TX_HASH, vec![child(
+                VOUCHER,
+                Some((VOUCHER_TX, 0)),
+            )]);
+            mock.set_children(VOUCHER_TX, vec![child(BRIDGE_AT, Some((CONFIRM_TX, 0)))]);
+            callback_emits(&mock, CONFIRM_TX, &events);
+            let dapp = "1a".repeat(32);
+            let sub = AnInterfaceSubmitter::new(Arc::new(NoEventsClient(mock)), AnSubmitConfig {
+                from: format!("{dapp}::{}", "ff".repeat(32)),
+                token_bridge: format!("{dapp}::{dapp}"),
+                confirm_timeout_secs: 1,
+            });
+            match sub.submit_witness(&witness(&event(3))).await.unwrap() {
+                SubmitOutcome::Pending {
+                    reason,
+                } => assert!(reason.contains("events"), "{events:?}: {reason}"),
+                other => panic!("{events:?}: expected Pending, got {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]

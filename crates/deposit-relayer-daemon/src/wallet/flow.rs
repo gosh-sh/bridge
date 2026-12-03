@@ -209,9 +209,11 @@ pub async fn wallet_tx_of_send(
 /// that refused it is [`AttemptFate::BridgeRefused`] and nothing is looked for
 /// after it (its first child is the bounce to the wallet, not a voucher).
 /// Only a bridge transaction that exited 0 is settled; an existing voucher or
-/// a failed callback goes on to the voucher's own callback. Where the voucher's
-/// reads contradict `settle` (no active voucher, or a failed callback that the
-/// voucher reads as successful), the fate is [`AttemptFate::InDoubt`].
+/// a failed callback goes on to the voucher's own callback. An existing voucher
+/// that is gone by then was released: only a release deletes a voucher. Where
+/// the voucher's reads contradict `settle` (no active voucher after a failed
+/// callback, or a failed callback that the voucher reads as successful), the
+/// fate is [`AttemptFate::InDoubt`].
 pub async fn after_wallet_tx(
     io: &dyn WalletRead,
     id: &DepositIdentity,
@@ -294,6 +296,14 @@ async fn read_after_wallet_tx(
     };
     // Two reads that disagree decide nothing, and report no credit.
     let contradiction = match (seen, voucher_outcome(io, id).await?) {
+        // Only a release deletes a voucher: the one this send met (exit 51,
+        // so the send minted nothing) released the deposit and is gone, and
+        // the deposit may be sent again.
+        (Seen::VoucherExisted, VoucherOutcome::Absent) => {
+            return Ok(Followed::Fate(AttemptFate::Voucher(
+                VoucherOutcome::Released,
+            )))
+        },
         (_, VoucherOutcome::Absent) => "the voucher account is not active",
         (Seen::CallbackFailed, VoucherOutcome::Credited) => {
             "the voucher's callback reads as successful"

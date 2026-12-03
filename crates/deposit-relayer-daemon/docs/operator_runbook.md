@@ -553,7 +553,9 @@ went: a deposit may name its own voucher's address as its recipient. Four result
    241, or less NACKL is locked for its chain than the deposit, 236) and told the voucher to delete itself.
    Nothing was paid, and there is nothing for the owner to pay by hand. The daemon waits (`wallet_waiting`)
    and sends again once the voucher is gone; the bridge refuses that send for free while it still cannot pay
-   (§5). `finalize-one` exits non-zero, says the voucher was released, and sends nothing.
+   (§5). `finalize-one` exits non-zero, says the voucher was released, and sends nothing. A send from the
+   wallet that met a voucher (exit 51) which is gone by the time the send is settled ends the same way: only a
+   release deletes a voucher, so the send is closed, still counted, and the deposit is sent again.
 4. *Credit not confirmed*: the voucher exists but its callback is not found yet. The daemon waits
    (`wallet_waiting`); `finalize-one` exits non-zero and says to run it again in a few minutes. It sends
    nothing in the meantime.

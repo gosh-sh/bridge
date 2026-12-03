@@ -22,8 +22,8 @@ with `DepositRefused`, the refused deposit's voucher account is gone, and after 
 NACKL is locked the same proof is finalized again and paid once; it configures chain
 `REFUSAL_TEST_CHAIN_ID`, 153153 unless set, and refuses to start when the bridge already
 holds a payout bridge, a trusted source or a token for that chain; what it configures
-cannot all be taken back, so it runs with `MODE=local` only, on a network that is thrown
-away).
+cannot all be taken back, so it starts only with `MODE=local` set and `NETWORK` and
+`GRAPHQL_URL` on a loopback address, on a network that is thrown away).
 It follows the dexdo e2e pattern (gosh-sh/dexdo `.woodpecker/e2e.yml`) and reuses
 acki-nacki's `tests/dexdo/up.sh` + `ansible/dexdo-e2e-{prepare,up,down}.yml` as they are.
 The network follows a **branch** of acki-nacki (the pipeline's `acki_branch`), not a commit: each run resolves

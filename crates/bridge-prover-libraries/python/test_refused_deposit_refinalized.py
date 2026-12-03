@@ -7,7 +7,9 @@ The test leaves the bridge changed for good: a token registration cannot be
 taken back, the test chain stays open for withdrawals to an EVM bridge that
 does not exist, and what is left of the NACKL lock leaves the bridge only
 through a deposit. So it refuses to run on shellnet or any other network that
-is kept.
+is kept: it starts only with `MODE=local` set, and only against a node of this
+machine — `NETWORK` and `GRAPHQL_URL` have to name a loopback address, as the
+local devnet's do.
 
 No Ethereum node: every deposit is a synthetic block whose receipt trie holds
 the `Deposit` log (`scripts/deposit-receipt/vectors.py`), and the owner admits
@@ -39,17 +41,19 @@ network is what the TVM tests cannot: the voucher account, the bridge's
      the existing voucher: the voucher's transaction for it aborts, and nothing
      is paid.
 
-Env vars: MODE (local only), NETWORK, GRAPHQL_URL, PROVER_DIR, WORK_DIR,
+Env vars: MODE (required: local), NETWORK, GRAPHQL_URL, PROVER_DIR, WORK_DIR,
 USDC_BRIDGE_KEY_PATH, BRIDGE_READY_TIMEOUT_SECS, SETTLE_TIMEOUT_SECS,
 RACE_ATTEMPTS, REFUSAL_TEST_CHAIN_ID.
 """
 
 import hashlib
+import ipaddress
 import json
 import os
 import sys
 import threading
 import time
+import urllib.parse
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _HERE)
@@ -71,10 +75,11 @@ import vectors  # noqa: E402
 
 VOUCHER_STEM = os.path.join(REPO, "contracts/an/0.81.0_compiled/exchange/DepositVoucher")
 
-MODE = os.environ.get("MODE", "local").lower()
+# No default: the test is asked for by name, never started by an unset variable.
+MODE = os.environ.get("MODE", "").lower()
 if MODE != "local":
-    raise SystemExit(f"MODE must be 'local', got {MODE!r}: this test leaves owner settings on the bridge that "
-                     "cannot be taken back, and runs only on a network that is thrown away")
+    raise SystemExit(f"set MODE=local to run this test (got {MODE!r}): it leaves owner settings on the bridge "
+                     "that cannot be taken back, and runs only on a network that is thrown away")
 # The calls and the reads go to one network.
 DEFAULT_NETWORK = "http://127.0.0.1:80"
 DEFAULT_GRAPHQL = "http://localhost/graphql"
@@ -114,23 +119,49 @@ def fail(what: str):
 
 
 def wait_for(what: str, check, timeout: float = SETTLE_TIMEOUT_SECS):
+    """Polls `check` until it is true. A read of the bridge that fails is looked at again, like a
+    value that is not there yet."""
     deadline = time.time() + timeout
+    last = None
     while time.time() < deadline:
-        value = check()
+        try:
+            value = check()
+        except Unread as e:
+            value, last = None, e
         if value:
             return value
         time.sleep(3)
-    fail(f"{what}: not within {timeout:.0f} s")
+    fail(f"{what}: not within {timeout:.0f} s" + (f" (last failed read: {last})" if last else ""))
+
+
+def on_this_machine(url: str) -> bool:
+    """Whether `url` names a loopback address: `localhost` or an IP address in a loopback range."""
+    host = urllib.parse.urlsplit(url if "://" in url else f"//{url}").hostname or ""
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+class Unread(RuntimeError):
+    """A read of the bridge that did not answer what was asked."""
 
 
 def uint(v) -> int:
-    return int(str(v or "0"), 0)
+    if v is None:
+        raise Unread("a number is missing from the bridge's answer")
+    return int(str(v), 0)
 
 
-def bridge_getter(method: str, params: dict) -> dict:
+def bridge_getter(method: str, params: dict, *fields: str) -> dict:
+    """The getter's answer, with every one of `fields` in it. A call that failed comes back from
+    `tvm-cli -j` as a JSON object too, `{"Error": ...}`: it is not an answer, and neither is one
+    without a field the caller reads."""
     out = common.run_getter(USDC_BRIDGE_ADDRESS, USDC_BRIDGE_ABI, method, params)
-    if not isinstance(out, dict):
-        raise RuntimeError(f"{method} answered {out!r}")
+    if not isinstance(out, dict) or "Error" in out or any(out.get(f) is None for f in fields):
+        raise Unread(f"{method} answered {out!r}")
     return out
 
 
@@ -141,37 +172,40 @@ def owner_call(method: str, params: dict):
 
 
 def accepted(block_hash: str) -> bool:
-    out = bridge_getter("isAcceptedBlockHash", {"chainId": str(CHAIN), "blockHash": block_hash})
-    return out.get("value0") in (True, "true")
+    out = bridge_getter("isAcceptedBlockHash", {"chainId": str(CHAIN), "blockHash": block_hash}, "value0")
+    return out["value0"] in (True, "true")
 
 
 def locked() -> int:
     """The NACKL the bridge counts as locked for the test chain."""
     return uint(bridge_getter("getTokenWithdrawalConfig",
-                              {"chainId": str(CHAIN), "tokenId": NACKL_ID}).get("outstanding"))
+                              {"chainId": str(CHAIN), "tokenId": NACKL_ID}, "outstanding")["outstanding"])
 
 
 def chain_in_use() -> list:
     """What the bridge already holds for the test chain; empty for a chain it has never been
     told about. `setEvmBridge` redirects every later withdrawal to the chain, `setBridgeToken`
     replaces a token's lane and `setTrustedL1Bridge` admits a source: none of them may touch
-    a chain somebody uses."""
+    a chain somebody uses. Every read has to succeed and carry the field read from it: a failed
+    read is `Unread`, never an empty chain."""
     found = []
-    payout = uint(bridge_getter("getEvmBridge", {"dstChainId": str(CHAIN)}).get("value0"))
+    payout = uint(bridge_getter("getEvmBridge", {"dstChainId": str(CHAIN)}, "value0")["value0"])
     if payout:
         found.append(f"payout bridge {payout:#042x}")
-    trusted = bridge_getter("getTrustedL1Bridges", {"chainId": str(CHAIN)}).get("value0")
+    trusted = bridge_getter("getTrustedL1Bridges", {"chainId": str(CHAIN)}, "value0")["value0"]
     if not isinstance(trusted, dict):
-        raise RuntimeError(f"getTrustedL1Bridges answered {trusted!r}")
+        raise Unread(f"getTrustedL1Bridges answered {trusted!r}")
     if trusted:
         found.append(f"trusted source bridges {sorted(trusted)}")
     for name, token in (("NACKL", NACKL_ID), ("USDC", USDC_ID)):
-        lane = bridge_getter("getTokenWithdrawalConfig", {"chainId": str(CHAIN), "tokenId": token})
-        if lane.get("listed") not in (False, "false"):
+        lane = bridge_getter("getTokenWithdrawalConfig", {"chainId": str(CHAIN), "tokenId": token},
+                             "listed", "outstanding")
+        if lane["listed"] not in (False, "false"):
             found.append(f"{name} registered (EVM token {lane.get('evmToken')})")
-        if uint(lane.get("outstanding")):
-            found.append(f"{lane.get('outstanding')} of {name} outstanding")
-    if uint(bridge_getter("getDepositLimits", {"chainId": str(CHAIN)}).get("outstanding")):
+        if uint(lane["outstanding"]):
+            found.append(f"{lane['outstanding']} of {name} outstanding")
+    limits = bridge_getter("getDepositLimits", {"chainId": str(CHAIN)}, "outstanding")
+    if uint(limits["outstanding"]):
         found.append("USDC principal counted for the chain")
     return found
 
@@ -349,6 +383,11 @@ def main():
     tracer = be.Tracer()
     os.makedirs(WORK_DIR, exist_ok=True)
     network = os.getenv("NETWORK", DEFAULT_NETWORK)
+    # Before anything is sent anywhere: the owner calls go to NETWORK, the reads to GRAPHQL_URL.
+    for name, url in (("NETWORK", network), ("GRAPHQL_URL", GRAPHQL_URL)):
+        if not on_this_machine(url):
+            raise SystemExit(f"{name}={url} is not a node of this machine: this test leaves owner settings on "
+                             "the bridge that cannot be taken back, and runs only against a local devnet")
     os.environ["NETWORK"] = network
     common.NETWORK = network
     common.set_config({"async_call": "false"})
@@ -390,11 +429,11 @@ def main():
     owner_call("setTrustedL1Bridge", {"chainId": str(CHAIN), "l1Bridge": str(EVM_BRIDGE), "allowed": True})
     owner_call("setEvmBridge", {"dstChainId": str(CHAIN), "evmBridge": str(EVM_BRIDGE)})
     wait_for("the lane registered, trusted and bound", lambda: (
-        bridge_getter("getTokenDepositConfig", {"chainId": str(CHAIN), "evmToken": str(EVM_NACKL)})
-        .get("listed") in (True, "true")
-        and bridge_getter("isTrustedL1Bridge", {"chainId": str(CHAIN), "l1Bridge": str(EVM_BRIDGE)})
-        .get("value0") in (True, "true")
-        and uint(bridge_getter("getEvmBridge", {"dstChainId": str(CHAIN)}).get("value0")) == EVM_BRIDGE))
+        bridge_getter("getTokenDepositConfig", {"chainId": str(CHAIN), "evmToken": str(EVM_NACKL)}, "listed")
+        ["listed"] in (True, "true")
+        and bridge_getter("isTrustedL1Bridge", {"chainId": str(CHAIN), "l1Bridge": str(EVM_BRIDGE)}, "value0")
+        ["value0"] in (True, "true")
+        and uint(bridge_getter("getEvmBridge", {"dstChainId": str(CHAIN)}, "value0")["value0"]) == EVM_BRIDGE))
 
     msig_keys = os.path.join(WORK_DIR, "msig_refused_deposit.keys.json")
     address, _abi = deploy_multisig(

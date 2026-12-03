@@ -1728,7 +1728,8 @@ pub fn paid_chain(an: &FakeAn, voucher: [u8; 32], fields: serde_json::Value) {
 }
 
 /// A confirmation the bridge refused with `reason`, as life `n` of the
-/// voucher at `voucher`: its deploy, its `confirmDeposit`, and the bridge
+/// voucher at `voucher`: the `finalizeDeposit` transaction `fin-r{n}` whose
+/// message deployed it, its deploy, its `confirmDeposit`, and the bridge
 /// transaction that emitted `DepositRefused` instead of paying.
 pub fn refused_chain(
     an: &FakeAn,
@@ -1744,6 +1745,7 @@ pub fn refused_chain(
         format!("confirm-r{n}"),
         format!("btx-r{n}"),
     );
+    sent_to_voucher(an, &format!("fin-r{n}"), voucher, Some(&deploy));
     an.txs
         .lock()
         .unwrap()
@@ -1798,6 +1800,33 @@ pub fn refused_chain(
         out: vec![event],
         ecc_delta: vec![],
     });
+}
+
+/// The bridge transaction `sent` of an accepted `finalizeDeposit` and its
+/// message to the voucher at `voucher`, handled by the voucher's transaction
+/// `handled_by`, or still on its way.
+pub fn sent_to_voucher(an: &FakeAn, sent: &str, voucher: [u8; 32], handled_by: Option<&str>) {
+    use crate::deposit::an::TxRef;
+    let bridge = format!("0:{}", hex::encode(W_BRIDGE_ACC));
+    let to = format!("0:{}", hex::encode(voucher));
+    let hash = format!("to-voucher-{sent}");
+    let mut deploy = msg(&hash, "Internal", &bridge, &to, None);
+    an.transactions.lock().unwrap().insert(sent.into(), TxView {
+        hash: sent.into(),
+        aborted: false,
+        exit_code: Some(0),
+        account: bridge,
+        now: 1,
+        out: vec![deploy.clone()],
+        ecc_delta: vec![],
+    });
+    deploy.dst_tx = handled_by.map(|h| TxRef {
+        hash: h.into(),
+        aborted: false,
+        account: to,
+        now: 2,
+    });
+    an.messages.lock().unwrap().insert(hash, deploy);
 }
 
 /// A message with no currencies and no resolved transactions.
@@ -2464,14 +2493,18 @@ impl World {
             ecc3: 0,
             ecc: vec![(3, 0)],
         };
-        let executed = || FinalizeSend::Executed {
-            tx_id: "fin".into(),
+        let executed = |tx_id: String| FinalizeSend::Executed {
+            tx_id,
             aborted: false,
             exit_code: Some(0),
         };
         let mut changes = self.an.after_send.lock().unwrap();
         for n in 0..refusals {
-            self.an.sends.lock().unwrap().push_back(executed());
+            self.an
+                .sends
+                .lock()
+                .unwrap()
+                .push_back(executed(format!("fin-r{n}")));
             let (fields, deployed) = (fields.clone(), deployed.clone());
             changes.push_back(Box::new(move |an: &FakeAn| {
                 refused_chain(an, voucher, &fields, 236, n);
@@ -2484,7 +2517,11 @@ impl World {
             }));
         }
         if then_paid {
-            self.an.sends.lock().unwrap().push_back(executed());
+            self.an
+                .sends
+                .lock()
+                .unwrap()
+                .push_back(executed("fin".into()));
             changes.push_back(Box::new(move |an: &FakeAn| {
                 paid_chain(an, voucher, fields);
                 an.accounts.lock().unwrap().insert(voucher, deployed);
@@ -2654,6 +2691,31 @@ impl World {
         let (voucher, fields) = self.voucher_and_fields();
         refused_chain(&self.an, voucher, &fields, 236, 0);
         self.voucher_deployed();
+    }
+
+    /// The operator's relayer finalized the deposit before this operation
+    /// sent anything; the bridge refused that confirmation and released the
+    /// voucher. This operation's next send is accepted as transaction `fin`,
+    /// and its message to the voucher is still on its way.
+    pub fn a_send_on_its_way_after_somebody_elses_refusal(&self) {
+        let (voucher, fields) = self.voucher_and_fields();
+        refused_chain(&self.an, voucher, &fields, 236, 0);
+        self.an
+            .sends
+            .lock()
+            .unwrap()
+            .push_back(FinalizeSend::Executed {
+                tx_id: "fin".into(),
+                aborted: false,
+                exit_code: Some(0),
+            });
+        self.an
+            .after_send
+            .lock()
+            .unwrap()
+            .push_back(Box::new(move |an: &FakeAn| {
+                sent_to_voucher(an, "fin", voucher, None);
+            }));
     }
 
     /// The next send gets no answer and changes nothing on the chain.
@@ -2826,6 +2888,7 @@ impl World {
             accepted: false,
             refused_txs: vec![],
             settled_sends: 0,
+            accepted_tx: None,
         });
         r.deposit = Some(info);
         r.anchor_writer = Some("owner".into());

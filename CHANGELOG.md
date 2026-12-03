@@ -146,8 +146,9 @@ assigns it when the release is tagged.
   nothing spent; later, re-run the same `withdraw proof` as it is, or a `withdraw` with `--allow-retry`.
 - `ackinacki-bridge deposit` finalizes a deposit the bridge refused for now again by itself, at
   most twice a run, once the released voucher is gone. When that does not help it exits 38
-  (`CreditRefused`), or 34 while a `finalizeDeposit` without an answer may still execute;
-  `--resume` does the same again and confirms the credit.
+  (`CreditRefused`), or 34 while a `finalizeDeposit` of its own may still be paid — one without
+  an answer, or one accepted and still on its way to the voucher; `--resume` does the same again
+  and confirms the credit.
 - `ackinacki-bridge deposit` exit 37 and `deposit-relayer`'s `confirmDeposit failed` rejection name
   the cause, a misconfigured bridge or network, and point to `contracts/an/README.md`, *An aborted
   confirmation*, instead of the owner mint.

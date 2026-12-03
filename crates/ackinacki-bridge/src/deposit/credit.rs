@@ -86,6 +86,10 @@ pub enum Credit {
     Refused {
         bridge_tx: String,
         reason: u16,
+        /// Every transaction of the voucher account the read saw, when the
+        /// refusal was read from the voucher: what happened at the voucher up
+        /// to this refusal.
+        voucher_txs: Vec<String>,
     },
     /// Not visible (yet): a message in transit, a lagging node, or nothing
     /// finalized this deposit.
@@ -143,6 +147,7 @@ pub async fn bridge_tx_verdict(
         return Ok(Credit::Refused {
             bridge_tx: tx.hash.clone(),
             reason,
+            voucher_txs: Vec::new(),
         });
     }
     if !event_ok {
@@ -213,8 +218,10 @@ pub async fn by_voucher(
 ) -> anyhow::Result<Credit> {
     let mut after = None;
     let mut last = None;
+    let mut seen = Vec::new();
     let deploy = loop {
         let page = an.transactions(voucher, after.clone()).await?;
+        seen.extend(page.items.iter().map(|t| t.hash.clone()));
         last = page
             .items
             .into_iter()
@@ -261,9 +268,47 @@ pub async fn by_voucher(
         let Some(tx) = an.transaction(&d.hash).await? else {
             return Ok(Credit::NotYet);
         };
-        return bridge_tx_verdict(an, &tx, id, false).await;
+        return Ok(match bridge_tx_verdict(an, &tx, id, false).await? {
+            Credit::Refused {
+                bridge_tx,
+                reason,
+                ..
+            } => Credit::Refused {
+                bridge_tx,
+                reason,
+                voucher_txs: seen,
+            },
+            other => other,
+        });
     }
     Ok(Credit::NotYet)
+}
+
+/// Whether the voucher transactions a refusal was read from account for the
+/// accepted `finalizeDeposit` transaction `sent`: the message it sent to the
+/// voucher was handled by one of them. Then that send is over — it deployed
+/// the refused voucher or an earlier one the bridge released since, or it
+/// arrived at a voucher that stood already and ran nothing. Until then the
+/// send is on its way and the refusal is of somebody else's finalization:
+/// this one may still be paid.
+async fn reached_voucher(
+    an: &dyn AnRead,
+    sent: &str,
+    voucher: &[u8; 32],
+    voucher_txs: &[String],
+) -> anyhow::Result<bool> {
+    let Some(tx) = an.transaction(sent).await? else {
+        return Ok(false);
+    };
+    let Some(deploy) = tx.out.iter().find(|m| is_recipient(&m.dst, voucher)) else {
+        return Ok(false);
+    };
+    let Some(message) = an.message(&deploy.hash).await? else {
+        return Ok(false);
+    };
+    Ok(message
+        .dst_tx
+        .is_some_and(|handled| voucher_txs.contains(&handled.hash)))
 }
 
 /// The bridge's `DepositFinalized` for this deposit, if it emitted one: the
@@ -505,6 +550,7 @@ pub async fn confirm(
         ui,
         &mut Vec::new(),
         true,
+        None,
     )
     .await
 }
@@ -515,7 +561,11 @@ pub async fn confirm(
 /// list is reported again while `resend_pending`: nothing was accepted
 /// since, so the deposit still has to be finalized again. Once a send was
 /// accepted, the index showing that refusal is the index lagging behind the
-/// send, and it is waited out like a credit not visible yet.
+/// send, and it is waited out like a credit not visible yet. `accepted_tx` is
+/// the bridge transaction of that accepted send, when the operation recorded
+/// it: a refusal not on the list is then waited out the same way until the
+/// voucher is seen to have handled that send's message — before that it is
+/// the refusal of somebody else's finalization, and this one may yet be paid.
 #[allow(clippy::too_many_arguments)]
 pub async fn confirm_after(
     an: &dyn AnRead,
@@ -530,6 +580,7 @@ pub async fn confirm_after(
     ui: &dyn Ui,
     refused: &mut Vec<String>,
     resend_pending: bool,
+    accepted_tx: Option<&str>,
 ) -> CliResult<CreditInfo> {
     // One attempt per path per round, both bounded by one deadline: a path
     // that keeps failing (or hangs) must neither hide the other's answer nor
@@ -623,11 +674,25 @@ pub async fn confirm_after(
                 Credit::Refused {
                     bridge_tx,
                     reason,
+                    voucher_txs,
                 },
                 _,
             ) => {
                 let known = refused.contains(&bridge_tx);
-                let unpaid = (!known || resend_pending)
+                // A read that fails says nothing: the send counts as on its way.
+                let on_its_way = match accepted_tx {
+                    Some(sent) if !known => !matches!(
+                        tokio::time::timeout_at(
+                            deadline,
+                            reached_voucher(an, sent, &voucher, &voucher_txs)
+                        )
+                        .await,
+                        Ok(Ok(true))
+                    ),
+                    _ => false,
+                };
+                let unpaid = !on_its_way
+                    && (!known || resend_pending)
                     && matches!(
                         tokio::time::timeout_at(
                             deadline,

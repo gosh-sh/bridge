@@ -986,24 +986,32 @@ async fn negative(d: &Deps, store: &Store, rec: &mut OpRecord, n: Negative) -> C
     )
 }
 
-/// `e` from the anchor wait or the proof. Once a `finalizeDeposit` was sent
-/// (the record says Finalizing, and a 224 brought the run back here) that
-/// send may have executed: a timeout or a failed proof is exit 34 then.
+/// Whether a `finalizeDeposit` of this operation may have executed without
+/// any run having seen what it came to: one the record does not count as
+/// settled, or an accepted one.
+fn may_have_executed(rec: &OpRecord) -> bool {
+    rec.stage == OpStage::Finalizing
+        && rec
+            .finalize
+            .as_ref()
+            .is_none_or(|f| f.accepted || f.sends > f.settled_sends)
+}
+
+/// `e` from the anchor wait or the proof, where a 224 brought the run back
+/// after a send. The 224 itself is an answer — that send ran nothing — but
+/// while another send of the operation may have executed, a timeout or a
+/// failed proof is exit 34.
 fn in_doubt(rec: &OpRecord, e: CliError) -> CliError {
     match e.exit_code() {
-        ExitCode::AnWaitTimeout | ExitCode::DepositProofFailed
-            if rec.stage == OpStage::Finalizing =>
-        {
-            err(
-                ExitCode::CreditUnconfirmed,
-                e.stage(),
-                &rec.op_id,
-                format!(
-                    "{e}. A finalizeDeposit of this operation was sent before and its outcome is \
-                     not known: it may have executed"
-                ),
-            )
-        },
+        ExitCode::AnWaitTimeout | ExitCode::DepositProofFailed if may_have_executed(rec) => err(
+            ExitCode::CreditUnconfirmed,
+            e.stage(),
+            &rec.op_id,
+            format!(
+                "{e}. A finalizeDeposit of this operation was sent before and its outcome is not \
+                 known: it may have executed"
+            ),
+        ),
         _ => e,
     }
 }
@@ -1907,6 +1915,13 @@ async fn walk(
                 // A refusal on record with nothing accepted since still
                 // waits for its `finalizeDeposit`.
                 let resend_pending = rec.finalize.as_ref().is_none_or(|f| !f.accepted);
+                // The accepted send a refusal has to be traced to before it
+                // counts as that send's.
+                let accepted_tx = rec
+                    .finalize
+                    .as_ref()
+                    .filter(|f| f.accepted)
+                    .and_then(|f| f.accepted_tx.clone());
                 match credit::confirm_after(
                     d.an.as_ref(),
                     cx.bridge_acc,
@@ -1920,6 +1935,7 @@ async fn walk(
                     ui,
                     &mut refused,
                     resend_pending,
+                    accepted_tx.as_deref(),
                 )
                 .await
                 {
@@ -1982,6 +1998,7 @@ async fn walk(
                                 accepted: false,
                                 refused_txs: vec![],
                                 settled_sends: 0,
+                                accepted_tx: None,
                             });
                         }
                         let noted = rec.finalize.as_mut().is_some_and(|f| {
@@ -2090,6 +2107,7 @@ fn forget_a_refused_send(rec: &mut OpRecord, e: &CliError) -> bool {
     match rec.finalize.as_mut() {
         Some(f) if e.exit_code() == ExitCode::CreditRefused && f.accepted => {
             f.accepted = false;
+            f.accepted_tx = None;
             true
         },
         _ => false,
@@ -3513,7 +3531,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_anchor_lost_after_a_send_that_does_not_come_back_is_exit_34() {
+    async fn an_anchor_lost_at_the_send_that_does_not_come_back_is_exit_31() {
         let mut w = World::healthy();
         let h = w.mined_deposit(7);
         let a = w.approve_hash();
@@ -3528,17 +3546,41 @@ mod tests {
         let (mut p, d) = on_the_real_clock(&w);
         p.anchor_timeout = Some(Duration::from_millis(500));
         let e = run_with(&p, &d, &mut w.wallet).await.unwrap_err();
-        assert_eq!(e.exit_code(), ExitCode::CreditUnconfirmed, "{e}");
+        // The bridge answered the one send with 224: it ran nothing, and no
+        // other send is out.
+        assert_eq!(e.exit_code(), ExitCode::AnWaitTimeout, "{e}");
         assert_eq!(*w.an.sent.lock().unwrap(), 1);
         let rec = Store::open(&p.state_dir)
             .unwrap()
             .load(e.op_id().unwrap())
             .unwrap();
-        assert_eq!(
-            rec.stage,
-            OpStage::Finalizing,
-            "a resume must know a send may have executed"
-        );
+        assert_eq!(rec.stage, OpStage::Finalizing);
+        let f = rec.finalize.unwrap();
+        assert_eq!((f.sends, f.settled_sends, f.accepted), (1, 1, false));
+    }
+
+    #[tokio::test]
+    async fn a_timeout_after_a_224_is_exit_34_only_while_a_send_may_have_executed() {
+        let mut w = World::healthy();
+        let op = w.finalizing_operation();
+        let mut rec = Store::open(w.state.path()).unwrap().load(&op).unwrap();
+        let after = |rec: &OpRecord| {
+            let late = err(ExitCode::AnWaitTimeout, Stage::Finalize, &op, "late");
+            in_doubt(rec, late).exit_code()
+        };
+        for (sends, settled_sends, accepted, exit) in [
+            (1, 1, false, ExitCode::AnWaitTimeout),
+            (3, 3, false, ExitCode::AnWaitTimeout),
+            (2, 1, false, ExitCode::CreditUnconfirmed),
+            (1, 1, true, ExitCode::CreditUnconfirmed),
+        ] {
+            let f = rec.finalize.as_mut().unwrap();
+            (f.sends, f.settled_sends, f.accepted) = (sends, settled_sends, accepted);
+            assert_eq!(after(&rec), exit, "{sends} {settled_sends} {accepted}");
+        }
+        // A record that says Finalizing and nothing about its sends.
+        rec.finalize = None;
+        assert_eq!(after(&rec), ExitCode::CreditUnconfirmed);
     }
 
     // ---- steps 6 to 9 against the scripted Acki Nacki node ----
@@ -3628,6 +3670,7 @@ mod tests {
                 accepted,
                 refused_txs: vec![],
                 settled_sends: 0,
+                accepted_tx: None,
             });
             assert_eq!(summary(&rec, None, (None, None)).finalize, Some(expected));
         }
@@ -4278,6 +4321,133 @@ mod tests {
             *w.an.sent.lock().unwrap(),
             4,
             "three sends of the first run, one of the second"
+        );
+    }
+
+    fn finalize_record(w: &World, op: &str) -> crate::deposit::store::FinalizeInfo {
+        Store::open(w.state.path())
+            .unwrap()
+            .load(op)
+            .unwrap()
+            .finalize
+            .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_of_somebody_elses_finalization_is_not_taken_for_a_send_on_its_way() {
+        let mut w = World::healthy();
+        let op = w.proved_operation();
+        w.a_send_on_its_way_after_somebody_elses_refusal();
+        let target = OpRef::Op(op.clone());
+        let p = w.params(RunMode::Resume {
+            target: target.clone(),
+            tx_hash: None,
+        });
+        let e = resume(&p, &w.deps(), &target, None).await.unwrap_err();
+        // The refusal the index shows is the relayer's: this operation's own
+        // send has not reached the voucher yet and may be paid.
+        assert_eq!(e.exit_code(), ExitCode::CreditUnconfirmed, "{e}");
+        assert_eq!(*w.an.sent.lock().unwrap(), 1);
+        let f = finalize_record(&w, &op);
+        assert!(f.accepted);
+        assert_eq!(
+            (
+                f.accepted_tx.as_deref(),
+                f.settled_sends,
+                f.refused_txs.len()
+            ),
+            (Some("fin"), 0, 0)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_send_handled_by_a_voucher_transaction_not_read_yet_is_still_on_its_way() {
+        let mut w = World::healthy();
+        let op = w.proved_operation();
+        w.a_send_on_its_way_after_somebody_elses_refusal();
+        let voucher = w.voucher_id();
+        // The message has its transaction, but the voucher's transactions the
+        // refusal was read from do not include it: that read is the older one.
+        w.later(
+            Duration::from_secs(5),
+            Box::new(move |an: &crate::deposit::testkit::FakeAn| {
+                crate::deposit::testkit::sent_to_voucher(an, "fin", voucher, Some("unseen"));
+            }),
+        );
+        let target = OpRef::Op(op.clone());
+        let p = w.params(RunMode::Resume {
+            target: target.clone(),
+            tx_hash: None,
+        });
+        let e = resume(&p, &w.deps(), &target, None).await.unwrap_err();
+        assert_eq!(e.exit_code(), ExitCode::CreditUnconfirmed, "{e}");
+        assert_eq!(*w.an.sent.lock().unwrap(), 1);
+        assert!(finalize_record(&w, &op).accepted);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_send_on_its_way_behind_somebody_elses_refusal_is_credited_when_it_is_paid() {
+        let mut w = World::healthy();
+        let op = w.proved_operation();
+        w.a_send_on_its_way_after_somebody_elses_refusal();
+        w.somebody_pays_after(Duration::from_secs(5));
+        let target = OpRef::Op(op);
+        let p = w.params(RunMode::Resume {
+            target: target.clone(),
+            tx_hash: None,
+        });
+        let s = resume(&p, &w.deps(), &target, None).await.unwrap();
+        assert!(s.confirmation.is_some());
+        assert_eq!(*w.an.sent.lock().unwrap(), 1, "nothing was sent again");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_send_that_reached_a_voucher_already_refused_is_over_and_finalized_again() {
+        let mut w = World::healthy();
+        let op = w.proved_operation();
+        w.a_send_on_its_way_after_somebody_elses_refusal();
+        let voucher = w.voucher_id();
+        // The message arrives while the relayer's voucher still stands: its
+        // transaction there runs nothing and is among the voucher's.
+        w.later(
+            Duration::from_secs(5),
+            Box::new(move |an: &crate::deposit::testkit::FakeAn| {
+                an.txs.lock().unwrap().entry(voucher).or_default().push(
+                    crate::deposit::an::TxListItem {
+                        hash: "ran-nothing".into(),
+                        now: 3,
+                        orig_status: AccStatus::Active,
+                        end_status: AccStatus::Active,
+                        aborted: true,
+                        out_msgs: vec![],
+                    },
+                );
+                crate::deposit::testkit::sent_to_voucher(an, "fin", voucher, Some("ran-nothing"));
+            }),
+        );
+        w.every_send_refused_before_accept();
+        let target = OpRef::Op(op.clone());
+        let mut p = w.params(RunMode::Resume {
+            target: target.clone(),
+            tx_hash: None,
+        });
+        p.anchor_timeout = None;
+        let d = w.deps();
+        let e = tokio::time::timeout(Duration::from_secs(86_400), resume(&p, &d, &target, None))
+            .await
+            .expect("the run ends without a deadline on step 8")
+            .unwrap_err();
+        assert_eq!(e.exit_code(), ExitCode::CreditRefused, "{e}");
+        assert_eq!(
+            *w.an.sent.lock().unwrap(),
+            3,
+            "the one that ran nothing and two more"
+        );
+        let f = finalize_record(&w, &op);
+        assert_eq!(f.refused_txs, ["btx-r0"]);
+        assert_eq!(
+            (f.accepted, f.accepted_tx, f.settled_sends),
+            (false, None, 3)
         );
     }
 

@@ -660,6 +660,11 @@ contract AckiNackiBridge {
     /// @notice The proof's `pub.tokenId` is not listed on this bridge, or does
     ///         not fit a uint32 (the width AN encodes the ECC currency id in).
     error UnsupportedTokenId(uint256 tokenId);
+    /// @notice The proof's `pub.amount` does not fit a uint64, the width Acki
+    ///         Nacki amounts have. The SHPLONK Yul verifier reduces the amount
+    ///         word `mod BN254_R`, so a proof for `A` also verifies for
+    ///         `A + k·BN254_R`; no amount Acki Nacki emits reaches that far.
+    error WithdrawalAmountOutOfRange(uint256 amount);
     /// @notice Circuit 4 withdraw is wired but the verifyBlock triple is
     ///         not. Without `verifyBlock`, no anchors ever land and every
     ///         `withdrawByProof` reverts `UnknownAnchor` — a silently dead
@@ -1887,6 +1892,10 @@ contract AckiNackiBridge {
         if (_reconstructRecipient(pub.recipientHi, pub.recipientLo) == address(0)) {
             revert InvalidRecipient();
         }
+        // The amount is paid as given, and Yul reduces it mod BN254_R like
+        // every instance: A and A + k·BN254_R share one proof. AN amounts are
+        // uint64, so anything above that was never burned or locked there.
+        if (pub.amount > type(uint64).max) revert WithdrawalAmountOutOfRange(pub.amount);
         // Yul reduces instances mod BN254_R; the mapping must not treat
         // N and N + k·BN254_R as distinct spent keys. Reject unreduced words
         // rather than reducing-and-keying (that would alias two caller-supplied keys).

@@ -27,16 +27,16 @@ assigns it when the release is tagged.
 - `EthBeaconLightClient.submitUpdate` only advances the finalized head; recover historical blocks through `submitAncestry` from an authorized checkpoint or its proven ancestors (259: expired committee, 261: future header/signer, 262: endpoint needs a checkpoint).
 - The light client supports Ethereum mainnet (1), Sepolia (11155111) and Hoodi (560048). Other chain IDs return `ERR_UNKNOWN_L1` (260). The owner committee setters require a nonzero commitment for an eligible period (243 or 245), and an expired initialized client requires `reAnchorCheckpoint` (262).
 - Use `nextRecoveryHash` to list recovery checkpoints and `isAncestryAnchor` to check ancestry endpoints. `reAnchorCheckpoint` emits `CheckpointReAnchored` (708). `reAnchorsApplied` counts owner bootstrap, committee changes and checkpoint recovery.
-- `eccBridge` 1.20.0 (code hash `e10a0196…`) embeds the updated light-client deployment layout: upgrade it and call `setLightClientCode` before deploying another light client.
+- `eccBridge` 1.20.0 (code hash `ca0f83df…`) embeds the updated light-client deployment layout: upgrade it and call `setLightClientCode` before deploying another light client.
 - `eth-lc-relayer` requires the matching `EthBeaconLightClient` ABI (`getTrustState`); stop the daemon to run `re-anchor-checkpoint --checkpoint <verified.json> --state-dir <state>`, then restart it to recover pending block spans.
 - NACKL (ECC id `1`) crosses the bridge (`docs/NACKL-bridge-extension.md`): redeploy
   `AckiNackiBridge` and upgrade `eccBridge`, `relayer`, `deposit-relayer` and `ackinacki-bridge`
   together.
-- `eccBridge` 1.20.0, code hash `e10a0196…`, with `DepositVoucher` 1.6.0 and the 1.8.1 light
+- `eccBridge` 1.20.0, code hash `ca0f83df…`, with `DepositVoucher` 1.6.0 and the 1.8.1 light
   clients. Support for `updateCode` is intended for future use. No upgrade of an existing
   bridge is planned. See [Upgrading the bridge](contracts/an/README.md#upgrading-the-bridge)
   for the replay-protection requirements when changing voucher code.
-- `eccBridge`: `setOutstandingByChain` refuses an amount above `2^64 - 1` with 214. `updateCode`
+- `eccBridge`: `setOutstandingByChain` refuses an amount above `2^127 - 1` with 214. `updateCode`
   carries the counters over unchecked: before deposits resume on an upgraded bridge, read
   `getDepositLimits(chainId)` for every chain in use and write the chain's real principal where
   `outstanding` differs.

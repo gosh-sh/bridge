@@ -1513,7 +1513,7 @@ mod tests {
             .as_hex_string();
         assert_eq!(
             &hash[..8],
-            "e10a0196",
+            "ca0f83df",
             "full code hash {hash} — put the first eight hex digits in CHANGELOG"
         );
     }

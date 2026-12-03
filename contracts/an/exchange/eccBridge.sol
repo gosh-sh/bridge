@@ -889,13 +889,16 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
     ///         amount*.
     /// @param chainId — EIP-155 chain id of the destination L1/L2.
     /// @param amount  — principal outstanding to that chain, in token units,
-    ///                  at most `type(uint64).max` (`ERR_OVERFLOW`, 214). A
-    ///                  deposit is added to this counter after its voucher is
-    ///                  spent, and that addition must not overflow.
+    ///                  at most `2^127 - 1` (`ERR_OVERFLOW`, 214). A deposit
+    ///                  is added to this counter after its voucher is spent,
+    ///                  and that addition must not overflow: one deposit is
+    ///                  below `2^64`, so no number of deposits fills the room
+    ///                  the bound leaves, while every sum deposits can make
+    ///                  fits under it.
     function setOutstandingByChain(uint256 chainId, uint128 amount)
         public onlyOwnerPubkey(_ownerPubkey) accept saveMsg
     {
-        require(amount <= uint128(type(uint64).max), ERR_OVERFLOW);
+        require(amount <= type(uint128).max >> 1, ERR_OVERFLOW);
         ensureBalance();
         _outstandingByChain[chainId] = amount;
     }

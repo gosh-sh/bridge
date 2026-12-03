@@ -79,14 +79,14 @@ Paths are relative to the repository root.
 | `ArbitrumBlockVerifier` | `eccBridge` | `acceptBlockHashFromL2Verifier` | `contracts/an/exchange/ArbitrumBlockVerifier.sol:136` |
 | `EthBeaconLightClient` | `eccBridge` | `acceptBlockHashFromLightClient` | `contracts/an/exchange/EthBeaconLightClient.sol`: `_notifySink` |
 | `DepositVoucher` | `eccBridge` | `confirmTokenDeposit` | `contracts/an/exchange/DepositVoucher.sol:54` |
-| `eccBridge` | `DepositVoucher` | `release` | `contracts/an/exchange/eccBridge.sol:1138`, in `confirmTokenDeposit` when `_depositRefusal` (`:798`) refuses the deposit |
+| `eccBridge` | `DepositVoucher` | `release` | `contracts/an/exchange/eccBridge.sol:1141`, in `confirmTokenDeposit` when `_depositRefusal` (`:798`) refuses the deposit |
 
 Both the CLI and `deposit-relayer daemon` send `finalizeDeposit` for the same deposit; the second is
 a no-op, because the `DepositVoucher` address is derived from the deposit's identity
-(`contracts/an/exchange/eccBridge.sol:1082`) and a voucher is deployed once. A resend still goes
+(`contracts/an/exchange/eccBridge.sol:1085`) and a voucher is deployed once. A resend still goes
 through `finalizeDeposit`'s own checks, which can refuse even a paid deposit: an unregistered token
 (241), a token with deposits off (243), more NACKL than is locked for the chain (236), all before
-any voucher (`contracts/an/exchange/eccBridge.sol:1066`, `:1057`). If the voucher's
+any voucher (`contracts/an/exchange/eccBridge.sol:1069`, `:1057`). If the voucher's
 `confirmTokenDeposit` finds the token unregistered, or the NACKL lock or the bridge's NACKL short of
 the deposit (`contracts/an/exchange/eccBridge.sol:804`), `eccBridge` calls `release`, the voucher
 deletes itself (`contracts/an/exchange/DepositVoucher.sol:59`), and a later `finalizeDeposit`
@@ -129,7 +129,7 @@ container layout is in [`docker/README.md`](../docker/README.md).
 
 | File | Holds | Default path | Code |
 |---|---|---|---|
-| `~/.bridge-deposit-state/` | `{op}.json`, the record of one deposit; `{op}.lock`, held while a run works on that deposit; `deposit.lock`, held from asking the wallet until the deposit is on chain, so one run does that at a time | `crates/ackinacki-bridge/src/deposit/args.rs:713` | `crates/ackinacki-bridge/src/deposit/store.rs:310`, `deposit/locks.rs:158`, `:129` |
+| `~/.bridge-deposit-state/` | `{op}.json`, the record of one deposit; `{op}.lock`, held while a run works on that deposit; `deposit.lock`, held from asking the wallet until the deposit is on chain, so one run does that at a time | `crates/ackinacki-bridge/src/deposit/args.rs:713` | `crates/ackinacki-bridge/src/deposit/store.rs:315`, `deposit/locks.rs:158`, `:129` |
 | `~/.bridge-withdraw-state/` | `<key>.json`, the record of one withdrawal; `<key>.lock`, held while a run works on it | `crates/ackinacki-bridge/src/orchestrator.rs:2880` | `crates/ackinacki-bridge/src/idempotency.rs:991`, `:1151` |
 | `deposit-relayer-state.json` | deposit ids processed and finalized (or parked), the outstanding ones, the scan cursor | none, `--state-dir` is required: `crates/deposit-relayer-daemon/src/bin/deposit-relayer.rs:79` | `crates/deposit-relayer-daemon/src/dirs.rs:17`, `state.rs:107` |
 | `deposit-relayer-state.json.lock` | an exclusive lock held while the daemon runs; a second one refuses to start | in the state directory | `crates/deposit-relayer-daemon/src/state.rs:585` |
@@ -153,7 +153,7 @@ container layout is in [`docker/README.md`](../docker/README.md).
   on its own and linked into `AckiNackiBridge`, which runs their code as itself (`DELEGATECALL`).
   The `mint` and `transferOwnership` that `NacklMint` sends to NACKL are drawn as the bridge's.
 - What `eccBridge` sends in ECC itself: a deposit's payout to its recipient (NACKL out of the lock,
-  `contracts/an/exchange/eccBridge.sol:1168`) and a refused withdrawal's currency back to its sender
+  `contracts/an/exchange/eccBridge.sol:1171`) and a refused withdrawal's currency back to its sender
   (`contracts/an/exchange/eccBridge.sol:553`).
 - Reads one contract makes of another, other than aUSDC's `balanceOf`: among them NACKL's `owner`
   and `decimals` (`contracts/ethereum/src/NacklMint.sol:22`, `:26`, `:34`) and USDC's `balanceOf`

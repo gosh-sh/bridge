@@ -484,9 +484,11 @@ an upgrade every withdrawal is refused with 239 until the owner calls
 ### Restoring a chain's outstanding amount
 
 `setOutstandingByChain(chainId, amount)` writes one chain's outstanding amount
-under the owner key, at most `2^64 - 1` (214 above that): a deposit is added to
-the counter after its voucher is spent, and the bound keeps that addition from
-overflowing. It exists because that counter can legitimately be empty
+under the owner key, at most `2^127 - 1` (214 above that): a deposit is added
+to the counter after its voucher is spent, and the bound keeps that addition
+from overflowing. One deposit is below `2^64`, so every sum deposits can make
+fits under the bound, and no number of deposits fills the room above it. It
+exists because that counter can legitimately be empty
 while the principal is still locked on L1. `onCodeUpgrade` does carry the field
 — `updateCode` hands it over as the tenth of eleven, and
 `test_upgrade_preserves_both_networks` covers it — but only between builds that
@@ -669,7 +671,7 @@ deposits resume after an upgrade — before `setTrustedL1Bridge` admits a source
 bridge again — read `getDepositLimits(chainId)` for every chain in use, compare
 `outstanding` with the figure *Restoring a chain's outstanding amount* derives
 from the EVM treasury, and write the right one with `setOutstandingByChain`,
-which from 1.20.0 refuses a figure above `2^64 - 1`.
+which from 1.20.0 refuses a figure above `2^127 - 1`.
 
 The voucher's code can also change by accident: rebuilding `DepositVoucher.tvc`
 with a different compiler yields a different code hash.

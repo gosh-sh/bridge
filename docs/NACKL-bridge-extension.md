@@ -58,7 +58,7 @@ invariant, a fuzz test or a scenario test.
 | NB-AN-10 | When `updateCode` runs, the AN bridge shall carry the locked amounts and the amounts locked to each EVM bridge to the new code. An upgrade from 1.17.0 shall start with none of them. |
 | NB-AN-11 | `getTotalBridged(1)` shall return `(0, 0)`: NACKL never enters the minted/burned inventory. |
 
-The owner key of the AN bridge can replace its code with `updateCode` (`eccBridge.sol:1103`), and
+The owner key of the AN bridge can replace its code with `updateCode` (`eccBridge.sol:1106`), and
 the replacing code can send away every locked NACKL or, because the bridge is a special account
 that may mint ECC, mint NACKL. Only a change in the node — refusing `MintToken` and `BurnToken`
 with id 1 from this address — removes that power; it is outside this repository. NB-AN-1 and

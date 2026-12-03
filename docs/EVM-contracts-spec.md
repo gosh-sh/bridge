@@ -179,7 +179,7 @@ There is **no** `withdraw(depositId, …)` refund path; the withdrawal surface c
 | `MAX_LIQUID_RESERVE_BPS` | `5_000` | 61 | Liquid reserve is capped at 50 %. |
 | `MAX_LAYER_HASHES` | `10` | 65 | Layer slots per AN block (mirrors Circuit 2 `MAX_LAYERS`). |
 | `HISTORY_PROOF_WINDOW` | `128` | 80 | Rolling-window depth **per layer**. |
-| `BN254_R` | `0x30644e72…f0000001` | 84 | BN254 scalar field order; used only by `applyBkSetUpdate` to reduce a SHA-256 root into `Fr`. |
+| `BN254_R` | `0x30644e72…f0000001` | 84 | BN254 scalar field order; `applyBkSetUpdate` reduces a SHA-256 root into `Fr` with it, and `_requireCanonicalFr` refuses a value at or above it. |
 | `RECIPIENT_HALF_MASK` | `(1 << 80) - 1` | 1253 | 10-byte half of a split-α recipient address. |
 
 `enum FinalizationType { Primary, Fallback }` (`:90`) mirrors the AN attestation circuit's binary

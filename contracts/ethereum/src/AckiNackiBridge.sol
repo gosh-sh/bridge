@@ -1826,7 +1826,9 @@ contract AckiNackiBridge {
     ///   6. `pub.tokenId` names a listed ERC-20.
     ///   7. `pub.recipientHi` and `pub.recipientLo` both fit in 80 bits
     ///      (well-formedness check against malformed split inputs).
-    ///   8. After the proof verifies, the amount fits the token's rolling
+    ///   8. `pub.amount` fits a uint64, the width of an Acki Nacki amount
+    ///      (`WithdrawalAmountOutOfRange` otherwise).
+    ///   9. After the proof verifies, the amount fits the token's rolling
     ///      24-hour withdrawal limit (`WithdrawalWindowFull` otherwise; the
     ///      revert leaves the nullifier unspent, so the same proof pays
     ///      once the window has room).

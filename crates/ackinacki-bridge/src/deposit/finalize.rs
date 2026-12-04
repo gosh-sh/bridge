@@ -121,6 +121,10 @@ pub struct FinCtx {
     /// refused this deposit's confirmation: every send after that counts,
     /// whatever the bridge answers. `None` before any refusal.
     pub send_limit: Option<u32>,
+    /// The bridge transactions that refused this deposit's confirmation and
+    /// are on record already: the look at the voucher's history between two
+    /// sends passes over them.
+    pub refused: Vec<String>,
     /// Whether a send of this operation got no answer and may still execute,
     /// kept by the caller across the steps of one run. `None` leaves the
     /// step to its own rule: in doubt when the record already says
@@ -147,13 +151,18 @@ pub(crate) fn refused_in_doubt(op: &str, stage: Stage) -> CliError {
 
 /// A send the bridge refused before accept ran nothing. With no earlier
 /// send without an answer, every send so far is known to have ended without
-/// a credit — but for the accepted one whose outcome no run has seen, when
-/// there is one (`unconfirmed`): that one stays out of the count, and the
+/// a credit — but for the accepted ones whose outcome no run has seen, when
+/// there are any (`unconfirmed`): those stay out of the count, and the
 /// record's `accepted` goes on saying so.
 fn settle(rec: &mut OpRecord, earlier_unanswered: bool, unconfirmed: bool) {
     if !earlier_unanswered {
         if let Some(f) = rec.finalize.as_mut() {
-            f.settled_sends = f.sends.saturating_sub(u32::from(unconfirmed));
+            let held = if unconfirmed {
+                f.unconfirmed_sends()
+            } else {
+                0
+            };
+            f.settled_sends = f.sends.saturating_sub(held);
         }
     }
 }
@@ -492,6 +501,7 @@ async fn attempts(
                 refused_txs,
                 settled_sends: 0,
                 accepted_txs: vec![],
+                accepted_untraced: false,
             });
         }
         if let Some(f) = rec.finalize.as_mut() {
@@ -515,20 +525,14 @@ async fn attempts(
                 // Accepted: this send's outcome is known, and whether it is
                 // credited is step 9's question. An earlier one stays in doubt.
                 in_doubt.store(earlier, Ordering::SeqCst);
-                if let Some(f) = rec.finalize.as_mut() {
-                    // An accepted send nobody saw the outcome of stays on
-                    // the list: the bridge accepting this one says nothing
-                    // of what that one came to.
-                    if !f.accepted {
-                        f.accepted_txs.clear();
-                    }
-                    f.accepted = true;
-                    if let FinalizeSend::Executed {
+                if let (
+                    Some(f),
+                    FinalizeSend::Executed {
                         tx_id, ..
-                    } = &outcome
-                    {
-                        f.accepted_txs.push(tx_id.clone());
-                    }
+                    },
+                ) = (rec.finalize.as_mut(), &outcome)
+                {
+                    f.accept(tx_id);
                 }
                 if let Err(e) = store.write(rec) {
                     ui.warn(&format!(
@@ -557,23 +561,25 @@ async fn attempts(
                 in_doubt.store(earlier, Ordering::SeqCst);
                 settle(rec, earlier, unconfirmed);
                 note(store, rec, ui);
+                // A confirmation refused meanwhile is the caller's to record:
+                // the relayer's gives this wait the end it does not have
+                // before any refusal is on record, and the one an accepted
+                // send of this operation led to settles that send. A refusal
+                // on record already is the index still showing it.
+                let history = by_voucher(an, cx.voucher, cx.bridge, &cx.identity);
+                if let Some(Credit::Refused {
+                    bridge_tx, ..
+                }) = once(deadline, history).await
+                {
+                    if !cx.refused.contains(&bridge_tx) {
+                        return Ok(FinalizeExit::RefusedMeanwhile {
+                            bridge_tx,
+                        });
+                    }
+                }
                 // With the sends spent there is nothing to wait for: the
                 // look for a deposit finalized already, then the exit.
                 if !spent(cx, rec) {
-                    // Before any refusal is on record this wait has no end
-                    // of its own. A confirmation refused meanwhile — the
-                    // relayer's, say — gives it one: the caller records it.
-                    if cx.send_limit.is_none() {
-                        let history = by_voucher(an, cx.voucher, cx.bridge, &cx.identity);
-                        if let Some(Credit::Refused {
-                            bridge_tx, ..
-                        }) = once(deadline, history).await
-                        {
-                            return Ok(FinalizeExit::RefusedMeanwhile {
-                                bridge_tx,
-                            });
-                        }
-                    }
                     ui.status(match wait {
                         Reaction::WaitCapacity => {
                             "the source chain's TVL cap is reached; waiting for withdrawals before \
@@ -770,6 +776,7 @@ mod tests {
             deadline: None,
             poll: std::time::Duration::from_secs(30),
             send_limit: None,
+            refused: vec![],
             doubt: None,
         };
         let ui = crate::deposit::ui::RecordingUi::new(true);
@@ -843,6 +850,7 @@ mod tests {
             deadline: Some(tokio::time::Instant::now() + std::time::Duration::from_secs(600)),
             poll: std::time::Duration::from_secs(30),
             send_limit: None,
+            refused: vec![],
             doubt: None,
         };
         let ui = crate::deposit::ui::RecordingUi::new(true);
@@ -916,6 +924,7 @@ mod tests {
             deadline: Some(tokio::time::Instant::now() + std::time::Duration::from_secs(1)),
             poll: std::time::Duration::from_secs(30),
             send_limit: None,
+            refused: vec![],
             doubt: None,
         };
         let ui = crate::deposit::ui::RecordingUi::new(true);
@@ -960,6 +969,7 @@ mod tests {
             deadline: Some(tokio::time::Instant::now() + std::time::Duration::from_secs(60)),
             poll: std::time::Duration::from_secs(1),
             send_limit: None,
+            refused: vec![],
             doubt: None,
         };
         let ui = crate::deposit::ui::RecordingUi::new(true);
@@ -1003,6 +1013,7 @@ mod tests {
             deadline: Some(tokio::time::Instant::now() + std::time::Duration::from_secs(1)),
             poll: std::time::Duration::from_secs(30),
             send_limit: None,
+            refused: vec![],
             doubt: None,
         };
         let ui = crate::deposit::ui::RecordingUi::new(true);
@@ -1053,6 +1064,7 @@ mod tests {
             ),
             poll: std::time::Duration::from_secs(30),
             send_limit: None,
+            refused: vec![],
             doubt: None,
         };
         (an, cx)
@@ -1463,6 +1475,7 @@ mod tests {
             refused_txs: vec![],
             settled_sends: 0,
             accepted_txs: vec![],
+            accepted_untraced: false,
         });
         store.write(&mut rec).unwrap();
         rec
@@ -1622,6 +1635,7 @@ mod tests {
             refused_txs: vec!["r".into()],
             settled_sends: 0,
             accepted_txs: vec![],
+            accepted_untraced: false,
         });
         store.write(&mut rec).unwrap();
         let (an, cx) = plain(
@@ -1845,6 +1859,36 @@ mod tests {
         // The refused send is over; the accepted one is the only one left out.
         let f = store.load(&rec.op_id).unwrap().finalize.unwrap();
         assert_eq!((f.sends, f.settled_sends, f.accepted), (2, 1, true));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_send_refused_before_accept_leaves_every_unconfirmed_accepted_send_out() {
+        use crate::deposit::refusals::FinalizeSend;
+        let d = tempfile::tempdir().unwrap();
+        let store = crate::deposit::store::Store::open(d.path()).unwrap();
+        // Two earlier sends were accepted, and nobody saw what either came to.
+        let mut rec = finalizing(&store);
+        let f = rec.finalize.as_mut().unwrap();
+        f.sends = 2;
+        f.accepted = false;
+        f.accept("first");
+        f.accept("second");
+        store.write(&mut rec).unwrap();
+        let (an, mut cx) = plain(
+            [FinalizeSend::Rejected {
+                exit_code: Some(236),
+                message: "the lock is short".into(),
+            }],
+            10,
+        );
+        cx.doubt = Some(Arc::new(AtomicBool::new(false)));
+        let ui = crate::deposit::ui::RecordingUi::new(true);
+        let e = finalize(&an, &an, &store, &mut rec, &cx, &witness(), &ui)
+            .await
+            .unwrap_err();
+        assert_eq!(e.exit_code(), ExitCode::CreditUnconfirmed, "{e}");
+        let f = store.load(&rec.op_id).unwrap().finalize.unwrap();
+        assert_eq!((f.sends, f.settled_sends, f.unconfirmed_sends()), (3, 1, 2));
     }
 
     #[tokio::test(start_paused = true)]

@@ -2723,17 +2723,29 @@ impl World {
     /// `finalizeDeposit` transaction `fin-r0` led to — and released the
     /// voucher, and no run of any operation has recorded it.
     pub fn a_refusal_nobody_recorded(&self) {
+        self.a_refusal_nobody_recorded_of_send(0);
+    }
+
+    /// As [`World::a_refusal_nobody_recorded`], of the confirmation the
+    /// `finalizeDeposit` transaction `fin-r{n}` led to.
+    pub fn a_refusal_nobody_recorded_of_send(&self, n: usize) {
         let (voucher, fields) = self.voucher_and_fields();
-        refused_chain(&self.an, voucher, &fields, 236, 0);
+        refused_chain(&self.an, voucher, &fields, 236, n);
     }
 
     /// As [`World::a_refusal_nobody_recorded`], from `after` of the test's
     /// clock on.
     pub fn a_refusal_nobody_recorded_after(&self, after: std::time::Duration) {
+        self.a_refusal_nobody_recorded_of_send_after(0, after);
+    }
+
+    /// As [`World::a_refusal_nobody_recorded_of_send`], from `after` of the
+    /// test's clock on.
+    pub fn a_refusal_nobody_recorded_of_send_after(&self, n: usize, after: std::time::Duration) {
         let (voucher, fields) = self.voucher_and_fields();
         self.later(
             after,
-            Box::new(move |an: &FakeAn| refused_chain(an, voucher, &fields, 236, 0)),
+            Box::new(move |an: &FakeAn| refused_chain(an, voucher, &fields, 236, n)),
         );
     }
 
@@ -2746,6 +2758,30 @@ impl World {
         f.accepted = true;
         f.accepted_txs = sent.map(String::from).into_iter().collect();
         store.write(&mut rec).unwrap();
+    }
+
+    /// The message of the accepted `finalizeDeposit` transaction `sent`
+    /// arrived at the voucher's address and ran nothing there: the voucher's
+    /// history has that transaction.
+    pub fn a_send_ran_nothing_at_the_voucher(&self, sent: &str) {
+        use crate::deposit::an::AccStatus;
+        let voucher = self.voucher_id();
+        let handled = format!("ran-nothing-{sent}");
+        self.an
+            .txs
+            .lock()
+            .unwrap()
+            .entry(voucher)
+            .or_default()
+            .push(TxListItem {
+                hash: handled.clone(),
+                now: 3,
+                orig_status: AccStatus::Active,
+                end_status: AccStatus::Active,
+                aborted: true,
+                out_msgs: vec![],
+            });
+        sent_to_voucher(&self.an, sent, voucher, Some(&handled));
     }
 
     /// The next send gets no answer and changes nothing on the chain.
@@ -2919,6 +2955,7 @@ impl World {
             refused_txs: vec![],
             settled_sends: 0,
             accepted_txs: vec![],
+            accepted_untraced: false,
         });
         r.deposit = Some(info);
         r.anchor_writer = Some("owner".into());

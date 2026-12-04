@@ -115,6 +115,51 @@ pub struct FinalizeInfo {
     /// bridge accepting a second send says nothing of what the first came to.
     #[serde(default)]
     pub accepted_txs: Vec<String>,
+    /// An accepted send the record names no transaction for stands beside the
+    /// ones in `accepted_txs`. A record written before the transactions were
+    /// recorded says so with `accepted` and an empty list; this keeps it said
+    /// once the list has an entry.
+    #[serde(default)]
+    pub accepted_untraced: bool,
+}
+
+impl FinalizeInfo {
+    /// Whether an accepted send whose outcome no run has seen cannot be
+    /// followed to the voucher: the record names no transaction for it.
+    pub fn has_untraced(&self) -> bool {
+        self.accepted && (self.accepted_untraced || self.accepted_txs.is_empty())
+    }
+
+    /// How many accepted sends have no outcome a run has seen.
+    pub fn unconfirmed_sends(&self) -> u32 {
+        if !self.accepted {
+            return 0;
+        }
+        u32::try_from(self.accepted_txs.len())
+            .unwrap_or(u32::MAX)
+            .saturating_add(u32::from(self.has_untraced()))
+    }
+
+    /// The bridge accepted a send, in transaction `tx`. The accepted sends
+    /// nobody saw the outcome of stay on record: the bridge accepting this
+    /// one says nothing of what they came to.
+    pub fn accept(&mut self, tx: &str) {
+        if !self.accepted {
+            self.accepted_txs.clear();
+            self.accepted_untraced = false;
+        } else if self.accepted_txs.is_empty() {
+            self.accepted_untraced = true;
+        }
+        self.accepted = true;
+        self.accepted_txs.push(tx.to_owned());
+    }
+
+    /// Every accepted send is seen to have ended without a credit.
+    pub fn forget_accepted(&mut self) {
+        self.accepted = false;
+        self.accepted_txs.clear();
+        self.accepted_untraced = false;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -520,6 +565,58 @@ mod tests {
         }
     }
 
+    fn sent_once() -> FinalizeInfo {
+        FinalizeInfo {
+            voucher_code_hash: "bd44".into(),
+            voucher_account: String::new(),
+            sends: 1,
+            accepted: false,
+            refused_txs: vec![],
+            settled_sends: 0,
+            accepted_txs: vec![],
+            accepted_untraced: false,
+        }
+    }
+
+    #[test]
+    fn an_accepted_send_without_a_transaction_stays_on_record_beside_the_next_one() {
+        // What a CLI that recorded no transactions left behind.
+        let mut f: FinalizeInfo = serde_json::from_value(serde_json::json!({
+            "voucher_code_hash": "bd44",
+            "voucher_account": "",
+            "sends": 1,
+            "accepted": true,
+        }))
+        .unwrap();
+        assert!(f.has_untraced());
+        assert_eq!(f.unconfirmed_sends(), 1);
+        f.accept("second");
+        assert!(f.has_untraced(), "the first send is still unaccounted for");
+        assert_eq!(f.unconfirmed_sends(), 2);
+        let back: FinalizeInfo = serde_json::from_value(serde_json::to_value(&f).unwrap()).unwrap();
+        assert!(back.has_untraced());
+        assert_eq!(back.unconfirmed_sends(), 2);
+        f.forget_accepted();
+        assert!(!f.has_untraced());
+        assert_eq!(f.unconfirmed_sends(), 0);
+    }
+
+    #[test]
+    fn every_accepted_send_with_a_transaction_is_counted() {
+        let mut f = sent_once();
+        assert_eq!(f.unconfirmed_sends(), 0);
+        f.accept("first");
+        f.accept("second");
+        assert!(!f.has_untraced());
+        assert_eq!(f.unconfirmed_sends(), 2);
+        assert_eq!(f.accepted_txs, ["first", "second"]);
+        // A list left over from sends that were refused since is not theirs.
+        f.accepted = false;
+        f.accept("third");
+        assert_eq!(f.accepted_txs, ["third"]);
+        assert_eq!(f.unconfirmed_sends(), 1);
+    }
+
     #[test]
     fn a_record_round_trips_and_is_owner_only() {
         let d = tempfile::tempdir().unwrap();
@@ -617,6 +714,7 @@ mod tests {
             refused_txs: vec![],
             settled_sends: 0,
             accepted_txs: vec![],
+            accepted_untraced: false,
         });
         assert!(!r.is_unresolved(), "Finalizing does not block new deposits");
     }

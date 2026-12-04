@@ -348,10 +348,16 @@ def gql_blockchain(gql: be.GqlClient, what: str) -> dict:
 
 
 def out_messages(gql: be.GqlClient, tx: str):
-    """The messages transaction `tx` sent, or None while the index does not show it."""
+    """The messages transaction `tx` sent, or None while the index does not show the transaction
+    with every one of them: a message it has not indexed yet comes back as null in the list."""
     found = gql_blockchain(gql, 'transaction(hash: "%s") { hash: id out_messages { hash: id dst } }'
                            % tx).get("transaction")
-    return None if not found else found.get("out_messages") or []
+    if not found:
+        return None
+    sent = found.get("out_messages") or []
+    if not isinstance(sent, list) or not all(isinstance(m, dict) for m in sent):
+        return None
+    return sent
 
 
 def handled_by(gql: be.GqlClient, message: str):

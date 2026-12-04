@@ -19,10 +19,14 @@ assigns it when the release is tagged.
 ### Fixes
 -->
 
-## [Unreleased]
+## [0.10.0] – 2026-12-04
 
 ### Breaking Changes
 
+- **Shellnet restarted from a new genesis on 2026-12-03 and runs on a new `AckiNackiBridge`,
+  `0xBD444F65E30A85bCd13cc4f6331Efe3BD242CD55`**, on Arbitrum Sepolia from block `334946818`, with
+  `eccBridge` 1.19.0; shellnet's `eccBridge` trusts only this bridge. Set `BRIDGE_ADDRESS`,
+  `BRIDGE_DEPLOY_BLOCK` and `FROM_BLOCK` and the Acki Nacki addresses as `README.md` lists them.
 - `EthBeaconLightClient` 1.8.1 (code hash `c1303c43…`) accepts the current Ethereum committee and its predecessor only until two hours after the period boundary; upgrade with `updateCode` and install a fresh finalized checkpoint with `reAnchorCheckpoint` before backfill.
 - `EthBeaconLightClient.submitUpdate` only advances the finalized head; recover historical blocks through `submitAncestry` from an authorized checkpoint or its proven ancestors (259: expired committee, 261: future header/signer, 262: endpoint needs a checkpoint).
 - The light client supports Ethereum mainnet (1), Sepolia (11155111) and Hoodi (560048). Other chain IDs return `ERR_UNKNOWN_L1` (260). The owner committee setters require a nonzero commitment for an eligible period (243 or 245), and an expired initialized client requires `reAnchorCheckpoint` (262).

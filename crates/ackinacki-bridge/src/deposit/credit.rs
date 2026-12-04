@@ -324,6 +324,22 @@ async fn reached_voucher(
         .is_some_and(|handled| voucher_txs.contains(&handled.hash)))
 }
 
+/// Whether the voucher transactions a refusal was read from account for
+/// every accepted `finalizeDeposit` transaction of `sent`.
+pub async fn sends_reached_voucher(
+    an: &dyn AnRead,
+    sent: &[String],
+    voucher: &[u8; 32],
+    voucher_txs: &[String],
+) -> anyhow::Result<bool> {
+    for tx in sent {
+        if !reached_voucher(an, tx, voucher, voucher_txs).await? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// The bridge's `DepositFinalized` for this deposit, if it emitted one: the
 /// event message's hash. That the deposit is finalized, not yet that the
 /// credit arrived — `by_events` follows the rest of the chain.
@@ -698,18 +714,11 @@ pub async fn confirm_after(
                         OwnSend::None => false,
                         OwnSend::Untraced => true,
                         OwnSend::Tx(sent) => {
-                            let mut arrived = true;
-                            for tx in sent {
-                                let reached = reached_voucher(an, tx, &voucher, &voucher_txs);
-                                arrived = matches!(
-                                    tokio::time::timeout_at(deadline, reached).await,
-                                    Ok(Ok(true))
-                                );
-                                if !arrived {
-                                    break;
-                                }
-                            }
-                            !arrived
+                            let reached = sends_reached_voucher(an, sent, &voucher, &voucher_txs);
+                            !matches!(
+                                tokio::time::timeout_at(deadline, reached).await,
+                                Ok(Ok(true))
+                            )
                         },
                     };
                 let unpaid = !on_its_way

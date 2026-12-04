@@ -1397,7 +1397,7 @@ async fn walk(
         .unwrap_or_default();
     // A refused confirmation step 8 found in the voucher's history between
     // two sends, for the next look before a send to act on.
-    let mut noticed: Option<String> = None;
+    let mut noticed: Option<(String, Vec<String>)> = None;
     let mut phase = match rec.stage {
         // A finished operation is reported from its record alone.
         OpStage::Credited => return Ok(summary(rec, None, (None, None))),
@@ -1863,7 +1863,7 @@ async fn walk(
                 // already is the index still showing it.
                 let refused_before = match noticed.take() {
                     _ if already.is_some() => None,
-                    Some(bridge_tx) => Some(bridge_tx),
+                    Some(found) => Some(found),
                     None => {
                         let read = credit::by_voucher(
                             d.an.as_ref(),
@@ -1873,25 +1873,42 @@ async fn walk(
                         );
                         match once(look, read).await {
                             Some(Credit::Refused {
-                                bridge_tx, ..
-                            }) => Some(bridge_tx),
+                                bridge_tx,
+                                voucher_txs,
+                                ..
+                            }) => Some((bridge_tx, voucher_txs)),
                             _ => None,
                         }
                     },
                 }
-                .filter(|bridge_tx| !refused.contains(bridge_tx));
+                .filter(|(bridge_tx, _)| !refused.contains(bridge_tx));
                 // Step 9 puts such a refusal on record and settles the send it
-                // belongs to. It cannot do that for an accepted send the
-                // record names no transaction for — it would wait for that
-                // send for good — so there the refusal goes on record here,
-                // for the limit alone, and whether that send was the refused
-                // one stays unknown.
-                let untraced = rec
-                    .finalize
-                    .as_ref()
-                    .filter(|f| f.has_untraced())
-                    .map(|f| f.sends);
-                if let (Some(bridge_tx), Some(sends)) = (&refused_before, untraced) {
+                // belongs to, once it has followed every accepted send of the
+                // operation to the voucher. Where that cannot be done now —
+                // the record names no transaction for a send, or the node
+                // does not show a send's message handled at the voucher —
+                // step 9 would wait out its time, this run and every one
+                // after it, with the deposit never sent again. There the
+                // refusal goes on record here, for the limit alone: the
+                // deposit is finalized again, and what that send came to
+                // stays unknown. No voucher was seen standing — that sends
+                // the run to step 9 above — and step 8 sends nothing while
+                // one stands.
+                let pending = rec.finalize.as_ref().filter(|f| f.accepted);
+                let unfollowed = match (&refused_before, pending) {
+                    (Some(_), Some(f)) if f.has_untraced() => Some(f.sends),
+                    (Some((_, voucher_txs)), Some(f)) => {
+                        let reached = credit::sends_reached_voucher(
+                            d.an.as_ref(),
+                            &f.accepted_txs,
+                            &voucher,
+                            voucher_txs,
+                        );
+                        (once(look, reached).await != Some(true)).then_some(f.sends)
+                    },
+                    _ => None,
+                };
+                if let (Some((bridge_tx, _)), Some(sends)) = (&refused_before, unfollowed) {
                     refused.push(bridge_tx.clone());
                     if let Some(f) = rec.finalize.as_mut() {
                         f.refused_txs.clone_from(&refused);
@@ -1908,7 +1925,7 @@ async fn walk(
                             via_events,
                         }
                     },
-                    None if refused_before.is_some() && untraced.is_none() => {
+                    None if refused_before.is_some() && unfollowed.is_none() => {
                         board.skip(StepId::Finalize, REFUSED_BEFORE);
                         Phase::Credit {
                             via_events: false,
@@ -1950,8 +1967,9 @@ async fn walk(
                             },
                             FinalizeExit::RefusedMeanwhile {
                                 bridge_tx,
+                                voucher_txs,
                             } => {
-                                noticed = Some(bridge_tx);
+                                noticed = Some((bridge_tx, voucher_txs));
                                 board.again(StepId::Finalize, "");
                                 Phase::Finalize
                             },
@@ -4851,6 +4869,106 @@ mod tests {
         let f = finalize_record(&w, &op);
         assert_eq!(f.refused_txs, ["btx-r0", "btx-r1"]);
         assert!(f.has_untraced());
+    }
+
+    /// An earlier run's send was accepted as `fin-lost`, a transaction the
+    /// node does not show; the bridge refused a confirmation of the deposit
+    /// and released the voucher.
+    fn an_accepted_send_the_node_does_not_show(w: &World, op: &str) {
+        w.accepted_send_on_record(op, Some("fin-lost"));
+        w.a_refusal_nobody_recorded();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_accepted_send_the_node_does_not_show_is_sent_again_once_the_voucher_is_gone() {
+        let mut w = World::healthy();
+        let op = w.finalizing_operation();
+        an_accepted_send_the_node_does_not_show(&w, &op);
+        // The bridge has room for the deposit by now.
+        w.next_send_is_paid();
+        let target = OpRef::Op(op);
+        let p = w.params(RunMode::Resume {
+            target: target.clone(),
+            tx_hash: None,
+        });
+        let s = resume(&p, &w.deps(), &target, None).await.unwrap();
+        assert!(s.confirmation.is_some());
+        assert_eq!(*w.an.sent.lock().unwrap(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_sends_after_an_accepted_send_the_node_does_not_show_are_limited() {
+        let mut w = World::healthy();
+        let op = w.finalizing_operation();
+        an_accepted_send_the_node_does_not_show(&w, &op);
+        w.every_send_refused_before_accept();
+        let target = OpRef::Op(op.clone());
+        let mut p = w.params(RunMode::Resume {
+            target: target.clone(),
+            tx_hash: None,
+        });
+        p.anchor_timeout = None;
+        let d = w.deps();
+        let e = tokio::time::timeout(Duration::from_secs(86_400), resume(&p, &d, &target, None))
+            .await
+            .expect("the run ends without a deadline on step 8")
+            .unwrap_err();
+        // What the send nobody can follow came to is not known, so neither
+        // is "nothing was paid".
+        assert_eq!(e.exit_code(), ExitCode::CreditUnconfirmed, "{e}");
+        assert_eq!(*w.an.sent.lock().unwrap(), 2);
+        let f = finalize_record(&w, &op);
+        assert_eq!(f.refused_txs, ["btx-r0"]);
+        assert!(f.accepted);
+        assert_eq!(f.accepted_txs, ["fin-lost"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_accepted_send_the_node_does_not_show_is_waited_for_while_the_voucher_stands() {
+        let mut w = World::healthy();
+        let op = w.finalizing_operation();
+        w.accepted_send_on_record(&op, Some("fin-lost"));
+        // The refused confirmation's voucher is not released yet: nothing can
+        // be sent, and the refusal may still turn out to be this send's.
+        w.somebody_elses_confirmation_was_refused();
+        let target = OpRef::Op(op.clone());
+        let p = w.params(RunMode::Resume {
+            target: target.clone(),
+            tx_hash: None,
+        });
+        let e = resume(&p, &w.deps(), &target, None).await.unwrap_err();
+        assert_eq!(e.exit_code(), ExitCode::CreditUnconfirmed, "{e}");
+        assert_eq!(*w.an.sent.lock().unwrap(), 0);
+        assert!(finalize_record(&w, &op).refused_txs.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_behind_a_send_without_an_answer_limits_the_sends_after_it() {
+        let mut w = World::healthy();
+        let op = w.proved_operation();
+        // The first send gets no answer, and it did execute: the bridge
+        // refused its confirmation. No later send gets an answer either, and
+        // step 8 has no deadline.
+        w.a_send_without_an_answer_whose_confirmation_is_refused();
+        let target = OpRef::Op(op.clone());
+        let mut p = w.params(RunMode::Resume {
+            target: target.clone(),
+            tx_hash: None,
+        });
+        p.anchor_timeout = None;
+        let d = w.deps();
+        let e = tokio::time::timeout(Duration::from_secs(86_400), resume(&p, &d, &target, None))
+            .await
+            .expect("the run ends without a deadline on step 8")
+            .unwrap_err();
+        assert_eq!(e.exit_code(), ExitCode::CreditUnconfirmed, "{e}");
+        assert!(e.to_string().contains("may have executed"), "{e}");
+        assert_eq!(
+            *w.an.sent.lock().unwrap(),
+            3,
+            "the one without an answer and two more"
+        );
+        assert_eq!(finalize_record(&w, &op).refused_txs, ["btx-r0"]);
     }
 
     fn some_deposit() -> Identity {

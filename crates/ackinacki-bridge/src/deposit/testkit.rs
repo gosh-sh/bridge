@@ -2784,6 +2784,21 @@ impl World {
         sent_to_voucher(&self.an, sent, voucher, Some(&handled));
     }
 
+    /// The next send gets no answer, and it did execute: from that send on
+    /// the chain shows the bridge refusing its confirmation, and the voucher
+    /// released.
+    pub fn a_send_without_an_answer_whose_confirmation_is_refused(&self) {
+        let (voucher, fields) = self.voucher_and_fields();
+        self.no_answer_to_the_next_sends(1);
+        self.an
+            .after_send
+            .lock()
+            .unwrap()
+            .push_back(Box::new(move |an: &FakeAn| {
+                refused_chain(an, voucher, &fields, 236, 0);
+            }));
+    }
+
     /// The next send gets no answer and changes nothing on the chain.
     pub fn next_send_gets_no_answer(&self) {
         self.no_answer_to_the_next_sends(1);

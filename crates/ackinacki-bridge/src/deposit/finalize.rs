@@ -93,6 +93,8 @@ pub enum FinalizeExit {
     RefusedMeanwhile {
         /// The bridge transaction that refused.
         bridge_tx: String,
+        /// The voucher's transactions the refusal was read with.
+        voucher_txs: Vec<String>,
     },
 }
 
@@ -164,6 +166,29 @@ fn settle(rec: &mut OpRecord, earlier_unanswered: bool, unconfirmed: bool) {
             };
             f.settled_sends = f.sends.saturating_sub(held);
         }
+    }
+}
+
+/// A refused confirmation in the voucher's history that the operation does
+/// not have on record, for the caller to record: one bounded read, and a
+/// read that fails finds nothing. A refusal on record already is the index
+/// still showing it.
+async fn refused_meanwhile(
+    an: &dyn AnRead,
+    cx: &FinCtx,
+    deadline: Option<tokio::time::Instant>,
+) -> Option<FinalizeExit> {
+    let history = by_voucher(an, cx.voucher, cx.bridge, &cx.identity);
+    match once(deadline, history).await {
+        Some(Credit::Refused {
+            bridge_tx,
+            voucher_txs,
+            ..
+        }) if !cx.refused.contains(&bridge_tx) => Some(FinalizeExit::RefusedMeanwhile {
+            bridge_tx,
+            voucher_txs,
+        }),
+        _ => None,
     }
 }
 
@@ -564,18 +589,9 @@ async fn attempts(
                 // A confirmation refused meanwhile is the caller's to record:
                 // the relayer's gives this wait the end it does not have
                 // before any refusal is on record, and the one an accepted
-                // send of this operation led to settles that send. A refusal
-                // on record already is the index still showing it.
-                let history = by_voucher(an, cx.voucher, cx.bridge, &cx.identity);
-                if let Some(Credit::Refused {
-                    bridge_tx, ..
-                }) = once(deadline, history).await
-                {
-                    if !cx.refused.contains(&bridge_tx) {
-                        return Ok(FinalizeExit::RefusedMeanwhile {
-                            bridge_tx,
-                        });
-                    }
+                // send of this operation led to settles that send.
+                if let Some(exit) = refused_meanwhile(an, cx, deadline).await {
+                    return Ok(exit);
                 }
                 // With the sends spent there is nothing to wait for: the
                 // look for a deposit finalized already, then the exit.
@@ -625,6 +641,14 @@ async fn attempts(
             },
             // No verdict: it may have executed, so it stays in doubt.
             Reaction::Retry => {
+                // It may have executed and been refused when its voucher
+                // confirmed it, or somebody else's finalization was: the
+                // caller records the refusal, and the sends after it are
+                // counted. Without that a step with no deadline could send
+                // for good.
+                if let Some(exit) = refused_meanwhile(an, cx, deadline).await {
+                    return Ok(exit);
+                }
                 ui.retry(
                     "sending finalizeDeposit",
                     retries + 1,

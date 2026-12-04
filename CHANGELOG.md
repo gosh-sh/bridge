@@ -181,6 +181,11 @@ assigns it when the release is tagged.
 
 ### Fixes
 
+- `AckiNackiBridge.withdrawByProof` refuses a `pub.amount` above `type(uint64).max` with the new
+  `WithdrawalAmountOutOfRange(uint256 amount)`, and the four `*AggregatorVerifier` adapters refuse
+  calldata with an instance word at or above the BN254 scalar field order: redeploy the bridge and
+  its adapters (the Yul verifiers and verification keys are unchanged) and upgrade `relayer`, which
+  parks a proof refused with the new error.
 - The `bridge-cli` image ships `BridgeWithdrawalAggregatorVerifier_calldata.bin`: `withdraw` from the
   image no longer stops in preflight.
 - `eth-lc-relayer` proves a checkpoint with the committee of its signature slot: a checkpoint

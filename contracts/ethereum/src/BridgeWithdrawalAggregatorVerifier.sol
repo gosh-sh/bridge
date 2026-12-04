@@ -29,6 +29,7 @@ contract BridgeWithdrawalAggregatorVerifier is
         if (proof.length < (NUM_ACCUMULATOR_INSTANCES + NUM_INNER + 1) * 32) {
             return false;
         }
+        if (!_instancesCanonical(proof, NUM_ACCUMULATOR_INSTANCES + NUM_INNER + 1)) return false;
 
         if (_readInstance(proof, 12) != pub.tokenId) return false;
         if (_readInstance(proof, 13) != pub.amount) return false;

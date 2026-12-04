@@ -86,6 +86,7 @@ steps:
       - cd crates/bridge-circuits
       - cargo test --no-fail-fast
           -p bridge-event-prove-circuit
+          -p tvm-return-to-avm-circuit
           -p cross-circuit-block-id-test
 
   # ---------------------------------------------------------------------------
@@ -108,4 +109,5 @@ steps:
       - cd crates/bridge-circuits
       - cargo test --workspace --no-fail-fast
           --exclude bridge-event-prove-circuit
+          --exclude tvm-return-to-avm-circuit
           --exclude cross-circuit-block-id-test

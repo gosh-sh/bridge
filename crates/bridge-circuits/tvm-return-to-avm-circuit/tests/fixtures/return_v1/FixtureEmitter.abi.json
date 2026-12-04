@@ -1,0 +1,44 @@
+{
+	"ABI version": 2,
+	"version": "2.4",
+	"header": ["time"],
+	"functions": [
+		{
+			"name": "constructor",
+			"inputs": [
+			],
+			"outputs": [
+			]
+		},
+		{
+			"name": "burnToAvm",
+			"inputs": [
+				{"name":"recipientDapp","type":"uint256"},
+				{"name":"recipientAccount","type":"uint256"}
+			],
+			"outputs": [
+			]
+		}
+	],
+	"events": [
+		{
+			"name": "TvmReturnV1",
+			"inputs": [
+				{"name":"route","type":"uint256"},
+				{"name":"nonce","type":"uint64"},
+				{"name":"asset","type":"uint32"},
+				{"name":"amount","type":"uint64"},
+				{"name":"recipientDapp","type":"uint256"},
+				{"name":"recipientAccount","type":"uint256"}
+			],
+			"outputs": [
+			]
+		}
+	],
+	"fields": [
+		{"init":true,"name":"_pubkey","type":"uint256"},
+		{"init":false,"name":"_timestamp","type":"uint64"},
+		{"init":false,"name":"_constructorFlag","type":"bool"},
+		{"init":false,"name":"lastNonce","type":"uint64"}
+	]
+}

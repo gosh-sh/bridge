@@ -80,6 +80,7 @@ assigns it when the release is tagged.
 
 ### New / Improvements
 
+- The TVM-to-AVM C4T specification adds the 118-byte `ReturnV1` encoding, nine public inputs, and a replayable TVM burn-event vector in `tvm-return-to-avm-circuit`.
 - `eccBridge`: `setBridgeToken` accepts NACKL (id `1`).
 - `eccBridge`: a NACKL `initiateWithdrawal` locks the NACKL on the bridge
   (`getNacklLockedTo(chainId, evmBridge)`), refunded when the chain's locked NACKL would pass the

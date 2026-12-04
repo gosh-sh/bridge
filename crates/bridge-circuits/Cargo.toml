@@ -7,6 +7,7 @@ members = [
     "attestation-bls-checker-circuit",
     "historical-layer-hashes-movement-checker-circuit",
     "bridge-event-prove-circuit",
+    "tvm-return-to-avm-circuit",
     "test-data-gen",
     "bridge-poseidon",
     "cross-circuit-block-id-test",

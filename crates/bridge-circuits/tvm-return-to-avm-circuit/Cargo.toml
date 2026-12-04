@@ -1,0 +1,15 @@
+[package]
+name = "tvm-return-to-avm-circuit"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Canonical TVM-to-AVM return statement and public-input encoding"
+
+[dependencies]
+sha2 = { version = "0.10", default-features = false }
+
+[dev-dependencies]
+hex = "0.4"
+serde_json = "1"
+tvm_block = { git = "https://github.com/tvmlabs/tvm-sdk.git", tag = "v3.0.6.an" }
+tvm_types = { git = "https://github.com/tvmlabs/tvm-sdk.git", tag = "v3.0.6.an" }

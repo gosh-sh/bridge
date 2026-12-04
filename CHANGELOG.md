@@ -62,8 +62,9 @@ assigns it when the release is tagged.
   - `AckiNackiBridge` links a second external library, `WithdrawalWindow`.
 - `ackinacki-bridge` needs `eccBridge` 1.19.0 or 1.20.0 (`MIN_BRIDGE_VERSION` and
   `NEWEST_KNOWN_BRIDGE_VERSION`): deposit and `withdraw` preflight refuse a 1.18.0 or older bridge,
-  whose limit getters answer in the old shape. Upgrade the AN bridge before the CLI. A CLI built
-  for 1.19.0 refuses a 1.20.0 bridge: upgrade it with the bridge.
+  whose limit getters answer in the old shape, and a CLI built for 1.19.0 refuses a 1.20.0 bridge.
+  From a 1.18.0 or older bridge, upgrade the AN bridge before the CLI; from 1.19.0, upgrade the
+  CLI first: it works with both.
 - `contracts/ethereum` needs `@openzeppelin/contracts` 5.4.0: run `npm install` before `forge
   build`.
 - `docker compose up` also starts `withdraw-live`: give it its own funded EOA, `env/withdraw-live.env`,

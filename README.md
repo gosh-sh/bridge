@@ -15,16 +15,17 @@ accepted.
 
 ## The current deployment
 
-Arbitrum Sepolia ↔ shellnet, deployed from tag `v0.9.0`.
+Arbitrum Sepolia ↔ shellnet, deployed from tag `v0.10.0`.
 The CLI, relayers and web form take their addresses from configuration.
 
 ### Arbitrum Sepolia (chain id 421614)
 
 | | |
 |---|---|
-| `AckiNackiBridge` | `0xaf413BC4BFeb55b5dd31dD48D7AD75EC47A21aDe` |
-| deployment block | `328488622` |
+| `AckiNackiBridge` | `0xBD444F65E30A85bCd13cc4f6331Efe3BD242CD55` |
+| deployment block | `334946818` |
 | USDC | `0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d` |
+| NACKL | `0x7D99F653f7fbe63D685ab4DfdC935Efa2dA8A318` |
 | AAVE V3 pool | `0xBfC91D59fdAA134A4ED45f7B584cAf96D7792Eff` |
 | aUSDC | `0x460b97BD498E1157530AEb3086301d5225b91216` |
 
@@ -33,17 +34,17 @@ The CLI, relayers and web form take their addresses from configuration.
 | | |
 |---|---|
 | `eccBridge` | `0:1a1a…1a1a` |
-| version | `1.17.0`, code hash `c25d1ac0…` |
-| Arbitrum block verifier (421614, parent chain Sepolia) | `0:f1def367fa6bc245589bfa7bcf54937f5c926624d29e59e19826ee9033f14108` |
-| Sepolia beacon light client | `0:9121fc37c8ac55a4fc42a73bccaf725cb0d87b9a8c7dfbc6dd2be7d1690d8462` |
+| version | `1.19.0`, code hash `46def3aa…` |
+| Arbitrum block verifier (421614, parent chain Sepolia) | `0:0e0f4d3ce743d49237ff25dc91a58a6f9f1a9515e5bf9da17b1e246da08b1f33` |
+| Sepolia beacon light client | `0:fa76bee8d253174e8412d8f6bc14fd51363014ca806878021c3c6b61483f37f3` |
 | GraphQL | `https://shellnet.ackinacki.org/graphql` |
 
 ### What to set
 
 ```bash
-BRIDGE_ADDRESS=0xaf413BC4BFeb55b5dd31dD48D7AD75EC47A21aDe
-BRIDGE_DEPLOY_BLOCK=328488622
-FROM_BLOCK=328488622
+BRIDGE_ADDRESS=0xBD444F65E30A85bCd13cc4f6331Efe3BD242CD55
+BRIDGE_DEPLOY_BLOCK=334946818
+FROM_BLOCK=334946818
 RPC_URL=https://arbitrum-sepolia-rpc.publicnode.com
 ```
 

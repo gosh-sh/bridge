@@ -963,6 +963,33 @@ class BridgeLimits(unittest.TestCase):
         bridged = self.call("getTotalBridged", {"tokenId": 3})["response"]
         self.assertEqual(int(bridged["burned"]), 1_000_000)
 
+    def test_a_chain_balance_the_owner_writes_cannot_make_a_confirmation_overflow(self):
+        # The voucher confirmation adds the deposit to this counter after its voucher is spent:
+        # a counter near 2^128 would abort it there, with nothing paid and nothing to retry.
+        ceiling, largest_deposit = 2**127 - 1, 2**64 - 1
+        for amount in (ceiling + 1, 2**128 - 1):
+            self.call("setOutstandingByChain", {"chainId": "1", "amount": str(amount)},
+                      signed=True, expect=214)
+        self.assertEqual(int(self.limits(1)["outstanding"]), TVL - TRANSFER)
+        # The largest deposit still fits on top of the largest figure the owner can write.
+        self.call("setOutstandingByChain", {"chainId": "1", "amount": str(ceiling)}, signed=True)
+        self.deployed(self.finalize(deposit=5, amount=largest_deposit), 5)
+        self.confirm(deposit=5, amount=largest_deposit)
+        self.assertEqual(int(self.limits(1)["outstanding"]), ceiling + largest_deposit)
+
+    def test_the_owner_can_write_back_any_chain_balance_deposits_made(self):
+        # One deposit is at most 2^64 - 1; a chain's balance is their sum and goes past that.
+        largest_deposit = 2**64 - 1
+        self.call("setOutstandingByChain", {"chainId": "1", "amount": str(largest_deposit)},
+                  signed=True)
+        self.deployed(self.finalize(deposit=5, amount=largest_deposit), 5)
+        self.confirm(deposit=5, amount=largest_deposit)
+        made = int(self.limits(1)["outstanding"])
+        self.assertEqual(made, 2 * largest_deposit)
+        self.call("setOutstandingByChain", {"chainId": "1", "amount": "0"}, signed=True)
+        self.call("setOutstandingByChain", {"chainId": "1", "amount": str(made)}, signed=True)
+        self.assertEqual(int(self.limits(1)["outstanding"]), made)
+
     def test_daily_window_refuses_and_recovers_after_25_hours(self):
         start = (int(time.time()) // HOUR) * HOUR + 60
         self.seed(TVL, TVL)

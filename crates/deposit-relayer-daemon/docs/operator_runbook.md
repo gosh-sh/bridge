@@ -233,6 +233,7 @@ deposit, so parking will not help; fix the setting, and parked deposits then fin
 | 9 | voucher deploy | the bridge's `_depositVoucherCode` predates the voucher ABI (the 2026-07-02 outage) | recompile and redeploy the bridge and voucher as a pair |
 | 51 | voucher deploy | already finalized | none; reported as `already_finalized` |
 | `DepositRefused` | voucher confirmation | the bridge could not pay the deposit when its voucher confirmed it (236 or 241) and released the voucher | pending; `finalizeDeposit` is sent again on a later attempt |
+| aborted | voucher confirmation | the bridge transaction that ran the confirmation aborted: the voucher is spent and nothing was paid. A bridge in working order pays or refuses, so the bridge or the network is misconfigured | rejected; fix the cause and settle the deposit as `contracts/an/README.md`, *An aborted confirmation*, describes |
 
 Settings 222 and 224 do not survive an AN bridge code upgrade. After every deploy or
 upgrade they must be set again before the first deposit can finalize.

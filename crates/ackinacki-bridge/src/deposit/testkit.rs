@@ -1319,6 +1319,9 @@ impl MockWalletPeer {
 pub type GetterScripts = HashMap<([u8; 32], String), Script<serde_json::Value>>;
 
 /// An Acki Nacki node that answers from what the test put in it.
+/// What one `send_finalize` changes in a [`FakeAn`].
+pub type SendChange = Box<dyn FnOnce(&FakeAn) + Send>;
+
 #[derive(Default)]
 pub struct FakeAn {
     /// Accounts by id; absent is an account the node does not have.
@@ -1350,6 +1353,12 @@ pub struct FakeAn {
     pub on_send_ext_out: Mutex<Vec<([u8; 32], MsgView)>>,
     /// Accounts as they are once a send was made: `(account, state)`.
     pub on_send_accounts: Mutex<Vec<([u8; 32], AccountInfo)>>,
+    /// What each send changes on the chain, one change a send, in order;
+    /// applied after the two lists above.
+    pub after_send: Mutex<VecDeque<SendChange>>,
+    /// A change the index shows late: applied once, on the `transactions`
+    /// call that follows this many more of them.
+    pub after_tx_reads: Mutex<Option<(u32, SendChange)>>,
     /// Getter name → how many more calls answer before every call hangs.
     pub hang_getter_after: Mutex<HashMap<String, u32>>,
     /// `isAcceptedBlockHash` by block: how many calls answer `false`
@@ -1546,6 +1555,20 @@ impl AnRead for FakeAn {
         if self.fail_transactions.load(Ordering::SeqCst) {
             anyhow::bail!("GraphQL timeout");
         }
+        let due = {
+            let mut pending = self.after_tx_reads.lock().unwrap();
+            match pending.as_mut() {
+                Some((left, _)) if *left > 0 => {
+                    *left -= 1;
+                    None
+                },
+                Some(_) => pending.take().map(|(_, change)| change),
+                None => None,
+            }
+        };
+        if let Some(change) = due {
+            change(self);
+        }
         let all = self
             .txs
             .lock()
@@ -1588,6 +1611,10 @@ impl AnSend for FakeAn {
         for (acc, a) in self.on_send_accounts.lock().unwrap().drain(..) {
             self.accounts.lock().unwrap().insert(acc, a);
         }
+        let change = self.after_send.lock().unwrap().pop_front();
+        if let Some(change) = change {
+            change(self);
+        }
         let delay = *self.send_delay.lock().unwrap();
         tokio::time::sleep(delay).await;
         self.sends
@@ -1598,6 +1625,208 @@ impl AnSend for FakeAn {
                 message: "no script".into(),
             })
     }
+}
+
+/// The voucher → confirmDeposit → transfer → delivery chain of a paid
+/// deposit and its `DepositFinalized` event, with the voucher at `voucher`.
+pub fn paid_chain(an: &FakeAn, voucher: [u8; 32], fields: serde_json::Value) {
+    use crate::deposit::an::{AccStatus, TxRef};
+    an.txs.lock().unwrap().insert(voucher, vec![TxListItem {
+        hash: "deploy".into(),
+        now: 2,
+        orig_status: AccStatus::NonExist,
+        end_status: AccStatus::Active,
+        aborted: false,
+        out_msgs: vec!["confirm".into()],
+    }]);
+    let bridge = format!("0:{}", hex::encode(W_BRIDGE_ACC));
+    let mut confirm = msg(
+        "confirm",
+        "Internal",
+        &format!("0:{}", hex::encode(voucher)),
+        &bridge,
+        Some("B-confirm"),
+    );
+    confirm.dst_tx = Some(TxRef {
+        hash: "btx".into(),
+        aborted: false,
+        account: bridge.clone(),
+        now: 3,
+    });
+    an.messages
+        .lock()
+        .unwrap()
+        .insert("confirm".into(), confirm);
+    an.bodies.lock().unwrap().insert(
+        "B-confirm".into(),
+        ("confirmDeposit".into(), fields.clone()),
+    );
+    let mut transfer = msg(
+        "xfer",
+        "Internal",
+        &bridge,
+        &format!("0:{}", hex::encode(W_ACC)),
+        None,
+    );
+    transfer.ecc = vec![(3, u128::from(W_AMOUNT))];
+    transfer.bounce = Some(false);
+    let mut event = msg(
+        "ev",
+        "ExtOut",
+        &bridge,
+        crate::deposit::credit::DEPOSIT_FINALIZED_DST,
+        Some("B-event"),
+    );
+    event.created_at = u64::MAX / 2;
+    an.bodies
+        .lock()
+        .unwrap()
+        .insert("B-event".into(), ("DepositFinalized".into(), fields));
+    an.transactions
+        .lock()
+        .unwrap()
+        .insert("btx".into(), TxView {
+            hash: "btx".into(),
+            aborted: false,
+            exit_code: Some(0),
+            account: bridge.clone(),
+            now: 3,
+            out: vec![transfer.clone(), event.clone()],
+            ecc_delta: vec![],
+        });
+    let mut delivered = transfer;
+    delivered.dst_tx = Some(TxRef {
+        hash: "rtx".into(),
+        aborted: false,
+        account: String::new(),
+        now: 4,
+    });
+    an.messages.lock().unwrap().insert("xfer".into(), delivered);
+    an.transactions
+        .lock()
+        .unwrap()
+        .insert("rtx".into(), TxView {
+            hash: "rtx".into(),
+            aborted: false,
+            exit_code: Some(0),
+            account: String::new(),
+            now: 4,
+            out: vec![],
+            ecc_delta: vec![(3, i128::from(W_AMOUNT))],
+        });
+    event.src_tx = Some("btx".into());
+    an.messages
+        .lock()
+        .unwrap()
+        .insert("ev".into(), event.clone());
+    an.ext_out
+        .lock()
+        .unwrap()
+        .entry(W_BRIDGE_ACC)
+        .or_default()
+        .push(event);
+}
+
+/// A confirmation the bridge refused with `reason`, as life `n` of the
+/// voucher at `voucher`: the `finalizeDeposit` transaction `fin-r{n}` whose
+/// message deployed it, its deploy, its `confirmDeposit`, and the bridge
+/// transaction that emitted `DepositRefused` instead of paying.
+pub fn refused_chain(
+    an: &FakeAn,
+    voucher: [u8; 32],
+    fields: &serde_json::Value,
+    reason: u16,
+    n: usize,
+) {
+    use crate::deposit::an::{AccStatus, TxRef};
+    let bridge = format!("0:{}", hex::encode(W_BRIDGE_ACC));
+    let (deploy, confirm, btx) = (
+        format!("deploy-r{n}"),
+        format!("confirm-r{n}"),
+        format!("btx-r{n}"),
+    );
+    sent_to_voucher(an, &format!("fin-r{n}"), voucher, Some(&deploy));
+    an.txs
+        .lock()
+        .unwrap()
+        .entry(voucher)
+        .or_default()
+        .push(TxListItem {
+            hash: deploy,
+            now: 2,
+            orig_status: AccStatus::NonExist,
+            end_status: AccStatus::Active,
+            aborted: false,
+            out_msgs: vec![confirm.clone()],
+        });
+    let mut call = msg(
+        &confirm,
+        "Internal",
+        &format!("0:{}", hex::encode(voucher)),
+        &bridge,
+        Some("B-confirm"),
+    );
+    call.dst_tx = Some(TxRef {
+        hash: btx.clone(),
+        aborted: false,
+        account: bridge.clone(),
+        now: 3,
+    });
+    an.messages.lock().unwrap().insert(confirm, call);
+    an.bodies.lock().unwrap().insert(
+        "B-confirm".into(),
+        ("confirmDeposit".into(), fields.clone()),
+    );
+    let mut event = msg(
+        &format!("refused-{n}"),
+        "ExtOut",
+        &bridge,
+        crate::deposit::credit::DEPOSIT_REFUSED_DST,
+        Some("B-refused"),
+    );
+    event.created_at = u64::MAX / 2;
+    let mut why = fields.clone();
+    why["reason"] = serde_json::json!(reason.to_string());
+    an.bodies
+        .lock()
+        .unwrap()
+        .insert("B-refused".into(), ("DepositRefused".into(), why));
+    an.transactions.lock().unwrap().insert(btx.clone(), TxView {
+        hash: btx,
+        aborted: false,
+        exit_code: Some(0),
+        account: bridge,
+        now: 3,
+        out: vec![event],
+        ecc_delta: vec![],
+    });
+}
+
+/// The bridge transaction `sent` of an accepted `finalizeDeposit` and its
+/// message to the voucher at `voucher`, handled by the voucher's transaction
+/// `handled_by`, or still on its way.
+pub fn sent_to_voucher(an: &FakeAn, sent: &str, voucher: [u8; 32], handled_by: Option<&str>) {
+    use crate::deposit::an::TxRef;
+    let bridge = format!("0:{}", hex::encode(W_BRIDGE_ACC));
+    let to = format!("0:{}", hex::encode(voucher));
+    let hash = format!("to-voucher-{sent}");
+    let mut deploy = msg(&hash, "Internal", &bridge, &to, None);
+    an.transactions.lock().unwrap().insert(sent.into(), TxView {
+        hash: sent.into(),
+        aborted: false,
+        exit_code: Some(0),
+        account: bridge,
+        now: 1,
+        out: vec![deploy.clone()],
+        ecc_delta: vec![],
+    });
+    deploy.dst_tx = handled_by.map(|h| TxRef {
+        hash: h.into(),
+        aborted: false,
+        account: to,
+        now: 2,
+    });
+    an.messages.lock().unwrap().insert(hash, deploy);
 }
 
 /// A message with no currencies and no resolved transactions.
@@ -2237,10 +2466,292 @@ impl World {
     /// the send is executed, and the voucher → confirmDeposit → transfer →
     /// delivery chain and the DepositFinalized event are all visible.
     pub fn credit_chain_for_mined_deposit(&self) {
-        use crate::deposit::{
-            an::{AccStatus, TxRef},
-            identity::{offline_context, voucher_account_id, DepositIdentity},
+        let (voucher, fields) = self.voucher_and_fields();
+        self.an
+            .sends
+            .lock()
+            .unwrap()
+            .push_back(FinalizeSend::Executed {
+                tx_id: "fin".into(),
+                aborted: false,
+                exit_code: Some(0),
+            });
+        paid_chain(&self.an, voucher, fields);
+    }
+
+    /// Every one of the next `refusals` sends is executed, and the bridge
+    /// refuses the confirmation it leads to with 236. With `released` the
+    /// voucher is gone by the time anything reads it, as after the bridge's
+    /// `release`; without it the voucher stays deployed. With `then_paid`
+    /// one more send follows, and that one is paid.
+    fn script_refusals(&self, refusals: usize, released: bool, then_paid: bool) {
+        use crate::deposit::an::AccStatus;
+        let (voucher, fields) = self.voucher_and_fields();
+        let deployed = AccountInfo {
+            status: AccStatus::Active,
+            dapp_id: Some([0; 32]),
+            ecc3: 0,
+            ecc: vec![(3, 0)],
         };
+        let executed = |tx_id: String| FinalizeSend::Executed {
+            tx_id,
+            aborted: false,
+            exit_code: Some(0),
+        };
+        let mut changes = self.an.after_send.lock().unwrap();
+        for n in 0..refusals {
+            self.an
+                .sends
+                .lock()
+                .unwrap()
+                .push_back(executed(format!("fin-r{n}")));
+            let (fields, deployed) = (fields.clone(), deployed.clone());
+            changes.push_back(Box::new(move |an: &FakeAn| {
+                refused_chain(an, voucher, &fields, 236, n);
+                let mut accounts = an.accounts.lock().unwrap();
+                if released {
+                    accounts.remove(&voucher);
+                } else {
+                    accounts.insert(voucher, deployed);
+                }
+            }));
+        }
+        if then_paid {
+            self.an
+                .sends
+                .lock()
+                .unwrap()
+                .push_back(executed("fin".into()));
+            changes.push_back(Box::new(move |an: &FakeAn| {
+                paid_chain(an, voucher, fields);
+                an.accounts.lock().unwrap().insert(voucher, deployed);
+            }));
+        }
+    }
+
+    /// The bridge refuses the confirmation of each of the first `refusals`
+    /// sends and releases the voucher; the send after them is paid.
+    pub fn refused_confirmations_then_credit(&self, refusals: usize) {
+        self.script_refusals(refusals, true, true);
+    }
+
+    /// The bridge refuses the confirmation of every one of `sends` sends and
+    /// releases the voucher each time.
+    pub fn every_confirmation_refused(&self, sends: usize) {
+        self.script_refusals(sends, true, false);
+    }
+
+    /// The bridge refuses the confirmation of the first send and releases the
+    /// voucher; every `finalizeDeposit` after that is refused before accept
+    /// with 236, the lock still short.
+    pub fn refused_confirmation_then_a_short_lock(&self) {
+        self.script_refusals(1, true, false);
+        self.every_send_refused_before_accept();
+    }
+
+    /// Every further `finalizeDeposit` is refused before accept with 236.
+    pub fn every_send_refused_before_accept(&self) {
+        let mut sends = self.an.sends.lock().unwrap();
+        for _ in 0..500 {
+            sends.push_back(FinalizeSend::Rejected {
+                exit_code: Some(236),
+                message: "the lock is short".into(),
+            });
+        }
+    }
+
+    /// The next `n` sends get no answer: nobody knows whether they ran.
+    pub fn no_answer_to_the_next_sends(&self, n: usize) {
+        let mut sends = self.an.sends.lock().unwrap();
+        for _ in 0..n {
+            sends.push_back(FinalizeSend::Unknown {
+                message: "the answer was lost".into(),
+            });
+        }
+    }
+
+    /// The next send is paid.
+    pub fn next_send_is_paid(&self) {
+        self.script_refusals(0, true, true);
+    }
+
+    /// The mined deposit's voucher account id.
+    pub fn voucher_id(&self) -> [u8; 32] {
+        self.voucher_and_fields().0
+    }
+
+    /// Changes the chain `after` this much of the test's clock.
+    pub fn later(&self, after: std::time::Duration, change: SendChange) {
+        let an = self.an.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            change(&an);
+        });
+    }
+
+    /// Somebody else finalizes the deposit `after` this much of the test's
+    /// clock: a paid voucher stands at the address from then on.
+    pub fn somebody_pays_after(&self, after: std::time::Duration) {
+        use crate::deposit::an::AccStatus;
+        let (voucher, fields) = self.voucher_and_fields();
+        self.later(
+            after,
+            Box::new(move |an: &FakeAn| {
+                paid_chain(an, voucher, fields);
+                an.accounts.lock().unwrap().insert(voucher, AccountInfo {
+                    status: AccStatus::Active,
+                    dapp_id: Some([0; 32]),
+                    ecc3: 0,
+                    ecc: vec![(3, 0)],
+                });
+            }),
+        );
+    }
+
+    /// Operation `op` ended an earlier run with the bridge's refusal on
+    /// record, every send of it settled; the chain shows that refused
+    /// confirmation, and the voucher either still stands or is gone.
+    pub fn a_refusal_on_record(&self, op: &str, voucher_stays: bool) {
+        use crate::deposit::an::AccStatus;
+        let (voucher, fields) = self.voucher_and_fields();
+        refused_chain(&self.an, voucher, &fields, 236, 0);
+        if voucher_stays {
+            self.an
+                .accounts
+                .lock()
+                .unwrap()
+                .insert(voucher, AccountInfo {
+                    status: AccStatus::Active,
+                    dapp_id: Some([0; 32]),
+                    ecc3: 0,
+                    ecc: vec![(3, 0)],
+                });
+        }
+        let store = crate::deposit::store::Store::open(self.state.path()).unwrap();
+        let mut rec = store.load(op).unwrap();
+        let f = rec.finalize.as_mut().expect("an operation that sent");
+        f.accepted = false;
+        f.refused_txs = vec!["btx-r0".into()];
+        f.settled_sends = f.sends;
+        store.write(&mut rec).unwrap();
+    }
+
+    /// The bridge refuses the confirmation of the first send and releases the
+    /// voucher; the second send is paid, but the index goes on showing the
+    /// refused confirmation and no voucher for the next `reads` reads of the
+    /// voucher's transactions.
+    pub fn refused_confirmation_then_a_credit_the_index_shows_late(&self, reads: u32) {
+        self.script_refusals(1, true, false);
+        self.credit_the_index_shows_late(reads);
+    }
+
+    /// The next send is paid, but the index goes on showing what it showed
+    /// before — the last refused confirmation, no voucher — for the next
+    /// `reads` reads of the voucher's transactions.
+    pub fn credit_the_index_shows_late(&self, reads: u32) {
+        use crate::deposit::an::AccStatus;
+        let (voucher, fields) = self.voucher_and_fields();
+        self.an
+            .sends
+            .lock()
+            .unwrap()
+            .push_back(FinalizeSend::Executed {
+                tx_id: "fin".into(),
+                aborted: false,
+                exit_code: Some(0),
+            });
+        self.an
+            .after_send
+            .lock()
+            .unwrap()
+            .push_back(Box::new(move |an: &FakeAn| {
+                let shown: SendChange = Box::new(move |an: &FakeAn| {
+                    paid_chain(an, voucher, fields);
+                    an.accounts.lock().unwrap().insert(voucher, AccountInfo {
+                        status: AccStatus::Active,
+                        dapp_id: Some([0; 32]),
+                        ecc3: 0,
+                        ecc: vec![(3, 0)],
+                    });
+                });
+                *an.after_tx_reads.lock().unwrap() = Some((reads, shown));
+            }));
+    }
+
+    /// The bridge refuses the confirmation of the next send, and the voucher
+    /// stays deployed: the `release` never arrives.
+    pub fn refused_confirmation_with_the_voucher_left(&self) {
+        self.script_refusals(1, false, false);
+    }
+
+    /// Somebody else — the operator's relayer — finalized the deposit before
+    /// this operation sent anything, and the bridge refused that
+    /// confirmation: the chain shows it, and the voucher still stands.
+    pub fn somebody_elses_confirmation_was_refused(&self) {
+        let (voucher, fields) = self.voucher_and_fields();
+        refused_chain(&self.an, voucher, &fields, 236, 0);
+        self.voucher_deployed();
+    }
+
+    /// The operator's relayer finalizes the deposit just ahead of this
+    /// operation: from this operation's next send on, the chain shows the
+    /// bridge refusing the relayer's confirmation, and the voucher released.
+    /// The send itself is accepted as transaction `fin`, and its message to
+    /// the voucher is still on its way.
+    pub fn a_send_on_its_way_after_somebody_elses_refusal(&self) {
+        let (voucher, fields) = self.voucher_and_fields();
+        self.an
+            .sends
+            .lock()
+            .unwrap()
+            .push_back(FinalizeSend::Executed {
+                tx_id: "fin".into(),
+                aborted: false,
+                exit_code: Some(0),
+            });
+        self.an
+            .after_send
+            .lock()
+            .unwrap()
+            .push_back(Box::new(move |an: &FakeAn| {
+                refused_chain(an, voucher, &fields, 236, 0);
+                sent_to_voucher(an, "fin", voucher, None);
+            }));
+    }
+
+    /// The bridge refused a confirmation of the deposit — the one the
+    /// `finalizeDeposit` transaction `fin-r0` led to — and released the
+    /// voucher, and no run of any operation has recorded it.
+    pub fn a_refusal_nobody_recorded(&self) {
+        let (voucher, fields) = self.voucher_and_fields();
+        refused_chain(&self.an, voucher, &fields, 236, 0);
+    }
+
+    /// Operation `op` names `sent` as the transaction of its accepted send,
+    /// or no transaction at all.
+    pub fn accepted_send_on_record(&self, op: &str, sent: Option<&str>) {
+        let store = crate::deposit::store::Store::open(self.state.path()).unwrap();
+        let mut rec = store.load(op).unwrap();
+        let f = rec.finalize.as_mut().expect("an operation that sent");
+        f.accepted = true;
+        f.accepted_tx = sent.map(String::from);
+        store.write(&mut rec).unwrap();
+    }
+
+    /// The next send gets no answer and changes nothing on the chain.
+    pub fn next_send_gets_no_answer(&self) {
+        self.no_answer_to_the_next_sends(1);
+        self.an
+            .after_send
+            .lock()
+            .unwrap()
+            .push_back(Box::new(|_: &FakeAn| {}));
+    }
+
+    /// The mined deposit's voucher address and the fields the bridge's
+    /// `confirmDeposit`, `DepositFinalized` and `DepositRefused` carry for it.
+    fn voucher_and_fields(&self) -> ([u8; 32], serde_json::Value) {
+        use crate::deposit::identity::{offline_context, voucher_account_id, DepositIdentity};
         let m = self.mined.as_ref().expect("mine a deposit first");
         let id = DepositIdentity {
             deposit_id: m.deposit_id,
@@ -2252,123 +2763,7 @@ impl World {
             "depositId": uint_json(m.deposit_id), "contractAddr": uint_json(U256::from_be_slice(W_BRIDGE.as_slice())),
             "dappId": "0", "chainId": "11155111", "amount": uint_json(W_AMOUNT), "anAccount": format!("0x{}", hex::encode(W_ACC)),
         });
-        self.an
-            .sends
-            .lock()
-            .unwrap()
-            .push_back(FinalizeSend::Executed {
-                tx_id: "fin".into(),
-                aborted: false,
-                exit_code: Some(0),
-            });
-        self.an
-            .txs
-            .lock()
-            .unwrap()
-            .insert(voucher, vec![TxListItem {
-                hash: "deploy".into(),
-                now: 2,
-                orig_status: AccStatus::NonExist,
-                end_status: AccStatus::Active,
-                aborted: false,
-                out_msgs: vec!["confirm".into()],
-            }]);
-        let bridge = format!("0:{}", hex::encode(W_BRIDGE_ACC));
-        let mut confirm = msg(
-            "confirm",
-            "Internal",
-            &format!("0:{}", hex::encode(voucher)),
-            &bridge,
-            Some("B-confirm"),
-        );
-        confirm.dst_tx = Some(TxRef {
-            hash: "btx".into(),
-            aborted: false,
-            account: bridge.clone(),
-            now: 3,
-        });
-        self.an
-            .messages
-            .lock()
-            .unwrap()
-            .insert("confirm".into(), confirm);
-        self.an.bodies.lock().unwrap().insert(
-            "B-confirm".into(),
-            ("confirmDeposit".into(), fields.clone()),
-        );
-        let mut transfer = msg(
-            "xfer",
-            "Internal",
-            &bridge,
-            &format!("0:{}", hex::encode(W_ACC)),
-            None,
-        );
-        transfer.ecc = vec![(3, u128::from(W_AMOUNT))];
-        transfer.bounce = Some(false);
-        let mut event = msg(
-            "ev",
-            "ExtOut",
-            &bridge,
-            crate::deposit::credit::DEPOSIT_FINALIZED_DST,
-            Some("B-event"),
-        );
-        event.created_at = u64::MAX / 2;
-        self.an
-            .bodies
-            .lock()
-            .unwrap()
-            .insert("B-event".into(), ("DepositFinalized".into(), fields));
-        self.an
-            .transactions
-            .lock()
-            .unwrap()
-            .insert("btx".into(), TxView {
-                hash: "btx".into(),
-                aborted: false,
-                exit_code: Some(0),
-                account: bridge.clone(),
-                now: 3,
-                out: vec![transfer.clone(), event.clone()],
-                ecc_delta: vec![],
-            });
-        let mut delivered = transfer;
-        delivered.dst_tx = Some(TxRef {
-            hash: "rtx".into(),
-            aborted: false,
-            account: String::new(),
-            now: 4,
-        });
-        self.an
-            .messages
-            .lock()
-            .unwrap()
-            .insert("xfer".into(), delivered);
-        self.an
-            .transactions
-            .lock()
-            .unwrap()
-            .insert("rtx".into(), TxView {
-                hash: "rtx".into(),
-                aborted: false,
-                exit_code: Some(0),
-                account: String::new(),
-                now: 4,
-                out: vec![],
-                ecc_delta: vec![(3, i128::from(W_AMOUNT))],
-            });
-        event.src_tx = Some("btx".into());
-        self.an
-            .messages
-            .lock()
-            .unwrap()
-            .insert("ev".into(), event.clone());
-        self.an
-            .ext_out
-            .lock()
-            .unwrap()
-            .entry(W_BRIDGE_ACC)
-            .or_default()
-            .push(event);
+        (voucher, fields)
     }
 
     /// A record of this world's deposit at `stage`, requested from `from`
@@ -2511,6 +2906,9 @@ impl World {
             voucher_account: info.voucher_account.clone(),
             sends: 1,
             accepted: false,
+            refused_txs: vec![],
+            settled_sends: 0,
+            accepted_tx: None,
         });
         r.deposit = Some(info);
         r.anchor_writer = Some("owner".into());

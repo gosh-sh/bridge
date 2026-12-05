@@ -327,12 +327,13 @@ recipient's balance before and after.
 | 22 | the deposit transaction reverted | not taken; gas spent |
 | 30 | the deposit transaction has not been found yet | maybe sent |
 | 31–34 | the deposit is on chain; the Acki Nacki side has not finished (32: the receipt proof could not be built from the RPC) | in the bridge; resumable |
+| 38 | the Acki Nacki bridge could not pay the deposit yet, and finalizing it again did not help | in the bridge; resumable |
 | 35, 37 | the CLI cannot finalize this deposit | in the bridge; only the operator can help |
 
 **2, 3, 20, 21 and 22: nothing is stuck.** Fix what the message names and
 run again.
 
-**30 to 34: resume, never repeat.** Run `ackinacki-bridge deposit --resume
+**30 to 34 and 38: resume, never repeat.** Run `ackinacki-bridge deposit --resume
 <op-id>`. The same command without `--resume` is a second deposit. After exit
 30, look in the wallet first: if the deposit is there, resume; if the wallet
 never sent it, `--abandon <op-id>` releases the operation. README.md, "After
@@ -340,11 +341,11 @@ exit 30", has the details.
 
 **35 and 37: go to the operator.** The message says what to give them: the
 transaction hash, the `depositId`, the amount, the bridge address and the
-operation id. After exit 37 the operator pays it out once with
-`mintAndSendBridged`, matching this deposit's recipient, amount and source `chainId`; that
-call credits `getTotalBridged` the way `confirmDeposit` would have.
-Ordinary `mintAndSend` does not. A second recovery invents headroom the
-Ethereum treasury does not hold.
+operation id. Exit 37 is not something a working bridge does: it pays a
+deposit or refuses it, and the CLI finalizes a refused one again. It means the
+bridge or the network is misconfigured. The operator fixes the cause and then
+settles the deposit, as `contracts/an/README.md`, *An aborted confirmation*,
+describes.
 
 ## 13. Which wallets work
 

@@ -31,15 +31,19 @@ assigns it when the release is tagged.
 - `EthBeaconLightClient.submitUpdate` only advances the finalized head; recover historical blocks through `submitAncestry` from an authorized checkpoint or its proven ancestors (259: expired committee, 261: future header/signer, 262: endpoint needs a checkpoint).
 - The light client supports Ethereum mainnet (1), Sepolia (11155111) and Hoodi (560048). Other chain IDs return `ERR_UNKNOWN_L1` (260). The owner committee setters require a nonzero commitment for an eligible period (243 or 245), and an expired initialized client requires `reAnchorCheckpoint` (262).
 - Use `nextRecoveryHash` to list recovery checkpoints and `isAncestryAnchor` to check ancestry endpoints. `reAnchorCheckpoint` emits `CheckpointReAnchored` (708). `reAnchorsApplied` counts owner bootstrap, committee changes and checkpoint recovery.
-- `eccBridge` 1.19.0 (code hash `46def3aa…`) embeds the updated light-client deployment layout: upgrade it and call `setLightClientCode` before deploying another light client.
+- `eccBridge` 1.20.0 (code hash `ca0f83df…`) embeds the updated light-client deployment layout: upgrade it and call `setLightClientCode` before deploying another light client.
 - `eth-lc-relayer` requires the matching `EthBeaconLightClient` ABI (`getTrustState`); stop the daemon to run `re-anchor-checkpoint --checkpoint <verified.json> --state-dir <state>`, then restart it to recover pending block spans.
 - NACKL (ECC id `1`) crosses the bridge (`docs/NACKL-bridge-extension.md`): redeploy
   `AckiNackiBridge` and upgrade `eccBridge`, `relayer`, `deposit-relayer` and `ackinacki-bridge`
   together.
-- `eccBridge` 1.19.0, code hash `46def3aa…`, with `DepositVoucher` 1.6.0 and the 1.8.1 light
-  clients: upgrade a 1.17.0 or 1.18.0 bridge with `updateCode` and the 1.6.0 voucher code in
-  `userCell`. That moves every voucher address: finish the old EVM bridge's deposits first, and
-  afterwards trust only the new EVM bridge.
+- `eccBridge` 1.20.0, code hash `ca0f83df…`, with `DepositVoucher` 1.6.0 and the 1.8.1 light
+  clients. Support for `updateCode` is intended for future use. No upgrade of an existing
+  bridge is planned. See [Upgrading the bridge](contracts/an/README.md#upgrading-the-bridge)
+  for the replay-protection requirements when changing voucher code.
+- `eccBridge`: `setOutstandingByChain` refuses an amount above `2^127 - 1` with 214. `updateCode`
+  carries the counters over unchecked: before deposits resume on an upgraded bridge, read
+  `getDepositLimits(chainId)` for every chain in use and write the chain's real principal where
+  `outstanding` differs.
 - `AckiNackiBridge` links the external library `NacklMint`: deploy with `forge script --broadcast`.
 - `AckiNackiBridge` storage: `TokenInfo` is three words (`token`/`decimals`/`depositsEnabled`,
   `tvlCap`, `liabilities`); `_nackl` takes slots 19–20 and `_withdrawalWindows` slot 21.
@@ -60,9 +64,10 @@ assigns it when the release is tagged.
     constructor's `BridgeWithdrawConfig` adds `usdcTvlCap` and `usdcDailyLimit` (deploy env
     `USDC_TVL_CAP`, `USDC_DAILY_LIMIT`, default 10,000 USDC each).
   - `AckiNackiBridge` links a second external library, `WithdrawalWindow`.
-- `ackinacki-bridge` needs `eccBridge` 1.19.0 (`MIN_BRIDGE_VERSION` and
+- `ackinacki-bridge` needs `eccBridge` 1.19.0 or 1.20.0 (`MIN_BRIDGE_VERSION` and
   `NEWEST_KNOWN_BRIDGE_VERSION`): deposit and `withdraw` preflight refuse a 1.18.0 or older bridge,
-  whose limit getters answer in the old shape. Upgrade the AN bridge before the CLI.
+  whose limit getters answer in the old shape. Upgrade the AN bridge before the CLI. A CLI built
+  for 1.19.0 refuses a 1.20.0 bridge: upgrade it with the bridge.
 - `contracts/ethereum` needs `@openzeppelin/contracts` 5.4.0: run `npm install` before `forge
   build`.
 - `docker compose up` also starts `withdraw-live`: give it its own funded EOA, `env/withdraw-live.env`,
@@ -143,8 +148,14 @@ assigns it when the release is tagged.
 - `ackinacki-bridge withdraw --token nackl` withdraws NACKL.
 - `ackinacki-bridge withdraw` whose proof the EVM bridge refuses with `WithdrawalWindowFull` exits 13 with
   nothing spent; later, re-run the same `withdraw proof` as it is, or a `withdraw` with `--allow-retry`.
-- `ackinacki-bridge deposit` exits 38 (`CreditRefused`) when the bridge refuses the deposit for now;
-  `--resume` sends `finalizeDeposit` again and confirms the credit.
+- `ackinacki-bridge deposit` finalizes a deposit the bridge refused for now again by itself, at
+  most twice a run, once the released voucher is gone. When that does not help it exits 38
+  (`CreditRefused`), or 34 while a `finalizeDeposit` of its own may still be paid — one without
+  an answer, or one accepted and still on its way to the voucher; `--resume` does the same again
+  and confirms the credit.
+- `ackinacki-bridge deposit` exit 37 and `deposit-relayer`'s `confirmDeposit failed` rejection name
+  the cause, a misconfigured bridge or network, and point to `contracts/an/README.md`, *An aborted
+  confirmation*, instead of the owner mint.
 - `deposit-relayer` treats a deposit whose voucher the bridge released as pending and sends it
   again on a later attempt.
 - `ackinacki-bridge deposit --amount` takes as many fractional digits as the token has decimals (9

@@ -32,9 +32,10 @@ interface IShellAccumulator {
 ///            replay of signed mint requests. `mintAndSend` and
 ///            `mintAndSendAccumulator` increment `_totalMinted` only.
 ///            `mintAndSendBridged` matches `confirmDeposit`: it increments
-///            `_totalMintedBridgeByToken[USDC_ECC_ID]` and is the recovery
-///            mint after a voucher-consumed `confirmDeposit` abort (CLI
-///            exit 37). Do not use it for ordinary owner mint.
+///            `_totalMintedBridgeByToken[USDC_ECC_ID]`. No deposit ends at it
+///            while the bridge and the network are set up as documented: it
+///            settles a deposit whose confirmation aborted because they were
+///            not (CLI exit 37). Do not use it for ordinary owner mint.
 ///
 ///         3. Cross-chain bridge — registered ERC-20 / ECC currency pairs
 ///            `initiateWithdrawal` (burn ECC + emit `WithdrawalInitiated`) and
@@ -54,7 +55,7 @@ interface IShellAccumulator {
 ///
 ///         Deployed at fixed address in zerostate.
 contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
-    string constant version = "1.19.0";
+    string constant version = "1.20.0";
 
     uint32 constant WITHDRAWAL_WINDOW_HOURS = 25;
     uint8 constant REGISTRY_FORMAT = 1;
@@ -301,8 +302,8 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
 
     /// @notice Mints ECC[3] USDC and sends it to the specified recipient address.
     ///         Only callable by the owner (by public key). Increments
-    ///         `_totalMinted` only — not bridged inventory. After CLI exit 37
-    ///         (voucher spent, `confirmDeposit` aborted) use
+    ///         `_totalMinted` only — not bridged inventory. To settle a
+    ///         deposit whose confirmation aborted (CLI exit 37) use
     ///         `mintAndSendBridged` instead, or the USDC already in the
     ///         Ethereum treasury never becomes withdrawable headroom.
     /// @param recipient — address to receive the minted ECC[3] USDC
@@ -331,10 +332,15 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
 
     /// @notice Owner recovery mint matching `confirmDeposit` accounting:
     ///         `gosh.mintecc` plus `_totalMintedBridgeByToken[USDC_ECC_ID]`.
-    ///         Call this after CLI exit 37: the deposit voucher is spent so
+    ///         It is not a step of any deposit: the bridge pays a voucher
+    ///         confirmation or refuses it, and a refused deposit is finalized
+    ///         again. A confirmation aborts only when the bridge or the
+    ///         network is misconfigured (`contracts/an/README.md`, *An aborted
+    ///         confirmation*, CLI exit 37). Then the deposit voucher is spent so
     ///         `finalizeDeposit` cannot mint again, Ethereum already holds
     ///         the USDC, and ordinary `mintAndSend` would leave
     ///         `getTotalBridged` short — last withdrawers then hit 233.
+    ///         Once the cause is fixed, this call settles that deposit.
     ///         Shares `_mintNonce` with `mintAndSend`. The call is not bound
     ///         to a deposit id: paying twice, or typing the wrong `value`,
     ///         still credits bridged inventory the Ethereum treasury does
@@ -882,10 +888,17 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
     ///         See `contracts/an/README.md`, *Restoring a chain's outstanding
     ///         amount*.
     /// @param chainId — EIP-155 chain id of the destination L1/L2.
-    /// @param amount  — principal outstanding to that chain, in token units.
+    /// @param amount  — principal outstanding to that chain, in token units,
+    ///                  at most `2^127 - 1` (`ERR_OVERFLOW`, 214). A deposit
+    ///                  is added to this counter after its voucher is spent,
+    ///                  and that addition must not overflow: one deposit is
+    ///                  below `2^64`, so no number of deposits fills the room
+    ///                  the bound leaves, while every sum deposits can make
+    ///                  fits under it.
     function setOutstandingByChain(uint256 chainId, uint128 amount)
         public onlyOwnerPubkey(_ownerPubkey) accept saveMsg
     {
+        require(amount <= type(uint128).max >> 1, ERR_OVERFLOW);
         ensureBalance();
         _outstandingByChain[chainId] = amount;
     }

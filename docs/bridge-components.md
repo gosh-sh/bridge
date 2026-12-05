@@ -59,7 +59,7 @@ Paths are relative to the repository root.
 | `deposit-relayer daemon` | `deposit-receipt` | library: `fetch` | `crates/deposit-relayer-daemon/src/witness.rs:127` |
 | `deposit-receipt` | Arbitrum RPC node | JSON-RPC: `eth_getTransactionReceipt`, `eth_getBlockByHash`, `eth_getBlockReceipts` | `crates/deposit-receipt/src/lib.rs:330`, `:337`, `:350`; through the caller's provider, so the same RPC node the CLI or the daemon uses |
 | `deposit-relayer daemon` | `eccBridge` | `finalizeDeposit` | `crates/deposit-relayer-daemon/src/submitter.rs:347`, through `crates/acki-nacki-interface/src/tvm_client.rs:128` (`call_contract`) |
-| `deposit-relayer daemon` | Block Manager | `REST /v2/account`, `/v2/messages`: `isAcceptedBlockHash`, `finalizeDeposit`; GraphQL: `account` (the bridge and the deposit's voucher), the voucher's `transactions`, the bridge's ExtOut `messages` (`DepositFinalized`), `transaction` and `message` (the transactions `finalizeDeposit` set off) | `crates/deposit-relayer-daemon/src/submitter.rs:827`; GraphQL `submitter.rs:278`, `:306`, `:704`, `:737`, `:612`, `:647`, `:688`, `:707`; through `crates/acki-nacki-interface/src/tvm_client.rs:111` (`get_account`), `:159` (`process_message`), `:348` (`account`), `:358` (`transactions`), `:375` (`messages`), `:328` (`transaction`, `message`) |
+| `deposit-relayer daemon` | Block Manager | `REST /v2/account`, `/v2/messages`: `isAcceptedBlockHash`, `finalizeDeposit`; GraphQL: `account` (the bridge and the deposit's voucher), the voucher's `transactions`, the bridge's ExtOut `messages` (`DepositFinalized`), `transaction` and `message` (the transactions `finalizeDeposit` set off) | `crates/deposit-relayer-daemon/src/submitter.rs:828`; GraphQL `submitter.rs:278`, `:306`, `:704`, `:737`, `:612`, `:647`, `:688`, `:707`; through `crates/acki-nacki-interface/src/tvm_client.rs:111` (`get_account`), `:159` (`process_message`), `:348` (`account`), `:358` (`transactions`), `:375` (`messages`), `:328` (`transaction`, `message`) |
 | `relayer daemon-withdraw-live` | `AckiNackiBridge` | `withdrawByProof` | `crates/bridge-relayer-daemon/src/bridge.rs:1031`, called from `crates/bridge-relayer-daemon/src/withdraw_claimer.rs:676` |
 | `relayer daemon-withdraw-live` | Block Manager | GraphQL: the bridge account's `messages`, `block`, `blockByHeight` | `crates/bridge-relayer-daemon/src/withdraw_claimer.rs:448`, the witness through `crates/bridge-prover-libraries/bridge-event-witness/src/enrich.rs:499`; client at `crates/bridge-relayer-daemon/src/bin/relayer.rs:2805` |
 | `relayer daemon-live` | `AckiNackiBridge` | `verifyBlock` | `crates/bridge-relayer-daemon/src/bridge.rs:1924` |
@@ -79,16 +79,16 @@ Paths are relative to the repository root.
 | `ArbitrumBlockVerifier` | `eccBridge` | `acceptBlockHashFromL2Verifier` | `contracts/an/exchange/ArbitrumBlockVerifier.sol:136` |
 | `EthBeaconLightClient` | `eccBridge` | `acceptBlockHashFromLightClient` | `contracts/an/exchange/EthBeaconLightClient.sol`: `_notifySink` |
 | `DepositVoucher` | `eccBridge` | `confirmTokenDeposit` | `contracts/an/exchange/DepositVoucher.sol:54` |
-| `eccBridge` | `DepositVoucher` | `release` | `contracts/an/exchange/eccBridge.sol:1128`, in `confirmTokenDeposit` when `_depositRefusal` (`:798`) refuses the deposit |
+| `eccBridge` | `DepositVoucher` | `release` | `contracts/an/exchange/eccBridge.sol:1141`, in `confirmTokenDeposit` when `_depositRefusal` (`:798`) refuses the deposit |
 
 Both the CLI and `deposit-relayer daemon` send `finalizeDeposit` for the same deposit; the second is
 a no-op, because the `DepositVoucher` address is derived from the deposit's identity
-(`contracts/an/exchange/eccBridge.sol:1072`) and a voucher is deployed once. A resend still goes
+(`contracts/an/exchange/eccBridge.sol:1085`) and a voucher is deployed once. A resend still goes
 through `finalizeDeposit`'s own checks, which can refuse even a paid deposit: an unregistered token
 (241), a token with deposits off (243), more NACKL than is locked for the chain (236), all before
-any voucher (`contracts/an/exchange/eccBridge.sol:1056`, `:1057`). If the voucher's
+any voucher (`contracts/an/exchange/eccBridge.sol:1069`, `:1057`). If the voucher's
 `confirmTokenDeposit` finds the token unregistered, or the NACKL lock or the bridge's NACKL short of
-the deposit (`contracts/an/exchange/eccBridge.sol:798`), `eccBridge` calls `release`, the voucher
+the deposit (`contracts/an/exchange/eccBridge.sol:804`), `eccBridge` calls `release`, the voucher
 deletes itself (`contracts/an/exchange/DepositVoucher.sol:59`), and a later `finalizeDeposit`
 deploys it again.
 
@@ -129,7 +129,7 @@ container layout is in [`docker/README.md`](../docker/README.md).
 
 | File | Holds | Default path | Code |
 |---|---|---|---|
-| `~/.bridge-deposit-state/` | `{op}.json`, the record of one deposit; `{op}.lock`, held while a run works on that deposit; `deposit.lock`, held from asking the wallet until the deposit is on chain, so one run does that at a time | `crates/ackinacki-bridge/src/deposit/args.rs:713` | `crates/ackinacki-bridge/src/deposit/store.rs:300`, `deposit/locks.rs:158`, `:129` |
+| `~/.bridge-deposit-state/` | `{op}.json`, the record of one deposit; `{op}.lock`, held while a run works on that deposit; `deposit.lock`, held from asking the wallet until the deposit is on chain, so one run does that at a time | `crates/ackinacki-bridge/src/deposit/args.rs:713` | `crates/ackinacki-bridge/src/deposit/store.rs:315`, `deposit/locks.rs:158`, `:129` |
 | `~/.bridge-withdraw-state/` | `<key>.json`, the record of one withdrawal; `<key>.lock`, held while a run works on it | `crates/ackinacki-bridge/src/orchestrator.rs:2880` | `crates/ackinacki-bridge/src/idempotency.rs:991`, `:1151` |
 | `deposit-relayer-state.json` | deposit ids processed and finalized (or parked), the outstanding ones, the scan cursor | none, `--state-dir` is required: `crates/deposit-relayer-daemon/src/bin/deposit-relayer.rs:79` | `crates/deposit-relayer-daemon/src/dirs.rs:17`, `state.rs:107` |
 | `deposit-relayer-state.json.lock` | an exclusive lock held while the daemon runs; a second one refuses to start | in the state directory | `crates/deposit-relayer-daemon/src/state.rs:585` |
@@ -153,8 +153,8 @@ container layout is in [`docker/README.md`](../docker/README.md).
   on its own and linked into `AckiNackiBridge`, which runs their code as itself (`DELEGATECALL`).
   The `mint` and `transferOwnership` that `NacklMint` sends to NACKL are drawn as the bridge's.
 - What `eccBridge` sends in ECC itself: a deposit's payout to its recipient (NACKL out of the lock,
-  `contracts/an/exchange/eccBridge.sol:1158`) and a refused withdrawal's currency back to its sender
-  (`contracts/an/exchange/eccBridge.sol:547`).
+  `contracts/an/exchange/eccBridge.sol:1171`) and a refused withdrawal's currency back to its sender
+  (`contracts/an/exchange/eccBridge.sol:553`).
 - Reads one contract makes of another, other than aUSDC's `balanceOf`: among them NACKL's `owner`
   and `decimals` (`contracts/ethereum/src/NacklMint.sol:22`, `:26`, `:34`) and USDC's `balanceOf`
   (`contracts/ethereum/src/AckiNackiBridge.sol:1947`).

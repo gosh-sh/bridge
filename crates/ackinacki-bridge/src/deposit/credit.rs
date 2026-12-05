@@ -72,6 +72,19 @@ impl Identity {
     }
 }
 
+/// The operation's accepted `finalizeDeposit` whose outcome no run has seen,
+/// as its record names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnSend<'a> {
+    /// No send of the operation is accepted and unaccounted for.
+    None,
+    /// The bridge transaction of the accepted send.
+    Tx(&'a str),
+    /// A send was accepted, and the record does not say in which
+    /// transaction: it cannot be followed to the voucher.
+    Untraced,
+}
+
 /// What one look at the chain says about the credit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Credit {
@@ -86,6 +99,10 @@ pub enum Credit {
     Refused {
         bridge_tx: String,
         reason: u16,
+        /// Every transaction of the voucher account the read saw, when the
+        /// refusal was read from the voucher: what happened at the voucher up
+        /// to this refusal.
+        voucher_txs: Vec<String>,
     },
     /// Not visible (yet): a message in transit, a lagging node, or nothing
     /// finalized this deposit.
@@ -143,6 +160,7 @@ pub async fn bridge_tx_verdict(
         return Ok(Credit::Refused {
             bridge_tx: tx.hash.clone(),
             reason,
+            voucher_txs: Vec::new(),
         });
     }
     if !event_ok {
@@ -213,8 +231,10 @@ pub async fn by_voucher(
 ) -> anyhow::Result<Credit> {
     let mut after = None;
     let mut last = None;
+    let mut seen = Vec::new();
     let deploy = loop {
         let page = an.transactions(voucher, after.clone()).await?;
+        seen.extend(page.items.iter().map(|t| t.hash.clone()));
         last = page
             .items
             .into_iter()
@@ -261,9 +281,47 @@ pub async fn by_voucher(
         let Some(tx) = an.transaction(&d.hash).await? else {
             return Ok(Credit::NotYet);
         };
-        return bridge_tx_verdict(an, &tx, id, false).await;
+        return Ok(match bridge_tx_verdict(an, &tx, id, false).await? {
+            Credit::Refused {
+                bridge_tx,
+                reason,
+                ..
+            } => Credit::Refused {
+                bridge_tx,
+                reason,
+                voucher_txs: seen,
+            },
+            other => other,
+        });
     }
     Ok(Credit::NotYet)
+}
+
+/// Whether the voucher transactions a refusal was read from account for the
+/// accepted `finalizeDeposit` transaction `sent`: the message it sent to the
+/// voucher was handled by one of them. Then that send is over — it deployed
+/// the refused voucher or an earlier one the bridge released since, or it
+/// arrived at a voucher that stood already and ran nothing. Until then the
+/// send is on its way and the refusal is of somebody else's finalization:
+/// this one may still be paid.
+async fn reached_voucher(
+    an: &dyn AnRead,
+    sent: &str,
+    voucher: &[u8; 32],
+    voucher_txs: &[String],
+) -> anyhow::Result<bool> {
+    let Some(tx) = an.transaction(sent).await? else {
+        return Ok(false);
+    };
+    let Some(deploy) = tx.out.iter().find(|m| is_recipient(&m.dst, voucher)) else {
+        return Ok(false);
+    };
+    let Some(message) = an.message(&deploy.hash).await? else {
+        return Ok(false);
+    };
+    Ok(message
+        .dst_tx
+        .is_some_and(|handled| voucher_txs.contains(&handled.hash)))
 }
 
 /// The bridge's `DepositFinalized` for this deposit, if it emitted one: the
@@ -478,6 +536,7 @@ pub async fn by_events(
 /// is stale) only the events are read. The timeout covers every read and
 /// every pause; a read that fails is reported and counts as "not visible",
 /// never as a verdict.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn confirm(
     an: &dyn AnRead,
@@ -490,6 +549,51 @@ pub async fn confirm(
     poll: Duration,
     op_id: &str,
     ui: &dyn Ui,
+) -> CliResult<CreditInfo> {
+    confirm_after(
+        an,
+        bridge,
+        voucher,
+        id,
+        via_events_only,
+        not_before,
+        timeout,
+        poll,
+        op_id,
+        ui,
+        &mut Vec::new(),
+        true,
+        OwnSend::None,
+    )
+    .await
+}
+
+/// [`confirm`] for a deposit that may have been refused before. `refused`
+/// names the bridge transactions whose refusal a run acted on already; a
+/// refusal this call ends with (exit 38) is added to it. A refusal on that
+/// list is reported again while `resend_pending`: nothing was accepted
+/// since, so the deposit still has to be finalized again. Once a send was
+/// accepted, the index showing that refusal is the index lagging behind the
+/// send, and it is waited out like a credit not visible yet. `own` is that
+/// accepted send: a refusal not on the list is waited out the same way until
+/// the voucher is seen to have handled the send's message — before that it is
+/// the refusal of somebody else's finalization, and this one may yet be paid.
+/// A send the record names no transaction for is never seen to arrive.
+#[allow(clippy::too_many_arguments)]
+pub async fn confirm_after(
+    an: &dyn AnRead,
+    bridge: [u8; 32],
+    voucher: [u8; 32],
+    id: &Identity,
+    via_events_only: bool,
+    not_before: u64,
+    timeout: Duration,
+    poll: Duration,
+    op_id: &str,
+    ui: &dyn Ui,
+    refused: &mut Vec<String>,
+    resend_pending: bool,
+    own: OwnSend<'_>,
 ) -> CliResult<CreditInfo> {
     // One attempt per path per round, both bounded by one deadline: a path
     // that keeps failing (or hangs) must neither hide the other's answer nor
@@ -533,37 +637,27 @@ pub async fn confirm(
                     bridge_tx,
                 },
             ) => {
-                if id.token_id == 1 {
-                    return Err(CliError::deposit(
-                        ExitCode::CreditAborted,
-                        Stage::Credit,
-                        Some(op_id),
-                        format!(
-                            "the deposit voucher exists, but the bridge transaction {bridge_tx} \
-                             that should have unlocked the NACKL aborted. The voucher is spent \
-                             and the deposit cannot be finalized again (CLI exit 37). The NACKL \
-                             stays locked on the bridge, and this bridge has no call that pays it \
-                             out: mintAndSendTokenBridged refuses ECC[1]. Only the bridge owner \
-                             can release it, with new bridge code. Give them depositId {}, {} \
-                             base units of ECC[1] to account {:#x}, EVM bridge {:#x}, chain {}, \
-                             operation {op_id}, Acki Nacki transaction {bridge_tx}",
-                            id.deposit_id,
-                            id.amount,
-                            B256::from(id.account),
-                            id.contract,
-                            id.chain_id,
-                        ),
-                    ));
-                }
-                let recovery = if id.token_id == 3 {
-                    "mintAndSendBridged"
+                // A bridge in working order pays a confirmation or refuses
+                // it; neither message sends the reader to an owner mint.
+                let (should_have, left, units) = if id.token_id == 1 {
+                    (
+                        "unlocked the NACKL",
+                        "The NACKL stays locked on the bridge, and this bridge version has no \
+                         call that pays it out: the owner releases it with new bridge code.",
+                        "base units of ECC[1]".to_owned(),
+                    )
+                } else if id.token_id == 3 {
+                    (
+                        "minted the credit",
+                        "The USDC stays in the EVM bridge.",
+                        "USDC units".to_owned(),
+                    )
                 } else {
-                    "mintAndSendTokenBridged"
-                };
-                let units = if id.token_id == 3 {
-                    "USDC units".to_owned()
-                } else {
-                    format!("base units of ECC[{}]", id.token_id)
+                    (
+                        "minted the credit",
+                        "The tokens stay in the EVM bridge.",
+                        format!("base units of ECC[{}]", id.token_id),
+                    )
                 };
                 return Err(CliError::deposit(
                     ExitCode::CreditAborted,
@@ -571,13 +665,14 @@ pub async fn confirm(
                     Some(op_id),
                     format!(
                         "the deposit voucher exists, but the bridge transaction {bridge_tx} that \
-                         should have minted the credit aborted. The voucher is spent and the \
-                         deposit cannot be finalized again; only the bridge operator can pay it \
-                         out ({recovery}, CLI exit 37). That call credits bridged inventory the \
-                         way deposit confirmation would have; ordinary mintAndSend does not. It \
-                         is not bound to this deposit: paying twice or the wrong amount invents \
-                         headroom the Ethereum treasury does not hold. Match the aborted \
-                         deposit's recipient, amount and source chainId, once. Give them \
+                         should have {should_have} aborted (CLI exit 37). The voucher is spent, \
+                         so the deposit cannot be finalized again, and nothing was paid. {left} A \
+                         bridge in working order pays a confirmation or refuses it: an abort \
+                         means the bridge or the network is misconfigured (the owner replaced the \
+                         voucher code while this confirmation was on its way, the network stopped \
+                         listing the bridge as a special account, or the bridge has no SHELL for \
+                         the payout). Only the bridge operator can settle it, after fixing the \
+                         cause: contracts/an/README.md, \"An aborted confirmation\". Give them \
                          depositId {}, {} {units} to account {:#x}, EVM bridge {:#x}, chain {}, \
                          operation {op_id}, Acki Nacki transaction {bridge_tx}",
                         id.deposit_id,
@@ -592,15 +687,39 @@ pub async fn confirm(
                 Credit::Refused {
                     bridge_tx,
                     reason,
+                    voucher_txs,
                 },
                 _,
             ) => {
-                let unpaid = matches!(
-                    tokio::time::timeout_at(deadline, finalized_event(an, bridge, id, not_before))
+                let known = refused.contains(&bridge_tx);
+                // A read that fails says nothing: the send counts as on its way.
+                let on_its_way = !known
+                    && match own {
+                        OwnSend::None => false,
+                        OwnSend::Untraced => true,
+                        OwnSend::Tx(sent) => !matches!(
+                            tokio::time::timeout_at(
+                                deadline,
+                                reached_voucher(an, sent, &voucher, &voucher_txs)
+                            )
+                            .await,
+                            Ok(Ok(true))
+                        ),
+                    };
+                let unpaid = !on_its_way
+                    && (!known || resend_pending)
+                    && matches!(
+                        tokio::time::timeout_at(
+                            deadline,
+                            finalized_event(an, bridge, id, not_before)
+                        )
                         .await,
-                    Ok(Ok(None))
-                );
+                        Ok(Ok(None))
+                    );
                 if unpaid {
+                    if !known {
+                        refused.push(bridge_tx.clone());
+                    }
                     return Err(CliError::deposit(
                         ExitCode::CreditRefused,
                         Stage::Credit,
@@ -612,7 +731,7 @@ pub async fn confirm(
                              registered). Nothing was paid and nothing is lost: the bridge told \
                              the deposit voucher to delete itself, so the same deposit can be \
                              finalized again. Continue with --resume {op_id} once the bridge has \
-                             room for it.",
+                             room for it: that sends finalizeDeposit again.",
                             id.chain_id, id.amount,
                         ),
                     ));
@@ -977,6 +1096,38 @@ mod tests {
         assert!(m.contains("stays locked"), "{m}");
         assert!(!m.contains("pay it out (mintAndSendTokenBridged"), "{m}");
         assert!(!m.contains("mintAndSendBridged"), "{m}");
+    }
+
+    #[tokio::test]
+    async fn an_aborted_confirm_is_reported_as_a_fault_of_the_bridge_setup() {
+        for token_id in [3, 1] {
+            let an = FakeAn::default();
+            let deposit = Identity {
+                token_id,
+                ..id(0)
+            };
+            chain(&an, &deposit, false, true);
+            let ui = crate::deposit::ui::RecordingUi::new(true);
+            let e = confirm(
+                &an,
+                BRIDGE,
+                VOUCHER,
+                &deposit,
+                false,
+                0,
+                std::time::Duration::from_secs(5),
+                std::time::Duration::from_secs(1),
+                "OP",
+                &ui,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(e.exit_code(), crate::errors::ExitCode::CreditAborted);
+            let m = e.to_string();
+            assert!(m.contains("misconfigured"), "{m}");
+            assert!(m.contains("An aborted confirmation"), "{m}");
+            assert!(!m.contains("mintAndSend"), "{m}");
+        }
     }
 
     #[tokio::test]

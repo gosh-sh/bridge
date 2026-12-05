@@ -6,7 +6,8 @@ stamp with the merge commit.
 covers: `.woodpecker/local-net-e2e.yaml`, `tests/e2e/local-net/`,
 `crates/bridge-prover-libraries/python/helper/msig.py`,
 `crates/bridge-prover-libraries/python/helper/common.py`,
-`crates/bridge-prover-libraries/python/test_deploy_and_withdraw_only.py`.
+`crates/bridge-prover-libraries/python/test_deploy_and_withdraw_only.py`,
+`crates/bridge-prover-libraries/python/test_refused_deposit_refinalized.py`.
 
 `.woodpecker/local-net-e2e.yaml` brings up a complete acki-nacki network on one
 dedicated host, bakes **this PR's** `contracts/an/*` into its zerostate, and runs
@@ -14,7 +15,15 @@ dedicated host, bakes **this PR's** `contracts/an/*` into its zerostate, and run
 (`setBridgeToken` with a daily limit → multisig deploy → `mintAndSendBridged` →
 `initiateWithdrawal` → `WithdrawalInitiated`),
 then `test_arbitrum_block_proof.py` (`deployL2Verifier` → `proveBlock` on the bench's
-synthetic vector, refused before its parent block is accepted and admitted after).
+synthetic vector, refused before its parent block is accepted and admitted after),
+then `test_refused_deposit_refinalized.py` (two NACKL deposits finalized at the same
+moment against a lock that holds one of them: the bridge pays one and refuses the other
+with `DepositRefused`, the refused deposit's voucher account is gone, and after more
+NACKL is locked the same proof is finalized again and paid once; it configures chain
+`REFUSAL_TEST_CHAIN_ID`, 153153 unless set, and refuses to start when the bridge already
+holds a payout bridge, a trusted source or a token for that chain; what it configures
+cannot all be taken back, so it starts only with `MODE=local` set and `NETWORK` and
+`GRAPHQL_URL` on a loopback address, on a network that is thrown away).
 It follows the dexdo e2e pattern (gosh-sh/dexdo `.woodpecker/e2e.yml`) and reuses
 acki-nacki's `tests/dexdo/up.sh` + `ansible/dexdo-e2e-{prepare,up,down}.yml` as they are.
 The network follows a **branch** of acki-nacki (the pipeline's `acki_branch`), not a commit: each run resolves
@@ -93,7 +102,7 @@ waited for and the tail of the log.
 | Tests | Step |
 |---|---|
 | `test_00`–`02` | Clean every earlier deployment (its logs stay); the deployer key signs for `ARBITRUM_SEPOLIA_E2E_ADDRESS`, which has gas and ≥ 2 USDC; the Sepolia sync committee does not change within the next 2 hours |
-| `test_10`–`12` | The zerostate bridge is Active at 1.19.0; the commit is built on the prover host; a history-only GraphQL server is started on the local network (`test_11b`, see below) and serves block 128 from the block manager's history proofs store while its main database holds no block; GraphQL and every node are reachable through the tunnels, and behind `qhistory` the jobs reach that history-only server and not the network's own (`test_12`) |
+| `test_10`–`12` | The zerostate bridge is Active at 1.20.0; the commit is built on the prover host; a history-only GraphQL server is started on the local network (`test_11b`, see below) and serves block 128 from the block manager's history proofs store while its main database holds no block; GraphQL and every node are reachable through the tunnels, and behind `qhistory` the jobs reach that history-only server and not the network's own (`test_12`) |
 | `test_20`–`23` | Genesis at the network's start, seq_no 0 (L2 anchoring, as the live relayer runs; zero anchor, the BK set at 0 from GraphQL, which has to serve `blockchain.latestBkSet`); the bridge, oracle and four verifiers have code and the bridge's configuration; `deployL2Verifier` records the verifier; `setTrustedL1Bridge(421614, bridge)`, and the bridge holds the genesis anchor |
 | `test_30`–`32` | The keys of `daemon-live` and `daemon-withdraw-live` (derived from the deployer's) get gas; `daemon-live` (from `BRIDGE_BOOTSTRAP_SEQNO=0`), `daemon-withdraw-live` and `arbitrum-anchors` log their start; an empty multisig |
 | `test_40`–`44` | `deposit send` (job `cli-deposit`): sent, Deposit event, the bridge on the AAVE market of 421614 (`aavePool()`, `aUSDC()`) and part of the 2 USDC supplied to it (`suppliedPrincipal() > 0`) — as soon as the network is up; then the withdrawals, alongside it: a second multisig gets 2 USDC the owner mints with `mintAndSendBridged` for 421614; `withdraw send` (job `cli-withdraw-send`, logs `cli-withdraw-send-usdc`, `-nackl`) burns the 2 USDC and the 5 NACKL; daemon-withdraw-live finds both |

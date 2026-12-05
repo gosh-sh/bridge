@@ -157,7 +157,7 @@ Two independent directions:
 * **ETH → AN (deposit).** Purely an event emission on this side (`AckiNackiBridge.deposit`,
   `src/AckiNackiBridge.sol:672`). No Ethereum-side proof verification is involved; the AN
   `eccBridge` proves the event's receipt itself, against the receipts root of a block whose hash it
-  has accepted for that chain (`contracts/an/exchange/eccBridge.sol:949-993`). The bridge keeps
+  has accepted for that chain (`contracts/an/exchange/eccBridge.sol:962-1006`). The bridge keeps
   custody of the USDC.
 * **AN → ETH (state attestation + payout).** `verifyBlock` (`:739`) advances a rolling commitment to
   AN state from two cross-bound ZK proofs; `withdrawByProof` (`:1295`) pays out USDC against a
@@ -365,21 +365,21 @@ Notes that matter downstream:
 * For a custody token the received amount must match the requested amount exactly; a fee-on-transfer token is
   rejected before `depositCounter` or the listing's liabilities change (`:1911`).
 * The `Deposit` **event layout is a hard cross-repo ABI**: the AN `eccBridge` reads it byte for
-  byte out of the proven receipt (`contracts/an/exchange/eccBridge.sol:1233-1264`). It accepts
+  byte out of the proven receipt (`contracts/an/exchange/eccBridge.sol:1246-1277`). It accepts
   exactly one shape — three topics, `topics[0] =
   keccak256("Deposit(uint256,address,uint256,bytes32,uint256,address)")` =
-  `0x935bca73…623c0e` (`eccBridge.sol:107`), `topics[1] = depositId`, `topics[2] = sender`, and
+  `0x935bca73…623c0e` (`eccBridge.sol:108`), `topics[1] = depositId`, `topics[2] = sender`, and
   exactly four data words: `amount` at bytes 0..32, `anAccount` at 32..64, `timestamp` at 64..96
   and `token` at 96..128 — and refuses anything else with `ERR_NOT_DEPOSIT_LOG` (244). `amount`
   must fit `uint64`. The emitter must be a trusted EVM bridge for the chain
-  (`_trustedL1Bridge[chainId]`, else `ERR_UNSUPPORTED_SRC_CHAIN`, 222; `eccBridge.sol:965-966`),
+  (`_trustedL1Bridge[chainId]`, else `ERR_UNSUPPORTED_SRC_CHAIN`, 222; `eccBridge.sol:978-979`),
   and `token` must be the token registered for it. The earlier five-field event is incompatible.
 * `finalizeDeposit(chainId, header, txIndex, receiptProof, logIndex)` takes the RLP block header,
   the index of the deposit transaction in that block, the receipt-trie nodes from the receipts
   root down to the leaf at `rlp(txIndex)`, and the index of the `Deposit` log **within that
   receipt** — not the block-wide `logIndex` an RPC returns. The block hash is
   `keccak256(header)`, computed on AN, and must be an accepted anchor for `chainId`
-  (`ERR_UNKNOWN_BLOCK`, 224; `eccBridge.sol:953-954`); the receipt must be of a successful
+  (`ERR_UNKNOWN_BLOCK`, 224; `eccBridge.sol:966-967`); the receipt must be of a successful
   transaction. Every deposit field comes out of the proven log, so only the choice of log is
   caller-set. The DApp ID is pinned to 0. `crates/deposit-receipt/` builds these arguments from an
   RPC that serves `eth_getBlockByHash` and `eth_getBlockReceipts`.

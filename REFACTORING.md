@@ -91,13 +91,13 @@ dependency graph as it is.
 
 ## 4. Gas amounts in the deposit path are literals
 
-**Where:** `contracts/an/exchange/eccBridge.sol:695,875` (`value: 2 vmshell`
+**Where:** `contracts/an/exchange/eccBridge.sol:701,875` (`value: 2 vmshell`
 on the `DepositVoucher` deploy) and
 `contracts/an/exchange/DepositVoucher.sol:44` (`value: 0.5 vmshell` on the
 `confirmDeposit` callback).
 
 The bridge itself cannot run out: `ensureBalance()` mints vmshell when its
-balance falls below `MIN_BALANCE` (`eccBridge.sol:406-409`). The voucher has
+balance falls below `MIN_BALANCE` (`eccBridge.sol:412-415`). The voucher has
 no such floor — it executes on the 2 vmshell it was deployed with.
 
 These numbers do not adapt. A deposit whose mint leg runs out of gas leaves the

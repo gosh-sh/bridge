@@ -47,7 +47,7 @@ invariant, a fuzz test or a scenario test.
 | ID | Requirement |
 |---|---|
 | NB-AN-1 | The AN bridge shall never mint or burn NACKL: no path calls `gosh.mintecc` or `gosh.burnecc` with currency id 1. |
-| NB-AN-2 | When the owner calls `setBridgeToken` with currency id 1, the AN bridge shall register NACKL for that chain under the same rules as USDC (`eccBridge.sol:755`), with `maxTvl` as the cap on the NACKL locked for that chain and `dailyLimit` as its daily limit. Any currency id other than 1 and 3 shall be refused with `ERR_TOKEN_CONFIG`. |
+| NB-AN-2 | When the owner calls `setBridgeToken` with currency id 1, the AN bridge shall register NACKL for that chain under the same rules as USDC (`eccBridge.sol:761`), with `maxTvl` as the cap on the NACKL locked for that chain and `dailyLimit` as its daily limit. Any currency id other than 1 and 3 shall be refused with `ERR_TOKEN_CONFIG`. |
 | NB-AN-3 | When `initiateWithdrawal` receives NACKL registered for the destination chain for a recipient of 20 bytes (the form Circuit 4 proves) and every check passes, the AN bridge shall keep the NACKL, add the amount to that chain's locked amount and to the amount locked to the chain's EVM bridge, and emit `WithdrawalInitiated` with the same fields as for USDC. |
 | NB-AN-4 | If the chain's locked NACKL plus the withdrawal would exceed the entry's `maxTvl`, then the AN bridge shall refund it with `ERR_TVL_CAP` (235). If the withdrawal does not fit the entry's daily limit over the window, then the AN bridge shall refund it with `ERR_DAILY_LIMIT` (247); a refunded withdrawal does not count. There is no per-withdrawal cap. A NACKL withdrawal is not bounded by bridged inventory: `ERR_BURN_EXCEEDS_BRIDGED` (233) and `ERR_CHAIN_BALANCE_EXCEEDED` (236) do not apply to it. |
 | NB-AN-5 | When the AN bridge confirms a NACKL deposit and the source chain's locked amount covers it, the AN bridge shall send that amount of NACKL it holds to the recipient and subtract it from the locked amount. |
@@ -58,7 +58,7 @@ invariant, a fuzz test or a scenario test.
 | NB-AN-10 | When `updateCode` runs, the AN bridge shall carry the locked amounts and the amounts locked to each EVM bridge to the new code. An upgrade from 1.17.0 shall start with none of them. |
 | NB-AN-11 | `getTotalBridged(1)` shall return `(0, 0)`: NACKL never enters the minted/burned inventory. |
 
-The owner key of the AN bridge can replace its code with `updateCode` (`eccBridge.sol:1093`), and
+The owner key of the AN bridge can replace its code with `updateCode` (`eccBridge.sol:1106`), and
 the replacing code can send away every locked NACKL or, because the bridge is a special account
 that may mint ECC, mint NACKL. Only a change in the node — refusing `MintToken` and `BurnToken`
 with id 1 from this address — removes that power; it is outside this repository. NB-AN-1 and
@@ -107,7 +107,7 @@ bound to it; the handover precondition is checked by comparing two counters.
 | ID | Requirement |
 |---|---|
 | NB-CR-1 | The circuits, their verification keys and the public inputs of a withdrawal proof shall not change. |
-| NB-CR-2 | `Deposit` on the EVM chain and `WithdrawalInitiated` on Acki Nacki shall keep the encodings the circuits and `finalizeDeposit` bind (`AckiNackiBridge.sol:399-407`, `eccBridge.sol:64-71`). |
+| NB-CR-2 | `Deposit` on the EVM chain and `WithdrawalInitiated` on Acki Nacki shall keep the encodings the circuits and `finalizeDeposit` bind (`AckiNackiBridge.sol:399-407`, `eccBridge.sol:65-72`). |
 
 ## 8. Properties
 

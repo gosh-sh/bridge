@@ -578,22 +578,21 @@ pub async fn confirm(
         op_id,
         ui,
         &mut Vec::new(),
-        true,
         OwnSend::None,
     )
     .await
 }
 
 /// [`confirm`] for a deposit that may have been refused before. `refused`
-/// names the bridge transactions whose refusal a run acted on already; a
-/// refusal this call ends with (exit 38) is added to it. A refusal on that
-/// list is reported again while `resend_pending`: nothing was accepted
-/// since, so the deposit still has to be finalized again. Once a send was
-/// accepted, the index showing that refusal is the index lagging behind the
-/// send, and it is waited out like a credit not visible yet. `own` is that
-/// accepted send: a refusal not on the list is waited out the same way until
-/// the voucher is seen to have handled the send's message — before that it is
-/// the refusal of somebody else's finalization, and this one may yet be paid.
+/// names the bridge transactions whose refusal a run counted already; a
+/// refusal this call ends with (exit 38) is added to it unless it is there.
+/// `own` names the operation's accepted sends whose outcome no run has seen.
+/// With none, a refusal is reported at once, one on the list too: nothing
+/// was accepted since, so the deposit still has to be finalized again. With
+/// some, a refusal — on the list or not — is waited out like a credit not
+/// visible yet until the voucher is seen to have handled the message of
+/// every one of them: before that the index is lagging behind a send, or the
+/// refusal is of somebody else's finalization, and a send may yet be paid.
 /// A send the record names no transaction for is never seen to arrive.
 #[allow(clippy::too_many_arguments)]
 pub async fn confirm_after(
@@ -608,7 +607,6 @@ pub async fn confirm_after(
     op_id: &str,
     ui: &dyn Ui,
     refused: &mut Vec<String>,
-    resend_pending: bool,
     own: OwnSend<'_>,
 ) -> CliResult<CreditInfo> {
     // One attempt per path per round, both bounded by one deadline: a path
@@ -708,21 +706,20 @@ pub async fn confirm_after(
                 _,
             ) => {
                 let known = refused.contains(&bridge_tx);
-                // A read that fails says nothing: the send counts as on its way.
-                let on_its_way = !known
-                    && match own {
-                        OwnSend::None => false,
-                        OwnSend::Untraced => true,
-                        OwnSend::Tx(sent) => {
-                            let reached = sends_reached_voucher(an, sent, &voucher, &voucher_txs);
-                            !matches!(
-                                tokio::time::timeout_at(deadline, reached).await,
-                                Ok(Ok(true))
-                            )
-                        },
-                    };
-                let unpaid = !on_its_way
-                    && (!known || resend_pending)
+                // Whether every accepted send is over. A read that fails says
+                // nothing: the send counts as on its way.
+                let arrived = match own {
+                    OwnSend::None => true,
+                    OwnSend::Untraced => false,
+                    OwnSend::Tx(sent) => {
+                        let reached = sends_reached_voucher(an, sent, &voucher, &voucher_txs);
+                        matches!(
+                            tokio::time::timeout_at(deadline, reached).await,
+                            Ok(Ok(true))
+                        )
+                    },
+                };
+                let unpaid = arrived
                     && matches!(
                         tokio::time::timeout_at(
                             deadline,

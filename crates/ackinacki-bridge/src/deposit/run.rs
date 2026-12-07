@@ -1854,13 +1854,13 @@ async fn walk(
                     look,
                 )
                 .await;
-                // A refusal no run recorded — the run that sent stopped
-                // before the bridge answered, or somebody else's finalization
-                // was refused — is looked for before every send: the sends
-                // after the first one are counted, and each one settles the
-                // accepted send it answers. Step 8 looks again between its
-                // sends and hands over what it finds. A refusal on record
-                // already is the index still showing it.
+                // The refused confirmation the voucher's history ends with
+                // is looked for before every send. One no run recorded — the
+                // run that sent stopped before the bridge answered, or
+                // somebody else's finalization was refused — limits the
+                // sends after it. One on record or not is the outcome of the
+                // accepted sends that reached that voucher. Step 8 looks
+                // again between its sends and hands over what it finds.
                 let refused_before = match noticed.take() {
                     _ if already.is_some() => None,
                     Some(found) => Some(found),
@@ -1880,23 +1880,18 @@ async fn walk(
                             _ => None,
                         }
                     },
-                }
-                .filter(|(bridge_tx, _)| !refused.contains(bridge_tx));
-                // Step 9 puts such a refusal on record and settles the send it
-                // belongs to, once it has followed every accepted send of the
-                // operation to the voucher. Where that cannot be done now —
-                // the record names no transaction for a send, or the node
-                // does not show a send's message handled at the voucher —
-                // step 9 would wait out its time, this run and every one
-                // after it, with the deposit never sent again. There the
-                // refusal goes on record here, for the limit alone: the
-                // deposit is finalized again, and what that send came to
-                // stays unknown. No voucher was seen standing — that sends
-                // the run to step 9 above — and step 8 sends nothing while
-                // one stands.
+                };
+                // Whether a run counted that refusal already. Counted says
+                // nothing of whose it is: an accepted send may still be
+                // waiting for it as its outcome.
+                let counted = refused_before
+                    .as_ref()
+                    .is_some_and(|(bridge_tx, _)| refused.contains(bridge_tx));
+                // Whether every accepted send whose outcome no run has seen is
+                // seen at the voucher now; `None` with no such send.
                 let pending = rec.finalize.as_ref().filter(|f| f.accepted);
-                let unfollowed = match (&refused_before, pending) {
-                    (Some(_), Some(f)) if f.has_untraced() => Some(f.sends),
+                let followed = match (&refused_before, pending) {
+                    (Some(_), Some(f)) if f.has_untraced() => Some((false, f.sends)),
                     (Some((_, voucher_txs)), Some(f)) => {
                         let reached = credit::sends_reached_voucher(
                             d.an.as_ref(),
@@ -1904,11 +1899,34 @@ async fn walk(
                             &voucher,
                             voucher_txs,
                         );
-                        (once(look, reached).await != Some(true)).then_some(f.sends)
+                        Some((once(look, reached).await == Some(true), f.sends))
                     },
                     _ => None,
                 };
-                if let (Some((bridge_tx, _)), Some(sends)) = (&refused_before, unfollowed) {
+                // Step 9 puts a refusal on record and settles the sends it
+                // answers, once every accepted send of the operation is
+                // followed to the voucher. Where that cannot be done now —
+                // the record names no transaction for a send, or the node
+                // does not show a send's message handled at the voucher —
+                // step 9 would wait out its time, this run and every one
+                // after it, with the deposit never sent again. There the
+                // refusal goes on record here, for the limit alone: the
+                // deposit is finalized again, and what that send came to
+                // stays unknown until a later look does follow it. No
+                // voucher was seen standing — that sends the run to step 9
+                // above — and step 8 sends nothing while one stands.
+                let (settles, unfollowed) = match (refused_before.is_some(), followed) {
+                    (false, _) => (false, None),
+                    // No accepted send waits for an outcome: a refusal not
+                    // counted yet goes on record through step 9, and a
+                    // counted one is the index still showing it.
+                    (true, None) => (!counted, None),
+                    (true, Some((true, _))) => (true, None),
+                    (true, Some((false, sends))) => (false, Some(sends)),
+                };
+                if let (Some((bridge_tx, _)), Some(sends), false) =
+                    (&refused_before, unfollowed, counted)
+                {
                     refused.push(bridge_tx.clone());
                     if let Some(f) = rec.finalize.as_mut() {
                         f.refused_txs.clone_from(&refused);
@@ -1925,7 +1943,7 @@ async fn walk(
                             via_events,
                         }
                     },
-                    None if refused_before.is_some() && unfollowed.is_none() => {
+                    None if settles => {
                         board.skip(StepId::Finalize, REFUSED_BEFORE);
                         Phase::Credit {
                             via_events: false,
@@ -1998,9 +2016,6 @@ async fn walk(
                 )
                 .await;
                 let left = p.credit_timeout.saturating_sub(started.elapsed());
-                // A refusal on record with nothing accepted since still
-                // waits for its `finalizeDeposit`.
-                let resend_pending = rec.finalize.as_ref().is_none_or(|f| !f.accepted);
                 // The accepted sends a refusal has to be traced to before it
                 // counts as theirs. One the record names no transaction for
                 // cannot be traced, whatever the others came to.
@@ -2026,7 +2041,6 @@ async fn walk(
                     &op,
                     ui,
                     &mut refused,
-                    resend_pending,
                     own,
                 )
                 .await
@@ -4921,6 +4935,53 @@ mod tests {
         assert_eq!(f.refused_txs, ["btx-r0"]);
         assert!(f.accepted);
         assert_eq!(f.accepted_txs, ["fin-lost"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_on_record_settles_the_accepted_send_once_the_node_shows_it_at_the_voucher() {
+        let mut w = World::healthy();
+        let op = w.finalizing_operation();
+        an_accepted_send_the_node_does_not_show(&w, &op);
+        w.every_send_refused_before_accept();
+        let resumed = |w: &World| {
+            let target = OpRef::Op(op.clone());
+            let mut p = w.params(RunMode::Resume {
+                target: target.clone(),
+                tx_hash: None,
+            });
+            p.anchor_timeout = None;
+            let d = w.deps();
+            async move {
+                tokio::time::timeout(Duration::from_secs(86_400), resume(&p, &d, &target, None))
+                    .await
+                    .expect("the run ends without a deadline on step 8")
+                    .unwrap_err()
+            }
+        };
+        // The first run puts the refusal on record for the limit; the second
+        // finds it there, and the send still cannot be followed.
+        for sent in [2, 4] {
+            let e = resumed(&w).await;
+            assert_eq!(e.exit_code(), ExitCode::CreditUnconfirmed, "{e}");
+            assert_eq!(*w.an.sent.lock().unwrap(), sent);
+            let f = finalize_record(&w, &op);
+            assert_eq!(f.refused_txs, ["btx-r0"]);
+            assert_eq!(f.accepted_txs, ["fin-lost"]);
+        }
+        // Now the node shows the send's message handled by the voucher whose
+        // confirmation was refused: the refusal on record is that send's.
+        crate::deposit::testkit::sent_to_voucher(
+            &w.an,
+            "fin-lost",
+            w.voucher_id(),
+            Some("deploy-r0"),
+        );
+        let e = resumed(&w).await;
+        assert_eq!(e.exit_code(), ExitCode::CreditRefused, "{e}");
+        assert_eq!(*w.an.sent.lock().unwrap(), 6);
+        let f = finalize_record(&w, &op);
+        assert_eq!(f.refused_txs, ["btx-r0"], "the refusal is counted once");
+        assert_eq!((f.unconfirmed_sends(), f.sends, f.settled_sends), (0, 7, 7));
     }
 
     #[tokio::test(start_paused = true)]

@@ -56,8 +56,8 @@ ANCHOR_SECS = 7200          # one or two Arbitrum Sepolia assertion intervals, p
 COVERAGE_SECS = 7800        # the next 16384-block boundary (~90 min) and its proof
 LC_PROOF_SECS = 3600        # the step key's generation, or one light-client step proof
 RUN_SECS = 2 * 3600         # how long a run may take, for the committee-period check (green runs: ~104 min)
-# What is left of a run once the light client is set up (test_50 on): checked again there, since the
-# build queue (up to 45 min) and the shared key's lock (up to 30 min) may have taken their time.
+# What a run still needs after its queues (the build of test_11, the shared key's lock of test_13):
+# checked again at the end of test_13, before the run spends anything on Arbitrum Sepolia.
 REST_SECS = 105 * 60
 # What eth-lc-relayer logs once Sepolia's committee period has moved on: with no rotate proof and no
 # owner hop in the e2e, its light client cannot follow, and no later Sepolia block is accepted.
@@ -151,9 +151,9 @@ def test_10_local_network_bridge_active(an):
 
 
 def test_11_build_on_prover_host(ph, sha):
-    """The commit's binaries, built once per commit on the prover host: after up to 45 minutes in
+    """The commit's binaries, built once per commit on the prover host: after up to 90 minutes in
     the queue behind other networks' builds, one at a time."""
-    print("  " + ph("build", sha, timeout=6600).strip().splitlines()[-1])
+    print("  " + ph("build", sha, timeout=7800).strip().splitlines()[-1])
 
 
 def test_11b_history_only_graphql_serves_the_store(an, tunnels):
@@ -223,6 +223,12 @@ def test_13_deployer_funded(run, arb, ctx, deployer):
     wait_for("Arbitrum Sepolia shows the deployer's top-up to this runner", seen, 300, interval=5,
              log=lambda: f"last read (wei, USDC base units): {seen.last}")
     ctx.update(usdc_before=usdc)
+
+
+def test_14_no_sepolia_committee_change_for_the_rest_of_the_run():
+    """The build queue of test_11 and the shared key's lock of test_13 may have taken their time:
+    the committee window is checked again for the rest of the run, before anything is deployed."""
+    committee_left(REST_SECS)
 
 
 # ── 2 · contracts ───────────────────────────────────────────────────────────
@@ -563,7 +569,6 @@ def contract_vk_blob_sha256():
 def test_50_light_client_key_generated(run):
     """The light client's step proving key is generated once, before anything is deployed, and its
     VK is the one the light client contract verifies with. Every proof of the run reads it."""
-    committee_left(REST_SECS)  # the queues of test_11 and test_13 may have taken their time
     run.job("lc-keygen")
     run.finish("lc-keygen", LC_PROOF_SECS)
     got = kv(run.get("lc-keygen.env"))

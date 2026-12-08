@@ -27,12 +27,14 @@
 #                               detached; its input (a key, a BK set) arrives on stdin, never
 #                               as an argument, and is mounted read-only as /run/input. Its
 #                               output goes to run-logs/<run>/<name>.log
-#   wait <run> <name> <secs>    block until the job exits; prints its exit code or "timeout"
+#   wait <run> <name> <secs>    block until the job exits; prints its exit code, "timeout", or
+#                               125 when its container is gone (taken down, or removed by a clean)
 #   log <run> <name> [lines]    the tail of a job's log (also after the run is down)
 #   put-log <run> <name>        append stdin to run-logs/<run>/<name>.log (the runner's own logs)
 #   get <run> <file>            print a file the jobs wrote under runs/<run>/out/
 #   down <run>                  stop the run's containers and remove its network; its work
-#                               directory goes at the next clean, its logs stay
+#                               directory goes at its network's next clean (or any clean, once
+#                               the run is dead), its logs stay
 #
 # A run is named arbitrum-e2e-<net>-<UTC timestamp>, e.g. arbitrum-e2e-i3-20261025T213000Z,
 # where <net> is the local network it runs against, i0..i5 (tests/e2e/local-net/README.md):
@@ -156,19 +158,22 @@ case "$verb" in
     # it. Docker names are in lower case; a run named without a network has a digit right after
     # the prefix.
     if [ -n "${argv[1]:-}" ]; then k=$(net "${argv[1]}"); pat="arbitrum-e2e-$k-"; else pat="arbitrum-e2e-[0-9]"; fi
-    ours() { [[ $1 =~ ^(ci-)?$pat ]] || stale "$1"; }
-    containers=0
+    # Counted apart: this network's own (what a run's second clean asserts to be zero) and other
+    # networks' dead runs, which may turn dead between a run's two cleans.
+    own() { [[ $1 =~ ^(ci-)?$pat ]]; }
+    containers=0 networks=0 runs=0 dead=0
     for c in $(docker ps -a --filter 'name=^ci-arbitrum-e2e-' --format '{{.Names}}'); do
-      ours "$c" && docker rm -f "$c" >/dev/null && containers=$((containers + 1))
+      if own "$c"; then docker rm -f "$c" >/dev/null && containers=$((containers + 1))
+      elif stale "$c"; then docker rm -f "$c" >/dev/null && dead=$((dead + 1)); fi
     done
-    networks=0
     for n in $(docker network ls --filter 'name=^ci-arbitrum-e2e-' --format '{{.Name}}'); do
-      ours "$n" && docker network rm "$n" >/dev/null && networks=$((networks + 1))
+      if own "$n"; then docker network rm "$n" >/dev/null && networks=$((networks + 1))
+      elif stale "$n"; then docker network rm "$n" >/dev/null && dead=$((dead + 1)); fi
     done
-    runs=0
     for d in "$CI"/runs/arbitrum-e2e-*; do
       [ -e "$d" ] || continue
-      ours "${d##*/}" && rm -rf "$d" && runs=$((runs + 1))
+      if own "${d##*/}"; then rm -rf "$d" && runs=$((runs + 1))
+      elif stale "${d##*/}"; then rm -rf "$d" && dead=$((dead + 1)); fi
     done
     find "$CI/heartbeats" -type f -mtime +7 -delete 2>/dev/null || true
     # The service images (ci-<name>:<sha>) of commits no run has used for a day, or beyond the
@@ -188,7 +193,7 @@ case "$verb" in
     done < <(for s in $(docker images --filter 'reference=ci-*' --format '{{.Tag}}' | sort -u); do
       echo "$(stat -c %Y "$CI/build/$s/last-used" 2>/dev/null || echo 0) $s"
     done | sort -rn)
-    echo "removed containers=$containers networks=$networks run-dirs=$runs images=$images; kept run-logs=$(find "$CI/run-logs" -mindepth 1 -maxdepth 1 -type d | wc -l)" ;;
+    echo "removed containers=$containers networks=$networks run-dirs=$runs images=$images; of dead runs of other networks: $dead; kept run-logs=$(find "$CI/run-logs" -mindepth 1 -maxdepth 1 -type d | wc -l)" ;;
 
   build)
     s=$(sha "${argv[1]:-}"); b=$CI/build/$s
@@ -216,7 +221,7 @@ case "$verb" in
     # that hangs is ended (-k: killed a minute after the TERM), so the next one does not wait
     # for ever: 50 minutes for the binaries, 30 for each image and for forge.
     exec 7>"$CI/build/.docker-build.lock"
-    flock -w 2700 7 || die "another commit's build has held the build lock for 45 minutes"
+    flock -w 5400 7 || die "other commits' builds have held the build lock for 90 minutes"
     rm -f "$b/out/.complete"
     # One build of the commit's docker/Dockerfile: every binary as plain files (/bin-ci,
     # for the one-shot jobs and the CLI) and the three service images the service jobs run
@@ -306,7 +311,7 @@ case "$verb" in
     r=$(run_id "${argv[1]:-}"); n=$(name "${argv[2]:-}"); t=${argv[3]:-600}; d=$(dname "$r")
     [[ $t =~ ^[0-9]{1,5}$ ]] || die "bad timeout"
     # A job whose container is gone (removed by `down` or a `clean`) is no job still running.
-    docker container inspect "ci-$d-$n" >/dev/null 2>&1 || { echo "gone"; exit 125; }
+    docker container inspect "ci-$d-$n" >/dev/null 2>&1 || { echo 125; exit 125; }
     timeout "$t" docker wait "ci-$d-$n" || { echo "timeout"; exit 124; } ;;
 
   log)

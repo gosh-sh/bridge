@@ -83,6 +83,7 @@ class ProverHost:
         return p.stdout
 
     def tunnel(self, rev):
+        stop_if_lease_lost("the tunnels to the prover host")
         return subprocess.Popen(["ssh", *self.opts, "-N", "-o", "ExitOnForwardFailure=yes", *rev, self.addr])
 
 
@@ -94,6 +95,14 @@ LEASE_LOST = threading.Event()
 # What the heartbeat stops when the lease is lost: the tunnels, and the run on the prover host.
 TUNNELS = []
 CURRENT_RUN = []
+
+
+def stop_if_lease_lost(what):
+    """Fails before `what` once the local network's lease is another run's (LEASE_LOST)."""
+    if LEASE_LOST.is_set():
+        raise AssertionError(f"{what}: the local network {NET or '(none)'} is no longer this run's (its "
+                             "lease went to another run: the host rebooted, or an older branch took "
+                             "it over); the run stopped")
 
 
 def prover_ports(net):
@@ -115,14 +124,13 @@ class Run:
                      + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
 
     def job(self, name, stdin="", **args):
+        stop_if_lease_lost(f"job {name}")
         return self.ph("job", self.name, self.sha, name, *[f"{k}={v}" for k, v in args.items()], stdin=stdin)
 
     def wait(self, name, secs):
-        """The job's exit code, or None while it runs; -1 when its container is gone."""
+        """The job's exit code, or None while it runs; 125 when its container is gone."""
         out = self.ph("wait", self.name, name, secs, check=False, timeout=secs + 120).strip().splitlines()
         code = out[-1] if out else ""
-        if code == "gone":
-            return -1
         return None if code in ("", "timeout") else int(code)
 
     def log(self, name, lines=5000):
@@ -149,10 +157,7 @@ def wait_for(what, check, timeout, interval=10, log=None):
     """Polls `check` until it returns a truthy value; fails with `what`, the wait and a log tail."""
     start = time.time()
     while True:
-        if LEASE_LOST.is_set():
-            raise AssertionError(f"{what}: the local network {NET or '(none)'} is no longer this run's "
-                                 "(its lease went to another run: the host rebooted, or an older "
-                                 "branch took it over); the run stopped")
+        stop_if_lease_lost(what)
         value = check()
         if value:
             print(f"  ✔ {what} after {time.time() - start:.0f} s")
@@ -190,6 +195,7 @@ class LocalNet:
             self.script = f.read()
 
     def __call__(self, *args, timeout=600):
+        stop_if_lease_lost(f"`{' '.join(str(a) for a in args)}` on the local network")
         cmd = (f"BRIDGE_SHA='{self.sha}' ACKI_DIR='{env('ACKI_DIR')}' WORK_ROOT=$HOME/'{env('WORK_ROOT')}' "
                f"bash -s -- {' '.join(str(a) for a in args)}")
         p = subprocess.run([*self.ssh, cmd], input=self.script, capture_output=True, text=True, timeout=timeout)
@@ -200,6 +206,7 @@ class LocalNet:
 
     def history_gql(self):
         """Starts the history-only GraphQL server on the local-network host (history-gql-on-host.sh)."""
+        stop_if_lease_lost("the history-only GraphQL server")
         with open(os.path.join(LOCAL_NET, "history-gql-on-host.sh")) as f:
             script = f.read()
         p = subprocess.run([*self.ssh, f"ACKI_DIR='{env('ACKI_DIR')}' bash -s"], input=script,
@@ -221,6 +228,7 @@ class LocalNet:
         return p.returncode != 72
 
     def tunnel(self, fwd):
+        stop_if_lease_lost("the tunnels to the local network")
         return subprocess.Popen([*self.ssh[:-1], "-N", "-o", "ExitOnForwardFailure=yes", *fwd, self.ssh[-1]])
 
 
@@ -408,7 +416,9 @@ def lease_heartbeat(an, ph):
     first test on, at once and every 300 s, so that no wait (the build queue of test_11 among them)
     lets it age out to a run waiting for the network. Once the lease is another run's, this run
     stops: LEASE_LOST is set, its tunnels close and its jobs on the prover host go down."""
-    # The pick-network step names the lease (bridge-pr<N>-<pipeline>); the old form otherwise.
+    # The pick-network step names the lease (bridge-pr<N>-<pipeline>). Without it (pytest run by
+    # hand, or a branch's own old form) the lease is renewed as before and a refusal is not acted on.
+    named = bool(os.environ.get("LEASE_ID"))
     lease = os.environ.get("LEASE_ID") or f"bridge-{os.environ.get('CI_PIPELINE_NUMBER', 'manual')}"
     stop = threading.Event()
 
@@ -428,10 +438,10 @@ def lease_heartbeat(an, ph):
             return True
 
     def heartbeat():
-        if not ours():
+        if not ours() and named:
             return lost()
         while not stop.wait(300):
-            if not ours():
+            if not ours() and named:
                 return lost()
     threading.Thread(target=heartbeat, daemon=True).start()
     yield lease

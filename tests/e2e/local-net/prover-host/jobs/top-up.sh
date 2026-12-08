@@ -24,6 +24,15 @@ if below "$eth" "$ETH_MIN" || below "$usdc" "$USDC_MIN"; then
   log "waiting for the shared key's lock"
   flock -w 1800 9 || { log "the shared key was busy for 30 minutes"; exit 75; }
   log "lock taken; shared key $shared, deployer $TO"
+  # A send cut short (its timeout, or its run removed while it waited) may have left a
+  # transaction of the shared key pending: wait for it, so the next one takes a new nonce.
+  for _ in $(seq 1 24); do
+    pending=$(timeout 60 cast nonce "$shared" --block pending --rpc-url "$ARB_RPC" || echo x)
+    latest=$(timeout 60 cast nonce "$shared" --block latest --rpc-url "$ARB_RPC" || echo y)
+    [ "$pending" = "$latest" ] && break
+    log "the shared key has a pending transaction (nonce $latest, pending $pending): waiting"
+    sleep 5
+  done
   if below "$eth" "$ETH_MIN"; then
     top=$(minus "$ETH_TARGET" "$eth")
     log "deployer has $eth wei, less than $ETH_MIN: sending $top"

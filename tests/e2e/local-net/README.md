@@ -62,7 +62,9 @@ different labels run side by side:
 - A run whose lease went to another run while it ran (a reboot and a waiting run, an older
   branch's takeover) stops: `arbitrum-e2e` asserts the lease before its tests, the tests renew
   it every 5 minutes, and once it is no longer theirs they close their tunnels, take their jobs
-  on the prover host down and fail at the next wait.
+  on the prover host down and fail before their next call to either host. A call already under
+  way (the build, an owner call) finishes first. `run-test` on the host notes a lost lease only
+  once its test has ended.
 - Until every open branch carries this scheme, a branch from before it runs on
   `local-network` (i5) with the old lease id `bridge-<pipeline>`, deploys with the shared
   Arbitrum key itself and takes over any bridge lease at once. New runs wait for its live
@@ -72,16 +74,19 @@ different labels run side by side:
   the others.
 
 The dispatcher on the prover host and the CI key's options there are installed by hand, and
-before a branch with numbered networks runs: an older dispatcher ignores the network in
-`clean <network>` and removes every run on the host.
+before a branch with numbered networks runs: an older dispatcher would ignore the network in
+`clean <network>` and remove every run on the host, so `test_00` asks the dispatcher first
+(`ping` answers `… networks`) and stops when it is older.
 
 Adding a network (a seventh host): a CI user with sudo and the docker group, the CI key
 (`LOCAL_NET_SSH_KEY`) in its `authorized_keys`, a registry login for docker.gosh.sh and a
 `tvm-cli` on `PATH` (host prerequisites below); its host key in the inventory's
 `known_hosts` and a group `bridge_e2e_<network>` in the inventory; a Woodpecker secret with
 its name, ticked for `pull_request` and `manual`; the label, `pick-network.sh`, the pipeline's
-`when` and `pick-network` step; and its seven ports in the CI key's `permitlisten` on the
-prover host (`prover-host/permitlisten.sh`, `ci-entry`, `conftest.py` `prover_ports`).
+`when` and `pick-network` step; the network patterns `i[0-5]` in `pick-network.sh`,
+`conftest.py` (`NET`, `prover_ports`) and `ci-entry` (`run_id`, `net`, `net_of`, `run_epoch`,
+`run_key`, `ports`); and its seven ports in the CI key's `permitlisten` on the prover host
+(`prover-host/permitlisten.sh`).
 
 Trust boundary: the label decides when a network is built, not who may build one. The
 host's ssh key is pinned, so what the runner sources and copies from the host (`.acki/env`,
@@ -149,7 +154,7 @@ waited for and the tail of the log.
 | Tests | Step |
 |---|---|
 | `test_00`–`02` | Clean this network's earlier deployments (their logs stay, and so do other networks' runs); the shared key signs for `ARBITRUM_SEPOLIA_E2E_ADDRESS`, and the network's deployer has gas and ≥ 2 USDC or the shared key can top it up; the Sepolia sync committee does not change within the next 2 hours |
-| `test_10`–`13` | The zerostate bridge is Active at 1.19.0; the commit is built on the prover host; a history-only GraphQL server is started on the local network (`test_11b`, see below) and serves block 128 from the block manager's history proofs store while its main database holds no block; GraphQL and every node are reachable through the tunnels, and behind `qhistory` the jobs reach that history-only server and not the network's own (`test_12`); the `top-up` job funds the network's deployer from the shared key (`test_13`) |
+| `test_10`–`14` | The zerostate bridge is Active at 1.19.0; the commit is built on the prover host; a history-only GraphQL server is started on the local network (`test_11b`, see below) and serves block 128 from the block manager's history proofs store while its main database holds no block; GraphQL and every node are reachable through the tunnels, and behind `qhistory` the jobs reach that history-only server and not the network's own (`test_12`); the `top-up` job funds the network's deployer from the shared key (`test_13`); the Sepolia committee window still holds for the rest of the run (`test_14`) |
 | `test_20`–`23` | Genesis at the network's start, seq_no 0 (L2 anchoring, as the live relayer runs; zero anchor, the BK set at 0 from GraphQL, which has to serve `blockchain.latestBkSet`); the bridge, oracle and four verifiers have code and the bridge's configuration; `deployL2Verifier` records the verifier; `setTrustedL1Bridge(421614, bridge)`, and the bridge holds the genesis anchor |
 | `test_30`–`32` | The keys of `daemon-live` and `daemon-withdraw-live` (derived from the deployer's) get gas; `daemon-live` (from `BRIDGE_BOOTSTRAP_SEQNO=0`), `daemon-withdraw-live` and `arbitrum-anchors` log their start; an empty multisig |
 | `test_40`–`44` | `deposit send` (job `cli-deposit`): sent, Deposit event, the bridge on the AAVE market of 421614 (`aavePool()`, `aUSDC()`) and part of the 2 USDC supplied to it (`suppliedPrincipal() > 0`) — as soon as the network is up; then the withdrawals, alongside it: a second multisig gets 2 USDC the owner mints with `mintAndSendBridged` for 421614; `withdraw send` (job `cli-withdraw-send`, logs `cli-withdraw-send-usdc`, `-nackl`) burns the 2 USDC and the 5 NACKL; daemon-withdraw-live finds both |
@@ -231,11 +236,11 @@ services the host also runs. Memory is capped per container only, not across run
 `--oom-score-adj 1000` a CI container is what the kernel kills first when it runs out. The docker
 build itself runs in the daemon at the default weight and uncapped, one at a time: every stage
 of a build that hangs is ended (50 minutes for the binaries, 30 for each image and for forge),
-and a build waits at most 45 minutes for the one before it (`test_11` gives the build 110
+and a build waits at most 90 minutes in all for the build lock (`test_11` gives the build 130
 minutes; a branch from before the networks gives it 60, and may run out queued). One run took up
 to ~50 GB and ~30 cores at its peaks and ~9 cores on average (cadvisor, six runs of
-November–December). Since the queues may take their time, `test_50` checks the Sepolia
-committee window again for the rest of the run.
+November–December). Since the queues may take their time, `test_14` checks the Sepolia
+committee window again for the rest of the run, before anything is deployed.
 It builds each commit once with `docker/Dockerfile`:
 the `tools` target gives every binary as plain files (`/bin-ci` in the jobs; `ackinacki-bridge`
 with `dev-unfixed-bridge`, since no release has set `MIN_BRIDGE_VERSION` yet), and the

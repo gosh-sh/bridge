@@ -513,24 +513,24 @@ pub(crate) fn describe_exit_code(code: i32) -> Option<&'static str> {
              event in the shape the bridge reads (three topics, four data words); the EVM bridge \
              emitting it is not the one this AN bridge was built for",
         ),
-        EXIT_TRIE_SHORT => Some("EthTrie ERR_SHORT — a receipt proof item ends early"),
-        EXIT_TRIE_RLP => Some("EthTrie ERR_RLP — a receipt proof item is malformed"),
+        EXIT_TRIE_SHORT => Some("ERR_SHORT — a receipt proof item ends early"),
+        EXIT_TRIE_RLP => Some("ERR_RLP — a receipt proof item is malformed"),
         EXIT_TRIE_NODE_HASH => {
-            Some("EthTrie ERR_NODE_HASH — a receipt proof node does not hash to its parent")
+            Some("ERR_NODE_HASH — a receipt proof node does not hash to its parent")
         },
-        EXIT_TRIE_PATH => Some("EthTrie ERR_PATH — the receipt proof does not follow txIndex"),
+        EXIT_TRIE_PATH => Some("ERR_PATH — the receipt proof does not follow txIndex"),
         EXIT_TRIE_INLINE => Some(
-            "EthTrie ERR_INLINE — the receipt trie of this block has a node under 32 bytes, which \
-             the bridge cannot walk; the deposit needs the EVM bridge operator",
+            "ERR_INLINE — the receipt trie of this block has a node under 32 bytes, which the \
+             bridge cannot walk; the deposit needs the EVM bridge operator",
         ),
-        EXIT_TRIE_ABSENT => Some("EthTrie ERR_ABSENT — no receipt at txIndex in this block"),
+        EXIT_TRIE_ABSENT => Some("ERR_ABSENT — no receipt at txIndex in this block"),
         EXIT_NO_LOG => Some(
-            "EthTrie ERR_NO_LOG — the proven receipt has no log at logIndex; logIndex counts \
-             within the receipt, not the block",
+            "ERR_NO_LOG — the proven receipt has no log at logIndex; logIndex counts within the \
+             receipt, not the block",
         ),
         EXIT_RECEIPT_STATUS => Some(
-            "EthTrie ERR_RECEIPT_STATUS — the deposit transaction failed on the source chain, so \
-             there is no deposit to finalize",
+            "ERR_RECEIPT_STATUS — the deposit transaction failed on the source chain, so there is \
+             no deposit to finalize",
         ),
         EXIT_UNSUPPORTED_SRC_CHAIN => Some(
             "ERR_UNSUPPORTED_SRC_CHAIN — the proven (chainId, source contract) pair is not \

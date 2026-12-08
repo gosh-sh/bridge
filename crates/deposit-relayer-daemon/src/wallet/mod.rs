@@ -6,8 +6,10 @@
 //! is checked and both the bridge and the wallet run the call locally first.
 //! It never takes "the bridge accepted the message" for "the recipient was
 //! credited": the mint happens in the voucher's callback, a transaction of its
-//! own. And it never sends again while the fate of an earlier message is
-//! unknown.
+//! own. And it sends a deposit again only once its earlier message is settled
+//! or past running, and only after the deposit's voucher, read first, shows no
+//! credit: a message that ran after all costs a send the caps allow, never a
+//! second credit.
 //!
 //! The logic is written once, in [`flow`], over two seams:
 //!
@@ -220,8 +222,8 @@ pub enum AttemptFate {
     Voucher(VoucherOutcome),
     /// The node did not take the last delivery of the message. An earlier
     /// one may have run, so the daemon keeps the attempt and settles it by its
-    /// message id, as one in doubt; it is closed, still counted, only as
-    /// [`AttemptFate::AbsenceConfirmed`].
+    /// message id, as one in doubt ([`flow::resolve`]); however it is closed,
+    /// it stays counted.
     NotTaken { reason: String },
     /// Unknown: the attempt stays taken and nothing new is sent for the
     /// deposit.

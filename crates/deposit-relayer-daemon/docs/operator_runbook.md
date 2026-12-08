@@ -253,7 +253,7 @@ deposit, so parking will not help; fix the setting, and parked deposits then fin
 | 204 / 230 | `finalizeDeposit` | zero amount / zero recipient was proven | genuinely bad deposit; leave it parked |
 | 214 `ERR_OVERFLOW` | `finalizeDeposit` | the proven amount does not fit a uint64 | genuinely bad deposit; leave it parked |
 | 244 `ERR_NOT_DEPOSIT_LOG` | `finalizeDeposit` | the log at `logIndex` of the proven receipt is not a `Deposit` with 3 topics and 4 data words | the EVM bridge emitting it is not the one this AN bridge reads; the relayer refuses such a log itself, so this points at a relayer bug or a mismatched deployment |
-| 300–303, 305 (`EthTrieFast`) | `finalizeDeposit` | the receipt proof does not lead from the header's `receiptsRoot` to the receipt at `txIndex` (300 short, 301 malformed RLP, 302 node hash, 303 path, 305 no receipt at that index) | retried with a freshly built proof; if it keeps failing, the RPC serves receipts that are not the block's: point `RPC_URL` at another node |
+| 300–303, 305 (`EthTrieFast`; 300 and 301 also from reading the header, `EthTrie`) | `finalizeDeposit` | the receipt proof does not lead from the header's `receiptsRoot` to the receipt at `txIndex` (300 short, 301 malformed RLP, 302 node hash, 303 path, 305 no receipt at that index) | retried with a freshly built proof; if it keeps failing, the RPC serves receipts that are not the block's: point `RPC_URL` at another node |
 | 304 `ERR_INLINE` (`EthTrieFast`) | `finalizeDeposit` | the block's receipt trie has a node under 32 bytes, which the bridge cannot walk | cannot be finalized by the relayer; contact the operator |
 | 307 `ERR_NO_LOG` (`EthTrieFast`) | `finalizeDeposit` | the proven receipt has no log at `logIndex` | `logIndex` counts within the receipt, not the block; the relayer computes it from the receipt, so this points at a relayer bug |
 | 308 `ERR_RECEIPT_STATUS` (`EthTrieFast`) | `finalizeDeposit` | the deposit transaction failed on the source chain | no deposit was made; the relayer refuses a failed transaction itself (`unprovable`) |
@@ -290,7 +290,8 @@ old values are logged at `warn`, and the daemon begins at `--start-deposit-id`
    and every entry of `wallet_attempts` from the old file. They are dropped, and each one still
    needs `finalize-one` against the bridge it belongs to. A message of a dropped
    `wallet_attempts` entry can still run until its `expire_unix`: do not send that deposit
-   again before then. `wallet_send_times_unix` is kept, so the daily cap still counts the
+   again before its `expire_unix` plus 60 seconds (`PAST_EXPIRY_SECS`), the wait the daemon
+   keeps itself. `wallet_send_times_unix` is kept, so the daily cap still counts the
    sends of the last 24 hours.
 3. Set `START_DEPOSIT_ID` (0 for a new EVM bridge) and `FROM_BLOCK` (its deploy block).
 4. Keep a copy of the old file, then start once with `--force-state`, and remove the
@@ -322,7 +323,7 @@ recommendations, not tested values.
 | `deposit_relayer_parked_deposits > 0` | manual finish needed (§3), or the bridge owner (§11) when the log says the voucher's callback failed |
 | `deposit_relayer_wallet_deposits > 0` | deposits wait for a wallet: set `AN_WALLET` and restart, or finish them by hand (§10) |
 | `deposit_relayer_wallet_attempts_open > 0` for longer than 120 s (a wallet message's lifetime) plus 60 s plus the index's delay, a few minutes in all | a send from the wallet is not settled and nothing new is sent for that deposit; each retry of that deposit warns with the message id, the wallet and the age (§10) |
-| `increase(deposit_relayer_wallet_sends_total[24h])` close to `WALLET_MAX_SENDS_PER_DAY` | the wallet is spending at its cap; each send is paid for |
+| `increase(deposit_relayer_wallet_sends_total[24h])` close to `WALLET_MAX_SENDS_PER_DAY` | the wallet is sending at its cap; each send counts against it, and those that ran were paid for |
 | `increase(deposit_relayer_ticks_total{outcome="an_pending"}[30m]) > 10` | AN slow, unreachable, or the lane paused |
 | `increase(deposit_relayer_eth_get_logs_total{outcome="error"}[15m]) > 0` | the Ethereum RPC is refusing log queries |
 

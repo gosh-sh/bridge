@@ -439,8 +439,8 @@ impl RelayerState {
         Ok(())
     }
 
-    /// The message of the open attempt is about to be handed to the network.
-    /// Fails if the deposit has no open attempt.
+    /// The message of the open attempt has been handed to the node, whatever
+    /// the node answered. Fails if the deposit has no open attempt.
     pub fn mark_wallet_attempt_sent(&mut self, deposit_id: u64) -> Result<(), RelayerError> {
         let attempt = self
             .wallet_attempts

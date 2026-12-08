@@ -290,9 +290,10 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
     /// reconciliation of a recorded send, by the wallet recorded with it, and
     /// the outcome of an existing voucher. Set in live mode whether or not a
     /// wallet is configured. A relayer without it (`--dry-run`, tests) reads
-    /// nothing for the paid path: a recorded send waits, an active voucher
-    /// counts as a finalized deposit as before, and a deposit that needs a
-    /// wallet waits in `wallet_deposit_ids`.
+    /// nothing for the paid path: a recorded send waits, only the pre-check
+    /// counts a deposit as finalized (the payout behind its voucher, or the
+    /// bridge's `DepositFinalized` event), and a deposit that needs a wallet
+    /// waits in `wallet_deposit_ids`.
     pub fn with_wallet_reader(mut self, reader: Arc<dyn WalletRead>) -> Self {
         self.reader = Some(reader);
         self

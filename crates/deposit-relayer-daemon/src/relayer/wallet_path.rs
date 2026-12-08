@@ -60,7 +60,8 @@ const WALLET_SHORT_WAIT_SECS: u64 = 60;
 const UNUSABLE_WAIT_SECS: u64 = 5 * 60;
 /// A deposit whose recorded send is still in doubt, or whose reconciliation
 /// failed, is looked at again no sooner than this: each look reads the
-/// wallet's history, up to twice, and warns.
+/// message or the wallet's history, the wallet's state and the voucher, and
+/// warns.
 const IN_DOUBT_WAIT_SECS: u64 = 30;
 /// A deposit whose voucher exists with no callback found, whose voucher
 /// could not be read, or whose checks before a send could not run, is looked

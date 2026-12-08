@@ -24,7 +24,7 @@
 //! | `deposit_relayer_outstanding_deposits` | gauge | | Deposits still to retry, including anchor waits (`state.json` → `outstanding_deposits`, less the entries of deposits in `wallet_deposit_ids`) |
 //! | `deposit_relayer_wallet_deposits` | gauge | | Deposits that need a send from a wallet while none is configured or sending is off (`state.json` → `wallet_deposit_ids`); a start with a wallet puts them back in the queue |
 //! | `deposit_relayer_wallet_attempts_open` | gauge | | Sends from the operator's wallet whose outcome is not settled yet (`state.json` → `wallet_attempts`); nothing new is sent for such a deposit, so one that stays open needs the operator |
-//! | `deposit_relayer_wallet_sends_total` | counter | | Messages handed to the node from the operator's wallet; each one is paid for |
+//! | `deposit_relayer_wallet_sends_total` | counter | | Messages handed to the node from the operator's wallet, whatever the node answered; each counts against the caps, and the wallet pays for those that ran |
 //! | `deposit_relayer_waiting_for_anchor` | gauge | | Outstanding deposits waiting for an AN block anchor |
 //! | `deposit_relayer_oldest_anchor_wait_timestamp_seconds` | gauge | | First observation of the oldest anchor wait (persisted); 0 when none |
 //! | `deposit_relayer_backoff_seconds` | gauge | | Sleep the daemon applies after the last tick |

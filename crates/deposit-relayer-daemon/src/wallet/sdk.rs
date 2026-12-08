@@ -886,8 +886,6 @@ fn check_bridge_abi(abi: &Abi) -> Result<(), RelayerError> {
     Ok(())
 }
 
-/// `dst`, as the node prints a destination (`0:<hex>`), is the account
-/// `account_id`.
 /// The first two fields of a wallet's data, the same in both wallet versions:
 /// the owner's key and the replay protection's `_timestamp`.
 const REPLAY_FIELDS_ABI: &str = r#"{
@@ -927,6 +925,8 @@ fn unix_now_millis() -> u64 {
         .unwrap_or_default()
 }
 
+/// `dst`, as the node prints a destination (`0:<hex>`), is the account
+/// `account_id`.
 fn is_account(dst: &str, account_id: &str) -> bool {
     dst.strip_prefix("0:")
         .is_some_and(|hex| hex.eq_ignore_ascii_case(account_id))

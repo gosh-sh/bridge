@@ -276,12 +276,29 @@ and `job` mark a commit used), or beyond the twelve used last, unless a containe
 | `PROVER_HOST_SSH_KEY` | the private half of its CI key, newline-joined with `@` |
 | `ARBITRUM_SEPOLIA_E2E_PRIVATE_KEY` | the shared key on Arbitrum Sepolia. Each network's deployer and depositor is derived from it (keccak256 of the key and `local-network-<network>`, as `jobs/common.sh` `derive_key`), and that one's relayer and burner keys in turn, so runs side by side never share a nonce; the shared key itself sends only the top-ups, one at a time (a branch from before the networks were numbered still deploys with it, see above). Its address, `ARBITRUM_SEPOLIA_E2E_ADDRESS`, is public and set in the pipeline itself; `test_01` checks the key against it |
 
-The shared key needs Arbitrum Sepolia ETH and USDC (https://faucet.circle.com, network
-Arbitrum Sepolia): the `top-up` job (`test_13`) sends a network's deployer gas up to 0.009 ETH
-once it has less than 0.006, and USDC up to the 2 the run moves, one network at a time (a lock
+The shared key needs Arbitrum Sepolia ETH and USDC: the `top-up` job (`test_13`) sends a
+network's deployer gas up to 0.009 ETH once it has less than 0.006, and USDC up to the 2 the run
+moves, one network at a time (a lock
 in the prover host's CI cache). A run deploys a bridge (~0.0013 ETH), funds the two derived
 senders and moves 2 USDC there and back; a run that fails between the deposit and the payout
 leaves its 2 USDC in its bridge, and the next run on that network takes 2 more.
+
+Where they come from:
+
+- ETH: Ethereum Sepolia ETH (a proof-of-work faucet mines it) crosses to Arbitrum Sepolia through
+  the rollup's inbox, `depositEth()` on `0xaAe29B0366299461418F5324a79Afc425BE5ae21`, to the
+  same address there in about ten minutes; then a plain transfer to the shared key.
+- USDC: Circle's test USDC (`0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d`) trades on Uniswap v3 on
+  Arbitrum Sepolia, so testnet ETH buys it; https://faucet.circle.com is the other way, where it
+  is reachable. A thousandth of an ETH bought about 160 USDC in December 2026; QuoterV2
+  `0x2779a0CC1c3e0E44D2542EC3e79e3864Ae93Ef0B` quotes a swap, and SwapRouter02 makes it:
+
+  ```sh
+  cast send 0x101F443B4d1b059569D643917553c771E1b9663E \
+    "exactInputSingle((address,address,uint24,address,uint256,uint256,uint160))" \
+    "(0x980B62Da83eFf3D4576C647993b0c1D7faf17c73,0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d,3000,<to>,<wei in>,<least USDC out>,0)" \
+    --value <wei in> --rpc-url https://sepolia-rollup.arbitrum.io/rpc --private-key <payer>
+  ```
 
 ## Knobs (one place each; the future ansible role takes them over)
 

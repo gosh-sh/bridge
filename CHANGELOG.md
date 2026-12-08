@@ -79,14 +79,22 @@ assigns it when the release is tagged.
   `--bridge-deploy-block`, `--get-logs-chunk-blocks` and `--get-logs-pause-ms`: remove them from start
   commands. These commands ignore `BRIDGE_DEPLOY_BLOCK`, `BRIDGE_GET_LOGS_CHUNK_BLOCKS` and
   `BRIDGE_GET_LOGS_PAUSE_MS`; the deposit relayer and `eth-lc-relayer` still read `BRIDGE_DEPLOY_BLOCK`.
+- `deposit-relayer` upgrade: deposits the previous relayer put in `unprovable_deposit_ids` for the 500,000
+  gas credit alone are not revisited; finish them with `prove-one` and `finalize-one` (with `--an-wallet`
+  when the witness needs a wallet).
+- `deposit_relayer_outstanding_deposits` no longer counts deposits waiting for a wallet: adjust alerts on it.
+- `deposit-relayer` `state.json` gains `wallet_deposit_ids`, `wallet_attempts`,
+  `wallet_send_times_unix` and, in each entry of `outstanding_deposits`, `wallet_sends` and
+  `wallet_last_refusal`: do not downgrade the relayer while a wallet attempt is open or a deposit waits
+  for a wallet.
 
 ### New / Improvements
 
 - `eccBridge.finalizeDeposit` takes an external message for a receipt proof estimated at up to 500,000
   gas: 149 ERC-20 transfers of 157 bytes before the `Deposit`, 126 when it sits at the end of a large
   block (the size of the other logs decides, not only their number). A larger one needs a message from
-  a wallet, up to 10,000,000 gas and 64,916 base64 characters (`MAX_MESSAGE_BASE64`: a node's 64 KiB
-  request less the fields tvm-sdk sends beside the message); beyond that no message finalizes it.
+  a wallet, up to 10,000,000 gas and 64,916 base64 characters (`MAX_MESSAGE_BASE64`); beyond that no
+  message finalizes it.
   `deposit-relayer` records a deposit whose header and proof exceed 48,687 bytes as unprovable, and
   `ackinacki-bridge` refuses it, before encoding anything; `deposit-relayer` retries, as `proof_failed`, a
   deposit whose message it cannot encode to measure.
@@ -100,20 +108,16 @@ assigns it when the release is tagged.
   (`WALLET_MAX_SENDS_PER_DAY`, default 20, `0` = off) and two sends per deposit cap the spending. Without a
   wallet such a deposit waits in `wallet_deposit_ids` until the daemon starts with one (its waits:
   operator runbook §10).
-- `deposit-relayer` counts every send from the wallet against both caps, however it ended. A deposit is
-  parked, after its two sends or by `--skip-after-attempts`, only once its last message is past running and
-  its voucher shows no credit.
-- `deposit-relayer` `state.json` gains `wallet_deposit_ids`, `wallet_attempts`,
-  `wallet_send_times_unix` and, in each entry of `outstanding_deposits`, `wallet_sends` and
-  `wallet_last_refusal`: do not downgrade the relayer while a wallet attempt is
-  open or a deposit waits for a wallet.
+- `deposit-relayer` counts every send from the wallet against both caps, however it ended. A deposit whose
+  last send the wallet refused is parked, after its two sends or by `--skip-after-attempts`, only once that
+  message is past running and its voucher shows no credit.
 - `deposit-relayer finalize-one --an-wallet <addr> --an-wallet-keys <file>` (command line only) sends
   from any `UpdateCustodianMultisigWallet` (1.x) or `UpdateCustodianMultisigWallet_v2` (2.x) of one
   custodian, and waits up to 60 seconds for what the wallet's message led to; a non-zero exit after a
   send says whether the message may still run and, if it may, not to run the command again before the
   unix time it names (operator runbook §10). A deposit an external message carries is sent that way, and
-  the wallet is not checked. `prove-one` writes the witness of such a deposit and prints the value the
-  wallet attaches.
+  the wallet and its keys file are not read. `prove-one` writes the witness of such a deposit and prints
+  the value the wallet attaches.
 - `deposit-relayer` (the wallet path and `finalize-one`): a voucher the AN bridge released because it could
   not pay the deposit (241, 236) is not a credit, and the daemon sends the deposit again once the voucher is
   gone; a voucher whose callback failed parks the deposit for the bridge owner (`needs_owner`).
@@ -127,12 +131,8 @@ assigns it when the release is tagged.
   `deposit_relayer_wallet_sends_total` and the `deposit_relayer_ticks_total` outcomes `wallet_waiting`,
   `wallet_needed` and `needs_owner`; `deposit_relayer_parked_deposits` also counts deposits whose voucher
   callback failed (they need the bridge owner, `crates/deposit-relayer-daemon/docs/operator_runbook.md`).
-  `deposit_relayer_outstanding_deposits` no longer counts deposits waiting for a wallet: adjust alerts on it.
 - `deposit-relayer daemon`: a wallet that fails the start check, or an unreadable `AN_WALLET_KEYS` file, stops
   the whole daemon, also with `WALLET_MAX_SENDS_PER_DAY=0`; to run without a wallet, unset both `AN_WALLET` and `AN_WALLET_KEYS` (with Docker, also drop `compose.wallet.yaml`, which sets `AN_WALLET_KEYS`).
-- `deposit-relayer` upgrade: deposits the previous relayer put in `unprovable_deposit_ids` for the 500,000
-  gas credit alone are not revisited; finish them with `prove-one` and `finalize-one` (with `--an-wallet`
-  when the witness needs a wallet).
 - `eccBridge`: `setBridgeToken` accepts NACKL (id `1`).
 - `eccBridge`: a NACKL `initiateWithdrawal` locks the NACKL on the bridge
   (`getNacklLockedTo(chainId, evmBridge)`), refunded when the chain's locked NACKL would pass the

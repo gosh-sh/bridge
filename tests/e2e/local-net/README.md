@@ -54,6 +54,12 @@ different labels run side by side:
   own derived from the shared one (see the Arbitrum section).
 - A newer pipeline of the same pull request takes the lease over, an older one gives up at once
   (`host-lease.sh` exit 74).
+- The prover host takes at most three numbered runs at once (`MAX_RUNS` in `ci-entry`): a
+  fourth one's `net-up` answers `busy`, and `test_12` asks again every minute, for up to 90
+  minutes, until one of the three is down. Three side by side, measured on 2026-12-08: all
+  green in 2 h 15 min to 2 h 22 min (one alone: 1 h 49 min), proofs 2.3 to 3 times slower, the
+  host's cores busy on average 40 of 48, and the light-client step proofs up to ~330 s, of the
+  runs and of the bridge services on the host alike, against the 384 s epoch they must fit in.
 - `/var/lock` is a tmpfs: a reboot of a host empties its lease under a live run. That run's
   `dump-logs` and `net-down` take the lease back (`reclaim`) and tear its network down,
   unless another run holds the lease by then. Both steps touch the host only for a run that

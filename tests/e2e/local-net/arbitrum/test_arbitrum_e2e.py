@@ -68,6 +68,7 @@ GRAPHQL = "http://127.0.0.1:18080/graphql"
 # the block manager's history proofs store and an empty main database.
 GRAPHQL_HISTORY = "http://127.0.0.1:18081/graphql"
 HISTORY_SECS = 300          # the history-only server's start, and the store reaching block 128
+NET_UP_WAIT_SECS = 5400     # for a place on the prover host while three other runs are up there
 # Thread 0, as the prover names it (DEFAULT_THREAD_ID_HEX).
 THREAD0 = "0" * 68
 # Block 128 with its history proofs: the first L1 root, which the witness of a withdrawal
@@ -181,7 +182,17 @@ def test_11b_history_only_graphql_serves_the_store(an, tunnels):
 def test_12_prover_host_reaches_the_network(ph, run, tunnels):
     """Through the tunnels and the proxies, the jobs see GraphQL and every node; and behind
     qhistory they see the history-only server, not the network's own."""
-    print("  " + ph("net-up", run.name, run.sha).strip())
+    busy = ["no answer yet"]
+
+    def up():
+        p = ph.run("net-up", run.name, run.sha)
+        if p.returncode == 75:  # "busy": the prover host has as many runs as it takes
+            busy[0] = p.stdout.strip()
+            return None
+        assert p.returncode == 0, f"prover host `net-up` exited {p.returncode}: {p.stderr.strip()[-2000:]}"
+        return p.stdout.strip()
+    print("  " + wait_for("a place on the prover host (it takes three runs at once)", up, NET_UP_WAIT_SECS,
+                          interval=60, log=lambda: busy[0]))
     run.job("probe")
     run.finish("probe", 120)
     got = kv(run.get("probe.env"))

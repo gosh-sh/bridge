@@ -75,9 +75,13 @@ class ProverHost:
                      "-p", env("PROVER_HOST_PORT")]
         self.addr = f"{env('PROVER_HOST_USER')}@{env('PROVER_HOST')}"
 
+    def run(self, *argv, stdin="", timeout=600):
+        """The dispatcher's answer to one verb, exit code and both streams."""
+        return subprocess.run(["ssh", *self.opts, self.addr, " ".join(str(a) for a in argv)],
+                              input=stdin, capture_output=True, text=True, timeout=timeout)
+
     def __call__(self, *argv, stdin="", timeout=600, check=True):
-        p = subprocess.run(["ssh", *self.opts, self.addr, " ".join(str(a) for a in argv)],
-                           input=stdin, capture_output=True, text=True, timeout=timeout)
+        p = self.run(*argv, stdin=stdin, timeout=timeout)
         if check and p.returncode != 0:
             raise AssertionError(f"prover host `{argv[0]}` exited {p.returncode}: {p.stderr.strip()[-2000:]}")
         return p.stdout

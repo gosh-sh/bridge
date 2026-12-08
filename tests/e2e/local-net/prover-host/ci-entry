@@ -22,7 +22,9 @@
 #   build <sha>                 fetch the commit, build its docker/Dockerfile: the binaries as
 #                               files (/bin-ci) and the service images; forge build (build.sh).
 #                               One docker build at a time on this host
-#   net-up <run> <sha>          docker network ci-<run> and the proxies nginx0, qhistory, node0..4
+#   net-up <run> <sha>          docker network ci-<run> and the proxies nginx0, qhistory, node0..4;
+#                               "busy" (exit 75, nothing started) while MAX_RUNS other numbered
+#                               runs are up here: the runner asks again until one ends
 #   job <run> <sha> <name> [K=V ...]   start tests/e2e/local-net/prover-host/jobs/<name>.sh
 #                               detached; its input (a key, a BK set) arrives on stdin, never
 #                               as an argument, and is mounted read-only as /run/input. Its
@@ -81,6 +83,10 @@ STALE_SECS=21600
 # The service images of the commits used last are kept for runs that reuse them (`build` finds
 # them built already): those used within a day, and at most this many.
 KEEP_COMMITS=12
+# Runs with a network number this host takes at once. Three side by side were measured on
+# 2026-12-08: all green, but proofs 2.3-3 times slower and the light-client step proofs, of the
+# runs and of the bridge services here, up to ~330 s of the 384 s epoch they must fit in.
+MAX_RUNS=3
 limits() {
   case "$1" in
     build) echo large ;;
@@ -245,6 +251,19 @@ case "$verb" in
 
   net-up)
     r=$(run_id "${argv[1]:-}"); s=$(sha "${argv[2]:-}"); d=$(dname "$r")
+    # At most MAX_RUNS numbered runs at once: counted by their docker networks (from net-up to
+    # down), dead ones left out; under a lock, so that two runs cannot both take the last place.
+    # A run named without a network (a branch from before them) is not held back.
+    if [ -n "$(net_of "$r")" ]; then
+      exec 4>"$CI/net-up.lock"
+      flock -w 300 4 || die "another net-up has held its lock for 5 minutes"
+      up=0
+      for n in $(docker network ls --filter 'name=^ci-arbitrum-e2e-' --format '{{.Name}}'); do
+        [ "$n" = "ci-$d" ] && continue
+        stale "$n" || up=$((up + 1))
+      done
+      if [ "$up" -ge "$MAX_RUNS" ]; then echo "busy: $up runs are up on this host, at most $MAX_RUNS at once"; exit 75; fi
+    fi
     read -r p_nginx p_qhistory p_node0 p_node1 p_node2 p_node3 p_node4 <<<"$(ports "$(net_of "$r")")"
     p_nodes=("$p_node0" "$p_node1" "$p_node2" "$p_node3" "$p_node4")
     checkout "$s"

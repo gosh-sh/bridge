@@ -295,9 +295,13 @@ const SKIPPED_NO_STATE: i64 = 0;
 const SKIPPED_BAD_STATE: i64 = 1;
 const SKIPPED_NO_GAS: i64 = 2;
 const SKIPPED_SUSPENDED: i64 = 5;
-/// The compute phase's exit codes for gas run out: an external message's gas
+/// The compute phase's exit code for gas run out, `!13` as the executor writes
+/// it (a contract's own `THROW 13` comes back as 13): an external message's gas
 /// is what the account's balance buys.
-const OUT_OF_GAS: [i32; 2] = [-14, 13];
+const OUT_OF_GAS: i32 = -14;
+/// The compute phase's exit code for an active account without code, which
+/// only the executor sets (`transaction_executor.rs`, `compute_phase`).
+const NO_CODE: i32 = -13;
 
 fn judge_transaction(tx: &Value, judge: Judge) -> LocalRun {
     let compute = &tx["compute"];
@@ -318,10 +322,11 @@ fn judge_transaction(tx: &Value, judge: Judge) -> LocalRun {
     };
     let skipped = compute["skipped_reason"].as_i64();
     let no_funds = skipped == Some(SKIPPED_NO_GAS)
-        || compute_code.is_some_and(|c| OUT_OF_GAS.contains(&c))
+        || compute_code == Some(OUT_OF_GAS)
         || tx["action"]["no_funds"].as_bool() == Some(true);
     let refusal = match skipped {
         _ if ok => None,
+        _ if compute_code == Some(NO_CODE) => Some(Refusal::AccountState("has no code")),
         Some(SKIPPED_NO_STATE) => Some(Refusal::AccountState("has no code or is frozen")),
         Some(SKIPPED_BAD_STATE) => Some(Refusal::AccountState("is frozen or deleted")),
         Some(SKIPPED_SUSPENDED) => Some(Refusal::AccountState("is suspended")),
@@ -352,12 +357,14 @@ fn refused_by_account(e: &ClientError) -> Option<LocalRun> {
         .map(|c| c as i32);
     let code = e.code();
     let refusal = if code == ErrorCode::ContractExecutionError as u32 {
-        // Gas run out before the account accepted the message: an external
-        // message's gas before `accept` is what the balance buys, up to the
-        // credit.
-        exit_code
-            .is_some_and(|c| OUT_OF_GAS.contains(&c))
-            .then_some(Refusal::NoFunds)
+        match exit_code {
+            // Gas run out before the account accepted the message: an
+            // external message's gas before `accept` is what the balance
+            // buys, up to the credit.
+            Some(OUT_OF_GAS) => Some(Refusal::NoFunds),
+            Some(NO_CODE) => Some(Refusal::AccountState("has no code")),
+            _ => None,
+        }
     } else if code == ErrorCode::LowBalance as u32 {
         Some(Refusal::NoFunds)
     } else if code == ErrorCode::AccountCodeMissing as u32 {

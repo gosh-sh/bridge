@@ -553,8 +553,9 @@ fn finalize_one_an_config(
 }
 
 /// `finalize-one`: the witness is read and checked before anything is read
-/// from Acki Nacki; the wallet, when one is given, is named and checked
-/// before anything is sent; [`manual::finalize_one`] does the rest. Without a
+/// from Acki Nacki; the wallet, when one is given and the deposit needs it, is
+/// named and checked before anything is sent; [`manual::finalize_one`] does
+/// the rest. Without a
 /// signer of its own the command runs on a [`MeasuringClient`], which reads
 /// and measures and cannot send.
 async fn finalize_one(bundle_dir: PathBuf, an_cfg: AnConfig) -> anyhow::Result<()> {
@@ -598,8 +599,8 @@ async fn finalize_one(bundle_dir: PathBuf, an_cfg: AnConfig) -> anyhow::Result<(
 
 /// The reader and, when it is given and the deposit needs it, the wallet,
 /// named and checked, then [`manual::finalize_one`]. For a deposit that does
-/// not need a wallet, the wallet given and its keys file are not even read:
-/// neither holds such a deposit back.
+/// not need a wallet, only the wallet's address given is parsed: its account
+/// and its keys file are not read, and neither holds such a deposit back.
 async fn send_one<C: IAckiNacki + 'static>(
     witness: &DepositWitness,
     client: Arc<C>,
@@ -613,8 +614,8 @@ async fn send_one<C: IAckiNacki + 'static>(
             info!(
                 wallet = %address,
                 gas_path = ?witness.gas_path(),
-                "the deposit is not one a wallet sends: the wallet and its keys are neither read \
-                 nor checked",
+                "the deposit is not one a wallet sends: the wallet's account and its keys file are \
+                 not read",
             );
         }
         (build_reader(client, an_cfg)?, None)

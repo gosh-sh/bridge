@@ -450,16 +450,23 @@ fn a_refusal_of_the_local_run_names_its_cause() {
         assert!(!run.ok);
         assert_eq!(run.refusal, refusal, "{code}");
     }
-    // Gas run out before `accept` is a balance too low for the message.
-    for exit_code in [-14, 13] {
-        let mut e = error(ErrorCode::ContractExecutionError as u32, "out of gas");
+    // Gas run out before `accept` is a balance too low for the message; an
+    // account without code gets the executor's own -13; a contract's own 13
+    // is its refusal.
+    for (exit_code, refusal) in [
+        (-14, Some(Refusal::NoFunds)),
+        (-13, Some(Refusal::AccountState("has no code"))),
+        (13, None),
+    ] {
+        let mut e = error(ErrorCode::ContractExecutionError as u32, "refused");
         e.data_mut()["exit_code"] = json!(exit_code);
         assert_eq!(
             refused_by_account(&e).unwrap().refusal,
-            Some(Refusal::NoFunds),
+            refusal,
             "{exit_code}"
         );
     }
+
     let too_large = error(
         ErrorCode::UnknownExecutionError as u32,
         &tvm_types::cell::DataCellError::MaxBOCSizeExceeded.to_string(),
@@ -469,6 +476,54 @@ fn a_refusal_of_the_local_run_names_its_cause() {
         Some(Refusal::TooLarge)
     );
     assert!(refused_by_account(&error(ErrorCode::UnknownExecutionError as u32, "other")).is_none());
+}
+
+/// What a returned transaction's phases say stopped it, apart from the
+/// contract's own code: the reason its compute phase was skipped, the
+/// executor's codes for no code and for gas run out, an action phase short
+/// of funds.
+#[test]
+fn a_local_run_reads_what_stopped_it_from_the_transactions_phases() {
+    let skipped = |reason: i64| json!({ "aborted": true, "compute": { "compute_type": 0, "skipped_reason": reason } });
+    let failed = |code: i32| json!({ "aborted": true, "compute": { "compute_type": 1, "success": false, "exit_code": code } });
+    for (tx, refusal) in [
+        (
+            skipped(0),
+            Some(Refusal::AccountState("has no code or is frozen")),
+        ),
+        (
+            skipped(1),
+            Some(Refusal::AccountState("is frozen or deleted")),
+        ),
+        (skipped(2), Some(Refusal::NoFunds)),
+        (skipped(5), Some(Refusal::AccountState("is suspended"))),
+        (failed(-13), Some(Refusal::AccountState("has no code"))),
+        (failed(-14), Some(Refusal::NoFunds)),
+        (failed(13), None),
+        (failed(100), None),
+        (
+            json!({ "aborted": true, "compute": { "compute_type": 1, "success": true, "exit_code": 0 }, "action": { "success": false, "no_funds": true, "result_code": 37 } }),
+            Some(Refusal::NoFunds),
+        ),
+        (json!({ "aborted": true }), None),
+    ] {
+        for judge in [Judge::Transaction, Judge::ComputePhase] {
+            let run = judge_transaction(&tx, judge);
+            // An action phase short of funds does not fail a compute phase.
+            let expected = if judge == Judge::ComputePhase && tx["action"].is_object() {
+                None
+            } else {
+                refusal
+            };
+            assert_eq!(run.refusal, expected, "{judge:?} {tx}");
+        }
+    }
+    let ok = json!({ "aborted": false, "compute": { "compute_type": 1, "success": true, "exit_code": 0 } });
+    assert_eq!(judge_transaction(&ok, Judge::Transaction), LocalRun {
+        ok: true,
+        exit_code: Some(0),
+        refusal: None,
+    });
 }
 
 fn result(

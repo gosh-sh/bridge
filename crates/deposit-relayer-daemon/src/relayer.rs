@@ -931,11 +931,13 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
         self.state
             .hold_outstanding_until(deposit_id, not_before_unix);
         if not_before_unix <= now && self.at_skip_limit(deposit_id) {
+            // Read before the skip drops the deposit's entry with its count.
+            let attempts = self.own_attempts(deposit_id);
             self.state.record_skip(deposit_id);
             self.persist_state()?;
             error!(
                 deposit_id,
-                attempts = self.state.outstanding_attempts(deposit_id),
+                attempts,
                 reason,
                 parked = ?self.state.parked_deposit_ids,
                 "deposit parked after max attempts; run finalize-one manually",

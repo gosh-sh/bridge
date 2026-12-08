@@ -4,13 +4,13 @@
 # crates/bridge-prover-libraries/python/test_deploy_and_withdraw_only.py runs there.
 # Pattern and host scripts: tests/e2e/local-net/README.md (after gosh-sh/dexdo .woodpecker/e2e.yml).
 #
-# Runs for a pull request labelled with one of `local-network` (network i5, the host dexdo's e2e
-# shares) and `local-network-i0` … `local-network-i4` (networks i0 … i4, a host each), or when
-# started by hand with the variable LOCAL_NETWORK (i0 … i5; i5 when unset). Runs on different
-# networks go side by side; see tests/e2e/local-net/pick-network.sh.
+# Runs for a pull request labelled with one of `local-network-i0` … `local-network-i5` (a host
+# each; i5 is shared with dexdo's e2e, and its hardware is unstable) or the deprecated plain
+# `local-network` (i5), or when started by hand with the variable LOCAL_NETWORK (i0 … i5; i5 when
+# unset). Runs on different networks go side by side; see tests/e2e/local-net/pick-network.sh.
 when:
   - event: pull_request
-    evaluate: 'CI_COMMIT_PULL_REQUEST_LABELS | split(",") | any(# matches "^local-network(-i[0-4])?$")'
+    evaluate: 'CI_COMMIT_PULL_REQUEST_LABELS | split(",") | any(# matches "^local-network(-i[0-5])?$")'
   - event: manual
 
 variables:
@@ -205,7 +205,7 @@ steps:
         if [ $rc -eq 0 ]; then touch $CI_WORKSPACE/.local-net/leased; exit 0; fi;
         if [ $rc -eq 74 ]; then echo "a later run of this pull request has network $LOCAL_NET: this one stops"; exit 1; fi;
         echo "lease busy, retry $i/30 in 60 s"; sleep 60;
-        done; echo "network $LOCAL_NET stayed busy for 30 minutes: another label (local-network, local-network-i0 … i4) takes another network"; exit 1
+        done; echo "network $LOCAL_NET stayed busy for 30 minutes: another label (local-network-i0 … i5) takes another network"; exit 1
 
   net-up:
     depends_on: [lease-acquire]

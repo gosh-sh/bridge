@@ -82,9 +82,9 @@ assigns it when the release is tagged.
 - `deposit-relayer` upgrade: deposits the previous relayer put in `unprovable_deposit_ids` for the 500,000
   gas credit alone are not revisited; finish them with `prove-one` and `finalize-one` (with `--an-wallet`
   when the witness needs a wallet).
-- `deposit-relayer`: a deposit whose receipt check is over 500,000 gas no longer goes to
-  `unprovable_deposit_ids` (`deposit_relayer_unprovable_deposits`); without a wallet it waits in
-  `wallet_deposit_ids`, counted by `deposit_relayer_wallet_deposits` only: alert on that gauge above 0.
+- `deposit-relayer`: a deposit whose receipt check is over 500,000 and up to 10,000,000 gas, and whose
+  message fits a request, no longer goes to `unprovable_deposit_ids`: alert on
+  `deposit_relayer_wallet_deposits` above 0, where it waits while no wallet sends it.
 - `deposit-relayer` `state.json` gains `wallet_deposit_ids`, `wallet_attempts`,
   `wallet_send_times_unix` and, in each entry of `outstanding_deposits`, `wallet_sends` and
   `wallet_last_refusal`: do not downgrade the relayer while a wallet attempt is open or a deposit waits

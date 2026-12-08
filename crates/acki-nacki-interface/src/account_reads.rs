@@ -620,7 +620,8 @@ mod tests {
         let found = last_deploy_strict(
             |_| {
                 reads += 1;
-                // Without the bound the walk would go on for ever: fail instead.
+                // Without the bound the walk would go on for ever: fail
+                // instead.
                 assert!(reads <= MAX_DEPLOY_PAGES, "read past the bound");
                 let cursor = format!("c{reads}");
                 let answer = page(vec![], time.clone(), Some(cursor.as_str()));
@@ -964,7 +965,8 @@ mod tests {
     fn the_index_time_is_seconds_returned_as_they_are() {
         let data = json!({ "info": { "lastBlockTime": 1_791_000_000u64 } });
         assert_eq!(parse_index_time(&data, LOCAL_NOW).unwrap(), 1_791_000_000);
-        // The resolver's type is a float; a float with no fraction is the same time.
+        // The resolver's type is a float; a float with no fraction is the same
+        // time.
         let data = json!({ "info": { "lastBlockTime": 1_791_000_000.0 } });
         assert_eq!(parse_index_time(&data, LOCAL_NOW).unwrap(), 1_791_000_000);
     }

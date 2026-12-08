@@ -251,8 +251,8 @@ fn the_gas_path_has_three_outcomes() {
 
 #[test]
 fn the_gas_path_changes_exactly_above_each_limit() {
-    // One node and one log before the deposit cost 69,600 + 1,840 gas; a byte costs
-    // 5.
+    // One node and one log before the deposit cost 69,600 + 1,840 gas; a byte
+    // costs 5.
     let at = |limit: u64| witness(1, 0, ((limit - 71_440) / 5) as usize, 1);
     let credit = at(AN_GAS_CREDIT);
     assert_eq!(credit.estimated_gas(), AN_GAS_CREDIT);

@@ -585,8 +585,8 @@ deposit-relayer finalize-one --bundle-dir ./bundle-<N> --an-graphql-url "$AN_GRA
 
 `prove-one` writes the witness (it refuses only a deposit over one transaction's gas) and prints the value the
 wallet attaches. `--an-wallet` and `--an-wallet-keys` are command-line options of `finalize-one` only; it reads
-no environment variable for them. A deposit an external message carries is sent that way: the wallet given and
-its keys file are not even read. `finalize-one` checks the witness before it reads anything from Acki
+no environment variable for them. A deposit an external message carries is sent that way: only the address
+given is parsed, and the wallet's account and keys file are not read. `finalize-one` checks the witness before it reads anything from Acki
 Nacki, then the voucher, then the message's size; it sends once, records nothing between runs, and exits 0
 only for a confirmed credit. The deposit's block must already be accepted by the AN bridge (exit 224
 otherwise). A credit by an external message is confirmed by reading the voucher's callback strictly after
@@ -599,14 +599,14 @@ seconds (`AnSubmitConfig::confirm_timeout_secs`), looking every 2 seconds (`SETT
 nothing more. Every end after a send but a confirmed credit is non-zero. Most are final for that message, and
 the error says what follows: the bridge refused the call (its code, §5); the voucher was not deployed; the
 bridge released the voucher because it cannot pay the deposit yet (run again once it can); the voucher's
-callback failed (the text for the owner, §11); the voucher's callback paid, but the AN bridge no longer
-accepts the witness's block or that could not be read (as in *Credited* under "What an existing voucher
-means"). Two leave the message's outcome open:
+callback failed (the text for the owner, §11); the message met a voucher that already existed and whose
+callback is not found yet (run again in a few minutes); the voucher's callback paid, but the AN bridge no
+longer accepts the witness's block or that could not be read (as in *Credited* under "What an existing
+voucher means"). Two leave the message's outcome open:
 
 - *The wallet sent the message, and what it led to is not settled.* The wallet's transaction shows, so the
   message ran and is on its way through the bridge and the voucher, but within the wait its outcome stayed out
-  of sight (the voucher exists and its callback is not found yet, say), two reads of it disagreed (the error
-  names both), or reading it failed. Run `finalize-one` again a
+  of sight, two reads of it disagreed (the error names both), or reading it failed. Run `finalize-one` again a
   few minutes later: it reads the voucher first, and once the voucher exists it sends nothing and reports what
   the voucher's callback says. A run before the bridge has taken the first message can send a second one; that
   one cannot credit the deposit again (its voucher deploy fails with exit 51), but the wallet pays for it.

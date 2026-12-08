@@ -82,7 +82,9 @@ assigns it when the release is tagged.
 - `deposit-relayer` upgrade: deposits the previous relayer put in `unprovable_deposit_ids` for the 500,000
   gas credit alone are not revisited; finish them with `prove-one` and `finalize-one` (with `--an-wallet`
   when the witness needs a wallet).
-- `deposit_relayer_outstanding_deposits` no longer counts deposits waiting for a wallet: adjust alerts on it.
+- `deposit-relayer`: a deposit whose receipt check is over 500,000 gas no longer goes to
+  `unprovable_deposit_ids` (`deposit_relayer_unprovable_deposits`); without a wallet it waits in
+  `wallet_deposit_ids`, counted by `deposit_relayer_wallet_deposits` only: alert on that gauge above 0.
 - `deposit-relayer` `state.json` gains `wallet_deposit_ids`, `wallet_attempts`,
   `wallet_send_times_unix` and, in each entry of `outstanding_deposits`, `wallet_sends` and
   `wallet_last_refusal`: do not downgrade the relayer while a wallet attempt is open or a deposit waits
@@ -109,14 +111,14 @@ assigns it when the release is tagged.
   wallet such a deposit waits in `wallet_deposit_ids` until the daemon starts with one (its waits:
   operator runbook §10).
 - `deposit-relayer` counts every send from the wallet against both caps, however it ended. A deposit whose
-  last send the wallet refused is parked, after its two sends or by `--skip-after-attempts`, only once that
-  message is past running and its voucher shows no credit.
+  last send the wallet refused is parked, after its two sends or by `--skip-after-attempts`, no sooner than
+  that message is past running.
 - `deposit-relayer finalize-one --an-wallet <addr> --an-wallet-keys <file>` (command line only) sends
   from any `UpdateCustodianMultisigWallet` (1.x) or `UpdateCustodianMultisigWallet_v2` (2.x) of one
   custodian, and waits up to 60 seconds for what the wallet's message led to; a non-zero exit after a
   send says whether the message may still run and, if it may, not to run the command again before the
   unix time it names (operator runbook §10). A deposit an external message carries is sent that way, and
-  the wallet and its keys file are not read. `prove-one` writes the witness of such a deposit and prints
+  the wallet's account and keys file are not read. `prove-one` writes the witness of such a deposit and prints
   the value the wallet attaches.
 - `deposit-relayer` (the wallet path and `finalize-one`): a voucher the AN bridge released because it could
   not pay the deposit (241, 236) is not a credit, and the daemon sends the deposit again once the voucher is

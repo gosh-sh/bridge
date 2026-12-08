@@ -324,7 +324,7 @@ fn judge_transaction(tx: &Value, judge: Judge) -> LocalRun {
 /// code), too little balance to import it or no gas for it
 /// ([`Refusal::NoFunds`]), no state, a frozen or suspended account. A cell tree
 /// over the executor's limit is one too: the node records such a message as a
-/// compute phase skipped for a bad state (acki-nacki `dev @ f574d3d1`,
+/// compute phase skipped for a bad state (acki-nacki,
 /// `try_prepare_transaction` in `node/src/block/producer/builder/
 /// build_actions.rs`), so it does not run. `None` for any other error, such
 /// as an unreadable account or message.
@@ -401,14 +401,14 @@ const REPLAY_OR_EXPIRY: [i32; 2] = [
 ///
 /// No answer frees the attempt by itself. [`SendAnswer::NotTaken`] is an
 /// answer for which the node's own code shows that this delivery cannot run;
-/// an earlier delivery of the same message may have, so the daemon closes the
-/// send, still counted, only once the message is confirmed never to have run.
+/// an earlier delivery of the same message may have, so the daemon settles the
+/// send by its message id, as one in doubt, and it stays counted.
 /// The wallet's exit code (but its replay and expiry codes), or an answer with
 /// `aborted = true`, is the wallet refusing it. Everything else, known or
 /// unknown, is in doubt.
 ///
-/// Read against the acki-nacki node at `dev @ f574d3d1`; the functions named
-/// below are in `http-server/src/api/ext_messages/` (`mod.rs`, `v2.rs`),
+/// Read against the acki-nacki node's source; the functions named below are
+/// in `http-server/src/api/ext_messages/` (`mod.rs`, `v2.rs`),
 /// `node/src/external_messages/thread_state.rs` and
 /// `node/src/block/producer/builder/build_actions.rs` unless another file is
 /// named.

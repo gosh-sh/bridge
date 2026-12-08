@@ -293,6 +293,35 @@ async fn a_valid_internal_finalize_runs_to_the_end_in_the_relayers_own_sdk() {
     });
 }
 
+/// A bridge that runs nothing, its code gone or the account frozen, refuses
+/// the internal message with its compute phase skipped: the run names the
+/// account's state, so the deposit waits for the owner instead of failing.
+#[tokio::test]
+async fn a_bridge_without_code_or_frozen_names_its_state_in_the_local_run() {
+    let w = witness(8, 250);
+    let active = bridge(&w).await;
+    let changed = |change: fn(&mut tvm_block::Account)| {
+        let mut account = tvm_block::Account::construct_from_base64(&active).unwrap();
+        change(&mut account);
+        tvm_types::base64_encode(account.write_to_bytes().unwrap())
+    };
+    for (boc, state) in [
+        (changed(|a| a.uninit_account()), "has no code or is frozen"),
+        (
+            changed(|a| a.try_freeze().unwrap()),
+            "has no code or is frozen",
+        ),
+    ] {
+        let run = run_on_bridge(&boc, &w).await;
+        assert!(!run.ok, "{state}: {run:?}");
+        assert_eq!(
+            run.refusal,
+            Some(Refusal::AccountState(state)),
+            "{state}: {run:?}"
+        );
+    }
+}
+
 /// The smallest log there is: an address, no topics, no data.
 fn empty_log() -> RpcLog {
     RpcLog {

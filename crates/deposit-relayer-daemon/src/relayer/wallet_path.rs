@@ -244,9 +244,8 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
                 // the same message again after a transport error, and an
                 // earlier delivery may have run: the wallet may have paid and
                 // sent the bridge its message. So the send stays open and is
-                // settled by its message id, as one in doubt is; it is closed,
-                // still counted, once the message is confirmed never to have
-                // run ([`AttemptFate::AbsenceConfirmed`]).
+                // settled by its message id, as one in doubt is
+                // ([`flow::resolve`]); however it is closed, it stays counted.
                 self.wallet_wait(
                     event,
                     format!(
@@ -516,7 +515,7 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
             // and its voucher shows no credit.
             let cause = format!(
                 "{} failed attempts reached --skip-after-attempts",
-                self.state.outstanding_attempts(id)
+                self.own_attempts(id)
             );
             return self.at_send_cap(event, io.as_ref(), &cause).await;
         }

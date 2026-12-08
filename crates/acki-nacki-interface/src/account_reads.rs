@@ -620,6 +620,8 @@ mod tests {
         let found = last_deploy_strict(
             |_| {
                 reads += 1;
+                // Without the bound the walk would go on for ever: fail instead.
+                assert!(reads <= MAX_DEPLOY_PAGES, "read past the bound");
                 let cursor = format!("c{reads}");
                 let answer = page(vec![], time.clone(), Some(cursor.as_str()));
                 async move { Ok(answer) }

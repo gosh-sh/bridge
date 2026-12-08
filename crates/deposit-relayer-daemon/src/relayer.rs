@@ -949,11 +949,19 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
         Ok(None)
     }
 
-    /// Whether the deposit's failed attempts reached `--skip-after-attempts`.
+    /// Whether the deposit's own failed attempts reached
+    /// `--skip-after-attempts`. Only its own entry in `outstanding_deposits`
+    /// counts: a deposit without one has failed nothing yet, whatever the
+    /// deposit that failed last left in `attempts_since_progress`.
     fn at_skip_limit(&self, deposit_id: u64) -> bool {
         self.config
             .skip_after_attempts
-            .is_some_and(|limit| limit > 0 && self.state.outstanding_attempts(deposit_id) >= limit)
+            .is_some_and(|limit| limit > 0 && self.own_attempts(deposit_id) >= limit)
+    }
+
+    /// The failed attempts recorded for the deposit itself; 0 without an entry.
+    fn own_attempts(&self, deposit_id: u64) -> u32 {
+        self.state.outstanding(deposit_id).map_or(0, |o| o.attempts)
     }
 }
 

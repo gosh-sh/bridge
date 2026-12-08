@@ -597,25 +597,27 @@ async fn finalize_one(bundle_dir: PathBuf, an_cfg: AnConfig) -> anyhow::Result<(
 }
 
 /// The reader and, when it is given and the deposit needs it, the wallet,
-/// named and checked, then [`manual::finalize_one`]. A deposit that does not
-/// need a wallet is not held back by one that is given and could not send.
+/// named and checked, then [`manual::finalize_one`]. For a deposit that does
+/// not need a wallet, the wallet given and its keys file are not even read:
+/// neither holds such a deposit back.
 async fn send_one<C: IAckiNacki + 'static>(
     witness: &DepositWitness,
     client: Arc<C>,
     an_cfg: &AnConfig,
     external: manual::External<'_>,
 ) -> anyhow::Result<manual::FinalizeOneOutcome> {
-    let (reader, io) = build_paid_path(client, an_cfg)?;
-    let io = match io {
-        Some(io) if !witness.needs_wallet() => {
+    let (reader, io) = if witness.needs_wallet() {
+        build_paid_path(client, an_cfg)?
+    } else {
+        if let Some((address, _)) = an_cfg.wallet_settings()? {
             info!(
-                wallet = %io.wallet(),
+                wallet = %address,
                 gas_path = ?witness.gas_path(),
-                "the deposit is not one a wallet sends: the wallet is neither checked nor used",
+                "the deposit is not one a wallet sends: the wallet and its keys are neither read \
+                 nor checked",
             );
-            None
-        },
-        io => io,
+        }
+        (build_reader(client, an_cfg)?, None)
     };
     if let Some(io) = &io {
         info!(
@@ -851,18 +853,26 @@ fn build_paid_path<C: IAckiNacki + 'static>(
     client: Arc<C>,
     an_cfg: &AnConfig,
 ) -> anyhow::Result<(SdkWalletRead<C>, Option<SdkWalletIo<C>>)> {
-    let reader = SdkWalletRead::new(
-        client,
-        an_cfg.sdk_context()?,
-        an_cfg.token_bridge_address()?,
-        bridge_abi(),
-    )?;
+    let reader = build_reader(client, an_cfg)?;
     let Some((address, keys_path)) = an_cfg.wallet_settings()? else {
         return Ok((reader, None));
     };
     let keys = read_keys(&keys_path, &format!("the wallet {address}"))?;
     let io = SdkWalletIo::new(reader.clone(), address, keys)?;
     Ok((reader, Some(io)))
+}
+
+/// The reads of the wallet path, which need neither a wallet nor its keys.
+fn build_reader<C: IAckiNacki + 'static>(
+    client: Arc<C>,
+    an_cfg: &AnConfig,
+) -> anyhow::Result<SdkWalletRead<C>> {
+    Ok(SdkWalletRead::new(
+        client,
+        an_cfg.sdk_context()?,
+        an_cfg.token_bridge_address()?,
+        bridge_abi(),
+    )?)
 }
 
 /// The keys file at `path`, of `whose` keys. Its errors name the path and
@@ -2006,13 +2016,13 @@ mod tests {
     }
 
     /// `finalize-one --an-wallet` for a deposit an external message carries
-    /// neither checks nor uses the wallet: one that could not send does not
-    /// stop the external send.
+    /// neither reads nor checks the wallet: one that could not send, given
+    /// with a keys file that is not there, does not stop the external send.
     #[tokio::test]
     async fn finalize_one_sends_an_external_deposit_whatever_the_wallet_given() {
         let dir = tempfile::tempdir().unwrap();
         let account = "dd".repeat(32);
-        let keys = keys_file(dir.path());
+        let keys = dir.path().join("missing.json");
         let mut extra = SIGNER.to_vec();
         let address = wallet(&account);
         extra.extend_from_slice(&[

@@ -764,6 +764,56 @@ async fn a_bridge_dry_run_refusal_sends_nothing_and_keeps_both_counters() {
     }
 }
 
+/// A call over the executor's cell limit on the bridge can never go out: the
+/// deposit is unprovable, and nothing is signed.
+#[tokio::test]
+async fn a_call_too_large_for_the_bridge_in_the_local_run_is_unprovable() {
+    let stand = Stand::with_deposits([deposit(0, WALLET_LOG)]);
+    let io = Arc::new(FakeWalletIo::new(WALLET_A));
+    io.answer_dry_run_bridge(Ok(LocalRun {
+        ok: false,
+        exit_code: None,
+        refusal: Some(Refusal::TooLarge),
+    }));
+    let mut r = stand.sending(&io, CAP);
+    let outcome = r.tick().await.unwrap();
+    assert!(
+        matches!(outcome, TickOutcome::Unprovable {
+            deposit_id: 0,
+            ..
+        }),
+        "{outcome:?}"
+    );
+    assert_eq!(stand.on_disk().unprovable_deposit_ids, [0]);
+    assert_eq!(io.calls(), ["voucher_active", "dry_run_bridge"]);
+}
+
+/// A wallet whose own code refuses the call is the operator's to fix, not a
+/// failure of the deposit: it waits five minutes, uncounted, and says why.
+#[tokio::test]
+async fn a_wallet_that_refuses_the_call_leaves_the_deposit_waiting_uncounted() {
+    let stand = Stand::with_deposits([deposit(0, WALLET_LOG)]).skipping_after(1);
+    let io = Arc::new(FakeWalletIo::new(WALLET_A));
+    io.answer_dry_run_wallet(Ok(LocalRun {
+        ok: false,
+        exit_code: Some(100),
+        refusal: None,
+    }));
+    let mut r = stand.sending(&io, CAP);
+    match r.tick().await.unwrap() {
+        TickOutcome::WalletWaiting {
+            deposit_id: 0,
+            reason,
+        } => assert!(reason.contains("refuses the signed call"), "{reason}"),
+        other => panic!("expected WalletWaiting(0), got {other:?}"),
+    }
+    let s = stand.on_disk();
+    assert_eq!(s.outstanding_attempts(0), 0);
+    assert!(s.parked_deposit_ids.is_empty());
+    assert!(s.outstanding(0).unwrap().retry_after_unix >= NOW + 300);
+    assert!(io.sent_message_ids().is_empty());
+}
+
 /// A bridge that runs nothing is the owner's to fix, not a failure of the
 /// deposit: it waits five minutes, uncounted, and says why.
 #[tokio::test]
@@ -1708,6 +1758,47 @@ async fn a_refused_send_at_the_skip_threshold_whose_message_ran_and_paid_is_fina
     assert!(s.parked_deposit_ids.is_empty());
     assert_eq!(s.last_finalized_deposit_id, Some(0));
     assert_eq!(io.args("sign").len(), 1);
+}
+
+/// The threshold counts each deposit's own failures. A deposit held after a
+/// refused send leaves its count behind as the last failure, and the next
+/// deposit, which has failed nothing, is still sent, not parked.
+#[tokio::test]
+async fn the_skip_threshold_counts_only_the_deposits_own_failures() {
+    let stand =
+        Stand::with_deposits([deposit(0, WALLET_LOG), deposit(1, WALLET_LOG)]).skipping_after(1);
+    let io = Arc::new(FakeWalletIo::new(WALLET_A));
+    io.answer_send(SendAnswer::WalletRefused {
+        reason: "aborted".to_owned(),
+    });
+    credits(&io);
+    let mut r = stand.sending(&io, CAP);
+    let first = r.tick().await.unwrap();
+    assert!(
+        matches!(first, TickOutcome::AnRejected {
+            deposit_id: 0,
+            ..
+        }),
+        "{first:?}"
+    );
+    let mut finalized = Vec::new();
+    for _ in 0..3 {
+        if let TickOutcome::Finalized {
+            deposit_id, ..
+        } = r.tick().await.unwrap()
+        {
+            finalized.push(deposit_id);
+        }
+    }
+    assert_eq!(finalized, [1]);
+    assert_eq!(io.args("sign").len(), 2);
+    let s = stand.on_disk();
+    assert!(
+        s.parked_deposit_ids.is_empty(),
+        "{:?}",
+        s.parked_deposit_ids
+    );
+    assert_eq!(s.outstanding_attempts(0), 1);
 }
 
 #[tokio::test]

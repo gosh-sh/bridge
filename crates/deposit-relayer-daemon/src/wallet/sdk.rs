@@ -285,9 +285,16 @@ const UNKNOWN_RAN_SINCE: &str =
     "the wallet's _timestamp is at or past the message's time: this message or a later one ran";
 const UNKNOWN_UNREADABLE: &str = "the wallet's _timestamp could not be read from its data";
 
-/// `ComputeSkipReason::NoGas` as the transaction's JSON writes it
-/// (`tvm_block_json`, `serialize_compute_phase`).
+/// `ComputeSkipReason` as the transaction's JSON writes it (`tvm_block_json`,
+/// `serialize_compute_phase`). An internal message to an account that cannot
+/// run it comes back as a transaction with its compute phase skipped, not as
+/// an executor error: the executor raises that for an external message alone.
+/// A frozen account skips it as having no state too, when the message brings
+/// no state of its own.
+const SKIPPED_NO_STATE: i64 = 0;
+const SKIPPED_BAD_STATE: i64 = 1;
 const SKIPPED_NO_GAS: i64 = 2;
+const SKIPPED_SUSPENDED: i64 = 5;
 /// The compute phase's exit codes for gas run out: an external message's gas
 /// is what the account's balance buys.
 const OUT_OF_GAS: [i32; 2] = [-14, 13];
@@ -309,22 +316,30 @@ fn judge_transaction(tx: &Value, judge: Judge) -> LocalRun {
         Some(0) | None => action_code.or(compute_code),
         code => code,
     };
-    let no_funds = compute["skipped_reason"].as_i64() == Some(SKIPPED_NO_GAS)
+    let skipped = compute["skipped_reason"].as_i64();
+    let no_funds = skipped == Some(SKIPPED_NO_GAS)
         || compute_code.is_some_and(|c| OUT_OF_GAS.contains(&c))
         || tx["action"]["no_funds"].as_bool() == Some(true);
+    let refusal = match skipped {
+        _ if ok => None,
+        Some(SKIPPED_NO_STATE) => Some(Refusal::AccountState("has no code or is frozen")),
+        Some(SKIPPED_BAD_STATE) => Some(Refusal::AccountState("is frozen or deleted")),
+        Some(SKIPPED_SUSPENDED) => Some(Refusal::AccountState("is suspended")),
+        _ => no_funds.then_some(Refusal::NoFunds),
+    };
     LocalRun {
         ok,
         exit_code,
-        refusal: (!ok && no_funds).then_some(Refusal::NoFunds),
+        refusal,
     }
 }
 
 /// An executor error that is the account refusing the message, as `ok:
 /// false`: a contract exception before it accepted the message (with its
-/// code), too little balance to import it or no gas for it
-/// ([`Refusal::NoFunds`]), no state, a frozen or suspended account. A cell tree
-/// over the executor's limit is one too: the node records such a message as a
-/// compute phase skipped for a bad state (acki-nacki,
+/// code), too little balance to import it, no gas for it or gas run out before
+/// `accept` ([`Refusal::NoFunds`]), no state, a frozen or suspended account. A
+/// cell tree over the executor's limit is one too: the node records such a
+/// message as a compute phase skipped for a bad state (acki-nacki,
 /// `try_prepare_transaction` in `node/src/block/producer/builder/
 /// build_actions.rs`), so it does not run. `None` for any other error, such
 /// as an unreadable account or message.
@@ -337,7 +352,12 @@ fn refused_by_account(e: &ClientError) -> Option<LocalRun> {
         .map(|c| c as i32);
     let code = e.code();
     let refusal = if code == ErrorCode::ContractExecutionError as u32 {
-        None
+        // Gas run out before the account accepted the message: an external
+        // message's gas before `accept` is what the balance buys, up to the
+        // credit.
+        exit_code
+            .is_some_and(|c| OUT_OF_GAS.contains(&c))
+            .then_some(Refusal::NoFunds)
     } else if code == ErrorCode::LowBalance as u32 {
         Some(Refusal::NoFunds)
     } else if code == ErrorCode::AccountCodeMissing as u32 {

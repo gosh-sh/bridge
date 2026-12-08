@@ -105,12 +105,13 @@ pub struct LocalRun {
     pub refusal: Option<Refusal>,
 }
 
-/// What stopped a message before or apart from its run, from the executor's
-/// refusal.
+/// What stopped a message other than the contract's own code: read from the
+/// executor's refusal, or from the phases of the transaction it returned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
     /// The account cannot run anything in its state; the text names it: "has
-    /// no code", "is frozen or deleted" or "is suspended".
+    /// no code", "has no code or is frozen", "is frozen or deleted" or "is
+    /// suspended".
     AccountState(&'static str),
     /// The message's cell tree is over the executor's limit: no run of it can
     /// succeed.
@@ -126,7 +127,8 @@ pub enum Refusal {
 pub enum SendAnswer {
     /// The wallet refused: the node returned the wallet's exit code, or the
     /// answer came with `aborted = true`. The node does not put such a
-    /// transaction in a block, so no transaction will show for it.
+    /// transaction in a block today; one that shows aborted all the same is
+    /// read as this refusal ([`flow::resolve`]).
     WalletRefused { reason: String },
     /// The message may still execute: `DUPLICATE_MESSAGE`, `MESSAGE_EXPIRED`,
     /// a timeout, a broken connection, or a code nobody has shown to mean
@@ -248,8 +250,9 @@ pub enum Prepared {
     VoucherExists(VoucherOutcome),
     /// The bridge's local run refused the call, with this code.
     BridgeRefused { exit_code: Option<i32> },
-    /// The signed message is longer than a node takes, or its cell tree is
-    /// over the executor's limit when run on the wallet.
+    /// The signed message is longer than a node takes, or the call's cell
+    /// tree is over the executor's limit when run on the bridge or on the
+    /// wallet.
     TooLarge { reason: String },
     /// The wallet cannot pay for the signed message on its current state: the
     /// value it attaches and the fees.

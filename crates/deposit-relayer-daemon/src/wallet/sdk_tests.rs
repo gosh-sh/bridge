@@ -450,6 +450,16 @@ fn a_refusal_of_the_local_run_names_its_cause() {
         assert!(!run.ok);
         assert_eq!(run.refusal, refusal, "{code}");
     }
+    // Gas run out before `accept` is a balance too low for the message.
+    for exit_code in [-14, 13] {
+        let mut e = error(ErrorCode::ContractExecutionError as u32, "out of gas");
+        e.data_mut()["exit_code"] = json!(exit_code);
+        assert_eq!(
+            refused_by_account(&e).unwrap().refusal,
+            Some(Refusal::NoFunds),
+            "{exit_code}"
+        );
+    }
     let too_large = error(
         ErrorCode::UnknownExecutionError as u32,
         &tvm_types::cell::DataCellError::MaxBOCSizeExceeded.to_string(),
@@ -1272,7 +1282,7 @@ async fn a_wallet_transaction_is_found_in_its_history_when_the_message_is_not() 
                 AccountTransaction {
                     tx_hash: tx(1),
                     now: 100,
-                    aborted: false,
+                    aborted: true,
                     in_message_id: Some("ef".repeat(32)),
                     out_message_ids: vec![],
                     deploy: false,
@@ -1305,6 +1315,16 @@ async fn a_wallet_transaction_is_found_in_its_history_when_the_message_is_not() 
         format!("get_message {id}"),
         format!("account_transactions {} 1000 {}", "dd".repeat(32), u64::MAX),
     ]);
+    // An aborted transaction of the history is reported as one.
+    assert_eq!(
+        read.wallet_tx(&wallet.to_string(), &"ef".repeat(32), 1_000)
+            .await
+            .unwrap(),
+        Some(WalletTx {
+            hash: tx(1),
+            aborted: true
+        })
+    );
     // Not there either: not visible, which proves nothing.
     assert_eq!(
         read.wallet_tx(&wallet.to_string(), &"01".repeat(32), 1_000)

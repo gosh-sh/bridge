@@ -9,6 +9,7 @@ import "../src/IPrimaryVerifier.sol";
 import "../src/IFallbackVerifier.sol";
 import "../src/ILayerHashesMovementVerifier.sol";
 import "../src/IBridgeWithdrawalVerifier.sol";
+import "../src/ShplonkAggregatorVerifierBase.sol";
 import "../script/ShplonkDeployLib.sol";
 
 import "./helpers/VerifyBlockConfigLib.sol";
@@ -34,6 +35,7 @@ contract AckiNackiBridgeEthFieldCongruenceTest is Test {
         0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001;
 
     uint256 internal constant ACC = 12;
+    uint256 internal constant WD_AMOUNT_WORD = ACC + 1;
     uint256 internal constant WD_NULLIFIER_WORD = ACC + 8;
     address internal constant MOCK_BRIDGE = address(0xB41D6E);
 
@@ -101,25 +103,40 @@ contract AckiNackiBridgeEthFieldCongruenceTest is Test {
     }
 
     // ─────────────────────────────────────────────────────────────────────
-    // Crypto fact: Yul still accepts nullifier + R
+    // Crypto fact: the Yul verifier accepts word + R; the adapter does not
     // ─────────────────────────────────────────────────────────────────────
 
-    function test_eth1_productionYul_acceptsNullifierPlusR() public {
+    /// @dev Raises instance word `wordIndex` of the committed Circuit 4
+    ///      calldata by R. Returns what the Yul verifier says about it (through
+    ///      its pass-through wrapper) and what the adapter says when `pub`
+    ///      carries the same raised word.
+    function _productionVerdictsForWordPlusR(uint256 wordIndex)
+        internal
+        returns (bool yulAccepts, bool adapterAccepts)
+    {
         _requireWithdrawalArtefacts();
         IBridgeWithdrawalVerifier verifier = ShplonkDeployLib.deployWithdrawalAdapter(WD_BIN);
         bytes memory cd = vm.readFileBinary(WD_CD);
-        IBridgeWithdrawalVerifier.WithdrawalPublicInputs memory pub = _pubFromWithdrawalCalldata(cd);
-
-        assertTrue(verifier.verifyWithdrawal(cd, pub), "canonical Circuit 4 calldata must verify");
-
-        uint256 n = pub.nullifier;
-        _addR(cd, WD_NULLIFIER_WORD);
-        pub.nullifier = n + BN254_R;
-
         assertTrue(
-            verifier.verifyWithdrawal(cd, pub),
-            "Yul reduces instances mod f_q, so N+R must still verify"
+            verifier.verifyWithdrawal(cd, _pubFromWithdrawalCalldata(cd)),
+            "canonical Circuit 4 calldata must verify"
         );
+
+        _addR(cd, wordIndex);
+        yulAccepts = ShplonkAggregatorVerifierBase(address(verifier)).shplonkVerifier().verify(cd);
+        adapterAccepts = verifier.verifyWithdrawal(cd, _pubFromWithdrawalCalldata(cd));
+    }
+
+    function test_eth1_productionYul_acceptsNullifierPlusR_adapterRefuses() public {
+        (bool yulAccepts, bool adapterAccepts) = _productionVerdictsForWordPlusR(WD_NULLIFIER_WORD);
+        assertTrue(yulAccepts, "Yul reduces instances mod f_q, so N+R must still verify");
+        assertFalse(adapterAccepts, "the adapter refuses a non-canonical instance word");
+    }
+
+    function test_productionYul_acceptsAmountPlusR_adapterRefuses() public {
+        (bool yulAccepts, bool adapterAccepts) = _productionVerdictsForWordPlusR(WD_AMOUNT_WORD);
+        assertTrue(yulAccepts, "Yul reduces instances mod f_q, so A+R must still verify");
+        assertFalse(adapterAccepts, "the adapter refuses a non-canonical instance word");
     }
 
     // ─────────────────────────────────────────────────────────────────────

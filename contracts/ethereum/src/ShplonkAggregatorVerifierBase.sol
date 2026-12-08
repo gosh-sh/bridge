@@ -56,6 +56,18 @@ abstract contract ShplonkAggregatorVerifierBase {
         v = uint256(bytes32(data[offset:offset + 32]));
     }
 
+    /// @dev True when each of the first `count` 32-byte words of `data` is a
+    ///      canonical BN254 scalar (`< r`). The Yul verifier reduces every
+    ///      instance word `mod r`, so `x` and `x + k·r` verify as one value
+    ///      while the adapter compares, and its caller then uses, the raw word.
+    ///      `data` must hold at least `count` words.
+    function _instancesCanonical(bytes calldata data, uint256 count) internal pure returns (bool) {
+        for (uint256 i = 0; i < count; i++) {
+            if (_readInstance(data, i) >= BN254_FR_MODULUS) return false;
+        }
+        return true;
+    }
+
     function _verifyShplonk(bytes calldata instancesAndProof) internal view returns (bool) {
         return shplonkVerifier.verify(instancesAndProof);
     }

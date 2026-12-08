@@ -23,62 +23,14 @@ assigns it when the release is tagged.
 
 ### Breaking Changes
 
-- `EthBeaconLightClient` 1.8.1 (code hash `c1303c43…`) accepts the current Ethereum committee and its predecessor only until two hours after the period boundary; upgrade with `updateCode` and install a fresh finalized checkpoint with `reAnchorCheckpoint` before backfill.
-- `EthBeaconLightClient.submitUpdate` only advances the finalized head; recover historical blocks through `submitAncestry` from an authorized checkpoint or its proven ancestors (259: expired committee, 261: future header/signer, 262: endpoint needs a checkpoint).
-- The light client supports Ethereum mainnet (1), Sepolia (11155111) and Hoodi (560048). Other chain IDs return `ERR_UNKNOWN_L1` (260). The owner committee setters require a nonzero commitment for an eligible period (243 or 245), and an expired initialized client requires `reAnchorCheckpoint` (262).
-- Use `nextRecoveryHash` to list recovery checkpoints and `isAncestryAnchor` to check ancestry endpoints. `reAnchorCheckpoint` emits `CheckpointReAnchored` (708). `reAnchorsApplied` counts owner bootstrap, committee changes and checkpoint recovery.
-- `eccBridge` 1.20.0 (code hash `b877c448…`) embeds the updated light-client deployment layout: upgrade it and call `setLightClientCode` before deploying another light client.
-- `eth-lc-relayer` requires the matching `EthBeaconLightClient` ABI (`getTrustState`); stop the daemon to run `re-anchor-checkpoint --checkpoint <verified.json> --state-dir <state>`, then restart it to recover pending block spans.
-- NACKL (ECC id `1`) crosses the bridge (`docs/NACKL-bridge-extension.md`): redeploy
-  `AckiNackiBridge` and upgrade `eccBridge`, `relayer`, `deposit-relayer` and `ackinacki-bridge`
-  together.
-- `eccBridge` 1.20.0, code hash `b877c448…`, with `DepositVoucher` 1.6.0 and the 1.8.1 light
-  clients, checks a deposit's receipt for less gas: upgrade a 1.17.0 or 1.18.0 bridge with
-  `updateCode` and the 1.6.0 voucher code in `userCell`. That moves every voucher address: finish
-  the old EVM bridge's deposits first, and afterwards trust only the new EVM bridge. Upgrade
+- `eccBridge` 1.20.0, code hash `b877c448…`, checks a deposit's receipt for less gas, with the
+  `DepositVoucher` 1.6.0 of 1.19.0: upgrade a 1.19.0 bridge with `updateCode` and an empty `userCell`,
+  which keeps every voucher address (from 1.17.0 or 1.18.0, take the 1.19.0 step of 0.10.0 first).
+  acki-nacki places the new `contracts/an/exchange/EthTrieFast.sol` (`contracts/an/place.json`). Upgrade
   `ackinacki-bridge` and `deposit-relayer` with the bridge.
-- `AckiNackiBridge` links the external library `NacklMint`: deploy with `forge script --broadcast`.
-- `AckiNackiBridge` storage: `TokenInfo` is three words (`token`/`decimals`/`depositsEnabled`,
-  `tvlCap`, `liabilities`); `_nackl` takes slots 19–20 and `_withdrawalWindows` slot 21.
-- Bridge limits (gosh-sh/bridge-audit#161): no per-transfer limit on either side; the owner sets
-  TVL where the token is locked and a rolling 24-hour withdrawal limit on both sides; over a limit
-  the transfer is refused, never queued.
-  - `eccBridge`: `setBridgeToken(chainId, evmToken, tokenId, maxTvl, dailyLimit, depositsEnabled)`
-    replaces `maxTransfer` with `dailyLimit`; `getTokenDepositConfig`, `getTokenWithdrawalConfig`
-    and `getDepositLimits` return `dailyLimit` in its place; new `getWithdrawalWindow(chainId,
-    tokenId)` returns `(dailyLimit, used)`. 234 is gone; an amount above uint64 is refunded with
-    214. A USDC withdrawal to a chain without a registered config is refunded with 247: register
-    USDC with `setBridgeToken` after the upgrade. The upgrade sets each config's `dailyLimit` to its
-    old per-withdrawal cap; set the real limit afterwards.
-  - `AckiNackiBridge`: `MAX_TRANSFER_AMOUNT`, `MAX_BRIDGE_TVL`, `maxWithdrawalAmount()` and
-    `TransferTooLarge` are gone; `setTokenLimits(tokenId, tvlCap, dailyLimit)`; `tokenInfo` returns
-    `(token, decimals, depositsEnabled, tvlCap, dailyLimit, liabilities)`; new `withdrawalWindow(tokenId)`
-    returns `(dailyLimit, used)`; `TokenListed` and `TokenLimitsSet` carry `tvlCap, dailyLimit`. The
-    constructor's `BridgeWithdrawConfig` adds `usdcTvlCap` and `usdcDailyLimit` (deploy env
-    `USDC_TVL_CAP`, `USDC_DAILY_LIMIT`, default 10,000 USDC each).
-  - `AckiNackiBridge` links a second external library, `WithdrawalWindow`.
-- `ackinacki-bridge` needs `eccBridge` 1.20.0 (`MIN_BRIDGE_VERSION` and
-  `NEWEST_KNOWN_BRIDGE_VERSION`): deposit and `withdraw` preflight refuse an older bridge, whose
-  limit getters answer in the old shape (1.18.0 and older) or whose receipt check costs other gas
-  than the CLI estimates. Upgrade the AN bridge before the CLI.
-- `contracts/ethereum` needs `@openzeppelin/contracts` 5.4.0: run `npm install` before `forge
-  build`.
-- `docker compose up` also starts `withdraw-live`: give it its own funded EOA, `env/withdraw-live.env`,
-  its directories and the Circuit 4 keys in `params/relayer/`, rerun `finalize-params.sh` and set the new
-  `PARAMS_MANIFEST_SHA256` in `daemon-live.env` and `withdraw-live.env` (`docker/README.md`).
-- `ackinacki-bridge withdraw` whose burn is already paid out (by a relayer, say) exits 0 with
-  `submit.status` `already_paid` and `submit.nullifier`, not 13. The proof is always built; the send
-  is where the payout is found.
-- `ackinacki-bridge`: `--token usdc|nackl` is required on `withdraw` and `deposit`;
-  `withdraw --token-id` and `deposit --token <address>` (`DEPOSIT_TOKEN`) are gone: add `--token usdc`
-  to scripts.
-- `ackinacki-bridge deposit --relayer-grace-s` is gone: the CLI builds the receipt proof once the block
-  is anchored; a deposit finalized by then (by a relayer, say) is not sent again and ends with exit 0
-  and `finalize: "already_finalized"`, even when its receipt proof cannot be built.
-- `ackinacki-bridge withdraw`, `relayer daemon-live` and `relayer daemon-withdraw-live` no longer take
-  `--bridge-deploy-block`, `--get-logs-chunk-blocks` and `--get-logs-pause-ms`: remove them from start
-  commands. These commands ignore `BRIDGE_DEPLOY_BLOCK`, `BRIDGE_GET_LOGS_CHUNK_BLOCKS` and
-  `BRIDGE_GET_LOGS_PAUSE_MS`; the deposit relayer and `eth-lc-relayer` still read `BRIDGE_DEPLOY_BLOCK`.
+- `ackinacki-bridge` needs `eccBridge` 1.20.0 (`MIN_BRIDGE_VERSION` and `NEWEST_KNOWN_BRIDGE_VERSION`):
+  deposit and `withdraw` preflight refuse an older bridge, shellnet's 1.19.0 included, whose receipt check
+  costs other gas than the CLI estimates. Upgrade the AN bridge before the CLI.
 - `deposit-relayer` upgrade: deposits the previous relayer put in `unprovable_deposit_ids` for the 500,000
   gas credit alone are not revisited; finish them with `prove-one` and `finalize-one` (with `--an-wallet`
   when the witness needs a wallet).
@@ -135,6 +87,81 @@ assigns it when the release is tagged.
   callback failed (they need the bridge owner, `crates/deposit-relayer-daemon/docs/operator_runbook.md`).
 - `deposit-relayer daemon`: a wallet that fails the start check, or an unreadable `AN_WALLET_KEYS` file, stops
   the whole daemon, also with `WALLET_MAX_SENDS_PER_DAY=0`; to run without a wallet, unset both `AN_WALLET` and `AN_WALLET_KEYS` (with Docker, also drop `compose.wallet.yaml`, which sets `AN_WALLET_KEYS`).
+
+### Fixes
+
+- `deposit-relayer` no longer sends `finalizeDeposit` for ever for a deposit whose recipient is its own
+  voucher's address.
+- `deposit-relayer` (`daemon`, `prove-one`) retries a receipt proof that leads to another deposit than the
+  one the RPC's logs named, instead of taking that deposit's credit for this one's.
+- `deposit-relayer finalize-one` checks the witness and the deposit's voucher before it sends, and
+  exits 0 only for a credit the voucher's callback confirms, after an external send too.
+
+## [0.10.0] – 2026-12-04
+
+### Breaking Changes
+
+- **Shellnet restarted from a new genesis on 2026-12-03 and runs on a new `AckiNackiBridge`,
+  `0xBD444F65E30A85bCd13cc4f6331Efe3BD242CD55`**, on Arbitrum Sepolia from block `334946818`, with
+  `eccBridge` 1.19.0; shellnet's `eccBridge` trusts only this bridge. Set `BRIDGE_ADDRESS`,
+  `BRIDGE_DEPLOY_BLOCK` and `FROM_BLOCK` and the Acki Nacki addresses as `README.md` lists them.
+- `EthBeaconLightClient` 1.8.1 (code hash `c1303c43…`) accepts the current Ethereum committee and its predecessor only until two hours after the period boundary; upgrade with `updateCode` and install a fresh finalized checkpoint with `reAnchorCheckpoint` before backfill.
+- `EthBeaconLightClient.submitUpdate` only advances the finalized head; recover historical blocks through `submitAncestry` from an authorized checkpoint or its proven ancestors (259: expired committee, 261: future header/signer, 262: endpoint needs a checkpoint).
+- The light client supports Ethereum mainnet (1), Sepolia (11155111) and Hoodi (560048). Other chain IDs return `ERR_UNKNOWN_L1` (260). The owner committee setters require a nonzero commitment for an eligible period (243 or 245), and an expired initialized client requires `reAnchorCheckpoint` (262).
+- Use `nextRecoveryHash` to list recovery checkpoints and `isAncestryAnchor` to check ancestry endpoints. `reAnchorCheckpoint` emits `CheckpointReAnchored` (708). `reAnchorsApplied` counts owner bootstrap, committee changes and checkpoint recovery.
+- `eccBridge` 1.19.0 (code hash `46def3aa…`) embeds the updated light-client deployment layout: upgrade it and call `setLightClientCode` before deploying another light client.
+- `eth-lc-relayer` requires the matching `EthBeaconLightClient` ABI (`getTrustState`); stop the daemon to run `re-anchor-checkpoint --checkpoint <verified.json> --state-dir <state>`, then restart it to recover pending block spans.
+- NACKL (ECC id `1`) crosses the bridge (`docs/NACKL-bridge-extension.md`): redeploy
+  `AckiNackiBridge` and upgrade `eccBridge`, `relayer`, `deposit-relayer` and `ackinacki-bridge`
+  together.
+- `eccBridge` 1.19.0, code hash `46def3aa…`, with `DepositVoucher` 1.6.0 and the 1.8.1 light
+  clients: upgrade a 1.17.0 or 1.18.0 bridge with `updateCode` and the 1.6.0 voucher code in
+  `userCell`. That moves every voucher address: finish the old EVM bridge's deposits first, and
+  afterwards trust only the new EVM bridge.
+- `AckiNackiBridge` links the external library `NacklMint`: deploy with `forge script --broadcast`.
+- `AckiNackiBridge` storage: `TokenInfo` is three words (`token`/`decimals`/`depositsEnabled`,
+  `tvlCap`, `liabilities`); `_nackl` takes slots 19–20 and `_withdrawalWindows` slot 21.
+- Bridge limits (gosh-sh/bridge-audit#161): no per-transfer limit on either side; the owner sets
+  TVL where the token is locked and a rolling 24-hour withdrawal limit on both sides; over a limit
+  the transfer is refused, never queued.
+  - `eccBridge`: `setBridgeToken(chainId, evmToken, tokenId, maxTvl, dailyLimit, depositsEnabled)`
+    replaces `maxTransfer` with `dailyLimit`; `getTokenDepositConfig`, `getTokenWithdrawalConfig`
+    and `getDepositLimits` return `dailyLimit` in its place; new `getWithdrawalWindow(chainId,
+    tokenId)` returns `(dailyLimit, used)`. 234 is gone; an amount above uint64 is refunded with
+    214. A USDC withdrawal to a chain without a registered config is refunded with 247: register
+    USDC with `setBridgeToken` after the upgrade. The upgrade sets each config's `dailyLimit` to its
+    old per-withdrawal cap; set the real limit afterwards.
+  - `AckiNackiBridge`: `MAX_TRANSFER_AMOUNT`, `MAX_BRIDGE_TVL`, `maxWithdrawalAmount()` and
+    `TransferTooLarge` are gone; `setTokenLimits(tokenId, tvlCap, dailyLimit)`; `tokenInfo` returns
+    `(token, decimals, depositsEnabled, tvlCap, dailyLimit, liabilities)`; new `withdrawalWindow(tokenId)`
+    returns `(dailyLimit, used)`; `TokenListed` and `TokenLimitsSet` carry `tvlCap, dailyLimit`. The
+    constructor's `BridgeWithdrawConfig` adds `usdcTvlCap` and `usdcDailyLimit` (deploy env
+    `USDC_TVL_CAP`, `USDC_DAILY_LIMIT`, default 10,000 USDC each).
+  - `AckiNackiBridge` links a second external library, `WithdrawalWindow`.
+- `ackinacki-bridge` needs `eccBridge` 1.19.0 (`MIN_BRIDGE_VERSION` and
+  `NEWEST_KNOWN_BRIDGE_VERSION`): deposit and `withdraw` preflight refuse a 1.18.0 or older bridge,
+  whose limit getters answer in the old shape. Upgrade the AN bridge before the CLI.
+- `contracts/ethereum` needs `@openzeppelin/contracts` 5.4.0: run `npm install` before `forge
+  build`.
+- `docker compose up` also starts `withdraw-live`: give it its own funded EOA, `env/withdraw-live.env`,
+  its directories and the Circuit 4 keys in `params/relayer/`, rerun `finalize-params.sh` and set the new
+  `PARAMS_MANIFEST_SHA256` in `daemon-live.env` and `withdraw-live.env` (`docker/README.md`).
+- `ackinacki-bridge withdraw` whose burn is already paid out (by a relayer, say) exits 0 with
+  `submit.status` `already_paid` and `submit.nullifier`, not 13. The proof is always built; the send
+  is where the payout is found.
+- `ackinacki-bridge`: `--token usdc|nackl` is required on `withdraw` and `deposit`;
+  `withdraw --token-id` and `deposit --token <address>` (`DEPOSIT_TOKEN`) are gone: add `--token usdc`
+  to scripts.
+- `ackinacki-bridge deposit --relayer-grace-s` is gone: the CLI builds the receipt proof once the block
+  is anchored; a deposit finalized by then (by a relayer, say) is not sent again and ends with exit 0
+  and `finalize: "already_finalized"`, even when its receipt proof cannot be built.
+- `ackinacki-bridge withdraw`, `relayer daemon-live` and `relayer daemon-withdraw-live` no longer take
+  `--bridge-deploy-block`, `--get-logs-chunk-blocks` and `--get-logs-pause-ms`: remove them from start
+  commands. These commands ignore `BRIDGE_DEPLOY_BLOCK`, `BRIDGE_GET_LOGS_CHUNK_BLOCKS` and
+  `BRIDGE_GET_LOGS_PAUSE_MS`; the deposit relayer and `eth-lc-relayer` still read `BRIDGE_DEPLOY_BLOCK`.
+
+### New / Improvements
+
 - `eccBridge`: `setBridgeToken` accepts NACKL (id `1`).
 - `eccBridge`: a NACKL `initiateWithdrawal` locks the NACKL on the bridge
   (`getNacklLockedTo(chainId, evmBridge)`), refunded when the chain's locked NACKL would pass the
@@ -236,12 +263,11 @@ assigns it when the release is tagged.
 
 ### Fixes
 
-- `deposit-relayer` no longer sends `finalizeDeposit` for ever for a deposit whose recipient is its own
-  voucher's address.
-- `deposit-relayer` (`daemon`, `prove-one`) retries a receipt proof that leads to another deposit than the
-  one the RPC's logs named, instead of taking that deposit's credit for this one's.
-- `deposit-relayer finalize-one` checks the witness and the deposit's voucher before it sends, and
-  exits 0 only for a credit the voucher's callback confirms, after an external send too.
+- `AckiNackiBridge.withdrawByProof` refuses a `pub.amount` above `type(uint64).max` with the new
+  `WithdrawalAmountOutOfRange(uint256 amount)`, and the four `*AggregatorVerifier` adapters refuse
+  calldata with an instance word at or above the BN254 scalar field order: redeploy the bridge and
+  its adapters (the Yul verifiers and verification keys are unchanged) and upgrade `relayer`, which
+  parks a proof refused with the new error.
 - The `bridge-cli` image ships `BridgeWithdrawalAggregatorVerifier_calldata.bin`: `withdraw` from the
   image no longer stops in preflight.
 - `eth-lc-relayer` proves a checkpoint with the committee of its signature slot: a checkpoint

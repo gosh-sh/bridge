@@ -98,14 +98,11 @@ assigns it when the release is tagged.
   (`AN_WALLET_KEYS`) sends such a deposit from an `UpdateCustodianMultisigWallet` (1.x) or
   `UpdateCustodianMultisigWallet_v2` (2.x) of one custodian, paid from the wallet's balance: keep it funded. `--wallet-max-sends-per-day`
   (`WALLET_MAX_SENDS_PER_DAY`, default 20, `0` = off) and two sends per deposit cap the spending. Without a
-  wallet such a deposit waits in `wallet_deposit_ids` until the daemon starts with one. Such a deposit is
-  looked at again no sooner than 30 seconds while its send is in doubt, and 60 seconds while its voucher has
-  no callback found or a read or check before its send fails (the other waits: operator runbook §10).
-- `deposit-relayer` tells a send from the wallet that never ran by the wallet's `_timestamp`, not by its
-  history, which a node keeps only so far back. Every send counts against both caps however it ended, one
-  found never to have run too: two sends the node did not take park the deposit unless its voucher shows a
-  credit. A deposit whose second send the wallet refused is parked only once that message is past running
-  and the voucher shows none.
+  wallet such a deposit waits in `wallet_deposit_ids` until the daemon starts with one (its waits:
+  operator runbook §10).
+- `deposit-relayer` counts every send from the wallet against both caps, however it ended. A deposit is
+  parked, after its two sends or by `--skip-after-attempts`, only once its last message is past running and
+  its voucher shows no credit.
 - `deposit-relayer` `state.json` gains `wallet_deposit_ids`, `wallet_attempts`,
   `wallet_send_times_unix` and, in each entry of `outstanding_deposits`, `wallet_sends` and
   `wallet_last_refusal`: do not downgrade the relayer while a wallet attempt is
@@ -114,15 +111,15 @@ assigns it when the release is tagged.
   from any `UpdateCustodianMultisigWallet` (1.x) or `UpdateCustodianMultisigWallet_v2` (2.x) of one
   custodian, and waits up to 60 seconds for what the wallet's message led to; a non-zero exit after a
   send says whether the message may still run and, if it may, not to run the command again before the
-  unix time it names (operator runbook §10). `prove-one` writes the witness of such a deposit and prints the value the wallet attaches.
-- `deposit-relayer` (the wallet path and `finalize-one`) judges an existing voucher by the callback of its
-  latest deploy: a voucher the bridge released because it could not pay the deposit (241, 236) is not a
-  credit; the daemon waits and sends again once the voucher is gone, and `finalize-one` exits non-zero.
-  The daemon reads the voucher before it sets a deposit aside for a wallet or holds it at the daily cap,
-  so a failed callback parks the deposit for the bridge owner (`needs_owner`).
-- `deposit-relayer daemon`: a wallet that cannot run anything (no code, frozen or deleted, suspended) is
-  logged as an error and the deposit is looked at again every 5 minutes; a wallet call over the
-  executor's cell limit makes the deposit `unprovable`.
+  unix time it names (operator runbook §10). A deposit an external message carries is sent that way, and
+  the wallet is not checked. `prove-one` writes the witness of such a deposit and prints the value the
+  wallet attaches.
+- `deposit-relayer` (the wallet path and `finalize-one`): a voucher the AN bridge released because it could
+  not pay the deposit (241, 236) is not a credit, and the daemon sends the deposit again once the voucher is
+  gone; a voucher whose callback failed parks the deposit for the bridge owner (`needs_owner`).
+- `deposit-relayer daemon`: a wallet that cannot send the call (no code, frozen or deleted, suspended, or
+  its own code refuses it) or a bridge that runs nothing is logged as an error, and the deposit is looked
+  at again every 5 minutes; a call over the executor's cell limit makes the deposit `unprovable`.
 - `deposit-relayer`: the text for the bridge owner after a failed voucher callback names
   `mintAndSendBridged` for USDC only; a NACKL deposit has no recovery mint in this version (operator
   runbook §11).
@@ -237,12 +234,10 @@ assigns it when the release is tagged.
 
 ### Fixes
 
-- `deposit-relayer` tells a voucher's payout from its release by the event the AN bridge emits in the
-  callback (`DepositFinalized`, `DepositRefused`), not by where the callback's messages go: a deposit whose
-  recipient is its own voucher's address is no longer taken for released and sent again for ever.
-- `deposit-relayer` (`daemon`, `prove-one`) builds nothing from a receipt proof whose `Deposit` log is
-  another deposit than the one the RPC's logs named, and retries it: a credit of the other deposit is no
-  longer taken for this one's.
+- `deposit-relayer` no longer sends `finalizeDeposit` for ever for a deposit whose recipient is its own
+  voucher's address.
+- `deposit-relayer` (`daemon`, `prove-one`) retries a receipt proof that leads to another deposit than the
+  one the RPC's logs named, instead of taking that deposit's credit for this one's.
 - `deposit-relayer finalize-one` checks the witness and the deposit's voucher before it sends, and
   exits 0 only for a credit the voucher's callback confirms, after an external send too.
 - The `bridge-cli` image ships `BridgeWithdrawalAggregatorVerifier_calldata.bin`: `withdraw` from the

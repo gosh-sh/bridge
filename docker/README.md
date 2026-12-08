@@ -225,7 +225,8 @@ from the operator's wallet, paid for by the wallet. Without a wallet the deposit
    `compose.wallet.yaml` from `COMPOSE_FILE` and from the `-f` options, and unset `AN_WALLET` in the env
    file: `AN_WALLET_KEYS` without `AN_WALLET` is refused.
 
-The daemon checks the wallet at start (active, version 2, one custodian, the key given) and exits
+The daemon checks the wallet at start (active, an `UpdateCustodianMultisigWallet` 1.x or 2.x, one
+custodian, the key given) and exits
 with the reason if it fails. The runbook has the caps, the waits and what to do with a deposit that
 cannot be sent (`crates/deposit-relayer-daemon/docs/operator_runbook.md`).
 

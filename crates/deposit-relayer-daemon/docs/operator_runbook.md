@@ -9,7 +9,7 @@ section 1 and sections 5, 6 and 8 retain their original verification against
 `6f5de05c5f21e9938fae00b99ec925e2b4e81087` rather than a fresh verification.
 
 Sections 10 and 11 (the wallet path and the recovery mint) are checked against base commit
-`f55659c89417680fb37e03f6142a329cbaaf3c06` plus this change, pending a merge-commit stamp after merge:
+`78485861f965a23bca2ae3ccb2a11e94964f17ec` plus this change, pending a merge-commit stamp after merge:
 `crates/deposit-relayer-daemon/src/`, `crates/deposit-receipt/src/lib.rs` and
 `contracts/an/exchange/eccBridge.sol`.
 
@@ -126,7 +126,10 @@ A stuck deposit no longer holds every later user. What gets the stuck one moving
    parked; run finalize-one manually`. Anchor waits, pending submits (§4) and
    "deposit not made yet" do not count toward N. Pending still goes into
    `outstanding_deposits` with backoff, so
-   a paused lane does not hold later ids and does not walk those ids toward parking.
+   a paused lane does not hold later ids and does not walk those ids toward parking. A send from the
+   operator's wallet that the wallet refused counts too, but its message may still run until it expires:
+   such a deposit is parked only once the message is past running and its voucher, read first, shows no
+   credit (§10).
 3. **By hand**, finish a parked deposit:
 
    ```bash
@@ -466,9 +469,11 @@ fails. A wallet that fails the check, or a key file that cannot be read, stops t
 wallet path, and it does so with `WALLET_MAX_SENDS_PER_DAY=0` too. To run without a wallet, unset both `AN_WALLET` and
 `AN_WALLET_KEYS`; with Docker, also drop `compose.wallet.yaml` (from the `-f` options or from `COMPOSE_FILE`),
 because it sets `AN_WALLET_KEYS`, and `AN_WALLET_KEYS` without `AN_WALLET` is refused. The deposit's own send is judged by a local run on the wallet's current state first; one that would fail
-is not sent. A wallet too short for the value and the fees waits 60 seconds; a wallet that cannot run anything
-(no code, frozen or deleted, suspended) waits 5 minutes and says so; a call whose cell tree is over the
-executor's limit can never go out, and the deposit is recorded as `unprovable`.
+is not sent. A wallet too short for the value and the fees waits 60 seconds. A wallet that cannot run anything
+(no code, frozen or deleted, suspended) or whose own code refuses the call (a key that is not its custodian's,
+for example), and a bridge that runs nothing, wait 5 minutes and are logged as errors; none of them counts as
+a failed attempt. A call whose cell tree is over the executor's limit, on the bridge or on the wallet, can
+never go out, and the deposit is recorded as `unprovable`.
 
 **Caps.** At most `WALLET_MAX_SENDS_PER_DAY` sends in any 24 hours (default 20), and at most 2 per deposit.
 At the daily cap a deposit's voucher is read first (an existing one decides, as below), and a deposit with
@@ -483,7 +488,8 @@ so the send is looked up by its message id, like a send in doubt, and closed onc
 confirmed never to have run. Two sends the node did not take therefore use the deposit's two up, and it is
 parked unless its voucher shows a credit. After a refusal the next send for the deposit waits for the message's
 expiry plus 60 seconds, because such a message can still run until it expires (the node can run it again, and
-the SDK may have delivered it more than once). After a send confirmed never to have run the wait is 60 seconds.
+the SDK may have delivered it more than once). A send whose wallet transaction the index shows aborted sent
+nothing and is handled the same way. After a send confirmed never to have run the wait is 60 seconds.
 `finalize-one` says when it is safe to run again.
 
 Every wait below is a floor on the deposit's own retry time: nothing is read or built for the deposit before
@@ -494,9 +500,9 @@ has, the later one holds. The floor is saved in the state file, so a restart kee
 | The deposit | Looked at again no sooner than |
 |---|---|
 | at the daily cap | 5 minutes (`DAILY_CAP_WAIT_SECS`) |
-| the wallet is short: the local run of its message fails | 60 seconds (`WALLET_SHORT_WAIT_SECS`) |
-| the wallet cannot run anything: it has no code, is frozen or deleted, or is suspended (logged as an error; a top-up does not fix it) | 5 minutes (`WALLET_UNUSABLE_WAIT_SECS`) |
-| its send was refused by the wallet | the message's expiry plus 60 seconds (`PAST_EXPIRY_SECS`) |
+| the wallet is short: the local run of its message shows it cannot pay for the message, its gas or the value it sends | 60 seconds (`WALLET_SHORT_WAIT_SECS`) |
+| the wallet cannot run anything (no code, frozen or deleted, suspended) or its own code refuses the call, or the bridge cannot run anything (logged as an error; a top-up does not fix it) | 5 minutes (`UNUSABLE_WAIT_SECS`) |
+| its send was refused by the wallet, or its wallet transaction shows aborted | the message's expiry plus 60 seconds (`PAST_EXPIRY_SECS`) |
 | its recorded send is still in doubt (a send the node did not take is one), or reading what it led to failed | 30 seconds (`IN_DOUBT_WAIT_SECS`) |
 | its send was confirmed never to have run; at its second send, before its voucher decides whether it is parked | 60 seconds (`NO_VERDICT_WAIT_SECS`) |
 | its voucher exists and the callback is not found or released the voucher, its voucher could not be read, or the checks before a send could not run (a read or the signing failed, or a message signed anew still expires too soon) | 60 seconds (`NO_VERDICT_WAIT_SECS`) |
@@ -538,14 +544,18 @@ queues it again.
 
 **What an existing voucher means.** Before a send, and in `finalize-one`, the deposit's voucher is read. A
 voucher alone is not a credit: its callback is read as well, the one of the voucher's latest deploy, found by
-reading the voucher's transactions back from the newest and no further. The bridge deletes a voucher it
+reading the voucher's transactions back from the newest and no further, at most 10 000 of them (200 pages,
+`MAX_DEPLOY_PAGES`): a deploy further back is a failed read, and the deposit waits. The bridge deletes a voucher it
 releases, and a later `finalizeDeposit` deploys it at the same address again, so only the latest deploy speaks
 for the voucher there now. Whether a callback that succeeded paid the deposit or released the voucher is read
 from the event the bridge emitted in it, `DepositFinalized` or `DepositRefused`, not from where its messages
 went: a deposit may name its own voucher's address as its recipient. Four results:
 
 1. *Credited*: the callback succeeded and paid the deposit. `finalize-one` exits 0 and prints that the deposit
-   is credited.
+   is credited once the AN bridge accepts the witness's block (`isAcceptedBlockHash`): only that ties the
+   credit to the deposit the file holds. If the bridge no longer accepts the block, as for an old deposit, it
+   exits non-zero, and the callback that paid is what shows the credit; for a recent deposit, make the witness
+   again with `prove-one`. A failed read of the block exits non-zero too: run it again later.
 2. *The callback failed*: nothing was paid and a new `finalizeDeposit` cannot pay. The deposit needs the
    bridge owner (§11); `finalize-one` exits non-zero and prints the text for the owner, and the daemon parks the
    deposit (`needs_owner`).
@@ -574,7 +584,8 @@ deposit-relayer finalize-one --bundle-dir ./bundle-<N> --an-graphql-url "$AN_GRA
 
 `prove-one` writes the witness (it refuses only a deposit over one transaction's gas) and prints the value the
 wallet attaches. `--an-wallet` and `--an-wallet-keys` are command-line options of `finalize-one` only; it reads
-no environment variable for them. `finalize-one` checks the witness before it reads anything from Acki
+no environment variable for them. A deposit an external message carries is sent that way: the wallet given is
+neither checked nor used. `finalize-one` checks the witness before it reads anything from Acki
 Nacki, then the voucher, then the message's size; it sends once, records nothing between runs, and exits 0
 only for a confirmed credit. The deposit's block must already be accepted by the AN bridge (exit 224
 otherwise). A credit by an external message is confirmed by reading the voucher's callback strictly after
@@ -587,8 +598,7 @@ seconds (`AnSubmitConfig::confirm_timeout_secs`), looking every 2 seconds (`SETT
 nothing more. Every end after a send but a confirmed credit is non-zero. Most are final for that message, and
 the error says what follows: the bridge refused the call (its code, §5); the voucher was not deployed; the
 bridge released the voucher because it cannot pay the deposit yet (run again once it can); the voucher's
-callback failed (the text for the owner, §11); the message was confirmed never to have run, or is past running
-with its fate unknown (run again: the next run reads the voucher first). Two leave the message's outcome open:
+callback failed (the text for the owner, §11). Two leave the message's outcome open:
 
 - *The wallet sent the message, and what it led to is not settled.* The wallet's transaction shows, so the
   message ran and is on its way through the bridge and the voucher, but within the wait its outcome stayed out

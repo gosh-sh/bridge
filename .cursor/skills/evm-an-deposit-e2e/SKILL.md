@@ -76,17 +76,17 @@ table of `crates/deposit-receipt/src/tests.rs`):
 
 | Receipt | Proof nodes | Header and proof bytes | Gas |
 |---|---|---|---|
-| deposit alone, block of 40 transactions | 3 | 1,825 | 93,029 |
-| deposit alone, block of 3,000 transactions | 3 | 1,986 | 93,198 |
-| deposit alone, last of 3,000 transactions | 7 | 2,656 | 148,369 |
-| 60 transfers before the `Deposit`, block of 40 | 3 | 11,246 | 247,338 |
-| 150 transfers before the `Deposit`, block of 40 | 3 | 25,376 | 477,079 |
+| deposit alone, block of 40 transactions | 3 | 1,825 | 92,568 |
+| deposit alone, block of 3,000 transactions | 3 | 1,986 | 92,737 |
+| deposit alone, last of 3,000 transactions | 7 | 2,656 | 147,908 |
+| 60 transfers before the `Deposit`, block of 40 | 3 | 11,246 | 246,877 |
+| 150 transfers before the `Deposit`, block of 40 | 3 | 25,376 | 476,618 |
 
 `DepositWitness::estimated_gas` in `crates/deposit-receipt` (`55,600 + 14,000` per proof node `+ 5`
 per byte `+ 1,840` per `logIndex`) is kept above every measurement. It sorts a deposit three ways
 (`GasPath`): up to 500,000 gas, one external message (149 transfers of 157 bytes before the
 `Deposit` by the estimate, 126 at the end of a large block); up to 10,000,000, a message from the
-operator's wallet (`UpdateCustodianMultisigWallet_v2`, `deposit-relayer daemon --an-wallet` or
+operator's wallet (`UpdateCustodianMultisigWallet` 1.x or 2.x, `deposit-relayer daemon --an-wallet` or
 `finalize-one --an-wallet`; the CLI has none and ends at exit 35); over that, none. A message of
 over `MAX_MESSAGE_BASE64` (64,916) base64 characters does not fit one request to the node, which
 reads at most 64 KiB; for the wallet path that is the binding limit (about 260 transfers of 157

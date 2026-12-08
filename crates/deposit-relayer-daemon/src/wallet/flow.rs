@@ -87,8 +87,21 @@ pub async fn prepare(
     let value = witness.wallet_value();
     let bridge = io.dry_run_bridge(witness, value).await?;
     if !bridge.ok {
-        return Ok(Prepared::BridgeRefused {
-            exit_code: bridge.exit_code,
+        return Ok(match bridge.refusal {
+            Some(Refusal::TooLarge) => Prepared::TooLarge {
+                reason: "the bridge's finalizeDeposit call is over the executor's cell limit when \
+                         run on the bridge, so no message can carry it"
+                    .to_owned(),
+            },
+            Some(Refusal::AccountState(state)) => Prepared::BridgeUnusable {
+                reason: format!(
+                    "the bridge {state}, so it runs no call; that takes the bridge owner, and \
+                     nothing is sent from the wallet until the bridge runs again"
+                ),
+            },
+            Some(Refusal::NoFunds) | None => Prepared::BridgeRefused {
+                exit_code: bridge.exit_code,
+            },
         });
     }
     sign_checked(io, witness, value).await
@@ -96,11 +109,11 @@ pub async fn prepare(
 
 /// Steps 3 to 5 of [`prepare`]: the wallet's call signed with `value`
 /// attached, then its length and its local run on the wallet checked. The
-/// answer is [`Prepared::Ready`], [`Prepared::TooLarge`] or
-/// [`Prepared::WalletShort`]. On its own it signs anew a message that was
-/// recorded but not sent yet and has too little time left before it expires;
-/// the voucher and the bridge's local run were checked for the message it
-/// replaces.
+/// answer is [`Prepared::Ready`], [`Prepared::TooLarge`],
+/// [`Prepared::WalletShort`] or [`Prepared::WalletUnusable`]. On its own it
+/// signs anew a message that was recorded but not sent yet and has too little
+/// time left before it expires; the voucher and the bridge's local run were
+/// checked for the message it replaces.
 pub async fn sign_checked(
     io: &dyn WalletIo,
     witness: &DepositWitness,
@@ -127,11 +140,22 @@ pub async fn sign_checked(
                     io.wallet()
                 ),
             },
-            None => Prepared::WalletShort {
+            Some(Refusal::NoFunds) => Prepared::WalletShort {
                 reason: format!(
-                    "the signed call fails when run on the wallet's current state \
-                     (exit_code={:?}); it attaches {value} nano-shell and the wallet pays the \
-                     fees on top: check the wallet's balance and its SHELL reserve",
+                    "the wallet {} cannot pay for the signed call on its current state \
+                     (exit_code={:?}); it attaches {value} nano-shell and pays the fees on top: \
+                     top up its balance, and a 2.x wallet's SHELL reserve",
+                    io.wallet(),
+                    wallet.exit_code
+                ),
+            },
+            None => Prepared::WalletUnusable {
+                reason: format!(
+                    "the wallet {} refuses the signed call on its current state (exit_code={:?}), \
+                     and topping it up does not change that: check that --an-wallet-keys holds \
+                     the key of its custodian and that the wallet is an \
+                     UpdateCustodianMultisigWallet of one custodian",
+                    io.wallet(),
                     wallet.exit_code
                 ),
             },
@@ -335,11 +359,13 @@ enum Seen {
 /// Reconciles a saved attempt, after a restart or while its outcome is in
 /// doubt, with a reader alone: no signed message and no keys. The wallet's
 /// transaction is looked for in the history of the wallet saved with the
-/// attempt. Found, it goes to [`after_wallet_tx`]; the node puts no aborted
-/// transaction of an external message in a block, so a transaction found is
-/// one the wallet completed. Not found, the attempt stays in doubt unless its
-/// absence is confirmed: the message's expiry alone proves nothing, since the
-/// wallet may have run it before then and the index may not show it yet.
+/// attempt. Found, it goes to [`after_wallet_tx`]. The node puts no aborted
+/// transaction of an external message in a block today; one found aborted all
+/// the same sent nothing, and the send ends as one the wallet refused
+/// ([`AttemptFate::WalletRefused`]). Not found, the attempt stays in doubt
+/// unless its absence is confirmed: the message's expiry alone proves nothing,
+/// since the wallet may have run it before then and the index may not show it
+/// yet.
 ///
 /// The index can lack a transaction for good. Where the attempt would stay
 /// in doubt because the wallet's transaction, the bridge's, or the voucher's
@@ -369,7 +395,18 @@ pub async fn resolve(
         .wallet_tx(&attempt.wallet, &attempt.message_id, history_since(attempt))
         .await?
     {
-        Some(wallet_tx) => match read_after_wallet_tx(io, id, &wallet_tx).await? {
+        // An aborted transaction sent the bridge nothing: the wallet refused
+        // the call, as a refusal in the node's answer says.
+        Some(wallet_tx) if wallet_tx.aborted => {
+            return Ok(AttemptFate::WalletRefused {
+                reason: format!(
+                    "the wallet's transaction {} of message {} aborted, so it sent nothing",
+                    hex::encode(wallet_tx.hash),
+                    attempt.message_id
+                ),
+            })
+        },
+        Some(wallet_tx) => match read_after_wallet_tx(io, id, &wallet_tx.hash).await? {
             Followed::Fate(fate) => return Ok(fate),
             Followed::NotVisible(reason) => (reason, false),
         },
@@ -383,12 +420,11 @@ pub async fn resolve(
                 ),
                 false,
             ),
-            Absence::Unknown => (
+            Absence::Unknown(why) => (
                 format!(
                     "message {} of wallet {} is not in this node's index and is past running, and \
-                     the wallet's state cannot tell whether it ran (its _timestamp is at or past \
-                     the message's time, or no time was recorded with the send); the send is \
-                     counted as spent",
+                     the wallet's state cannot tell whether it ran ({why}); the send is counted \
+                     as spent",
                     attempt.message_id, attempt.wallet
                 ),
                 true,

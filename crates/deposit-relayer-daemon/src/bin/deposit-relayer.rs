@@ -596,8 +596,9 @@ async fn finalize_one(bundle_dir: PathBuf, an_cfg: AnConfig) -> anyhow::Result<(
     Ok(())
 }
 
-/// The reader and, when it is given, the wallet, named and checked, then
-/// [`manual::finalize_one`].
+/// The reader and, when it is given and the deposit needs it, the wallet,
+/// named and checked, then [`manual::finalize_one`]. A deposit that does not
+/// need a wallet is not held back by one that is given and could not send.
 async fn send_one<C: IAckiNacki + 'static>(
     witness: &DepositWitness,
     client: Arc<C>,
@@ -605,15 +606,24 @@ async fn send_one<C: IAckiNacki + 'static>(
     external: manual::External<'_>,
 ) -> anyhow::Result<manual::FinalizeOneOutcome> {
     let (reader, io) = build_paid_path(client, an_cfg)?;
-    if let Some(io) = &io {
-        if witness.needs_wallet() {
+    let io = match io {
+        Some(io) if !witness.needs_wallet() => {
             info!(
                 wallet = %io.wallet(),
-                value_nano_shell = witness.wallet_value(),
-                "finalize-one sends from this wallet, attaching this value, unless the deposit's \
-                 voucher or the checks before a send stop it",
+                gas_path = ?witness.gas_path(),
+                "the deposit is not one a wallet sends: the wallet is neither checked nor used",
             );
-        }
+            None
+        },
+        io => io,
+    };
+    if let Some(io) = &io {
+        info!(
+            wallet = %io.wallet(),
+            value_nano_shell = witness.wallet_value(),
+            "finalize-one sends from this wallet, attaching this value, unless the deposit's \
+             voucher or the checks before a send stop it",
+        );
         io.check_wallet().await?;
         info!(
             wallet = %io.wallet(),
@@ -1451,7 +1461,8 @@ mod tests {
             _: &str,
             _: &str,
             _: u64,
-        ) -> Result<Option<TxHash>, deposit_relayer_daemon::RelayerError> {
+        ) -> Result<Option<deposit_relayer_daemon::WalletTx>, deposit_relayer_daemon::RelayerError>
+        {
             Err(deposit_relayer_daemon::RelayerError::other(
                 "not to be asked",
             ))
@@ -1529,6 +1540,12 @@ mod tests {
     /// A deposit after 250 transfers in its receipt, in a block of its own:
     /// it verifies, and only a wallet can send it.
     fn wallet_path_witness() -> deposit_relayer_daemon::DepositWitness {
+        witness_after(250)
+    }
+
+    /// A deposit after `transfers` transfers in its receipt, in a block of its
+    /// own.
+    fn witness_after(transfers: usize) -> deposit_relayer_daemon::DepositWitness {
         use alloy::primitives::{keccak256, Bloom, U64};
         use deposit_receipt::{receipt_proof, RpcLog, RpcReceipt, DEPOSIT_TOPIC0};
 
@@ -1550,7 +1567,7 @@ mod tests {
                 .concat()
                 .into(),
         };
-        let mut logs = vec![transfer.clone(); 250];
+        let mut logs = vec![transfer.clone(); transfers];
         logs.push(deposit);
         let receipt = |logs: Vec<RpcLog>| {
             RpcReceipt {
@@ -1589,7 +1606,7 @@ mod tests {
             header: header.into(),
             tx_index: 5,
             receipt_proof,
-            log_index: 250,
+            log_index: u16::try_from(transfers).unwrap(),
         }
     }
 
@@ -1986,6 +2003,42 @@ mod tests {
             "still open"
         );
         assert!(!submitter.calls().contains(&"submit"));
+    }
+
+    /// `finalize-one --an-wallet` for a deposit an external message carries
+    /// neither checks nor uses the wallet: one that could not send does not
+    /// stop the external send.
+    #[tokio::test]
+    async fn finalize_one_sends_an_external_deposit_whatever_the_wallet_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let account = "dd".repeat(32);
+        let keys = keys_file(dir.path());
+        let mut extra = SIGNER.to_vec();
+        let address = wallet(&account);
+        extra.extend_from_slice(&[
+            "--an-wallet",
+            &address,
+            "--an-wallet-keys",
+            keys.to_str().unwrap(),
+        ]);
+        let cfg = finalize_one_parse(&extra).unwrap();
+        let client = Arc::new(MockAckiNacki::new());
+        client.set_account(&account, acki_nacki_interface::AccountInfo {
+            active: false,
+            code_hash: None,
+            data: None,
+        });
+        let w = witness_after(0);
+        assert_eq!(w.gas_path(), deposit_receipt::GasPath::External);
+        let external = Recorded::default();
+        let got = send_one(&w, client, &cfg, manual::External::Sender(&external)).await;
+        let err = got.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(!err.contains("not active"), "{err}");
+        assert!(
+            external.0.lock().unwrap().contains(&"submit"),
+            "{:?}: {err}",
+            external.0.lock().unwrap()
+        );
     }
 
     #[tokio::test]

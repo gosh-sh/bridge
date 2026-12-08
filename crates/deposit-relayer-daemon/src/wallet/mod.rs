@@ -79,10 +79,11 @@ pub enum Absence {
     /// wallet's `_timestamp` is below the message's time.
     Confirmed,
     /// Past its expiry, the wallet's state cannot tell whether the message
-    /// ran: its `_timestamp` is at or past the message's time (this message
-    /// or a later one ran), the attempt has no time recorded, or the wallet's
-    /// state is missing or not one that can be read.
-    Unknown,
+    /// ran, for the reason given: its `_timestamp` is at or past the
+    /// message's time (this message or a later one ran), the attempt has no
+    /// time recorded, or the wallet's state is missing or not one that can be
+    /// read.
+    Unknown(&'static str),
 }
 
 /// A local run of a message on an account's current state. What the run
@@ -96,9 +97,9 @@ pub struct LocalRun {
     /// The run's exit code. With `ok: false`, the code it failed with
     /// whenever there is one.
     pub exit_code: Option<i32>,
-    /// With `ok: false`, what stopped the message other than the run itself,
-    /// when the executor said; `None` for a run that failed, or an account
-    /// too short for it.
+    /// With `ok: false`, what stopped the message other than the contract's
+    /// own code, when the run shows it; `None` for a run that the contract
+    /// failed.
     pub refusal: Option<Refusal>,
 }
 
@@ -112,6 +113,10 @@ pub enum Refusal {
     /// The message's cell tree is over the executor's limit: no run of it can
     /// succeed.
     TooLarge,
+    /// The account cannot pay for the message: too little balance to import
+    /// it or to pay for its gas, gas run out, or too little left to send the
+    /// value it sends.
+    NoFunds,
 }
 
 /// The node's answer to `send_message`, one of four kinds.
@@ -244,12 +249,16 @@ pub enum Prepared {
     /// The signed message is longer than a node takes, or its cell tree is
     /// over the executor's limit when run on the wallet.
     TooLarge { reason: String },
-    /// The wallet's local run of the signed message failed: the wallet is too
-    /// short for the value and the fees, or its call failed otherwise.
+    /// The wallet cannot pay for the signed message on its current state: the
+    /// value it attaches and the fees.
     WalletShort { reason: String },
-    /// The wallet cannot run anything in its state: no code, frozen or
-    /// deleted, or suspended. A top-up of its balance does not fix that.
+    /// The wallet cannot send the call, and a top-up of its balance does not
+    /// change that: it cannot run anything in its state (no code, frozen or
+    /// deleted, suspended), or its own code refuses the call.
     WalletUnusable { reason: String },
+    /// The bridge cannot run anything in its state: no code, frozen or
+    /// deleted, or suspended. That takes the bridge owner, not this deposit.
+    BridgeUnusable { reason: String },
 }
 
 /// The bridge's USDC currency.
@@ -289,6 +298,16 @@ pub struct Callback {
     pub outcome: CallbackOutcome,
     /// Decoded from the callback message's body.
     pub details: RecoveryDetails,
+}
+
+/// The wallet's transaction that took a recorded message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WalletTx {
+    /// The wallet transaction's hash.
+    pub hash: TxHash,
+    /// The transaction was aborted: it sent nothing, and the wallet's state
+    /// is as it was before it.
+    pub aborted: bool,
 }
 
 /// The bridge transaction that took the wallet's internal message.
@@ -362,13 +381,14 @@ pub trait WalletRead: Send + Sync {
     /// This is the path after a restart: only the address and the id saved
     /// with the attempt are at hand. `wallet` is that saved address, not the
     /// configured wallet. The history is read back to `since_unix`
-    /// ([`history_since`]), not from the wallet's first transaction.
+    /// ([`history_since`]), not from the wallet's first transaction. The
+    /// transaction comes with whether it aborted, as the read reports it.
     async fn wallet_tx(
         &self,
         wallet: &str,
         message_id: &str,
         since_unix: u64,
-    ) -> Result<Option<TxHash>, RelayerError>;
+    ) -> Result<Option<WalletTx>, RelayerError>;
 
     /// The bridge transaction that took the internal message `wallet_tx` sent
     /// to the bridge. `Ok(None)`: the bridge's transaction for that message is
@@ -441,7 +461,7 @@ pub trait WalletIo: WalletRead {
 
     /// Runs the signed message locally on the wallet account's current state,
     /// as the whole transaction it would be: compute phase, action phase and
-    /// fees, the wallet's top-up from its SHELL reserve included. A compute
+    /// fees, a 2.x wallet's top-up from its SHELL reserve included. A compute
     /// phase alone does not do. A wallet whose balance is exactly the value it
     /// has to send, with no top-up, fails this run: the forwarding fee and the
     /// wallet's own execution are paid on top. `ok: true` only if the

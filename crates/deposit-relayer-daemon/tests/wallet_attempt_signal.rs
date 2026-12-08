@@ -15,7 +15,7 @@ use deposit_relayer_daemon::{
     state::WalletAttempt, Absence, BridgeTx, Callback, DepositEvent, DepositIdentity,
     DepositLogRef, DepositWitness, InMemoryDepositSource, LocalRun, MockAnSubmitter,
     MockWitnessBuilder, Relayer, RelayerConfig, RelayerError, RelayerState, SendAnswer, Settled,
-    SignedSend, TickOutcome, WalletIo, WalletRead,
+    SignedSend, TickOutcome, WalletIo, WalletRead, WalletTx,
 };
 use metrics_exporter_prometheus::PrometheusBuilder;
 use tempfile::tempdir;
@@ -40,7 +40,7 @@ impl WalletRead for UnsettledWallet {
         Ok(None)
     }
 
-    async fn wallet_tx(&self, _: &str, _: &str, _: u64) -> Result<Option<TxHash>, RelayerError> {
+    async fn wallet_tx(&self, _: &str, _: &str, _: u64) -> Result<Option<WalletTx>, RelayerError> {
         Ok(None)
     }
 

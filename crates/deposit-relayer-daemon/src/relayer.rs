@@ -911,7 +911,11 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
     }
 
     /// [`Self::record_failure`] with the deposit held until
-    /// `not_before_unix` at least, in the same save.
+    /// `not_before_unix` at least, in the same save. A deposit held past now
+    /// is not parked yet, whatever its count: only a send from the wallet that
+    /// the wallet refused holds with a failure, and its message may still run
+    /// until then. The wallet path checks the count before the deposit's next
+    /// send, once its voucher is read.
     fn record_failure_until(
         &mut self,
         deposit_id: u64,
@@ -925,25 +929,30 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
             .record_attempt_at(deposit_id, now, self.config.outstanding_backoff_secs, log);
         self.state
             .hold_outstanding_until(deposit_id, not_before_unix);
-        if let Some(limit) = self.config.skip_after_attempts {
-            if limit > 0 && self.state.outstanding_attempts(deposit_id) >= limit {
-                self.state.record_skip(deposit_id);
-                self.persist_state()?;
-                error!(
-                    deposit_id,
-                    attempts = limit,
-                    reason,
-                    parked = ?self.state.parked_deposit_ids,
-                    "deposit parked after max attempts; run finalize-one manually",
-                );
-                return Ok(Some(TickOutcome::Skipped {
-                    deposit_id,
-                    reason: reason.to_string(),
-                }));
-            }
+        if not_before_unix <= now && self.at_skip_limit(deposit_id) {
+            self.state.record_skip(deposit_id);
+            self.persist_state()?;
+            error!(
+                deposit_id,
+                attempts = self.state.outstanding_attempts(deposit_id),
+                reason,
+                parked = ?self.state.parked_deposit_ids,
+                "deposit parked after max attempts; run finalize-one manually",
+            );
+            return Ok(Some(TickOutcome::Skipped {
+                deposit_id,
+                reason: reason.to_string(),
+            }));
         }
         self.persist_state()?;
         Ok(None)
+    }
+
+    /// Whether the deposit's failed attempts reached `--skip-after-attempts`.
+    fn at_skip_limit(&self, deposit_id: u64) -> bool {
+        self.config
+            .skip_after_attempts
+            .is_some_and(|limit| limit > 0 && self.state.outstanding_attempts(deposit_id) >= limit)
     }
 }
 

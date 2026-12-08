@@ -1,7 +1,8 @@
 //! [`WalletRead`] and [`WalletIo`] over `tvm_client` and an [`IAckiNacki`]
 //! client: [`SdkWalletRead`] reads what the node's index and account states
 //! show, [`SdkWalletIo`] signs, runs locally and sends from the operator's
-//! `UpdateCustodianMultisigWallet_v2`.
+//! `UpdateCustodianMultisigWallet` (1.x) or `UpdateCustodianMultisigWallet_v2`
+//! (2.x).
 //!
 //! Each method reports what it observed and nothing it inferred. A read that
 //! fails is an `Err`; "not visible in this node's index" is never "did not
@@ -44,7 +45,7 @@ use tvm_client::{
 
 use super::{
     Absence, BridgeTx, Callback, CallbackOutcome, LocalRun, RecoveryDetails, Refusal, SendAnswer,
-    Settled, SignedSend, WalletIo, WalletRead, PAST_EXPIRY_SECS, USDC_ECC_ID,
+    Settled, SignedSend, WalletIo, WalletRead, WalletTx, PAST_EXPIRY_SECS, USDC_ECC_ID,
 };
 use crate::{
     error::RelayerError,
@@ -276,6 +277,21 @@ fn node_options() -> Result<ExecutionOptions, RelayerError> {
     })
 }
 
+/// Why [`WalletRead::absence`] cannot tell whether a message past running
+/// ran.
+const UNKNOWN_NO_TIME: &str = "no time was recorded with the send";
+const UNKNOWN_NO_STATE: &str = "the wallet's account is not active or has no data";
+const UNKNOWN_RAN_SINCE: &str =
+    "the wallet's _timestamp is at or past the message's time: this message or a later one ran";
+const UNKNOWN_UNREADABLE: &str = "the wallet's _timestamp could not be read from its data";
+
+/// `ComputeSkipReason::NoGas` as the transaction's JSON writes it
+/// (`tvm_block_json`, `serialize_compute_phase`).
+const SKIPPED_NO_GAS: i64 = 2;
+/// The compute phase's exit codes for gas run out: an external message's gas
+/// is what the account's balance buys.
+const OUT_OF_GAS: [i32; 2] = [-14, 13];
+
 fn judge_transaction(tx: &Value, judge: Judge) -> LocalRun {
     let compute = &tx["compute"];
     let compute_code = compute["exit_code"].as_i64().map(|c| c as i32);
@@ -293,17 +309,21 @@ fn judge_transaction(tx: &Value, judge: Judge) -> LocalRun {
         Some(0) | None => action_code.or(compute_code),
         code => code,
     };
+    let no_funds = compute["skipped_reason"].as_i64() == Some(SKIPPED_NO_GAS)
+        || compute_code.is_some_and(|c| OUT_OF_GAS.contains(&c))
+        || tx["action"]["no_funds"].as_bool() == Some(true);
     LocalRun {
         ok,
         exit_code,
-        refusal: None,
+        refusal: (!ok && no_funds).then_some(Refusal::NoFunds),
     }
 }
 
 /// An executor error that is the account refusing the message, as `ok:
 /// false`: a contract exception before it accepted the message (with its
-/// code), no gas, no state, a frozen or suspended account. A cell tree over
-/// the executor's limit is one too: the node records such a message as a
+/// code), too little balance to import it or no gas for it
+/// ([`Refusal::NoFunds`]), no state, a frozen or suspended account. A cell tree
+/// over the executor's limit is one too: the node records such a message as a
 /// compute phase skipped for a bad state (acki-nacki `dev @ f574d3d1`,
 /// `try_prepare_transaction` in `node/src/block/producer/builder/
 /// build_actions.rs`), so it does not run. `None` for any other error, such
@@ -316,10 +336,10 @@ fn refused_by_account(e: &ClientError) -> Option<LocalRun> {
         .and_then(Value::as_i64)
         .map(|c| c as i32);
     let code = e.code();
-    let refusal = if code == ErrorCode::ContractExecutionError as u32
-        || code == ErrorCode::LowBalance as u32
-    {
+    let refusal = if code == ErrorCode::ContractExecutionError as u32 {
         None
+    } else if code == ErrorCode::LowBalance as u32 {
+        Some(Refusal::NoFunds)
     } else if code == ErrorCode::AccountCodeMissing as u32 {
         Some(Refusal::AccountState("has no code"))
     } else if code == ErrorCode::AccountFrozenOrDeleted as u32 {
@@ -1023,7 +1043,7 @@ impl<C: IAckiNacki + 'static> WalletRead for SdkWalletRead<C> {
         wallet: &str,
         message_id: &str,
         since_unix: u64,
-    ) -> Result<Option<TxHash>, RelayerError> {
+    ) -> Result<Option<WalletTx>, RelayerError> {
         let wallet = ExtendedAddress::parse(wallet)?;
         match self.client.get_message(message_id).await {
             Ok(Some(info)) => {
@@ -1034,7 +1054,10 @@ impl<C: IAckiNacki + 'static> WalletRead for SdkWalletRead<C> {
                             info.dst
                         )));
                     }
-                    return Ok(Some(tx.tx_hash));
+                    return Ok(Some(WalletTx {
+                        hash: tx.tx_hash,
+                        aborted: tx.aborted,
+                    }));
                 }
             },
             Ok(None) => {},
@@ -1048,7 +1071,10 @@ impl<C: IAckiNacki + 'static> WalletRead for SdkWalletRead<C> {
             .transactions
             .iter()
             .find(|t| has_message(t, message_id))
-            .map(|t| t.tx_hash))
+            .map(|t| WalletTx {
+                hash: t.tx_hash,
+                aborted: t.aborted,
+            }))
     }
 
     /// The wallet transaction's internal messages, read strictly: none at
@@ -1124,7 +1150,13 @@ impl<C: IAckiNacki + 'static> WalletRead for SdkWalletRead<C> {
         let (info, index_time) = match self.client.account_state_at_index(&wallet).await {
             Ok(read) => read,
             Err(e) => {
-                debug!(wallet = %wallet, error = %e, "wallet state unreadable: nothing decided");
+                warn!(
+                    wallet = %wallet,
+                    message_id = %attempt.message_id,
+                    error = %e,
+                    "the wallet's state could not be read, so whether its message ran is not \
+                     decided yet",
+                );
                 return Ok(Absence::NotYet);
             },
         };
@@ -1132,17 +1164,17 @@ impl<C: IAckiNacki + 'static> WalletRead for SdkWalletRead<C> {
             return Ok(Absence::NotYet);
         }
         if attempt.time_ms == 0 {
-            return Ok(Absence::Unknown);
+            return Ok(Absence::Unknown(UNKNOWN_NO_TIME));
         }
         let Some(data) = info.filter(|i| i.active).and_then(|i| i.data) else {
-            return Ok(Absence::Unknown);
+            return Ok(Absence::Unknown(UNKNOWN_NO_STATE));
         };
         match wallet_timestamp(&self.ctx, &data) {
             Ok(timestamp) if timestamp < attempt.time_ms => Ok(Absence::Confirmed),
-            Ok(_) => Ok(Absence::Unknown),
+            Ok(_) => Ok(Absence::Unknown(UNKNOWN_RAN_SINCE)),
             Err(e) => {
-                debug!(wallet = %wallet, error = %e, "the wallet's _timestamp is unreadable");
-                Ok(Absence::Unknown)
+                warn!(wallet = %wallet, error = %e, "the wallet's _timestamp is unreadable");
+                Ok(Absence::Unknown(UNKNOWN_UNREADABLE))
             },
         }
     }
@@ -1348,7 +1380,7 @@ impl<C: IAckiNacki + 'static> WalletRead for SdkWalletIo<C> {
         wallet: &str,
         message_id: &str,
         since_unix: u64,
-    ) -> Result<Option<TxHash>, RelayerError> {
+    ) -> Result<Option<WalletTx>, RelayerError> {
         self.read.wallet_tx(wallet, message_id, since_unix).await
     }
 
@@ -1391,9 +1423,10 @@ impl<C: IAckiNacki + 'static> WalletIo for SdkWalletIo<C> {
     }
 
     /// `sendTransaction(dest = the bridge, value, cc = {}, bounce = true,
-    /// flags = 1, payload = the finalizeDeposit body, dapp_id = the bridge's
-    /// dapp)`, by the v2 ABI, expiring [`WALLET_MESSAGE_LIFETIME_SECS`] from
-    /// now. The id is the signed message's hash.
+    /// flags = 1, payload = the finalizeDeposit body)`, and `dapp_id = the
+    /// bridge's dapp` for a 2.x wallet, by the ABI of the wallet's version,
+    /// expiring [`WALLET_MESSAGE_LIFETIME_SECS`] from now. The id is the signed
+    /// message's hash.
     async fn sign(&self, witness: &DepositWitness, value: u64) -> Result<SignedSend, RelayerError> {
         let ctx = &self.read.ctx;
         let bridge = &self.read.bridge;
@@ -1452,8 +1485,8 @@ impl<C: IAckiNacki + 'static> WalletIo for SdkWalletIo<C> {
 
     /// The wallet's current account state from the node, and on it the
     /// signed message, as the whole transaction: the wallet's own gas, the
-    /// import and forwarding fees, its top-up from its SHELL reserve and the
-    /// transfer in its action phase.
+    /// import and forwarding fees, a 2.x wallet's top-up from its SHELL reserve
+    /// and the transfer in its action phase.
     async fn dry_run_wallet(&self, msg: &SignedSend) -> Result<LocalRun, RelayerError> {
         let boc = self.node.account_boc(&self.wallet).await?;
         run_locally(&self.read.ctx, &boc, &msg.boc_base64, Judge::Transaction).await

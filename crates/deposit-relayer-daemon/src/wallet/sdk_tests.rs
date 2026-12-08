@@ -431,7 +431,7 @@ fn a_refusal_of_the_local_run_names_its_cause() {
     };
     for (code, refusal) in [
         (ErrorCode::ContractExecutionError, None),
-        (ErrorCode::LowBalance, None),
+        (ErrorCode::LowBalance, Some(Refusal::NoFunds)),
         (
             ErrorCode::AccountCodeMissing,
             Some(Refusal::AccountState("has no code")),
@@ -1296,7 +1296,10 @@ async fn a_wallet_transaction_is_found_in_its_history_when_the_message_is_not() 
         read.wallet_tx(&wallet.to_string(), &id, 1_000)
             .await
             .unwrap(),
-        Some(tx(2))
+        Some(WalletTx {
+            hash: tx(2),
+            aborted: false
+        })
     );
     assert_eq!(client.calls(), [
         format!("get_message {id}"),
@@ -1321,7 +1324,7 @@ async fn a_wallet_transaction_is_found_in_its_history_when_the_message_is_not() 
 async fn a_message_found_by_its_id_counts_only_if_it_went_to_the_wallet() {
     let client = Arc::new(FakeClient::default());
     let id = "ab".repeat(32);
-    let message = |dst: String| MessageInfo {
+    let message = |dst: String, aborted: bool| MessageInfo {
         message_id: id.clone(),
         src: String::new(),
         dst,
@@ -1329,19 +1332,38 @@ async fn a_message_found_by_its_id_counts_only_if_it_went_to_the_wallet() {
         dst_transaction: Some(ChildOutcome {
             tx_hash: tx(9),
             exit_code: Some(0),
-            aborted: false,
+            aborted,
         }),
     };
-    client.script().messages.insert(
-        id.clone(),
-        Ok(Some(message(format!("0:{}", "dd".repeat(32))))),
-    );
+    let to_wallet = format!("0:{}", "dd".repeat(32));
+    client
+        .script()
+        .messages
+        .insert(id.clone(), Ok(Some(message(to_wallet.clone(), false))));
     let read = reader(&client);
     let wallet = wallet_address(&"dd".repeat(32)).to_string();
-    assert_eq!(read.wallet_tx(&wallet, &id, 0).await.unwrap(), Some(tx(9)));
+    assert_eq!(
+        read.wallet_tx(&wallet, &id, 0).await.unwrap(),
+        Some(WalletTx {
+            hash: tx(9),
+            aborted: false
+        })
+    );
+    // An aborted transaction is reported as one.
+    client
+        .script()
+        .messages
+        .insert(id.clone(), Ok(Some(message(to_wallet, true))));
+    assert_eq!(
+        read.wallet_tx(&wallet, &id, 0).await.unwrap(),
+        Some(WalletTx {
+            hash: tx(9),
+            aborted: true
+        })
+    );
     client.script().messages.insert(
         id.clone(),
-        Ok(Some(message(format!("0:{}", "ee".repeat(32))))),
+        Ok(Some(message(format!("0:{}", "ee".repeat(32)), false))),
     );
     assert!(read.wallet_tx(&wallet, &id, 0).await.is_err());
 }
@@ -1755,10 +1777,16 @@ async fn a_wallet_timestamp_below_the_messages_time_confirms_it_never_ran() {
         Absence::Confirmed
     );
     for time_ms in [timestamp, timestamp - 1] {
-        assert_eq!(read.absence(&at(time_ms)).await.unwrap(), Absence::Unknown);
+        assert_eq!(
+            read.absence(&at(time_ms)).await.unwrap(),
+            Absence::Unknown(UNKNOWN_RAN_SINCE)
+        );
     }
     // An attempt recorded without its message's time cannot be judged by it.
-    assert_eq!(read.absence(&attempt()).await.unwrap(), Absence::Unknown);
+    assert_eq!(
+        read.absence(&attempt()).await.unwrap(),
+        Absence::Unknown(UNKNOWN_NO_TIME)
+    );
     // The wallet's history is not read.
     assert!(
         client
@@ -1786,10 +1814,16 @@ async fn a_wallet_state_that_cannot_be_read_or_judged_confirms_nothing() {
     // No wallet account, or data that is not a wallet's: unknown.
     let client = Arc::new(FakeClient::default());
     wallet_state(&client, Ok(EXPIRE + 120), None);
-    assert_eq!(reader(&client).absence(&a).await.unwrap(), Absence::Unknown);
+    assert_eq!(
+        reader(&client).absence(&a).await.unwrap(),
+        Absence::Unknown(UNKNOWN_NO_STATE)
+    );
     let client = Arc::new(FakeClient::default());
     wallet_state(&client, Ok(EXPIRE + 120), Some("te6ccgEBAQEAAgAAAA=="));
-    assert_eq!(reader(&client).absence(&a).await.unwrap(), Absence::Unknown);
+    assert_eq!(
+        reader(&client).absence(&a).await.unwrap(),
+        Absence::Unknown(UNKNOWN_UNREADABLE)
+    );
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -2143,8 +2177,34 @@ async fn the_wallets_local_run_reads_its_current_state_and_includes_the_fees() {
     );
     let run = io.dry_run_wallet(&msg).await.unwrap();
     assert!(!run.ok, "{run:?}");
+    assert_eq!(run.refusal, Some(Refusal::NoFunds), "{run:?}");
     assert_eq!(*node.reads.lock().unwrap(), [account.clone(), account]);
     // No state is an error, not a run.
     node.bocs.lock().unwrap().clear();
     assert!(io.dry_run_wallet(&msg).await.is_err());
+}
+
+/// A message signed with a key that is not the wallet's custodian is refused
+/// by the wallet's own code, however rich the wallet: a code, and no refusal
+/// that a top-up would lift.
+#[tokio::test]
+async fn the_wallets_local_run_of_a_strangers_message_is_its_codes_refusal() {
+    let (client, node) = (
+        Arc::new(FakeClient::default()),
+        Arc::new(FakeNode::default()),
+    );
+    let (owner, stranger) = (
+        generate_random_sign_keys(ctx()).unwrap(),
+        generate_random_sign_keys(ctx()).unwrap(),
+    );
+    let (_, witness) = event(2, 600);
+    let value = 1_000_000_000;
+    let (account, rich) = deployed_wallet(&owner, &[&owner], 10 * value).await;
+    let io = io_with(&client, &node, &account, stranger);
+    let msg = io.sign(&witness, value).await.unwrap();
+    node.bocs.lock().unwrap().insert(account, rich);
+    let run = io.dry_run_wallet(&msg).await.unwrap();
+    assert!(!run.ok, "{run:?}");
+    assert!(run.exit_code.is_some_and(|c| c != 0), "{run:?}");
+    assert_eq!(run.refusal, None, "{run:?}");
 }

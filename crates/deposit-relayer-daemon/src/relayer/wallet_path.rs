@@ -53,10 +53,11 @@ const DAILY_CAP_WAIT_SECS: u64 = 5 * 60;
 /// A deposit whose wallet could not pay for its send is looked at again no
 /// sooner than this.
 const WALLET_SHORT_WAIT_SECS: u64 = 60;
-/// A deposit whose wallet cannot run anything in its state (no code, frozen
-/// or deleted, suspended) is looked at again no sooner than this: that takes
-/// the operator, not a top-up.
-const WALLET_UNUSABLE_WAIT_SECS: u64 = 5 * 60;
+/// A deposit whose wallet or bridge cannot run anything in its state (no
+/// code, frozen or deleted, suspended), or whose wallet refuses its call, is
+/// looked at again no sooner than this: that takes the operator or the bridge
+/// owner, not a top-up.
+const UNUSABLE_WAIT_SECS: u64 = 5 * 60;
 /// A deposit whose recorded send is still in doubt, or whose reconciliation
 /// failed, is looked at again no sooner than this: each look reads the
 /// wallet's history, up to twice, and warns.
@@ -101,6 +102,11 @@ fn refusal_by_code(exit_code: Option<i32>, detail: &str) -> Refusal {
             "finalizeDeposit refused (exit_code={exit_code:?}): {detail}"
         )),
     }
+}
+
+/// Why a deposit whose sends from the wallet are used up is not sent again.
+fn sends_used_up() -> String {
+    format!("{WALLET_SENDS_PER_DEPOSIT} sends from the operator's wallet ended without a credit")
 }
 
 /// The deposit as the bridge hashes it into its voucher's address.
@@ -328,7 +334,8 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
                     not_before_unix,
                 );
             }
-            return self.park_after_wallet_sends(event, &reason);
+            let cause = sends_used_up();
+            return self.park_after_wallet_sends(event, &cause, &reason);
         }
         self.refused_until(event, refusal, not_before_unix)
     }
@@ -353,19 +360,17 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
         }
     }
 
-    /// The deposit's sends from the wallet are used up without a credit.
+    /// The deposit may not be sent again, for `cause`, and has no credit.
     fn park_after_wallet_sends(
         &mut self,
         event: &DepositEvent,
+        cause: &str,
         last_reason: &str,
     ) -> Result<TickOutcome, RelayerError> {
         let id = event.deposit_id;
         self.state.record_skip(id);
         self.persist_state()?;
-        let reason = format!(
-            "{WALLET_SENDS_PER_DEPOSIT} sends from the operator's wallet ended without a credit; \
-             the last: {last_reason}"
-        );
+        let reason = format!("{cause}; the last: {last_reason}");
         error!(
             deposit_id = id,
             reason = %reason,
@@ -501,7 +506,18 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
             };
         };
         if self.state.wallet_sends_for(id) >= WALLET_SENDS_PER_DEPOSIT {
-            return self.at_send_cap(event, io.as_ref()).await;
+            let cause = sends_used_up();
+            return self.at_send_cap(event, io.as_ref(), &cause).await;
+        }
+        if self.at_skip_limit(id) {
+            // Reached with a send the wallet refused, whose message could still
+            // run when it was counted: parked only now, once it is past running
+            // and its voucher shows no credit.
+            let cause = format!(
+                "{} failed attempts reached --skip-after-attempts",
+                self.state.outstanding_attempts(id)
+            );
+            return self.at_send_cap(event, io.as_ref(), &cause).await;
         }
         let now = self.now();
         let sent_today = self.state.wallet_sends_last_day(now);
@@ -543,16 +559,19 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
         result
     }
 
-    /// The deposit's sends from the wallet are used up. A send that met an
-    /// existing voucher is spent too, and that voucher may have credited the
-    /// deposit, while the pre-check reads a failed read as no voucher: the
-    /// voucher is read strictly first. Only a voucher read and found absent
-    /// parks the deposit; one that exists decides by its callback, and a read
-    /// that fails leaves the deposit waiting.
+    /// The deposit may not be sent again: its sends from the wallet are used
+    /// up, or its failed attempts reached `--skip-after-attempts`, `cause`
+    /// says which. A send that met an existing voucher is spent too, and that
+    /// voucher may have credited the deposit, while the pre-check reads a
+    /// failed read as no voucher: the voucher is read strictly first. Only a
+    /// voucher read and found absent parks the deposit; one that exists
+    /// decides by its callback, and a read that fails leaves the deposit
+    /// waiting.
     async fn at_send_cap(
         &mut self,
         event: &DepositEvent,
         io: &dyn WalletIo,
+        cause: &str,
     ) -> Result<TickOutcome, RelayerError> {
         match flow::voucher_outcome(io, &deposit_identity(event)).await {
             Ok(VoucherOutcome::Absent) => {
@@ -561,15 +580,12 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
                     .outstanding(event.deposit_id)
                     .and_then(|o| o.wallet_last_refusal.clone())
                     .unwrap_or_else(|| "not recorded".to_owned());
-                self.park_after_wallet_sends(event, &last)
+                self.park_after_wallet_sends(event, cause, &last)
             },
             Ok(outcome) => self.voucher_verdict(event, outcome),
             Err(e) => self.wallet_wait(
                 event,
-                format!(
-                    "the deposit's sends from the wallet are used up and its voucher could not be \
-                     read: {e}"
-                ),
+                format!("{cause}, and the deposit's voucher could not be read: {e}"),
                 NO_VERDICT_WAIT_SECS,
             ),
         }
@@ -608,7 +624,13 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
                 reason,
             } => {
                 error!(deposit_id = event.deposit_id, reason = %reason, "the operator's wallet cannot send");
-                self.wallet_wait(event, reason, WALLET_UNUSABLE_WAIT_SECS)
+                self.wallet_wait(event, reason, UNUSABLE_WAIT_SECS)
+            },
+            Prepared::BridgeUnusable {
+                reason,
+            } => {
+                error!(deposit_id = event.deposit_id, reason = %reason, "the bridge cannot run the deposit's call");
+                self.wallet_wait(event, reason, UNUSABLE_WAIT_SECS)
             },
         }
     }

@@ -13,9 +13,12 @@ use alloy::primitives::{keccak256, Address, Bloom, B256, U64};
 use deposit_receipt::{receipt_proof, RpcLog, RpcReceipt, DEPOSIT_TOPIC0};
 use deposit_relayer_daemon::{
     bridge_abi,
-    wallet::sdk::{
-        finalize_body, internal_message, node_blockchain_config, run_locally, wallet_abi, Judge,
-        SdkWalletIo, SdkWalletRead, WalletVersion,
+    wallet::{
+        sdk::{
+            finalize_body, internal_message, node_blockchain_config, run_locally, wallet_abi,
+            Judge, SdkWalletIo, SdkWalletRead, WalletVersion,
+        },
+        Refusal,
     },
     DepositWitness, LocalRun, SignedSend, WalletIo,
 };
@@ -344,7 +347,7 @@ async fn a_check_over_a_million_gas_runs_under_the_nodes_limits() {
 
 /// The bridge's run is not given unlimited gas: a quarter of the value buys
 /// too little for the check, and the run ends out of gas before the bridge
-/// accepts.
+/// accepts, which reads as a run its value could not pay for.
 #[tokio::test]
 async fn the_bridges_run_has_only_the_gas_its_value_buys() {
     let w = witness(8, 250);
@@ -365,7 +368,7 @@ async fn the_bridges_run_has_only_the_gas_its_value_buys() {
         LocalRun {
             ok: false,
             exit_code: Some(-14),
-            refusal: None,
+            refusal: Some(Refusal::NoFunds),
         }
     );
 }
@@ -429,7 +432,8 @@ async fn signed_send(wallet_boc: &str, keys: &KeyPair, w: &DepositWitness) -> Si
 }
 
 /// The forwarding fee of the big message and the wallet's own gas are paid
-/// on top of the value: its action phase runs out of funds (result code 37).
+/// on top of the value: its action phase runs out of funds (result code 37),
+/// a wallet too short for the send.
 #[tokio::test]
 async fn a_wallet_with_exactly_the_value_and_no_top_up_fails_its_dry_run() {
     let keys = generate_random_sign_keys(ctx()).unwrap();
@@ -444,7 +448,7 @@ async fn a_wallet_with_exactly_the_value_and_no_top_up_fails_its_dry_run() {
     assert_eq!(run, LocalRun {
         ok: false,
         exit_code: Some(37),
-        refusal: None,
+        refusal: Some(Refusal::NoFunds),
     });
     // A reserve of SHELL alone does not help while the top-up is off.
     let boc = wallet(&keys, value, u128::from(value) * 4, 0, 0).await;
@@ -453,6 +457,7 @@ async fn a_wallet_with_exactly_the_value_and_no_top_up_fails_its_dry_run() {
         .await
         .unwrap();
     assert!(!run.ok, "{run:?}");
+    assert_eq!(run.refusal, Some(Refusal::NoFunds), "{run:?}");
 }
 
 #[tokio::test]

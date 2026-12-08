@@ -669,6 +669,9 @@ impl<'a> Deposit<'a> {
             })
             | Ok(Prepared::WalletUnusable {
                 reason,
+            })
+            | Ok(Prepared::BridgeUnusable {
+                reason,
             }) => return Err(RelayerError::other(format!("{reason}. Nothing was sent"))),
             Err(e) => {
                 return Err(RelayerError::other(format!(

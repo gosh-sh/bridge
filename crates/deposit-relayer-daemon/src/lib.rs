@@ -89,7 +89,7 @@ pub use types::DepositEvent;
 pub use voucher::DepositIdentity;
 pub use wallet::{
     Absence, AttemptFate, BridgeTx, Callback, LocalRun, Prepared, RecoveryDetails, SendAnswer,
-    Settled, SignedSend, VoucherOutcome, WalletIo, WalletRead,
+    Settled, SignedSend, VoucherOutcome, WalletIo, WalletRead, WalletTx,
 };
 pub use witness::{
     check_gas_credit, check_witness_matches, DepositWitness, MockWitnessBuilder,

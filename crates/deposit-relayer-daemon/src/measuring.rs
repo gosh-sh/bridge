@@ -220,6 +220,21 @@ impl IAckiNacki for MeasuringClient {
     ) -> acki_nacki_interface::Result<Option<TxHash>> {
         self.inner.get_last_deploy_strict(address).await
     }
+
+    async fn account_state_at_index(
+        &self,
+        address: &ExtendedAddress,
+    ) -> acki_nacki_interface::Result<(Option<AccountInfo>, u64)> {
+        self.inner.account_state_at_index(address).await
+    }
+
+    async fn get_ext_out_page(
+        &self,
+        address: &ExtendedAddress,
+        before: Option<String>,
+    ) -> acki_nacki_interface::Result<acki_nacki_interface::types::ExtOutPage> {
+        self.inner.get_ext_out_page(address, before).await
+    }
 }
 
 #[cfg(test)]

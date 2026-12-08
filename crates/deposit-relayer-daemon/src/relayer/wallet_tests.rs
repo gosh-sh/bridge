@@ -23,8 +23,8 @@ use crate::{
     submitter::{AnInterfaceSubmitter, AnSubmitConfig, MockAnSubmitter},
     wallet::{
         fake::{FakeWalletIo, FakeWalletRead},
-        Absence, BridgeTx, Callback, CallbackOutcome, LocalRun, RecoveryDetails, SendAnswer,
-        Settled, SignedSend, USDC_ECC_ID,
+        Absence, BridgeTx, Callback, CallbackOutcome, LocalRun, RecoveryDetails, Refusal,
+        SendAnswer, Settled, SignedSend, USDC_ECC_ID,
     },
     witness::{DepositWitness, MockWitnessBuilder},
 };
@@ -232,11 +232,12 @@ fn bridge_tx(exit_code: i32) -> BridgeTx {
     }
 }
 
+/// A wallet too short for the value it attaches and the fees.
 fn failing_run() -> LocalRun {
     LocalRun {
         ok: false,
         exit_code: Some(37),
-        refusal: None,
+        refusal: Some(Refusal::NoFunds),
     }
 }
 
@@ -318,6 +319,7 @@ struct Stand {
     builder: Arc<StandBuilder>,
     submitter: Arc<MockAnSubmitter>,
     clock: Arc<AtomicU64>,
+    skip_after_attempts: Option<u32>,
 }
 
 impl Stand {
@@ -335,7 +337,14 @@ impl Stand {
             builder: Arc::new(StandBuilder::default()),
             submitter: Arc::new(MockAnSubmitter::accepting()),
             clock: Arc::new(AtomicU64::new(NOW)),
+            skip_after_attempts: None,
         }
+    }
+
+    /// Relayers of this stand park a deposit after `attempts` failed ones.
+    fn skipping_after(mut self, attempts: u32) -> Self {
+        self.skip_after_attempts = Some(attempts);
+        self
     }
 
     /// Neither a reader nor a wallet, as in `--dry-run`.
@@ -353,6 +362,7 @@ impl Stand {
         let cfg = RelayerConfig {
             outstanding_backoff_secs: 0,
             poll_interval: Duration::ZERO,
+            skip_after_attempts: self.skip_after_attempts,
             ..RelayerConfig::new(&self.path)
         };
         let clock = self.clock.clone();
@@ -754,6 +764,35 @@ async fn a_bridge_dry_run_refusal_sends_nothing_and_keeps_both_counters() {
     }
 }
 
+/// A bridge that runs nothing is the owner's to fix, not a failure of the
+/// deposit: it waits five minutes, uncounted, and says why.
+#[tokio::test]
+async fn a_frozen_bridge_in_the_local_run_leaves_the_deposit_waiting_uncounted() {
+    let stand = Stand::with_deposits([deposit(0, WALLET_LOG)]).skipping_after(1);
+    let io = Arc::new(FakeWalletIo::new(WALLET_A));
+    io.answer_dry_run_bridge(Ok(LocalRun {
+        ok: false,
+        exit_code: None,
+        refusal: Some(Refusal::AccountState("is frozen or deleted")),
+    }));
+    let mut r = stand.sending(&io, CAP);
+    match r.tick().await.unwrap() {
+        TickOutcome::WalletWaiting {
+            deposit_id: 0,
+            reason,
+        } => assert!(
+            reason.contains("the bridge is frozen or deleted"),
+            "{reason}"
+        ),
+        other => panic!("expected WalletWaiting(0), got {other:?}"),
+    }
+    let s = stand.on_disk();
+    assert_eq!(s.outstanding_attempts(0), 0);
+    assert!(s.parked_deposit_ids.is_empty());
+    assert!(s.outstanding(0).unwrap().retry_after_unix >= NOW + 300);
+    assert_eq!(io.calls(), ["voucher_active", "dry_run_bridge"]);
+}
+
 #[tokio::test]
 async fn the_attempt_is_written_durably_before_the_send() {
     let stand = Stand::with_deposits([deposit(0, WALLET_LOG)]);
@@ -1150,6 +1189,37 @@ async fn an_attempt_found_unsent_on_disk_after_a_restart_is_reconciled_not_cance
     assert!(io.sent_message_ids().is_empty());
 }
 
+/// A saved send whose wallet transaction the index shows aborted sent the
+/// bridge nothing: it is spent as one the wallet refused, and the deposit's
+/// next send waits until the message is past running.
+#[tokio::test]
+async fn a_saved_send_whose_wallet_transaction_aborted_is_spent_as_a_refusal() {
+    let d = deposit(0, WALLET_LOG);
+    let stand = Stand::with_deposits([d.clone()]);
+    stand.save_open_attempt(&d, WALLET_A);
+    let io = Arc::new(FakeWalletIo::new(WALLET_A));
+    io.answer_aborted_wallet_tx(WALLET_TX);
+    let mut r = stand.sending(&io, CAP);
+    match r.tick().await.unwrap() {
+        TickOutcome::AnRejected {
+            deposit_id: 0,
+            reason,
+        } => assert!(reason.contains("aborted, so it sent nothing"), "{reason}"),
+        other => panic!("expected AnRejected(0), got {other:?}"),
+    }
+    assert_eq!(io.calls(), ["wallet_tx"]);
+    let s = stand.on_disk();
+    assert!(s.open_wallet_attempt(0).is_none());
+    assert_eq!(s.wallet_sends_for(0), 1);
+    // The saved message expires at NOW + 60: past running a minute later.
+    assert!(
+        s.outstanding(0).unwrap().retry_after_unix >= NOW + 120,
+        "{:?}",
+        s.outstanding(0)
+    );
+    assert!(io.sent_message_ids().is_empty());
+}
+
 #[tokio::test]
 async fn an_in_doubt_answer_blocks_further_sends_for_that_deposit_only() {
     let stand = Stand::with_deposits([deposit(0, WALLET_LOG), deposit(1, WALLET_LOG)]);
@@ -1367,7 +1437,7 @@ async fn a_send_the_wallet_cannot_rule_out_is_closed_as_spent() {
     let stand = Stand::with_deposits([d.clone()]);
     stand.save_open_attempt(&d, WALLET_A);
     let io = Arc::new(FakeWalletIo::new(WALLET_A));
-    io.answer_absence(Ok(Absence::Unknown));
+    io.answer_absence(Ok(Absence::Unknown("no time was recorded with the send")));
     let mut r = stand.sending(&io, CAP);
     let _ = r.tick().await.unwrap();
     let s = stand.on_disk();
@@ -1560,6 +1630,84 @@ async fn a_second_refused_send_parks_only_once_its_message_is_past_running() {
     assert_eq!(io.calls()[calls_before..], ["voucher_active"]);
     assert_eq!(stand.on_disk().parked_deposit_ids, [0]);
     assert_eq!(io.args("sign").len(), 2);
+}
+
+/// `--skip-after-attempts` counts a send the wallet refused, and that message
+/// may still run until it expires. Reaching the threshold with it parks
+/// nothing at once, so nobody is told to run `finalize-one` while it may run:
+/// the deposit waits until the message is past running, and then its voucher,
+/// read first, decides. Nothing more is sent in either case.
+#[tokio::test]
+async fn a_refused_send_at_the_skip_threshold_parks_only_once_its_message_is_past_running() {
+    let stand = Stand::with_deposits([deposit(0, WALLET_LOG)]).skipping_after(1);
+    let io = Arc::new(FakeWalletIo::new(WALLET_A));
+    // A message of 30 seconds: refused, it is past running 90 seconds on.
+    io.expire_after(stand.clock.clone(), 30)
+        .answer_send(SendAnswer::WalletRefused {
+            reason: "aborted".to_owned(),
+        });
+    let mut r = stand.sending(&io, CAP);
+    let first = r.tick().await.unwrap();
+    assert!(
+        matches!(first, TickOutcome::AnRejected {
+            deposit_id: 0,
+            ..
+        }),
+        "{first:?}"
+    );
+    let s = stand.on_disk();
+    assert_eq!(s.outstanding_attempts(0), 1);
+    assert!(s.parked_deposit_ids.is_empty());
+
+    stand.advance(89);
+    let _ = r.tick().await;
+    assert!(stand.on_disk().parked_deposit_ids.is_empty());
+
+    stand.advance(1);
+    let calls_before = io.calls().len();
+    match r.tick().await.unwrap() {
+        TickOutcome::Skipped {
+            deposit_id: 0,
+            reason,
+        } => assert!(
+            reason.contains("--skip-after-attempts") && reason.contains("aborted"),
+            "{reason}"
+        ),
+        other => panic!("expected Skipped(0), got {other:?}"),
+    }
+    assert_eq!(io.calls()[calls_before..], ["voucher_active"]);
+    assert_eq!(stand.on_disk().parked_deposit_ids, [0]);
+    assert_eq!(io.args("sign").len(), 1);
+}
+
+/// The same threshold, and the refused message ran after all: its voucher
+/// paid, and the deposit is finalized, not parked.
+#[tokio::test]
+async fn a_refused_send_at_the_skip_threshold_whose_message_ran_and_paid_is_finalized() {
+    let d = deposit(0, WALLET_LOG);
+    let stand = Stand::with_deposits([d.clone()]).skipping_after(1);
+    let io = Arc::new(FakeWalletIo::new(WALLET_A));
+    io.expire_after(stand.clock.clone(), 30)
+        .answer_send(SendAnswer::WalletRefused {
+            reason: "aborted".to_owned(),
+        })
+        .answer_voucher_active(Ok(false))
+        .answer_voucher_active(Ok(true))
+        .answer_voucher_callback(Ok(Some(callback(&d, true))));
+    let mut r = stand.sending(&io, CAP);
+    let _ = r.tick().await.unwrap();
+    stand.advance(90);
+    let outcome = r.tick().await.unwrap();
+    assert!(
+        matches!(outcome, TickOutcome::AlreadyFinalized {
+            deposit_id: 0
+        }),
+        "{outcome:?}"
+    );
+    let s = stand.on_disk();
+    assert!(s.parked_deposit_ids.is_empty());
+    assert_eq!(s.last_finalized_deposit_id, Some(0));
+    assert_eq!(io.args("sign").len(), 1);
 }
 
 #[tokio::test]

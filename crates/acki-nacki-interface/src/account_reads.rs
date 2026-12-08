@@ -20,6 +20,11 @@ use crate::{
 /// value in the wrong unit.
 const MAX_INDEX_TIME_AHEAD_SECS: u64 = 3600;
 
+/// The most pages an account's history is read back for its latest deploy,
+/// 10,000 transactions at 50 a page: a node that keeps handing out new
+/// cursors does not hold the reader forever.
+pub(crate) const MAX_DEPLOY_PAGES: usize = 200;
+
 pub(crate) fn unreadable(what: &str, detail: &str) -> AckiNackiError {
     AckiNackiError::SerializationError(format!("{what}: {detail}"))
 }
@@ -202,10 +207,11 @@ pub(crate) fn parse_history_page(data: &Value, local_now_unix: u64) -> Result<Hi
 /// The account's latest deploy that was not aborted, read page by page back
 /// from its newest transaction, each page as [`parse_history_page`] reads it,
 /// and no page past the one that holds it: any number of later transactions
-/// can sit on top of it, and none before it is read. A page that cannot be
-/// read, or a cursor the node gives back unmoved or after others, is an
-/// error; a history that ends without such a deploy is `None`. `page` fetches
-/// the transactions before a cursor, the newest without one.
+/// can sit on top of it, up to [`MAX_DEPLOY_PAGES`] pages, and none before it
+/// is read. A page that cannot be read, a cursor the node gives back unmoved
+/// or after others, or a deploy not within those pages is an error; a history
+/// that ends without such a deploy is `None`. `page` fetches the transactions
+/// before a cursor, the newest without one.
 pub(crate) async fn last_deploy_strict<F, Fut>(
     mut page: F,
     local_now_unix: u64,
@@ -217,6 +223,12 @@ where
     let mut before: Option<String> = None;
     let mut seen_cursors: Vec<String> = Vec::new();
     loop {
+        if seen_cursors.len() >= MAX_DEPLOY_PAGES {
+            return Err(unreadable(
+                "account history",
+                &format!("no deploy within the newest {MAX_DEPLOY_PAGES} pages"),
+            ));
+        }
         let read = parse_history_page(&page(before.clone()).await?, local_now_unix)?;
         // A page is in the node's order, oldest first.
         if let Some(deploy) = read
@@ -597,6 +609,29 @@ mod tests {
         .await;
         assert!(found.unwrap_err().to_string().contains("came back"));
         assert_eq!(reads, 3);
+    }
+
+    /// A node that hands out a new cursor with every page, and no deploy, is
+    /// read for [`MAX_DEPLOY_PAGES`] pages and no more: an error.
+    #[tokio::test]
+    async fn a_history_without_end_is_read_for_so_many_pages_and_is_an_error() {
+        let time = json!(1_791_000_000u64);
+        let mut reads = 0;
+        let found = last_deploy_strict(
+            |_| {
+                reads += 1;
+                let cursor = format!("c{reads}");
+                let answer = page(vec![], time.clone(), Some(cursor.as_str()));
+                async move { Ok(answer) }
+            },
+            LOCAL_NOW,
+        )
+        .await;
+        assert!(
+            found.unwrap_err().to_string().contains("200 pages"),
+            "{reads}"
+        );
+        assert_eq!(reads, MAX_DEPLOY_PAGES);
     }
 
     /// The pages come newest first; the history is in the order of time.

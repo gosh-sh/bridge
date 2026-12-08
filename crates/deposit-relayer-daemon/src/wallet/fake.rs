@@ -19,6 +19,7 @@ use async_trait::async_trait;
 
 use super::{
     Absence, BridgeTx, Callback, LocalRun, SendAnswer, Settled, SignedSend, WalletIo, WalletRead,
+    WalletTx,
 };
 use crate::{
     error::RelayerError, state::WalletAttempt, voucher::DepositIdentity, witness::DepositWitness,
@@ -79,7 +80,7 @@ struct ReadScripts {
     log: Vec<(&'static str, String)>,
     voucher_active: Script<Answer<bool>>,
     voucher_callback: Script<Answer<Option<Callback>>>,
-    wallet_tx: Script<Answer<Option<TxHash>>>,
+    wallet_tx: Script<Answer<Option<WalletTx>>>,
     /// The `since_unix` of every `wallet_tx` call, in order.
     wallet_tx_since: Vec<u64>,
     bridge_tx: Script<Answer<Option<BridgeTx>>>,
@@ -165,8 +166,26 @@ impl FakeWalletRead {
         self
     }
 
+    /// The wallet's transaction found for the message, not aborted.
     pub(crate) fn answer_wallet_tx(&self, a: Answer<Option<TxHash>>) -> &Self {
+        let a = a.map(|found| {
+            found.map(|hash| WalletTx {
+                hash,
+                aborted: false,
+            })
+        });
         self.with(|s| s.wallet_tx.queue.push_back(a));
+        self
+    }
+
+    /// The wallet's transaction found for the message, aborted.
+    pub(crate) fn answer_aborted_wallet_tx(&self, hash: TxHash) -> &Self {
+        self.with(|s| {
+            s.wallet_tx.queue.push_back(Ok(Some(WalletTx {
+                hash,
+                aborted: true,
+            })))
+        });
         self
     }
 
@@ -220,7 +239,7 @@ impl WalletRead for FakeWalletRead {
         wallet: &str,
         message_id: &str,
         since_unix: u64,
-    ) -> Result<Option<TxHash>, RelayerError> {
+    ) -> Result<Option<WalletTx>, RelayerError> {
         self.record("wallet_tx", format!("{wallet} {message_id}"));
         reply(self.with(|s| {
             s.wallet_tx_since.push(since_unix);
@@ -412,7 +431,7 @@ impl WalletRead for FakeWalletIo {
         wallet: &str,
         message_id: &str,
         since_unix: u64,
-    ) -> Result<Option<TxHash>, RelayerError> {
+    ) -> Result<Option<WalletTx>, RelayerError> {
         self.read.wallet_tx(wallet, message_id, since_unix).await
     }
 

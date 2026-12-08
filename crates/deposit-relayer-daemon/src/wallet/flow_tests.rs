@@ -122,6 +122,14 @@ fn refused(exit_code: i32) -> LocalRun {
     }
 }
 
+/// A run the account could not pay for, with this code.
+fn unpaid(exit_code: i32) -> LocalRun {
+    LocalRun {
+        refusal: Some(Refusal::NoFunds),
+        ..refused(exit_code)
+    }
+}
+
 fn accepted() -> SendAnswer {
     SendAnswer::Accepted {
         tx_hash: "ee".repeat(32),
@@ -193,7 +201,7 @@ async fn prepare_runs_its_five_checks_in_order_and_stops_at_the_first_refusal() 
     assert_eq!(calls, ["voucher_active", "dry_run_bridge", "sign"]);
 
     let (got, calls) = run_prepare(|io| {
-        io.answer_dry_run_wallet(Ok(refused(100)));
+        io.answer_dry_run_wallet(Ok(unpaid(37)));
     })
     .await;
     assert!(matches!(got.unwrap(), Prepared::WalletShort { .. }));
@@ -244,6 +252,44 @@ async fn a_bridge_dry_run_refusal_signs_nothing() {
     assert_eq!(calls, ["voucher_active", "dry_run_bridge"]);
 }
 
+/// The bridge's local run says what stopped it apart from the bridge's own
+/// code: a call over the executor's cell limit, which no message carries,
+/// or a bridge that runs nothing, which is the owner's and not the deposit's.
+#[tokio::test]
+async fn a_bridge_dry_run_refusal_keeps_what_stopped_it() {
+    let (got, calls) = run_prepare(|io| {
+        io.answer_dry_run_bridge(Ok(LocalRun {
+            ok: false,
+            exit_code: None,
+            refusal: Some(Refusal::TooLarge),
+        }));
+    })
+    .await;
+    match got.unwrap() {
+        Prepared::TooLarge {
+            reason,
+        } => assert!(reason.contains("on the bridge"), "{reason}"),
+        other => panic!("expected TooLarge, got {other:?}"),
+    }
+    assert_eq!(calls, ["voucher_active", "dry_run_bridge"]);
+
+    let (got, calls) = run_prepare(|io| {
+        io.answer_dry_run_bridge(Ok(LocalRun {
+            ok: false,
+            exit_code: None,
+            refusal: Some(Refusal::AccountState("is frozen or deleted")),
+        }));
+    })
+    .await;
+    match got.unwrap() {
+        Prepared::BridgeUnusable {
+            reason,
+        } => assert!(reason.contains("is frozen or deleted"), "{reason}"),
+        other => panic!("expected BridgeUnusable, got {other:?}"),
+    }
+    assert_eq!(calls, ["voucher_active", "dry_run_bridge"]);
+}
+
 #[tokio::test]
 async fn a_message_over_the_limit_is_too_large() {
     let (got, calls) = run_prepare(|io| {
@@ -285,8 +331,8 @@ async fn a_message_over_the_limit_is_too_large() {
 
 /// The wallet's local run says what stopped it: a cell tree over the
 /// executor's limit, which no wallet can carry; an account that cannot run
-/// anything, which a top-up does not fix; or the run itself, as a wallet too
-/// short for the value and the fees.
+/// anything, or the wallet's own code refusing the call, which a top-up does
+/// not fix; or a wallet too short for the value and the fees.
 #[tokio::test]
 async fn a_wallet_dry_run_refusal_says_what_stopped_it() {
     let (got, _) = run_prepare(|io| {
@@ -322,6 +368,20 @@ async fn a_wallet_dry_run_refusal_says_what_stopped_it() {
     })
     .await;
     match got.unwrap() {
+        Prepared::WalletUnusable {
+            reason,
+        } => assert!(
+            reason.contains("exit_code=Some(100)") && reason.contains("custodian"),
+            "{reason}"
+        ),
+        other => panic!("expected WalletUnusable, got {other:?}"),
+    }
+
+    let (got, _) = run_prepare(|io| {
+        io.answer_dry_run_wallet(Ok(unpaid(37)));
+    })
+    .await;
+    match got.unwrap() {
         Prepared::WalletShort {
             reason,
         } => assert!(reason.contains("balance"), "{reason}"),
@@ -330,18 +390,18 @@ async fn a_wallet_dry_run_refusal_says_what_stopped_it() {
 }
 
 #[tokio::test]
-async fn a_wallet_dry_run_refusal_is_wallet_short() {
+async fn a_wallet_that_cannot_pay_is_wallet_short() {
     let (got, _) = run_prepare(|io| {
-        io.answer_dry_run_wallet(Ok(refused(100)));
+        io.answer_dry_run_wallet(Ok(unpaid(37)));
     })
     .await;
     let Prepared::WalletShort {
         reason,
     } = got.unwrap()
     else {
-        panic!("the wallet's run failed");
+        panic!("the wallet could not pay");
     };
-    assert!(reason.contains("100"), "{reason}");
+    assert!(reason.contains("37"), "{reason}");
 
     let (got, calls) = run_prepare(|io| {
         io.answer_dry_run_wallet(Err("the wallet account could not be read"));
@@ -696,6 +756,24 @@ async fn resolve_without_a_transaction_is_in_doubt_until_absence_is_confirmed() 
     assert_eq!(read.calls(), ["wallet_tx"]);
 }
 
+/// A wallet transaction found aborted sent the bridge nothing: the send ends
+/// as one the wallet refused, and nothing past the wallet is read.
+#[tokio::test]
+async fn resolve_ends_an_aborted_wallet_transaction_as_a_wallet_refusal() {
+    let read = FakeWalletRead::new();
+    read.answer_aborted_wallet_tx(WALLET_TX);
+    match resolve(&read, &id(), &attempt(WALLET_A)).await.unwrap() {
+        AttemptFate::WalletRefused {
+            reason,
+        } => assert!(
+            reason.contains("aborted") && reason.contains(&hex::encode(WALLET_TX)),
+            "{reason}"
+        ),
+        other => panic!("expected WalletRefused, got {other:?}"),
+    }
+    assert_eq!(read.calls(), ["wallet_tx"]);
+}
+
 /// Past running, a message whose transaction the index does not show and that
 /// the wallet's state cannot rule out is closed as spent, unless the voucher's
 /// own callback decides first. The voucher is read for that: a read that
@@ -703,17 +781,20 @@ async fn resolve_without_a_transaction_is_in_doubt_until_absence_is_confirmed() 
 #[tokio::test]
 async fn resolve_closes_an_attempt_the_wallet_cannot_rule_out_as_spent() {
     let read = FakeWalletRead::new();
-    read.answer_absence(Ok(Absence::Unknown));
+    read.answer_absence(Ok(Absence::Unknown("no time was recorded with the send")));
     match resolve(&read, &id(), &attempt(WALLET_A)).await.unwrap() {
         AttemptFate::Unresolved {
             reason,
-        } => assert!(reason.contains("cannot tell"), "{reason}"),
+        } => assert!(
+            reason.contains("cannot tell whether it ran (no time was recorded with the send)"),
+            "{reason}"
+        ),
         other => panic!("expected Unresolved, got {other:?}"),
     }
     assert_eq!(read.calls(), ["wallet_tx", "absence", "voucher_active"]);
 
     let read = FakeWalletRead::new();
-    read.answer_absence(Ok(Absence::Unknown))
+    read.answer_absence(Ok(Absence::Unknown("no time was recorded with the send")))
         .answer_voucher_active(Ok(true))
         .answer_voucher_callback(Ok(Some(callback(true))));
     assert_eq!(
@@ -731,7 +812,7 @@ async fn resolve_closes_an_attempt_the_wallet_cannot_rule_out_as_spent() {
         },
     ] {
         let read = FakeWalletRead::new();
-        read.answer_absence(Ok(Absence::Unknown));
+        read.answer_absence(Ok(Absence::Unknown("no time was recorded with the send")));
         unread(&read);
         let got = resolve(&read, &id(), &attempt(WALLET_A)).await;
         assert!(

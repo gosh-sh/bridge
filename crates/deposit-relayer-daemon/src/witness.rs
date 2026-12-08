@@ -489,4 +489,69 @@ mod tests {
             Err(RelayerError::ProofGeneration(m)) if m.contains("block hash")
         ));
     }
+
+    /// [`ReceiptWitnessBuilder::build`] on an RPC that answers for a block of
+    /// one transaction whose receipt holds `log` alone, the emitter of `log`
+    /// taken for the bridge; `ev` moved to that block, transaction and log.
+    async fn built(
+        ev: &DepositEvent,
+        log: deposit_receipt::RpcLog,
+    ) -> (DepositEvent, Result<DepositWitness, RelayerError>) {
+        use alloy::{primitives::Bloom, providers::ProviderBuilder, transports::mock::Asserter};
+        use serde_json::json;
+        let tx_hash = B256::repeat_byte(0xaa);
+        let mut receipt = json!({
+            "type": "0x2",
+            "status": "0x1",
+            "cumulativeGasUsed": "0xc350",
+            "logsBloom": Bloom::ZERO,
+            "logs": [{ "address": log.address, "topics": log.topics, "data": log.data }],
+            "transactionHash": tx_hash,
+            "transactionIndex": "0x0",
+            "blockHash": B256::ZERO,
+        });
+        let value = serde_json::from_value::<deposit_receipt::RpcReceipt>(receipt.clone())
+            .unwrap()
+            .trie_value();
+        let (root, _) = deposit_receipt::receipt_proof(&[value], 0);
+        let header = alloy::rpc::types::Header::new(alloy::consensus::Header {
+            number: ev.block_number,
+            receipts_root: root,
+            ..Default::default()
+        });
+        receipt["blockHash"] = json!(header.hash);
+        let asserter = Asserter::new();
+        asserter.push_success(&receipt);
+        asserter.push_success(&header);
+        asserter.push_success(&json!([receipt]));
+        let provider = ProviderBuilder::new().connect_mocked_client(asserter);
+        let ev = DepositEvent {
+            block_hash: header.hash,
+            tx_hash,
+            log_index: 0,
+            ..ev.clone()
+        };
+        let got = ReceiptWitnessBuilder::new(provider, log.address)
+            .build(&ev)
+            .await;
+        (ev, got)
+    }
+
+    /// The production builder checks what it built against the event: the
+    /// receipt of the event's own deposit gives its witness, and one whose
+    /// `Deposit` is another deposit's is retried, never handed on.
+    #[tokio::test]
+    async fn the_production_builder_hands_on_only_a_proof_of_the_events_deposit() {
+        let ev = event(7);
+        let (ev, got) = built(&ev, deposit_log(ev.source_contract, 7, 1_000_000)).await;
+        let w = got.unwrap();
+        assert_eq!((w.block_hash, w.log_index), (ev.block_hash, 0));
+        check_witness_proves(&ev, &w).unwrap();
+
+        let (_, got) = built(&ev, deposit_log(ev.source_contract, 8, 1_000_000)).await;
+        assert!(
+            matches!(&got, Err(RelayerError::ProofGeneration(m)) if m.contains("proves depositId")),
+            "{got:?}"
+        );
+    }
 }

@@ -6,7 +6,7 @@ use std::future::Future;
 use serde_json::Value;
 
 use crate::{
-    account_reads::{parse_dst_transaction, unreadable},
+    account_reads::{parse_dst_transaction, unreadable, MAX_DEPLOY_PAGES},
     error::Result,
     types::{ChildOutcome, ChildTransaction, ExtOutMessage, ExtOutPage, TxHash},
 };
@@ -92,7 +92,7 @@ fn parse_deploy_page(res: &Value) -> (Option<TxHash>, Option<String>) {
 /// transaction: any number of later transactions can sit on top of it.
 /// `page` fetches the transactions before a cursor, the newest without one.
 /// A cursor the node gives back, unmoved or after others, ends the walk with
-/// no deploy.
+/// no deploy, and so does a deploy not within [`MAX_DEPLOY_PAGES`] pages.
 pub(crate) async fn last_deploy<F, Fut>(mut page: F) -> Result<Option<TxHash>>
 where
     F: FnMut(Option<String>) -> Fut,
@@ -101,6 +101,9 @@ where
     let mut before = None;
     let mut seen_cursors: Vec<String> = Vec::new();
     loop {
+        if seen_cursors.len() >= MAX_DEPLOY_PAGES {
+            return Ok(None);
+        }
         let (deploy, older) = parse_deploy_page(&page(before.clone()).await?);
         if deploy.is_some() {
             return Ok(deploy);
@@ -526,6 +529,23 @@ mod tests {
         .await;
         assert_eq!(found, None);
         assert_eq!(reads, 3);
+    }
+
+    /// A node that hands out a new cursor with every page, and no deploy, is
+    /// read for [`MAX_DEPLOY_PAGES`] pages and no more: no deploy.
+    #[tokio::test]
+    async fn a_history_without_end_is_read_for_so_many_pages() {
+        let mut reads = 0;
+        let found = last_deploy(|_| {
+            reads += 1;
+            let cursor = format!("c{reads}");
+            let answer = page(vec![], Some(cursor.as_str()));
+            async move { Ok(answer) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(found, None);
+        assert_eq!(reads, MAX_DEPLOY_PAGES);
     }
 
     #[tokio::test]

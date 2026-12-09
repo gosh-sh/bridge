@@ -309,10 +309,11 @@ class BridgeLimits(unittest.TestCase):
     def anchor(self, v, chain=1):
         self.call("testAnchor", {"chainId": str(chain), "blockHash": v["blockHash"]})
 
-    def submit(self, v, chain=1, log_index=1, expect=0, header=None):
+    def submit(self, v, chain=1, log_index=1, expect=0, header=None, source=None, shell=1_000_000_000):
         return self.call("finalizeDeposit", {
             "chainId": str(chain), "header": v["header"], "txIndex": v["txIndex"],
-            "receiptProof": v["receiptProof"], "logIndex": log_index}, expect=expect, header=header)
+            "receiptProof": v["receiptProof"], "logIndex": log_index}, expect=expect, header=header,
+            source=source, shell=shell)
 
     def voucher(self, deposit, chain=1):
         return self.call("testVoucher", {"depositId": str(deposit), "chainId": str(chain)})[
@@ -837,13 +838,26 @@ class BridgeLimits(unittest.TestCase):
                              ({"receipt": vectors.receipt([TRANSFER_LOG], status=0), "log_index": 0}, 308)):
             result = self.finalize(expect=code, **kwargs)
             self.assertLess(result["gas_used"], GAS_CREDIT, code)
-        # A receipt with 60 transfers before its deposit is still checked within the credit.
-        logs = [TRANSFER_LOG] * 60 + [vectors.deposit_log(42, 7, 1, 43, USDC_TOKEN)]
-        result = self.finalize(logs=logs, log_index=60, expect=ACCEPT_REACHED)
+        # A receipt with 120 transfers before its deposit is still checked within the credit.
+        logs = [TRANSFER_LOG] * 120 + [vectors.deposit_log(42, 7, 1, 43, USDC_TOKEN)]
+        result = self.finalize(logs=logs, log_index=120, expect=ACCEPT_REACHED)
         self.assertLess(result["gas_used"], GAS_CREDIT)
         self.call("setPaused", {"paused": True}, signed=True)
         result = self.finalize(expect=231)
         self.assertLess(result["gas_used"], GAS_CREDIT)
+
+    def test_a_deposit_over_the_gas_credit_is_finalized_from_a_wallet(self):
+        # 250 transfers before the deposit in its receipt: checking it takes more gas than an
+        # external message may spend before accept, so a node refuses the external message.
+        # A wallet sends the same arguments as an internal message, whose value pays
+        # for the check.
+        logs = [TRANSFER_LOG] * 250 + [vectors.deposit_log(42, 8, 1, 43, USDC_TOKEN)]
+        v = vectors.synthetic(vectors.receipt(logs))
+        self.anchor(v)
+        self.deployed(self.submit(v, log_index=250, source=SENDER, shell=2_000_000_000), 8)
+        self.call("testStopAtAccept")
+        result = self.submit(v, log_index=250, expect=ACCEPT_REACHED)
+        self.assertGreater(result["gas_used"], GAS_CREDIT)
 
     def test_no_per_transfer_cap_on_usdc(self):
         big = (1 << 64) - 1

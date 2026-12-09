@@ -24,6 +24,7 @@ contract PrimaryAggregatorVerifier is IPrimaryVerifier, ShplonkAggregatorVerifie
         if (proof.length < (NUM_ACCUMULATOR_INSTANCES + NUM_INNER + 1) * 32) {
             return false;
         }
+        if (!_instancesCanonical(proof, NUM_ACCUMULATOR_INSTANCES + NUM_INNER + 1)) return false;
         if (_readInstance(proof, 12) != blockId) return false;
         if (_readInstance(proof, 13) != bkSetCommitment) return false;
         if (_readInstance(proof, 14) != blockSeqNo) return false;

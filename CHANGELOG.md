@@ -23,21 +23,105 @@ assigns it when the release is tagged.
 
 ### Breaking Changes
 
+- `eccBridge` 1.21.0, code hash `de0ae85b…`, checks a deposit's receipt for less gas, with the
+  `DepositVoucher` 1.6.0 of 1.19.0: upgrade a 1.19.0 bridge with `updateCode` and an empty `userCell`,
+  which keeps every voucher address (from 1.17.0 or 1.18.0, take the 1.19.0 step of 0.10.0 first).
+  acki-nacki places the new `contracts/an/exchange/EthTrieFast.sol` (`contracts/an/place.json`). Upgrade
+  `ackinacki-bridge` and `deposit-relayer` with the bridge.
+- `eccBridge` 1.21.0: `setOutstandingByChain` refuses an amount above `2^127 - 1` with 214; what to write
+  is in [Restoring a chain's outstanding amount](contracts/an/README.md#restoring-a-chains-outstanding-amount).
+- `ackinacki-bridge` needs `eccBridge` 1.20.0 or 1.21.0 (`MIN_BRIDGE_VERSION`, `NEWEST_KNOWN_BRIDGE_VERSION`):
+  deposit and `withdraw` preflight refuse an older bridge, shellnet's 1.19.0 included, whose receipt check
+  costs other gas than the CLI estimates. Upgrade the AN bridge before the CLI.
+- `deposit-relayer` upgrade: deposits the previous relayer put in `unprovable_deposit_ids` for the 500,000
+  gas credit alone are not revisited; finish them with `prove-one` and `finalize-one` (with `--an-wallet`
+  when the witness needs a wallet).
+- `deposit-relayer`: a deposit whose receipt check is over 500,000 and up to 10,000,000 gas, and whose
+  message fits a request, no longer goes to `unprovable_deposit_ids`: alert on
+  `deposit_relayer_wallet_deposits` above 0, where it waits while no wallet sends it.
+- `deposit-relayer` `state.json` gains `wallet_deposit_ids`, `wallet_attempts`,
+  `wallet_send_times_unix` and, in each entry of `outstanding_deposits`, `wallet_sends` and
+  `wallet_last_refusal`: do not downgrade the relayer while a wallet attempt is open or a deposit waits
+  for a wallet.
+
+### New / Improvements
+
+- `eccBridge.finalizeDeposit` takes an external message for a receipt proof estimated at up to 500,000
+  gas: 149 ERC-20 transfers of 157 bytes before the `Deposit`, 126 when it sits at the end of a large
+  block (the size of the other logs decides, not only their number). A larger one needs a message from
+  a wallet, up to 10,000,000 gas and 64,916 base64 characters (`MAX_MESSAGE_BASE64`); beyond that no
+  message finalizes it.
+  `deposit-relayer` records a deposit whose header and proof exceed 48,687 bytes as unprovable, and
+  `ackinacki-bridge` refuses it, before encoding anything; `deposit-relayer` retries, as `proof_failed`, a
+  deposit whose message it cannot encode to measure.
+- `ackinacki-bridge deposit` exit 35 for a receipt check over 500,000 gas now says the operator's
+  `deposit-relayer` wallet finalizes it (or anyone with `prove-one` and `finalize-one --an-wallet`); a
+  deposit no message can finalize (a check over 10,000,000 gas, or an external message over 64,916
+  base64 characters) also ends at exit 35, and gets no mint.
+- `deposit-relayer daemon` `--an-wallet` (`AN_WALLET`, `dapp_id::account_id`) with `--an-wallet-keys`
+  (`AN_WALLET_KEYS`) sends such a deposit from an `UpdateCustodianMultisigWallet` (1.x) or
+  `UpdateCustodianMultisigWallet_v2` (2.x) of one custodian, paid from the wallet's balance: keep it funded. `--wallet-max-sends-per-day`
+  (`WALLET_MAX_SENDS_PER_DAY`, default 20, `0` = off) and two sends per deposit cap the spending. Without a
+  wallet such a deposit waits in `wallet_deposit_ids` until the daemon starts with one (its waits:
+  operator runbook §10).
+- `deposit-relayer` counts every send from the wallet against both caps, however it ended. A deposit whose
+  last send the wallet refused is parked, after its two sends or by `--skip-after-attempts`, no sooner than
+  that message is past running.
+- `deposit-relayer finalize-one --an-wallet <addr> --an-wallet-keys <file>` (command line only) sends
+  from any `UpdateCustodianMultisigWallet` (1.x) or `UpdateCustodianMultisigWallet_v2` (2.x) of one
+  custodian, and waits up to 60 seconds for what the wallet's message led to; a non-zero exit after a
+  send says whether the message may still run and, if it may, not to run the command again before the
+  unix time it names (operator runbook §10). A deposit an external message carries is sent that way, and
+  the wallet's account and keys file are not read. `prove-one` writes the witness of such a deposit and prints
+  the value the wallet attaches.
+- `deposit-relayer` (the wallet path and `finalize-one`): a voucher the AN bridge released because it could
+  not pay the deposit (241, 236) is not a credit, and the daemon sends the deposit again once the voucher is
+  gone; a voucher whose callback failed parks the deposit for the bridge owner (`needs_owner`).
+- `deposit-relayer daemon`: a wallet that cannot send the call (no code, frozen or deleted, suspended, or
+  its own code refuses it) or a bridge that runs nothing is logged as an error, and the deposit is looked
+  at again every 5 minutes; a call over the executor's cell limit makes the deposit `unprovable`.
+- `deposit-relayer`: the text for the bridge owner after a failed voucher callback names
+  `mintAndSendBridged` for USDC only; a NACKL deposit has no recovery mint in this version (operator
+  runbook §11).
+- `deposit-relayer` metrics `deposit_relayer_wallet_deposits`, `deposit_relayer_wallet_attempts_open`,
+  `deposit_relayer_wallet_sends_total` and the `deposit_relayer_ticks_total` outcomes `wallet_waiting`,
+  `wallet_needed` and `needs_owner`; `deposit_relayer_parked_deposits` also counts deposits whose voucher
+  callback failed (they need the bridge owner, `crates/deposit-relayer-daemon/docs/operator_runbook.md`).
+- `deposit-relayer daemon`: a wallet that fails the start check, or an unreadable `AN_WALLET_KEYS` file, stops
+  the whole daemon, also with `WALLET_MAX_SENDS_PER_DAY=0`; to run without a wallet, unset both `AN_WALLET` and `AN_WALLET_KEYS` (with Docker, also drop `compose.wallet.yaml`, which sets `AN_WALLET_KEYS`).
+
+### Fixes
+
+- `deposit-relayer` no longer sends `finalizeDeposit` for ever for a deposit whose recipient is its own
+  voucher's address.
+- `deposit-relayer` (`daemon`, `prove-one`) retries a receipt proof that leads to another deposit than the
+  one the RPC's logs named, instead of taking that deposit's credit for this one's.
+- `deposit-relayer finalize-one` checks the witness and the deposit's voucher before it sends, and
+  exits 0 only for a credit the voucher's callback confirms, after an external send too.
+- `ackinacki-bridge deposit` sends `finalizeDeposit` again by itself, twice a run at most, for a deposit the bridge refused for now; exit 38 (`CreditRefused`) means nothing was paid, exit 34 that this is not known yet: continue with `--resume`.
+- `ackinacki-bridge deposit` exit 37, `deposit-relayer`'s `confirmDeposit failed` and its text after a failed voucher callback point to `contracts/an/README.md`, *An aborted confirmation*.
+
+## [0.10.0] – 2026-12-04
+
+### Breaking Changes
+
+- **Shellnet restarted from a new genesis on 2026-12-03 and runs on a new `AckiNackiBridge`,
+  `0xBD444F65E30A85bCd13cc4f6331Efe3BD242CD55`**, on Arbitrum Sepolia from block `334946818`, with
+  `eccBridge` 1.19.0; shellnet's `eccBridge` trusts only this bridge. Set `BRIDGE_ADDRESS`,
+  `BRIDGE_DEPLOY_BLOCK` and `FROM_BLOCK` and the Acki Nacki addresses as `README.md` lists them.
 - `EthBeaconLightClient` 1.8.1 (code hash `c1303c43…`) accepts the current Ethereum committee and its predecessor only until two hours after the period boundary; upgrade with `updateCode` and install a fresh finalized checkpoint with `reAnchorCheckpoint` before backfill.
 - `EthBeaconLightClient.submitUpdate` only advances the finalized head; recover historical blocks through `submitAncestry` from an authorized checkpoint or its proven ancestors (259: expired committee, 261: future header/signer, 262: endpoint needs a checkpoint).
 - The light client supports Ethereum mainnet (1), Sepolia (11155111) and Hoodi (560048). Other chain IDs return `ERR_UNKNOWN_L1` (260). The owner committee setters require a nonzero commitment for an eligible period (243 or 245), and an expired initialized client requires `reAnchorCheckpoint` (262).
 - Use `nextRecoveryHash` to list recovery checkpoints and `isAncestryAnchor` to check ancestry endpoints. `reAnchorCheckpoint` emits `CheckpointReAnchored` (708). `reAnchorsApplied` counts owner bootstrap, committee changes and checkpoint recovery.
-- `eccBridge` 1.20.0 (code hash `ca0f83df…`) embeds the updated light-client deployment layout: call `setLightClientCode` before deploying another light client.
+- `eccBridge` 1.19.0 (code hash `46def3aa…`) embeds the updated light-client deployment layout: upgrade it and call `setLightClientCode` before deploying another light client.
 - `eth-lc-relayer` requires the matching `EthBeaconLightClient` ABI (`getTrustState`); stop the daemon to run `re-anchor-checkpoint --checkpoint <verified.json> --state-dir <state>`, then restart it to recover pending block spans.
 - NACKL (ECC id `1`) crosses the bridge (`docs/NACKL-bridge-extension.md`): redeploy
   `AckiNackiBridge` and upgrade `eccBridge`, `relayer`, `deposit-relayer` and `ackinacki-bridge`
   together.
-- `eccBridge` 1.20.0, code hash `ca0f83df…`, with `DepositVoucher` 1.6.0 and the 1.8.1 light
-  clients. Support for `updateCode` is intended for future use. No upgrade of an existing
-  bridge is planned. See [Upgrading the bridge](contracts/an/README.md#upgrading-the-bridge)
-  for the replay-protection requirements when changing voucher code.
-- `eccBridge`: `setOutstandingByChain` refuses an amount above `2^127 - 1` with 214; what to write
-  is in [Restoring a chain's outstanding amount](contracts/an/README.md#restoring-a-chains-outstanding-amount).
+- `eccBridge` 1.19.0, code hash `46def3aa…`, with `DepositVoucher` 1.6.0 and the 1.8.1 light
+  clients: upgrade a 1.17.0 or 1.18.0 bridge with `updateCode` and the 1.6.0 voucher code in
+  `userCell`. That moves every voucher address: finish the old EVM bridge's deposits first, and
+  afterwards trust only the new EVM bridge.
 - `AckiNackiBridge` links the external library `NacklMint`: deploy with `forge script --broadcast`.
 - `AckiNackiBridge` storage: `TokenInfo` is three words (`token`/`decimals`/`depositsEnabled`,
   `tvlCap`, `liabilities`); `_nackl` takes slots 19–20 and `_withdrawalWindows` slot 21.
@@ -58,11 +142,9 @@ assigns it when the release is tagged.
     constructor's `BridgeWithdrawConfig` adds `usdcTvlCap` and `usdcDailyLimit` (deploy env
     `USDC_TVL_CAP`, `USDC_DAILY_LIMIT`, default 10,000 USDC each).
   - `AckiNackiBridge` links a second external library, `WithdrawalWindow`.
-- `ackinacki-bridge` needs `eccBridge` 1.19.0 or 1.20.0 (`MIN_BRIDGE_VERSION` and
+- `ackinacki-bridge` needs `eccBridge` 1.19.0 (`MIN_BRIDGE_VERSION` and
   `NEWEST_KNOWN_BRIDGE_VERSION`): deposit and `withdraw` preflight refuse a 1.18.0 or older bridge,
-  whose limit getters answer in the old shape, and a CLI built for 1.19.0 refuses a 1.20.0 bridge.
-  From a 1.18.0 or older bridge, upgrade the AN bridge before the CLI; from 1.19.0, upgrade the
-  CLI first: it works with both.
+  whose limit getters answer in the old shape. Upgrade the AN bridge before the CLI.
 - `contracts/ethereum` needs `@openzeppelin/contracts` 5.4.0: run `npm install` before `forge
   build`.
 - `docker compose up` also starts `withdraw-live`: give it its own funded EOA, `env/withdraw-live.env`,
@@ -143,8 +225,8 @@ assigns it when the release is tagged.
 - `ackinacki-bridge withdraw --token nackl` withdraws NACKL.
 - `ackinacki-bridge withdraw` whose proof the EVM bridge refuses with `WithdrawalWindowFull` exits 13 with
   nothing spent; later, re-run the same `withdraw proof` as it is, or a `withdraw` with `--allow-retry`.
-- `ackinacki-bridge deposit` finalizes a deposit the bridge refused for now again, twice a run at most; exit 38 (`CreditRefused`) means nothing was paid, exit 34 that a `finalizeDeposit` of its own may still be paid: continue with `--resume`.
-- `ackinacki-bridge deposit` exit 37 and `deposit-relayer`'s `confirmDeposit failed` point to `contracts/an/README.md`, *An aborted confirmation*.
+- `ackinacki-bridge deposit` exits 38 (`CreditRefused`) when the bridge refuses the deposit for now;
+  `--resume` sends `finalizeDeposit` again and confirms the credit.
 - `deposit-relayer` treats a deposit whose voucher the bridge released as pending and sends it
   again on a later attempt.
 - `ackinacki-bridge deposit --amount` takes as many fractional digits as the token has decimals (9
@@ -185,6 +267,11 @@ assigns it when the release is tagged.
 
 ### Fixes
 
+- `AckiNackiBridge.withdrawByProof` refuses a `pub.amount` above `type(uint64).max` with the new
+  `WithdrawalAmountOutOfRange(uint256 amount)`, and the four `*AggregatorVerifier` adapters refuse
+  calldata with an instance word at or above the BN254 scalar field order: redeploy the bridge and
+  its adapters (the Yul verifiers and verification keys are unchanged) and upgrade `relayer`, which
+  parks a proof refused with the new error.
 - The `bridge-cli` image ships `BridgeWithdrawalAggregatorVerifier_calldata.bin`: `withdraw` from the
   image no longer stops in preflight.
 - `eth-lc-relayer` proves a checkpoint with the committee of its signature slot: a checkpoint

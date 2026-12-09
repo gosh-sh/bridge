@@ -654,6 +654,7 @@ mod sol_bindings {
             error UnknownAnchor(uint256 finalRoot);
             error InvalidNumLayers(uint256 anchorLayer);
             error UnsupportedTokenId(uint256 tokenId);
+            error WithdrawalAmountOutOfRange(uint256 amount);
             error InvalidRecipient();
             error WithdrawTreasuryShortfall(uint256 requested, uint256 available);
             error BridgePaused();
@@ -1602,8 +1603,9 @@ pub fn outcome_from_mined_withdraw(status: bool, tx_hash: B256) -> WithdrawSubmi
 /// behaviour and remains a safe fallback.
 pub fn classify_withdraw_revert(reason: &str) -> WithdrawRevertKind {
     use alloy::sol_types::SolError;
-    let permanent_selectors: [[u8; 4]; 11] = [
+    let permanent_selectors: [[u8; 4]; 12] = [
         AckiNackiBridge::WithdrawalProofRejected::SELECTOR,
+        AckiNackiBridge::WithdrawalAmountOutOfRange::SELECTOR,
         AckiNackiBridge::WithdrawIdentityMismatch::SELECTOR,
         AckiNackiBridge::DstChainIdMismatch::SELECTOR,
         AckiNackiBridge::WrongDstBridge::SELECTOR,
@@ -1709,6 +1711,10 @@ fn render_bridge_error(e: AckiNackiBridge::AckiNackiBridgeErrors) -> BridgeRever
             format!("anchorLayer: {}", x.anchorLayer),
         ),
         E::UnsupportedTokenId(x) => ("UnsupportedTokenId", format!("tokenId: {}", x.tokenId)),
+        E::WithdrawalAmountOutOfRange(x) => (
+            "WithdrawalAmountOutOfRange",
+            format!("amount: {}", x.amount),
+        ),
         E::InvalidRecipient(_) => ("InvalidRecipient", String::new()),
         E::WithdrawTreasuryShortfall(x) => (
             "WithdrawTreasuryShortfall",
@@ -2393,6 +2399,24 @@ mod tests {
     }
 
     #[test]
+    fn classify_withdrawal_amount_out_of_range_is_permanent() {
+        use alloy::sol_types::SolError;
+        let above_u64 = AckiNackiBridge::WithdrawalAmountOutOfRange {
+            amount: U256::from(u64::MAX) + U256::from(1u64),
+        }
+        .abi_encode();
+        let reason = format!("execution reverted: 0x{}", hex::encode(above_u64));
+        assert_eq!(
+            classify_withdraw_revert(&reason),
+            WithdrawRevertKind::Permanent,
+        );
+        assert_eq!(
+            decode_withdraw_revert(&reason).unwrap().rendered,
+            "WithdrawalAmountOutOfRange(amount: 18446744073709551616)"
+        );
+    }
+
+    #[test]
     fn classify_treasury_shortfall_is_transient() {
         let reason = format!(
             "execution reverted: {}",
@@ -2772,6 +2796,13 @@ mod tests {
                 "RecipientHalfOutOfRange",
             ),
             (B::InvalidRecipient {}.abi_encode(), "InvalidRecipient"),
+            (
+                B::WithdrawalAmountOutOfRange {
+                    amount: one,
+                }
+                .abi_encode(),
+                "WithdrawalAmountOutOfRange",
+            ),
             (
                 B::FieldElementOutOfRange {
                     value: one,

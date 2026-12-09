@@ -157,7 +157,7 @@ Two independent directions:
 * **ETH → AN (deposit).** Purely an event emission on this side (`AckiNackiBridge.deposit`,
   `src/AckiNackiBridge.sol:672`). No Ethereum-side proof verification is involved; the AN
   `eccBridge` proves the event's receipt itself, against the receipts root of a block whose hash it
-  has accepted for that chain (`contracts/an/exchange/eccBridge.sol:1048-1098`). The bridge keeps
+  has accepted for that chain (`contracts/an/exchange/eccBridge.sol:1049-1100`). The bridge keeps
   custody of the USDC.
 * **AN → ETH (state attestation + payout).** `verifyBlock` (`:739`) advances a rolling commitment to
   AN state from two cross-bound ZK proofs; `withdrawByProof` (`:1295`) pays out USDC against a
@@ -179,7 +179,7 @@ There is **no** `withdraw(depositId, …)` refund path; the withdrawal surface c
 | `MAX_LIQUID_RESERVE_BPS` | `5_000` | 61 | Liquid reserve is capped at 50 %. |
 | `MAX_LAYER_HASHES` | `10` | 65 | Layer slots per AN block (mirrors Circuit 2 `MAX_LAYERS`). |
 | `HISTORY_PROOF_WINDOW` | `128` | 80 | Rolling-window depth **per layer**. |
-| `BN254_R` | `0x30644e72…f0000001` | 84 | BN254 scalar field order; used only by `applyBkSetUpdate` to reduce a SHA-256 root into `Fr`. |
+| `BN254_R` | `0x30644e72…f0000001` | 84 | BN254 scalar field order; `applyBkSetUpdate` reduces a SHA-256 root into `Fr` with it, and `_requireCanonicalFr` refuses a value at or above it. |
 | `RECIPIENT_HALF_MASK` | `(1 << 80) - 1` | 1253 | 10-byte half of a split-α recipient address. |
 
 `enum FinalizationType { Primary, Fallback }` (`:90`) mirrors the AN attestation circuit's binary
@@ -365,21 +365,21 @@ Notes that matter downstream:
 * For a custody token the received amount must match the requested amount exactly; a fee-on-transfer token is
   rejected before `depositCounter` or the listing's liabilities change (`:1911`).
 * The `Deposit` **event layout is a hard cross-repo ABI**: the AN `eccBridge` reads it byte for
-  byte out of the proven receipt (`contracts/an/exchange/eccBridge.sol:1406-1437`). It accepts
+  byte out of the proven receipt (`contracts/an/exchange/eccBridge.sol:1408-1439`). It accepts
   exactly one shape — three topics, `topics[0] =
   keccak256("Deposit(uint256,address,uint256,bytes32,uint256,address)")` =
-  `0x935bca73…623c0e` (`eccBridge.sol:131`), `topics[1] = depositId`, `topics[2] = sender`, and
+  `0x935bca73…623c0e` (`eccBridge.sol:132`), `topics[1] = depositId`, `topics[2] = sender`, and
   exactly four data words: `amount` at bytes 0..32, `anAccount` at 32..64, `timestamp` at 64..96
   and `token` at 96..128 — and refuses anything else with `ERR_NOT_DEPOSIT_LOG` (244). `amount`
   must fit `uint64`. The emitter must be a trusted EVM bridge for the chain
-  (`_trustedL1Bridge[chainId]`, else `ERR_UNSUPPORTED_SRC_CHAIN`, 222; `eccBridge.sol:1066-1067`),
+  (`_trustedL1Bridge[chainId]`, else `ERR_UNSUPPORTED_SRC_CHAIN`, 222; `eccBridge.sol:1068-1069`),
   and `token` must be the token registered for it. The earlier five-field event is incompatible.
 * `finalizeDeposit(chainId, header, txIndex, receiptProof, logIndex)` takes the RLP block header,
   the index of the deposit transaction in that block, the receipt-trie nodes from the receipts
   root down to the leaf at `rlp(txIndex)`, and the index of the `Deposit` log **within that
   receipt** — not the block-wide `logIndex` an RPC returns. The block hash is
   `keccak256(header)`, computed on AN, and must be an accepted anchor for `chainId`
-  (`ERR_UNKNOWN_BLOCK`, 224; `eccBridge.sol:1060`); the receipt must be of a successful
+  (`ERR_UNKNOWN_BLOCK`, 224; `eccBridge.sol:1062`); the receipt must be of a successful
   transaction. Every deposit field comes out of the proven log, so only the choice of log is
   caller-set. The DApp ID is pinned to 0. `crates/deposit-receipt/` builds these arguments from an
   RPC that serves `eth_getBlockByHash` and `eth_getBlockReceipts`.
@@ -512,21 +512,25 @@ finalRoot, anchorLayer, dstBridge`.
 | 5 | `pub.dstChainId == block.chainid`, **or** the scoped alias: `altDstChainId != 0 && altDstHostChainId != 0 && block.chainid == altDstHostChainId && pub.dstChainId == altDstChainId` | 1948-1955 | `DstChainIdMismatch` |
 | 6 | `recipientHi ≤ 2^80-1`, `recipientLo ≤ 2^80-1` | 1956-1961 | `RecipientHalfOutOfRange` |
 | 7 | reconstructed recipient `!= address(0)` (WD-Q2: checked *before* the expensive verify) | 1964-1966 | `InvalidRecipient` |
-| 8 | `nullifier`, `finalRoot`, `anchorLayer` are canonical Fr | 1970-1972 | `FieldElementOutOfRange` |
-| 9 | `!_nullifiers[bytes32(pub.nullifier)]` | 1974-1976 | `NullifierAlreadyUsed` |
-| 10 | `1 ≤ pub.anchorLayer ≤ MAX_LAYER_HASHES` | 1977-1981 | `LayerOutOfRange` |
-| 11 | `_isKnownLayerAnchor(uint8(pub.anchorLayer), pub.finalRoot)` | 1982-1984 | `UnknownAnchor` |
-| 12 | `bridgeWithdrawalVerifier.verifyWithdrawal(proof, pub)` | 1990-1991 | `WithdrawalProofRejected` |
-| 13 | `WithdrawalWindow.used + pub.amount ≤ dailyLimit` for `tokenId` (rolling 25-hour-bucket window); the payout is then counted into the current hour | | `WithdrawalWindowFull(tokenId, used, amount, dailyLimit)` — nullifier stays unspent, retry later |
-| 14 | `pub.amount ≤ liabilitiesOf(tokenId)` (custody tokens only; NACKL is minted instead, §7.3a) | 1994-1997 | `WithdrawTreasuryShortfall` |
+| 8 | `pub.amount ≤ type(uint64).max`, the width of an Acki Nacki amount | | `WithdrawalAmountOutOfRange(amount)` |
+| 9 | `nullifier`, `finalRoot`, `anchorLayer` are canonical Fr | 1970-1972 | `FieldElementOutOfRange` |
+| 10 | `!_nullifiers[bytes32(pub.nullifier)]` | 1974-1976 | `NullifierAlreadyUsed` |
+| 11 | `1 ≤ pub.anchorLayer ≤ MAX_LAYER_HASHES` | 1977-1981 | `LayerOutOfRange` |
+| 12 | `_isKnownLayerAnchor(uint8(pub.anchorLayer), pub.finalRoot)` | 1982-1984 | `UnknownAnchor` |
+| 13 | `bridgeWithdrawalVerifier.verifyWithdrawal(proof, pub)` | 1990-1991 | `WithdrawalProofRejected` |
+| 14 | `WithdrawalWindow.used + pub.amount ≤ dailyLimit` for `tokenId` (rolling 25-hour-bucket window); the payout is then counted into the current hour | | `WithdrawalWindowFull(tokenId, used, amount, dailyLimit)` — nullifier stays unspent, retry later |
+| 15 | `pub.amount ≤ liabilitiesOf(tokenId)` (custody tokens only; NACKL is minted instead, §7.3a) | 1994-1997 | `WithdrawTreasuryShortfall` |
 
-There is no per-transfer withdrawal cap. Check 13 is the only amount limit besides the custody
-check: it runs after the proof verifies and inside the payout transaction, so its revert also
-rolls back the window and leaves the nullifier unspent. `withdrawalWindow(tokenId)` returns
+There is no per-transfer withdrawal cap. Check 14 is the only owner-set amount limit besides the
+custody check: it runs after the proof verifies and inside the payout transaction, so its revert
+also rolls back the window and leaves the nullifier unspent. Check 8 is a width bound, not a
+limit: the Yul verifier reduces the amount word `mod BN254_R`, so the proof for `A` also verifies
+for `A + k·BN254_R`, and the NACKL payout has no custody check to refuse it. No amount Acki Nacki
+emits is above `type(uint64).max`. `withdrawalWindow(tokenId)` returns
 `(dailyLimit, used)` for a relayer that wants to wait instead of paying for a reverting call.
 
-For NACKL, after check 13 the bridge marks the nullifier used and mints the payout
-(§7.3a); check 14 and the custody steps below do not apply.
+For NACKL, after check 14 the bridge marks the nullifier used and mints the payout
+(§7.3a); check 15 and the custody steps below do not apply.
 
 Effects then interactions for custody tokens (`:2007-2031`): mark the nullifier used, debit the token's book —
 `treasuryBalance` for `usdcTokenId`, the listing's own `liabilities` for every other id, both
@@ -694,18 +698,21 @@ AckiNackiBridge
 `ShplonkAggregatorVerifierBase` (`src/ShplonkAggregatorVerifierBase.sol`) defines
 `NUM_ACCUMULATOR_INSTANCES = 12` (the KZG pairing accumulator limbs of the snark-verifier-sdk
 layout), `_readInstance(data, i)` = `uint256(bytes32(data[i*32 : i*32+32]))` with a
-`"short instances"` require, and `_verifyShplonk`.
+`"short instances"` require, `_instancesCanonical(data, count)` and `_verifyShplonk`.
 
 Proof calldata is `instances (12 accumulator + N inner + 1 inner-VK digest) ‖ snark_proof`. Each
 adapter:
 
 1. returns `false` if `proof.length < (12 + N + 1) * 32`;
-2. compares every re-exposed inner instance at index `12 + k` against the corresponding argument,
+2. returns `false` if any of those `12 + N + 1` instance words is at or above the BN254 scalar
+   field order `r`. The Yul verifier reduces every instance `mod r`, so `x` and `x + k·r` are one
+   value to it, while the adapter compares the raw word and its caller uses the raw argument;
+3. compares every re-exposed inner instance at index `12 + k` against the corresponding argument,
    returning `false` on the first mismatch;
-3. returns `false` if the instance at index `12 + N` does not equal the adapter's immutable
+4. returns `false` if the instance at index `12 + N` does not equal the adapter's immutable
    `vkDigest` (Poseidon digest of the inner-circuit VK witnesses; base contract's constructor
    rejects `bytes32(0)`);
-4. delegates to the Yul verifier.
+5. delegates to the Yul verifier.
 
 | Adapter | N | Instance index ↔ argument |
 |---|---:|---|
@@ -926,7 +933,7 @@ Treasury handover: `NotOwnerOrPredecessor`, `NotPaused`, `NotSuccessor`, `Nothin
 `withdrawByProof`: `WithdrawByProofDisabled`, `WithdrawalProofRejected`, `NullifierAlreadyUsed`,
 `DstChainIdMismatch`, `RecipientHalfOutOfRange`, `WithdrawIdentityMismatch`, `UnknownAnchor`,
 `LayerOutOfRange`, `InvalidBridgeWithdrawalIdentity`, `WrongDstBridge`, `UnsupportedTokenId`,
-`WithdrawTransferFailed`, `WithdrawTreasuryShortfall`, and
+`WithdrawalAmountOutOfRange`, `WithdrawTransferFailed`, `WithdrawTreasuryShortfall`, and
 `WithdrawalWindowFull(uint32 tokenId, uint256 used, uint256 amount, uint256 dailyLimit)`
 (`0x4653f381`, declared in the `WithdrawalWindow` library, so it is not in the bridge's own ABI
 JSON; the proof stays unspent and can be sent again later). NACKL payouts add `NacklNotMinter` and
@@ -1043,6 +1050,8 @@ was written in, so the suite was read, not executed).
 | `FuzzVerifiers.t.sol` (9) | Random/truncated/mutated calldata, field-overflow instance regression, deposit invariants. |
 | `AckiNackiBridgeTokenRegistry.t.sol` | Listing rules, per-token books, the owner-set `tvlCap` (above the former 10,000 USDC too), no per-transfer cap on deposit or withdrawal (`MAX_DEPOSIT_AMOUNT` alone bounds one deposit), the USDC daily window refusing with `WithdrawalWindowFull` and paying the same proof once it frees, one window per token. |
 | `NacklBridge.t.sol`, `NacklBridgeInvariant.t.sol` | NACKL listing, burn on deposit, mint on payout, the daily window (fuzz and invariant: any 24 hours stay within `dailyLimit`, a refused proof stays unspent), `setTokenLimits` for NACKL, the handover and `SuccessorWithdrawalLimitTooLow`. |
+| `AckiNackiBridgeWithdrawAmountBound.t.sol` (6) | `withdrawByProof` refuses an amount above `type(uint64).max` — `A + BN254_R` for NACKL at an unlimited `dailyLimit` and for USDC — before the proof, the window and the treasury; nothing is minted, the nullifier stays unspent, the honest amount then pays once; `type(uint64).max` itself is paid. |
+| `ShplonkAggregatorCanonicalInstances.t.sol` (5) | Each of the four adapters refuses calldata with a non-canonical word in any instance slot (accumulator limbs, inner public inputs, VK digest), accepts `r − 1`, and leaves the words after the instances to the Yul verifier. |
 | `ShplonkAggregatorForgery.t.sol` (3) | Groth16-stub proof rejected by the SHPLONK path. |
 | `ShplonkAggregatorVkBinding.t.sol` (16) | Inner-VK Poseidon digest binding: mutated-digest calldata rejected by all four adapters; unmodified calldata rejected when the adapter is deployed with a wrong `vkDigest`; `bytes32(0)` constructor argument rejected with `InvalidVkDigest`; pin at or above the BN254 scalar-field modulus rejected with `VkDigestExceedsFieldModulus` (a chain id is below `r` and is not what this guard catches); pin `r − 1` accepted; calldata one word short of the trailing digest slot rejected without reverting inside `_readInstance` (all four adapters). |
 | `ShplonkVkDigestPinDerivation.t.sol` | Each `*_VK_DIGEST` constant equals word `12 + N` of the matching `<name>_calldata.bin`. |

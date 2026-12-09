@@ -8,6 +8,7 @@ import "./DepositVoucher.sol";
 import "./EthBeaconLightClient.sol";
 import "./ArbitrumBlockVerifierDeploy.sol";
 import "./EthTrie.sol";
+import "./EthTrieFast.sol";
 import "../token/interface/ISubscriber.sol";
 
 interface IShellAccumulator {
@@ -55,7 +56,7 @@ interface IShellAccumulator {
 ///
 ///         Deployed at fixed address in zerostate.
 contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
-    string constant version = "1.20.0";
+    string constant version = "1.21.0";
 
     uint32 constant WITHDRAWAL_WINDOW_HOURS = 25;
     uint8 constant REGISTRY_FORMAT = 1;
@@ -1047,14 +1048,15 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
     /// @param logIndex      — index of the `Deposit` log within that receipt.
     function finalizeDeposit(uint256 chainId, bytes header, uint16 txIndex,
                              bytes[] receiptProof, uint16 logIndex) public {
-        // Every check runs before accept, within the external message's gas
-        // credit, so a refused deposit costs the bridge nothing. A deposit
-        // already finalized passes every check except a NACKL one above the
-        // NACKL now locked for its chain, refused with 236; it is accepted and
-        // paid for by the bridge, and ends at its existing voucher without a
-        // second mint. A deposit whose proof walk exceeds
-        // the credit cannot be finalized; the CLI and deposit-relayer refuse
-        // to send one.
+        // Every check runs before accept, so a refused deposit costs the bridge
+        // nothing: on an external message the checks run on the gas credit, on
+        // an internal one on the attached value. A deposit already finalized
+        // passes every check except a NACKL one above the NACKL now locked for
+        // its chain, refused with 236; it is accepted and paid for by the
+        // bridge, and ends at its existing voucher without a second mint. A
+        // deposit whose check does not fit the credit is not finalized by an
+        // external message; it is finalized by an internal message from a
+        // wallet, whose attached value pays for the check.
         require(!_paused, ERR_PAUSED);
         uint256 blockHash = gosh.keccak256(header);
         require(_acceptedBlockHash[chainId][blockHash], ERR_UNKNOWN_BLOCK);
@@ -1407,8 +1409,8 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
                             bytes[] receiptProof, uint16 logIndex) private pure returns (DepositPI f) {
         (, uint256 receiptsRoot) = EthTrie.roots(header);
         (uint256 key, uint nibbles) = EthTrie.receiptKey(txIndex);
-        (TvmSlice receipt, uint len) = EthTrie.prove(receiptsRoot, key, nibbles, receiptProof);
-        TvmSlice log = EthTrie.receiptLog(receipt, len, logIndex);
+        (TvmSlice receipt, uint len) = EthTrieFast.prove(receiptsRoot, key, nibbles, receiptProof);
+        TvmSlice log = EthTrieFast.receiptLog(receipt, len, logIndex);
 
         uint256 v;
         (v, log) = EthTrie._uint(log, 2);

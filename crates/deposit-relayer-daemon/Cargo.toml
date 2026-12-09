@@ -39,17 +39,23 @@ acki-nacki-interface = { path = "../acki-nacki-interface", features = ["tvm-sdk"
 deposit-chain-ids = { path = "../deposit-chain-ids" }
 # The header and receipt proof `finalizeDeposit` takes.
 deposit-receipt = { path = "../deposit-receipt" }
-tvm_client = { git = "https://github.com/tvmlabs/tvm-sdk.git", tag = "v3.0.6.an", default-features = false, features = [
+tvm_client = { git = "https://github.com/tvmlabs/tvm-sdk.git", tag = "v3.1.0.an", default-features = false, features = [
     "std",
     "rustls-tls-webpki-roots",
 ] }
+# The local runs of the wallet path execute under the node's blockchain
+# config, read from its JSON form and handed to the executor as a BOC. Same
+# tag as `tvm_client`, which already depends on them.
+tvm_block = { git = "https://github.com/tvmlabs/tvm-sdk.git", tag = "v3.1.0.an" }
+tvm_block_json = { git = "https://github.com/tvmlabs/tvm-sdk.git", tag = "v3.1.0.an" }
+tvm_types = { git = "https://github.com/tvmlabs/tvm-sdk.git", tag = "v3.1.0.an" }
 
 # `tvm_client` → `tvm_vm` links the gosh halo2 forks. Inside the tvm-sdk
 # workspace that is arranged by its root `[patch]` tables, which do not travel
 # with a git dependency; without them cargo also pulls crates.io `halo2-axiom`
 # and upstream `axiom-crypto/halo2-lib`, and `tvm_vm` fails with
 # "EthCircuitImpl: Circuit<Fr> is not satisfied (multiple versions of
-# halo2_axiom)". Mirror of tvm-sdk `v3.0.6.an` root `Cargo.toml` (same block
+# halo2_axiom)". Mirror of tvm-sdk `v3.1.0.an` root `Cargo.toml` (same block
 # as `crates/eth-light-client-relayer/Cargo.toml`).
 [patch.crates-io]
 halo2-base = { git = "https://github.com/gosh-sh/halo2-lib-zkevm-sha256-and-bls12-381", branch = "bump-halo2-lib-v0.4.1" }

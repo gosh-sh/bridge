@@ -17,7 +17,9 @@
 //!    ([`submitter::AnInterfaceSubmitter`]). The bridge requires the header's
 //!    hash to be an accepted block of `chainId`, walks the receipt proof, reads
 //!    the `Deposit` log of that receipt and deploys a per-deposit
-//!    `DepositVoucher`, which mints.
+//!    `DepositVoucher`, which mints. A deposit whose receipt check takes more
+//!    gas than an external message may spend is sent instead from the
+//!    operator's wallet ([`wallet`]), within a daily and a per-deposit cap.
 //!
 //! ## Architecture
 //!
@@ -47,6 +49,8 @@ pub mod dirs;
 pub mod error;
 #[cfg(test)]
 mod fake_rpc;
+pub mod manual;
+pub mod measuring;
 pub mod metrics;
 pub mod redact;
 pub mod relayer;
@@ -56,6 +60,7 @@ pub mod submitter;
 pub mod supported_chains;
 pub mod types;
 pub mod voucher;
+pub mod wallet;
 pub mod witness;
 
 pub use an_config::{bridge_abi, AnConfig, BRIDGE_ABI_JSON};
@@ -66,7 +71,7 @@ pub use dirs::{
     prepare_dir, refuse_unrecognised_state, ServiceDirs, LOG_FILE_PREFIX, STATE_FILE_NAME,
 };
 pub use error::RelayerError;
-pub use relayer::{Relayer, RelayerConfig, TickOutcome};
+pub use relayer::{Relayer, RelayerConfig, TickOutcome, WALLET_SENDS_PER_DEPOSIT};
 pub use source::{
     fetch_deposit_from_receipt, is_retryable_eth_rpc_error, receipt_log_index_from_block_log,
     resolve_from_block, AckiNackiBridge, DepositSource, EthLogSource, InMemoryDepositSource,
@@ -81,6 +86,11 @@ pub use supported_chains::{
     CHAIN_ID_SEPOLIA, SUPPORTED_DEPOSIT_CHAIN_IDS,
 };
 pub use types::DepositEvent;
+pub use voucher::DepositIdentity;
+pub use wallet::{
+    Absence, AttemptFate, BridgeTx, Callback, LocalRun, Prepared, RecoveryDetails, SendAnswer,
+    Settled, SignedSend, VoucherOutcome, WalletIo, WalletRead, WalletTx,
+};
 pub use witness::{
     check_gas_credit, check_witness_matches, DepositWitness, MockWitnessBuilder,
     ReceiptWitnessBuilder, WitnessBuilder,

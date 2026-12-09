@@ -154,7 +154,8 @@ steps:
       cache_from:
         - docker.gosh.sh/bridge-cli:latest
 
-  # The compose file must stay valid against the example settings: a
+  # The compose file, and the compose file with the wallet override
+  # (docker/compose.wallet.yaml), must stay valid against the example settings: a
   # structural mistake fails here, not on the host.
   compose-config:
     depends_on: [tags]
@@ -167,4 +168,5 @@ steps:
       - cp docker/.env.example docker/.env
       - sed -i 's/^BRIDGE_IMAGE_TAG=.*/BRIDGE_IMAGE_TAG=ci/; s/^METRICS_LISTEN_ADDR=.*/METRICS_LISTEN_ADDR=127.0.0.1/; s#^BRIDGE_OPT=.*#BRIDGE_OPT=/tmp/bridge/opt#; s#^BRIDGE_DATA=.*#BRIDGE_DATA=/tmp/bridge/data#' docker/.env
       - docker compose -f docker/compose.yaml --project-directory docker --profile ops config --quiet
+      - docker compose -f docker/compose.yaml -f docker/compose.wallet.yaml --project-directory docker --profile ops config --quiet
       - rm docker/.env

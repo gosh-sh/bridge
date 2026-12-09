@@ -22,15 +22,21 @@ use tvm_client::{
 };
 
 use crate::{
+    account_reads::{
+        last_deploy_strict, normalize_message_id, parse_account_state_at_index, parse_history_page,
+        parse_index_time, parse_message, HistoryReader,
+    },
     address::ExtendedAddress,
     children::{
-        last_deploy, parse_ext_out_page, parse_internal_children, parse_message_dst_transaction,
+        last_deploy, parse_events, parse_events_strict, parse_ext_out_page,
+        parse_internal_children, parse_internal_children_strict, parse_message_dst_transaction,
+        parse_message_dst_transaction_strict,
     },
     error::{AckiNackiError, Result},
     traits::IAckiNacki,
     types::{
-        AccountInfo, AckiNackiTransaction, ChildTransaction, ContractCallRequest, ExtOutPage,
-        TransactionReceipt, TransactionStatus, TxHash,
+        AccountHistory, AccountInfo, AckiNackiTransaction, ChildTransaction, ContractCallRequest,
+        ExtOutPage, MessageInfo, TransactionReceipt, TransactionStatus, TxHash,
     },
 };
 
@@ -126,31 +132,7 @@ impl IAckiNacki for TvmAckiNacki {
     }
 
     async fn call_contract(&self, call: ContractCallRequest) -> Result<TxHash> {
-        let mut call_set = CallSet::some_with_function_and_input(&call.function, call.params);
-        if call.function == "finalizeDeposit" {
-            let config = tvm_client::client::config(self.context.clone())
-                .map_err(format_tvm_client_error)?;
-            let lifetime = (config.abi.message_expiration_timeout / 1000).clamp(1, 240);
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            if let Some(call) = call_set.as_mut() {
-                call.header = Some(FunctionHeader {
-                    expire: Some((now + u64::from(lifetime)) as u32),
-                    ..Default::default()
-                });
-            }
-        }
-        let encode_params = ParamsOfEncodeMessage {
-            abi: self.bridge_abi.clone(),
-            address: Some(call.to.workchain_address()),
-            call_set,
-            signer: Signer::Keys {
-                keys: self.keys.clone(),
-            },
-            ..Default::default()
-        };
+        let encode_params = self.call_encode_params(&call)?;
         let process_params = ParamsOfProcessMessage {
             message_encode_params: encode_params,
             send_events: false,
@@ -345,6 +327,29 @@ impl IAckiNacki for TvmAckiNacki {
         Ok(children)
     }
 
+    async fn get_internal_children_strict(
+        &self,
+        tx_hash: &TxHash,
+    ) -> Result<Vec<ChildTransaction>> {
+        let gql = format!(
+            "{{ blockchain {{ transaction(hash:\"{}\") {{ out_messages {{ id dst msg_type_name \
+             dst_transaction {{ id aborted compute {{ exit_code }} }} }} }} }} }}",
+            hex::encode(tx_hash)
+        );
+        let mut children = parse_internal_children_strict(&self.gql(gql).await?)?;
+        // Nested under `out_messages` the link can come back null while the
+        // same message queried on its own carries it.
+        for child in children.iter_mut().filter(|c| c.outcome.is_none()) {
+            let gql = format!(
+                "{{ blockchain {{ message(hash:\"{}\") {{ dst_transaction {{ id aborted compute \
+                 {{ exit_code }} }} }} }} }}",
+                child.message_id
+            );
+            child.outcome = parse_message_dst_transaction_strict(&self.gql(gql).await?)?;
+        }
+        Ok(children)
+    }
+
     async fn get_account_info(&self, address: &ExtendedAddress) -> Result<Option<AccountInfo>> {
         let gql = format!(
             "{{ blockchain {{ account(account_id:\"{}\", dapp_id:\"{}\") {{ info {{ acc_type \
@@ -353,6 +358,98 @@ impl IAckiNacki for TvmAckiNacki {
             address.dapp_id()
         );
         Ok(AccountInfo::from_blockchain_api(&self.gql(gql).await?))
+    }
+
+    async fn get_account_info_strict(
+        &self,
+        address: &ExtendedAddress,
+    ) -> Result<Option<AccountInfo>> {
+        AccountInfo::from_blockchain_api_strict(&self.gql(account_info_query(address)).await?)
+    }
+
+    async fn account_transactions(
+        &self,
+        address: &ExtendedAddress,
+        from_unix: u64,
+        to_unix: u64,
+    ) -> Result<AccountHistory> {
+        if from_unix > to_unix {
+            return Err(AckiNackiError::InvalidTransaction(format!(
+                "the window is inverted: {from_unix} > {to_unix}"
+            )));
+        }
+        // Read before the first page, as a request of its own: whatever the
+        // node saw when it answered the pages is at least this fresh, so the
+        // minimum is a lower bound even for a history of a single page.
+        let index_time_before = self.index_time_unix().await?;
+        let mut reader = HistoryReader::new(from_unix, to_unix, index_time_before)?;
+        while !reader.is_finished() {
+            // Newest first: the reader stops at the first page that reaches
+            // below the window, so an old account is not read from its start.
+            let before = reader
+                .next_cursor()
+                .map(|c| format!(", before: {}", Value::String(c.to_owned())))
+                .unwrap_or_default();
+            let data = self.gql(history_page_query(address, &before)).await?;
+            reader.push(parse_history_page(&data, local_unix_time())?)?;
+        }
+        reader.finish()
+    }
+
+    async fn get_last_deploy_strict(&self, address: &ExtendedAddress) -> Result<Option<TxHash>> {
+        last_deploy_strict(
+            |before| {
+                let before = before
+                    .map(|c| format!(", before: {}", Value::String(c)))
+                    .unwrap_or_default();
+                let query = history_page_query(address, &before);
+                async move { self.gql(query).await }
+            },
+            local_unix_time(),
+        )
+        .await
+    }
+
+    async fn get_events(&self, tx_hash: &TxHash) -> Result<Vec<String>> {
+        Ok(parse_events(&self.gql(events_query(tx_hash)).await?))
+    }
+
+    async fn get_events_strict(&self, tx_hash: &TxHash) -> Result<Vec<String>> {
+        parse_events_strict(&self.gql(events_query(tx_hash)).await?)
+    }
+
+    async fn get_message(&self, message_id: &str) -> Result<Option<MessageInfo>> {
+        let message_id = &normalize_message_id(message_id)?;
+        let gql = format!(
+            "{{ blockchain {{ message(hash:\"{message_id}\") {{ id src dst body dst_transaction \
+             {{ id aborted compute {{ exit_code }} }} }} }} }}"
+        );
+        parse_message(&self.gql(gql).await?, message_id)
+    }
+
+    async fn index_time_unix(&self) -> Result<u64> {
+        let data = self.gql("{ info { lastBlockTime } }".to_owned()).await?;
+        parse_index_time(&data, local_unix_time())
+    }
+
+    async fn account_state_at_index(
+        &self,
+        address: &ExtendedAddress,
+    ) -> Result<(Option<AccountInfo>, u64)> {
+        let gql = format!(
+            "{{ info {{ lastBlockTime }} blockchain {{ account(account_id:\"{}\", dapp_id:\"{}\") \
+             {{ info {{ acc_type code_hash data }} }} }} }}",
+            address.account_id(),
+            address.dapp_id()
+        );
+        parse_account_state_at_index(&self.gql(gql).await?, local_unix_time())
+    }
+
+    async fn encode_call(&self, call: &ContractCallRequest) -> Result<String> {
+        let encoded = encode_message(self.context.clone(), self.call_encode_params(call)?)
+            .await
+            .map_err(format_tvm_client_error)?;
+        Ok(encoded.message)
     }
 
     async fn get_last_deploy(&self, address: &ExtendedAddress) -> Result<Option<TxHash>> {
@@ -385,6 +482,9 @@ impl IAckiNacki for TvmAckiNacki {
                 )
             })
             .unwrap_or_default();
+        // gql-server's `ExtOut` filter matches both forms of an event,
+        // `ExtOut` and `ExtOutV2`; its `ExtOutV2` filter matches the second
+        // alone.
         let gql = format!(
             "{{ blockchain {{ account(account_id:\"{}\", dapp_id:\"{}\") {{ messages(msg_type: \
              [ExtOut], archive: true, last: 50{before}) {{ edges {{ node {{ dst body created_at \
@@ -396,7 +496,76 @@ impl IAckiNacki for TvmAckiNacki {
     }
 }
 
+/// One page of `address`'s transactions, the newest before the cursor
+/// clause `before` (empty for the newest page), with the index time: what
+/// [`parse_history_page`] reads.
+fn history_page_query(address: &ExtendedAddress, before: &str) -> String {
+    format!(
+        "{{ info {{ lastBlockTime }} blockchain {{ account(account_id:\"{}\", dapp_id:\"{}\") {{ \
+         info {{ acc_type }} transactions(last: 50, archive: true{before}) {{ edges {{ node {{ id \
+         now aborted in_msg out_msgs orig_status_name end_status_name }} }} pageInfo {{ \
+         hasPreviousPage startCursor }} }} }} }} }}",
+        address.account_id(),
+        address.dapp_id()
+    )
+}
+
+/// The out-messages of `tx_hash` with their type and destination: what
+/// [`parse_events`] reads.
+fn events_query(tx_hash: &TxHash) -> String {
+    format!(
+        "{{ blockchain {{ transaction(hash:\"{}\") {{ out_messages {{ msg_type_name dst }} }} }} \
+         }}",
+        hex::encode(tx_hash)
+    )
+}
+
+/// The query `get_account_info` sends, for its strict variant.
+fn account_info_query(address: &ExtendedAddress) -> String {
+    format!(
+        "{{ blockchain {{ account(account_id:\"{}\", dapp_id:\"{}\") {{ info {{ acc_type \
+         code_hash data }} }} }} }}",
+        address.account_id(),
+        address.dapp_id()
+    )
+}
+
+fn local_unix_time() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 impl TvmAckiNacki {
+    /// The parameters of the external message for `call`. `call_contract`
+    /// sends exactly what these encode and `encode_call` encodes exactly
+    /// these, so the length measured by one is the length sent by the other.
+    fn call_encode_params(&self, call: &ContractCallRequest) -> Result<ParamsOfEncodeMessage> {
+        let mut call_set =
+            CallSet::some_with_function_and_input(&call.function, call.params.clone());
+        if call.function == "finalizeDeposit" {
+            let config = tvm_client::client::config(self.context.clone())
+                .map_err(format_tvm_client_error)?;
+            let lifetime = (config.abi.message_expiration_timeout / 1000).clamp(1, 240);
+            if let Some(call) = call_set.as_mut() {
+                call.header = Some(FunctionHeader {
+                    expire: Some((local_unix_time() + u64::from(lifetime)) as u32),
+                    ..Default::default()
+                });
+            }
+        }
+        Ok(ParamsOfEncodeMessage {
+            abi: self.bridge_abi.clone(),
+            address: Some(call.to.workchain_address()),
+            call_set,
+            signer: Signer::Keys {
+                keys: self.keys.clone(),
+            },
+            ..Default::default()
+        })
+    }
+
     async fn gql(&self, query_text: String) -> Result<Value> {
         let res = query(self.context.clone(), ParamsOfQuery {
             query: query_text,
@@ -574,5 +743,72 @@ mod tests {
             Some(51)
         );
         assert_eq!(parse_exit_code_from_message("no code here"), None);
+    }
+
+    const FINALIZE_ABI: &str = r#"{
+        "ABI version": 2, "version": "2.4", "header": ["pubkey", "time", "expire"],
+        "functions": [{ "name": "finalizeDeposit", "inputs": [
+            {"name": "chainId", "type": "uint256"}, {"name": "header", "type": "bytes"},
+            {"name": "txIndex", "type": "uint16"}, {"name": "receiptProof", "type": "bytes[]"},
+            {"name": "logIndex", "type": "uint16"}], "outputs": [] }]
+    }"#;
+
+    fn offline_client() -> TvmAckiNacki {
+        let keys = tvm_client::crypto::generate_random_sign_keys(Arc::new(
+            ClientContext::new(ClientConfig::default()).unwrap(),
+        ))
+        .unwrap();
+        TvmAckiNacki::connect(TvmClientConfig {
+            graphql_endpoints: vec!["http://127.0.0.1:1/graphql".to_owned()],
+            keys,
+            bridge_abi: Abi::Json(FINALIZE_ABI.to_owned()),
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_encoded_finalize_deposit_decodes_back_to_its_parameters() {
+        let client = offline_client();
+        let params = json!({
+            "chainId": "42161",
+            "header": "f90211a0",
+            "txIndex": 7,
+            "receiptProof": ["aabb", "ccddee"],
+            "logIndex": 3,
+        });
+        let call = ContractCallRequest {
+            from: ExtendedAddress::parse(&format!("{}::{}", "11".repeat(32), "22".repeat(32)))
+                .unwrap(),
+            to: ExtendedAddress::parse(&format!("{}::{}", "33".repeat(32), "44".repeat(32)))
+                .unwrap(),
+            function: "finalizeDeposit".to_owned(),
+            params: params.clone(),
+        };
+        let message = client.encode_call(&call).await.unwrap();
+        assert!(!message.is_empty());
+        let decoded = tvm_client::abi::decode_message(
+            client.context.clone(),
+            tvm_client::abi::ParamsOfDecodeMessage {
+                abi: Abi::Json(FINALIZE_ABI.to_owned()),
+                message,
+                allow_partial: false,
+                function_name: None,
+                data_layout: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(decoded.name, "finalizeDeposit");
+        let input = decoded.value.unwrap();
+        assert_eq!(input["header"], "f90211a0");
+        assert_eq!(input["receiptProof"], json!(["aabb", "ccddee"]));
+        assert_eq!(input["txIndex"], "7");
+        assert_eq!(input["logIndex"], "3");
+        assert_eq!(
+            input["chainId"],
+            "0x000000000000000000000000000000000000000000000000000000000000a4b1"
+        );
+        // The header carries the expiry that `call_contract` also sets.
+        let header = decoded.header.unwrap();
+        assert!(header.expire.unwrap() as u64 >= local_unix_time());
     }
 }

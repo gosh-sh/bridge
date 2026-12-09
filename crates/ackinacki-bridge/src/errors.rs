@@ -109,10 +109,12 @@ pub enum ExitCode {
     /// time. The outcome is unknown: `--resume`.
     CreditUnconfirmed = 34,
     /// The deposit is on chain but the Acki Nacki bridge cannot finalize it
-    /// from its receipt (the log is not the bridge's `Deposit`, the
-    /// transaction or log index does not fit `uint16`, or checking the
-    /// receipt proof needs more gas than an external message may spend), or
-    /// it is not the deposit that was requested.
+    /// from its receipt with an external message, the only kind this CLI
+    /// sends: the log is not the bridge's `Deposit`, the transaction or log
+    /// index does not fit `uint16`, checking the receipt proof needs more
+    /// gas than an external message may spend (a wallet can send it) or than
+    /// one transaction may spend, or the external message is longer than one
+    /// request can carry. Or it is not the deposit that was requested.
     DepositUnprovable = 35,
     /// The deposit voucher exists and the bridge transaction that should
     /// have minted the credit aborted. Only the operator can pay it out.

@@ -151,6 +151,12 @@ pub struct DaemonRunSummary {
     pub proof_failed: u64,
     pub an_rejected: u64,
     pub tick_errors: u64,
+    /// Ticks that left a wallet-path deposit waiting, with nothing new sent.
+    pub wallet_waiting: u64,
+    /// Deposits set aside in `wallet_deposit_ids`.
+    pub wallet_needed: u64,
+    /// Deposits parked because their voucher's callback failed.
+    pub needs_owner: u64,
     pub last_outcome: Option<LastOutcome>,
 }
 
@@ -167,6 +173,9 @@ pub enum LastOutcome {
     AnPending { deposit_id: u64 },
     Skipped { deposit_id: u64 },
     Unprovable { deposit_id: u64 },
+    WalletWaiting { deposit_id: u64 },
+    WalletNeeded { deposit_id: u64 },
+    NeedsOwner { deposit_id: u64 },
     TickError,
 }
 
@@ -353,6 +362,51 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
                         deposit_id,
                     })
                 },
+                Ok(TickOutcome::WalletWaiting {
+                    deposit_id,
+                    reason,
+                }) => {
+                    summary.wallet_waiting += 1;
+                    debug!(deposit_id, reason = %reason, "daemon: wallet-path deposit waits");
+                    // Like a repeated anchor wait: not a failure, and an
+                    // active failure backoff is held, not reset. The deposit's
+                    // own retry deadline holds it (a minute after a send
+                    // confirmed never to have run, five minutes at the daily
+                    // cap), so the next tick serves the other deposits.
+                    let reset = !failure_backoff_active;
+                    hold_backoff = !reset;
+                    (reset, LastOutcome::WalletWaiting {
+                        deposit_id,
+                    })
+                },
+                Ok(TickOutcome::WalletNeeded {
+                    deposit_id,
+                }) => {
+                    summary.wallet_needed += 1;
+                    warn!(
+                        deposit_id,
+                        "daemon: deposit needs a send from a wallet; recorded in \
+                         wallet_deposit_ids. Configure the operator's wallet, or finalize it by \
+                         hand with prove-one and finalize-one",
+                    );
+                    (true, LastOutcome::WalletNeeded {
+                        deposit_id,
+                    })
+                },
+                Ok(TickOutcome::NeedsOwner {
+                    deposit_id,
+                    reason,
+                }) => {
+                    summary.needs_owner += 1;
+                    warn!(
+                        deposit_id,
+                        reason = %reason,
+                        "daemon: deposit parked for the bridge owner: its voucher's callback failed",
+                    );
+                    (true, LastOutcome::NeedsOwner {
+                        deposit_id,
+                    })
+                },
                 Err(e) => {
                     if let Some(m) = &metrics {
                         m.tick_errors_total.fetch_add(1, Ordering::Relaxed);
@@ -418,6 +472,15 @@ fn outcome_label(outcome: &Result<TickOutcome, RelayerError>) -> &'static str {
         Ok(TickOutcome::Unprovable {
             ..
         }) => "unprovable",
+        Ok(TickOutcome::WalletWaiting {
+            ..
+        }) => "wallet_waiting",
+        Ok(TickOutcome::WalletNeeded {
+            ..
+        }) => "wallet_needed",
+        Ok(TickOutcome::NeedsOwner {
+            ..
+        }) => "needs_owner",
         Err(_) => "error",
     }
 }
@@ -670,5 +733,103 @@ mod tests {
                 deposit_id: 0
             })
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn daemon_counts_a_deposit_that_needs_a_wallet_apart_from_finalized_and_failed() {
+        let dir = tempdir().unwrap();
+        let source = Arc::new(InMemoryDepositSource::new());
+        // Over the gas an external message may spend, within a transaction.
+        source.insert(DepositEvent {
+            log_index: 250,
+            ..deposit(0)
+        });
+        let mut relayer = make_relayer(
+            source,
+            Arc::new(MockAnSubmitter::accepting()),
+            dir.path().join("state.json"),
+        );
+        let metrics = RelayerMetrics::new();
+        let (tx, rx) = oneshot::channel::<()>();
+        tx.send(()).unwrap();
+        let summary = relayer
+            .run_until_shutdown(fast_backoff(), Some(metrics.clone()), async {
+                let _ = rx.await;
+            })
+            .await
+            .unwrap();
+        assert_eq!(summary.wallet_needed, 1, "{summary:?}");
+        assert_eq!(summary.finalized + summary.already_finalized, 0);
+        assert_eq!(summary.tick_errors + summary.an_rejected, 0);
+        assert_eq!(
+            summary.last_outcome,
+            Some(LastOutcome::WalletNeeded {
+                deposit_id: 0
+            })
+        );
+        assert_eq!(metrics.snapshot().tick_errors, 0);
+        assert_eq!(relayer.state().wallet_deposit_ids, vec![0]);
+    }
+
+    /// The daemon's own short delay after a wallet wait does not bring the
+    /// next send of a deposit whose send was confirmed never to have run back
+    /// early: the deposit's own deadline holds it, and other deposits are
+    /// served meanwhile.
+    #[tokio::test(start_paused = true)]
+    async fn daemon_holds_the_send_after_one_that_never_ran_for_its_delay_and_serves_others_meanwhile(
+    ) {
+        use crate::wallet::{fake::FakeWalletIo, Absence, SendAnswer, SignedSend};
+
+        const START: u64 = 1_800_000_000;
+        let dir = tempdir().unwrap();
+        let source = Arc::new(InMemoryDepositSource::new());
+        let wallet_deposit = DepositEvent {
+            log_index: 250,
+            ..deposit(0)
+        };
+        source.insert(wallet_deposit.clone());
+        let io = Arc::new(FakeWalletIo::new("0:aa::bb"));
+        let message = |n: u64, expire_unix: u64| SignedSend {
+            boc_base64: "A".repeat(1_000),
+            message_id: format!("{n:064x}"),
+            expire_unix,
+            value: MockWitnessBuilder::new()
+                .witness_for(&wallet_deposit)
+                .wallet_value(),
+            time_ms: 1_700_000_000_000,
+        };
+        // The node takes nothing, and no message ever ran: the first send is
+        // closed 30 seconds in, when it is looked at again, and the next send
+        // waits a minute after that.
+        io.answer_sign(Ok(message(1, START + 600)))
+            .answer_sign(Ok(message(2, START + 600)))
+            .answer_send(SendAnswer::NotTaken {
+                reason: "QUEUE_OVERFLOW".to_owned(),
+            })
+            .answer_absence(Ok(Absence::Confirmed));
+        let started = tokio::time::Instant::now();
+        let mut relayer = make_relayer(
+            source.clone(),
+            Arc::new(MockAnSubmitter::accepting()),
+            dir.path().join("state.json"),
+        )
+        .with_clock(move || START + started.elapsed().as_secs())
+        .with_wallet(io.clone(), 20);
+        let summary = relayer
+            .run_until_shutdown(fast_backoff(), None, async {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                source.insert(deposit(1));
+                tokio::time::sleep(Duration::from_secs(79)).await;
+                assert_eq!(
+                    io.sent_message_ids().len(),
+                    1,
+                    "sent again before the closed send's delay was over"
+                );
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            })
+            .await
+            .unwrap();
+        assert_eq!(io.sent_message_ids().len(), 2);
+        assert_eq!(summary.finalized, 1, "{summary:?}");
     }
 }

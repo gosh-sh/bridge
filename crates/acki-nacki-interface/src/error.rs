@@ -48,6 +48,12 @@ pub enum AckiNackiError {
     #[error("Not implemented (placeholder for Acki Nacki team)")]
     NotImplemented,
 
+    /// The client does one read a verdict needs and not another it needs
+    /// with it: unlike [`AckiNackiError::NotImplemented`], the caller cannot
+    /// do without the verdict.
+    #[error("not supported by this AN client: {0}")]
+    Unsupported(String),
+
     /// Address string is not in the SDK 3.0 `dapp_id::account_id` form.
     #[error("invalid address: {0}")]
     InvalidAddress(String),

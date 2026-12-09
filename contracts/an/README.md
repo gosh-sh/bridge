@@ -1,10 +1,10 @@
 # Acki Nacki contracts
 
 The TVM side of the bridge, deployed on Acki Nacki. These are the contracts in
-`exchange/` — `eccBridge` at version 1.20.0, `DepositVoucher` at 1.6.0,
+`exchange/` — `eccBridge` at version 1.21.0, `DepositVoucher` at 1.6.0,
 `EthBeaconLightClient` at 1.8.1 and `ArbitrumBlockVerifier` at 1.0.0:
 
-- `eccBridge`, with the `EthTrie` library — premined into the zerostate. Mints USDC on a proven
+- `eccBridge`, which walks receipts with the `EthTrieFast` library (CI checks it against the `EthTrie` reference) — premined into the zerostate. Mints USDC on a proven
   Ethereum deposit (`finalizeDeposit`, confirmed back by the voucher through
   `confirmDeposit`) once the deposit's block is in its anchor set, and burns
   USDC on `initiateWithdrawal`. A withdrawal without enough bridged or destination-chain inventory
@@ -43,7 +43,7 @@ permissionless — the receipt is the authorization. It hashes the RLP block
 `header` with `KECCAK256` and requires that hash in the anchor set of `chainId`
 (224 otherwise): the receipt places the event in a block, but cannot show that
 the block is canonical, and the anchor set is per chain, so a block of one chain
-does not prove a deposit on another. It then proves, with `EthTrie`, the receipt of transaction `txIndex` against the header's
+does not prove a deposit on another. It then proves, with `EthTrieFast`, the receipt of transaction `txIndex` against the header's
 `receiptsRoot` (`receiptProof` is the receipts-trie path, root first; errors
 300–305). The transaction must have succeeded (308). The deposit is read from
 log `logIndex` of that receipt — counted within the receipt, not the block-wide
@@ -56,17 +56,36 @@ otherwise). The token and limit checks follow, and only then does the bridge
 accept the message, so a refused deposit costs it nothing. A deposit already
 finalized is not refused before accept: it passes every check, the bridge pays
 for that transaction, and it ends at its existing voucher without a second
-mint. An external message may spend 500 000 gas before it is accepted: a
-typical deposit takes 110 000 to 210 000, one with 60 ERC-20 transfers before
-the `Deposit` in its receipt 360 000 to 450 000. A deposit whose proof takes
-more cannot be finalized, and the CLI and `deposit-relayer` refuse to send it
-(`DepositWitness::check_gas` in `crates/deposit-receipt`). Only other events in
-the deposit's own transaction make a proof that large: about 65 logs before the
-`Deposit` in a block of thousands of transactions, about 88 in a small block.
+mint. The check runs before the bridge accepts the message, and an external
+message may spend 500 000 gas before that. A deposit alone takes about 93 000
+gas, one with 60 ERC-20 transfers before the `Deposit` in its receipt about
+247 000 (measured in `tvm-debugger`, `scripts/measure_finalize_gas.py`). Three
+outcomes follow from the estimate `DepositWitness::estimated_gas` in
+`crates/deposit-receipt` makes of a proof (`55 600 + 14 000` per proof node
+`+ 5` per byte of header and proof `+ 1 840` per `logIndex`):
+
+- **Up to 500 000 gas: an external message.** By the estimate, 149 transfers of
+  157 bytes before the `Deposit` fit, or 126 when the deposit sits at the end
+  of a large block (a proof of 7 nodes). The size of the other logs decides, not
+  only their number: a receipt with hundreds of very small logs is sent through
+  a wallet earlier than its real cost requires.
+- **Over 500 000 and up to 10 000 000 gas (one transaction's limit): a message
+  from a wallet.** An internal message from the operator's
+  `UpdateCustodianMultisigWallet` (1.x or `_v2` 2.x) calls `finalizeDeposit` with the same arguments and
+  attaches the value that pays for the check. `deposit-relayer` sends it from its wallet
+  (`--an-wallet`), or anyone can with `deposit-relayer prove-one` and
+  `finalize-one --an-wallet`. `ackinacki-bridge` has no wallet path and ends
+  such a deposit at exit 35.
+- **Over 10 000 000 gas: not finalizable.** No message can finalize it. A
+  message longer than 64 916 base64 characters (what one request to a node
+  carries; about 260 transfers of 157 bytes by calculation, not measured end
+  to end) is not finalizable either.
+
+Only other events in the deposit's own transaction make a proof that large.
 `AckiNackiBridge.deposit` called on its own emits three to eight, so **make
 every deposit a transaction of its own**, not one step of a batch or of another
-contract's call that emits dozens of events: the USDC of such a deposit stays
-in the EVM bridge, which has no refund.
+contract's call that emits dozens of events: a deposit that cannot be finalized
+leaves its USDC in the EVM bridge, which has no refund.
 Three writers
 fill the anchor set: the owner, the light clients and the Arbitrum block
 verifiers. The owner admits or retracts hashes with `setAcceptedBlockHash`
@@ -405,7 +424,7 @@ deposit. The causes are on the operator's side or the network's:
 - The bridge has no SHELL for the payout. `ensureBalance()` mints it against
   the credit of dapp 0, which is unlimited on mainnet; on a network where that
   credit is limited and spent, the action phase fails for lack of funds.
-- The chain's outstanding amount was written near `2^128` before 1.20.0 and an
+- The chain's outstanding amount was written near `2^128` before 1.21.0 and an
   upgrade carried it over: adding the deposit to it overflows (exit 4).
   *Upgrading the bridge* says to check the counters before deposits resume.
 - The network's gas price (config parameter 21) rose so far that the 0.5 vmshell
@@ -711,15 +730,20 @@ the new EVM bridge (`setTrustedL1Bridge`), whose deposits were never finalized
 under the old code, and never trust again an EVM bridge whose deposits were.
 Finish every deposit of the old EVM bridge before the upgrade.
 
+**1.20.0 and 1.21.0 keep the 1.6.0 voucher.** From 1.19.0, `updateCode` with an
+empty `userCell` keeps the voucher code, and every past deposit keeps its
+voucher. An upgrade from 1.17.0 or 1.18.0 straight to 1.20.0 or 1.21.0 follows
+the 1.19.0 rule above.
+
 **An upgrade carries each chain's outstanding amount over as it is.** Before
-1.20.0 `setOutstandingByChain` took any `uint128`, and `onCodeUpgrade` copies
+1.21.0 `setOutstandingByChain` took any `uint128`, and `onCodeUpgrade` copies
 what it is given. A counter near `2^128` makes the next USDC confirmation
 overflow after its voucher is spent: an aborted confirmation (above). So before
 deposits resume after an upgrade — before `setTrustedL1Bridge` admits a source
 bridge again — read `getDepositLimits(chainId)` for every chain in use, compare
 `outstanding` with the figure *Restoring a chain's outstanding amount* derives
 from the EVM treasury, and write the right one with `setOutstandingByChain`,
-which from 1.20.0 refuses a figure above `2^127 - 1`.
+which from 1.21.0 refuses a figure above `2^127 - 1`.
 
 The voucher's code can also change by accident: rebuilding `DepositVoucher.tvc`
 with a different compiler yields a different code hash.

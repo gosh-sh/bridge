@@ -8,7 +8,7 @@
 >
 > **Since bridge-audit#139** there is no deposit circuit: `eccBridge` checks the deposit's
 > receipt-trie proof itself in `finalizeDeposit(chainId, header, txIndex, receiptProof, logIndex)`
-> (`contracts/an/exchange/eccBridge.sol:1048-1098`, `contracts/an/exchange/EthTrie.sol`), and
+> (`contracts/an/exchange/eccBridge.sol:1049-1100`, `contracts/an/exchange/EthTrie.sol`), and
 > `deposit-prover/` is gone. Where this plan describes the deposit side, it has been updated to
 > that flow; the light-client part is unaffected — the gate is still `_acceptedBlockHash`.
 

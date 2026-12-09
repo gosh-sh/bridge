@@ -30,10 +30,10 @@ use std::{
 };
 
 use acki_nacki_interface::{
-    types::TxHash, AckiNackiError, ChildOutcome, ContractCallRequest, ExtendedAddress, IAckiNacki,
-    TransactionStatus,
+    types::TxHash, AckiNackiError, ChildOutcome, ChildTransaction, ContractCallRequest,
+    ExtendedAddress, IAckiNacki, TransactionStatus,
 };
-use alloy::primitives::U256;
+use alloy::primitives::{B256, U256};
 use async_trait::async_trait;
 use serde_json::json;
 use tokio::sync::OnceCell;
@@ -84,6 +84,13 @@ pub trait AnSubmitter: Send + Sync {
     /// rejects double-finalisation).
     async fn is_finalized(&self, event: &DepositEvent) -> Result<bool, RelayerError>;
 
+    /// The length, in base64 characters, of the external `finalizeDeposit`
+    /// message for `witness`: what [`deposit_receipt::check_message_size`]
+    /// judges before the message is sent. The message is encoded the way a
+    /// send encodes it and then dropped; nothing is sent, and its id is not
+    /// the id of any message sent later.
+    async fn finalize_message_len(&self, witness: &DepositWitness) -> Result<usize, RelayerError>;
+
     /// Send `finalizeDeposit` with `witness` and finalise the deposit.
     async fn submit(
         &self,
@@ -109,6 +116,8 @@ pub struct MockAnSubmitter {
 struct MockInner {
     nullifiers: HashSet<u64>,
     finalized_log: Vec<u64>,
+    calls: Vec<&'static str>,
+    message_len: Option<usize>,
 }
 
 impl MockAnSubmitter {
@@ -122,9 +131,27 @@ impl MockAnSubmitter {
             inner: Mutex::new(MockInner {
                 nullifiers: HashSet::new(),
                 finalized_log: Vec::new(),
+                calls: Vec::new(),
+                message_len: None,
             }),
             verifier,
         }
+    }
+
+    /// Answer [`AnSubmitter::finalize_message_len`] with `len` from now on.
+    /// Until this is called the mock answers the base64 length of the
+    /// witness's header and proof plus 512 bytes for the rest of a message.
+    pub fn set_message_len(&self, len: usize) {
+        self.inner.lock().expect("poisoned lock").message_len = Some(len);
+    }
+
+    /// Names of the [`AnSubmitter`] methods called, in order.
+    pub fn calls(&self) -> Vec<&'static str> {
+        self.inner.lock().expect("poisoned lock").calls.clone()
+    }
+
+    fn record(&self, name: &'static str) {
+        self.inner.lock().expect("poisoned lock").calls.push(name);
     }
 
     /// Pre-seed a finalised deposit (simulate another relayer having already
@@ -154,10 +181,12 @@ impl MockAnSubmitter {
 #[async_trait]
 impl AnSubmitter for MockAnSubmitter {
     async fn is_block_accepted(&self, _: &DepositEvent) -> Result<bool, RelayerError> {
+        self.record("is_block_accepted");
         Ok(true)
     }
 
     async fn is_finalized(&self, event: &DepositEvent) -> Result<bool, RelayerError> {
+        self.record("is_finalized");
         Ok(self
             .inner
             .lock()
@@ -166,11 +195,18 @@ impl AnSubmitter for MockAnSubmitter {
             .contains(&event.deposit_id))
     }
 
+    async fn finalize_message_len(&self, witness: &DepositWitness) -> Result<usize, RelayerError> {
+        self.record("finalize_message_len");
+        let scripted = self.inner.lock().expect("poisoned lock").message_len;
+        Ok(scripted.unwrap_or_else(|| (witness.payload_len() + 512).div_ceil(3) * 4))
+    }
+
     async fn submit(
         &self,
         event: &DepositEvent,
         witness: &DepositWitness,
     ) -> Result<SubmitOutcome, RelayerError> {
+        self.record("submit");
         check_witness_matches(event, witness)?;
         check_gas_credit(witness)?;
 
@@ -338,15 +374,7 @@ impl<C: IAckiNacki> AnInterfaceSubmitter<C> {
         witness: &DepositWitness,
     ) -> Result<SubmitOutcome, RelayerError> {
         check_gas_credit(witness)?;
-        let from = ExtendedAddress::parse(&self.config.from).map_err(RelayerError::from)?;
-        let to = ExtendedAddress::parse(&self.config.token_bridge).map_err(RelayerError::from)?;
-        let params = witness.finalize_params();
-        let call = ContractCallRequest {
-            from,
-            to,
-            function: "finalizeDeposit".to_string(),
-            params,
-        };
+        let call = self.finalize_call(witness)?;
 
         let sent = match self.client.call_contract(call).await {
             Ok(hash) => hash,
@@ -369,11 +397,37 @@ impl<C: IAckiNacki> AnInterfaceSubmitter<C> {
         }
     }
 
+    /// The bridge's `isAcceptedBlockHash(chainId, blockHash)`: whether block
+    /// `block_hash` of `chain_id` is in its canonical-chain anchor set. A read
+    /// that fails, or an answer that is not a boolean, is an `Err`.
+    pub async fn is_accepted_block_hash(
+        &self,
+        chain_id: u64,
+        block_hash: B256,
+    ) -> Result<bool, RelayerError> {
+        accepted_block_hash(
+            self.client.as_ref(),
+            &self.config.token_bridge,
+            chain_id,
+            block_hash,
+        )
+        .await
+    }
+
+    /// The `finalizeDeposit` call for `witness`: what [`Self::submit_witness`]
+    /// sends and what [`AnSubmitter::finalize_message_len`] measures.
+    fn finalize_call(&self, witness: &DepositWitness) -> Result<ContractCallRequest, RelayerError> {
+        Ok(finalize_call(
+            ExtendedAddress::parse(&self.config.from).map_err(RelayerError::from)?,
+            ExtendedAddress::parse(&self.config.token_bridge).map_err(RelayerError::from)?,
+            witness,
+        ))
+    }
+
     /// Waits up to `confirm_timeout_secs` for [`settle_finalize`] to reach a
     /// verdict.
     async fn settle(&self, root: &TxHash) -> Result<SubmitOutcome, RelayerError> {
-        let deadline =
-            Instant::now() + Duration::from_secs(self.config.confirm_timeout_secs.max(1));
+        let deadline = Instant::now() + settle_timeout(self.config.confirm_timeout_secs);
         let mut last_error = None;
         loop {
             match settle_finalize(self.client.as_ref(), root).await {
@@ -408,35 +462,35 @@ impl<C: IAckiNacki> AnInterfaceSubmitter<C> {
 
 /// TVM: the constructor of an already deployed contract was called again — a
 /// `DepositVoucher` for this deposit exists, so it was finalized before.
-const EXIT_CONSTRUCTOR_ALREADY_CALLED: i32 = 51;
+pub(crate) const EXIT_CONSTRUCTOR_ALREADY_CALLED: i32 = 51;
 /// TVM: cell underflow. From a voucher constructor, the signature of a bridge
 /// whose `_depositVoucherCode` predates the voucher's constructor ABI.
-const EXIT_CELL_UNDERFLOW: i32 = 9;
+pub(crate) const EXIT_CELL_UNDERFLOW: i32 = 9;
 
 // eccBridge `modifiers/errors.sol`.
-const EXIT_ZERO_AMOUNT: i32 = 204;
-const EXIT_INVALID_SENDER: i32 = 207;
-const EXIT_OVERFLOW: i32 = 214;
-const EXIT_HASH_MISMATCH: i32 = 219;
-const EXIT_UNSUPPORTED_SRC_CHAIN: i32 = 222;
-const EXIT_UNKNOWN_BLOCK: i32 = 224;
-const EXIT_ZERO_RECIPIENT: i32 = 230;
-const EXIT_PAUSED: i32 = 231;
-const EXIT_TVL_CAP: i32 = 235;
-const EXIT_CHAIN_BALANCE_EXCEEDED: i32 = 236;
-const EXIT_TOKEN_UNREGISTERED: i32 = 241;
-const EXIT_TOKEN_DEPOSITS_DISABLED: i32 = 243;
-const EXIT_NOT_DEPOSIT_LOG: i32 = 244;
+pub(crate) const EXIT_ZERO_AMOUNT: i32 = 204;
+pub(crate) const EXIT_INVALID_SENDER: i32 = 207;
+pub(crate) const EXIT_OVERFLOW: i32 = 214;
+pub(crate) const EXIT_HASH_MISMATCH: i32 = 219;
+pub(crate) const EXIT_UNSUPPORTED_SRC_CHAIN: i32 = 222;
+pub(crate) const EXIT_UNKNOWN_BLOCK: i32 = 224;
+pub(crate) const EXIT_ZERO_RECIPIENT: i32 = 230;
+pub(crate) const EXIT_PAUSED: i32 = 231;
+pub(crate) const EXIT_TVL_CAP: i32 = 235;
+pub(crate) const EXIT_CHAIN_BALANCE_EXCEEDED: i32 = 236;
+pub(crate) const EXIT_TOKEN_UNREGISTERED: i32 = 241;
+pub(crate) const EXIT_TOKEN_DEPOSITS_DISABLED: i32 = 243;
+pub(crate) const EXIT_NOT_DEPOSIT_LOG: i32 = 244;
 
 // eccBridge `EthTrie.sol`: the receipt proof.
-const EXIT_TRIE_SHORT: i32 = 300;
-const EXIT_TRIE_RLP: i32 = 301;
-const EXIT_TRIE_NODE_HASH: i32 = 302;
-const EXIT_TRIE_PATH: i32 = 303;
-const EXIT_TRIE_INLINE: i32 = 304;
-const EXIT_TRIE_ABSENT: i32 = 305;
-const EXIT_NO_LOG: i32 = 307;
-const EXIT_RECEIPT_STATUS: i32 = 308;
+pub(crate) const EXIT_TRIE_SHORT: i32 = 300;
+pub(crate) const EXIT_TRIE_RLP: i32 = 301;
+pub(crate) const EXIT_TRIE_NODE_HASH: i32 = 302;
+pub(crate) const EXIT_TRIE_PATH: i32 = 303;
+pub(crate) const EXIT_TRIE_INLINE: i32 = 304;
+pub(crate) const EXIT_TRIE_ABSENT: i32 = 305;
+pub(crate) const EXIT_NO_LOG: i32 = 307;
+pub(crate) const EXIT_RECEIPT_STATUS: i32 = 308;
 
 /// What 300–305 share: the proof does not lead from the header's
 /// `receiptsRoot` to the receipt.
@@ -450,7 +504,7 @@ const RECEIPT_PROOF_HINT: &str = "the receipt proof does not match the header's 
 /// fail-closed settings must be re-set by hand after every deploy or code
 /// upgrade (they are not threaded through `onCodeUpgrade`), so without this the
 /// first deposit after a redeploy reads as a broken bridge.
-fn describe_exit_code(code: i32) -> Option<&'static str> {
+pub(crate) fn describe_exit_code(code: i32) -> Option<&'static str> {
     match code {
         EXIT_ZERO_AMOUNT => Some("ERR_ZERO_AMOUNT — the proven deposit amount is zero"),
         EXIT_OVERFLOW => Some("ERR_OVERFLOW — the proven deposit amount does not fit a uint64"),
@@ -459,24 +513,24 @@ fn describe_exit_code(code: i32) -> Option<&'static str> {
              event in the shape the bridge reads (three topics, four data words); the EVM bridge \
              emitting it is not the one this AN bridge was built for",
         ),
-        EXIT_TRIE_SHORT => Some("EthTrie ERR_SHORT — a receipt proof item ends early"),
-        EXIT_TRIE_RLP => Some("EthTrie ERR_RLP — a receipt proof item is malformed"),
+        EXIT_TRIE_SHORT => Some("ERR_SHORT — a receipt proof item ends early"),
+        EXIT_TRIE_RLP => Some("ERR_RLP — a receipt proof item is malformed"),
         EXIT_TRIE_NODE_HASH => {
-            Some("EthTrie ERR_NODE_HASH — a receipt proof node does not hash to its parent")
+            Some("ERR_NODE_HASH — a receipt proof node does not hash to its parent")
         },
-        EXIT_TRIE_PATH => Some("EthTrie ERR_PATH — the receipt proof does not follow txIndex"),
+        EXIT_TRIE_PATH => Some("ERR_PATH — the receipt proof does not follow txIndex"),
         EXIT_TRIE_INLINE => Some(
-            "EthTrie ERR_INLINE — the receipt trie of this block has a node under 32 bytes, which \
-             the bridge cannot walk; the deposit needs the EVM bridge operator",
+            "ERR_INLINE — the receipt trie of this block has a node under 32 bytes, which the \
+             bridge cannot walk; the deposit needs the EVM bridge operator",
         ),
-        EXIT_TRIE_ABSENT => Some("EthTrie ERR_ABSENT — no receipt at txIndex in this block"),
+        EXIT_TRIE_ABSENT => Some("ERR_ABSENT — no receipt at txIndex in this block"),
         EXIT_NO_LOG => Some(
-            "EthTrie ERR_NO_LOG — the proven receipt has no log at logIndex; logIndex counts \
-             within the receipt, not the block",
+            "ERR_NO_LOG — the proven receipt has no log at logIndex; logIndex counts within the \
+             receipt, not the block",
         ),
         EXIT_RECEIPT_STATUS => Some(
-            "EthTrie ERR_RECEIPT_STATUS — the deposit transaction failed on the source chain, so \
-             there is no deposit to finalize",
+            "ERR_RECEIPT_STATUS — the deposit transaction failed on the source chain, so there is \
+             no deposit to finalize",
         ),
         EXIT_UNSUPPORTED_SRC_CHAIN => Some(
             "ERR_UNSUPPORTED_SRC_CHAIN — the proven (chainId, source contract) pair is not \
@@ -530,7 +584,7 @@ fn rejected(code: i32, context: &str, detail: &str) -> SubmitOutcome {
     }
 }
 
-fn classify_exit(code: i32, context: &str, detail: &str) -> SubmitOutcome {
+pub(crate) fn classify_exit(code: i32, context: &str, detail: &str) -> SubmitOutcome {
     match code {
         EXIT_CONSTRUCTOR_ALREADY_CALLED => SubmitOutcome::AlreadyFinalized,
         // A paused lane rejects every deposit; counting that against the
@@ -601,15 +655,59 @@ fn classify_call_error(msg: &str) -> SubmitOutcome {
     }
 }
 
-/// Verdict on a `finalizeDeposit` that exited 0, from the two transactions
-/// it sets off: the `DepositVoucher` deploy, then the voucher's
-/// `confirmDeposit` call back into the bridge, which is where the mint
-/// happens. `None` while either is not yet visible.
-async fn settle_finalize<C: IAckiNacki>(
+/// What the two transactions a `finalizeDeposit` that exited 0 sets off
+/// show: the `DepositVoucher` deploy, then the voucher's callback into the
+/// bridge, which is where the mint happens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FinalizeVerdict {
+    /// The voucher was deployed, its callback's transaction succeeded (not
+    /// aborted, and an exit code of zero or none reported) and paid the
+    /// deposit rather than release the voucher. `callback` is that
+    /// transaction.
+    Credited { callback: ChildOutcome },
+    /// The voucher's constructor had run before (exit 51). `voucher` is its
+    /// address; what its own callback led to is read from it.
+    VoucherExisted { voucher: String },
+    /// The voucher deploy failed otherwise; nothing was minted.
+    VoucherNotDeployed { reason: String },
+    /// The voucher was deployed and its callback's transaction failed.
+    CallbackFailed { reason: String },
+    /// The voucher was deployed and its callback succeeded, but the bridge
+    /// could not pay the deposit and told the voucher to delete itself
+    /// (`release`): nothing was credited and the deposit can be finalized
+    /// again.
+    Released { reason: String },
+}
+
+/// How [`finalize_verdict`] reads child transactions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChildReads {
+    /// [`IAckiNacki::get_internal_children`], as the external path always has.
+    Lenient,
+    /// [`IAckiNacki::get_internal_children_strict`]: an answer that cannot be
+    /// read is an error.
+    Strict,
+}
+
+async fn children_of<C: IAckiNacki + ?Sized>(
+    client: &C,
+    tx: &TxHash,
+    reads: ChildReads,
+) -> Result<Vec<ChildTransaction>, AckiNackiError> {
+    match reads {
+        ChildReads::Lenient => client.get_internal_children(tx).await,
+        ChildReads::Strict => client.get_internal_children_strict(tx).await,
+    }
+}
+
+/// The [`FinalizeVerdict`] on the `finalizeDeposit` transaction `root`;
+/// `None` while the voucher deploy or the callback is not yet visible.
+pub(crate) async fn finalize_verdict<C: IAckiNacki + ?Sized>(
     client: &C,
     root: &TxHash,
-) -> Result<Option<SubmitOutcome>, AckiNackiError> {
-    let children = client.get_internal_children(root).await?;
+    reads: ChildReads,
+) -> Result<Option<FinalizeVerdict>, AckiNackiError> {
+    let children = children_of(client, root, reads).await?;
     let Some(voucher) = children.first() else {
         // Empty is also "transaction not indexed yet": GraphQL returns
         // `transaction: null` and `parse_internal_children` yields `[]`.
@@ -620,20 +718,12 @@ async fn settle_finalize<C: IAckiNacki>(
         return Ok(None);
     };
     if deploy.exit_code == Some(EXIT_CONSTRUCTOR_ALREADY_CALLED) {
-        return Ok(Some(match voucher_verdict(client, &voucher.dst).await? {
-            Verdict::Paid => SubmitOutcome::AlreadyFinalized,
-            Verdict::Aborted(c) => aborted_confirm(c, &voucher.dst),
-            Verdict::Released | Verdict::Unknown => SubmitOutcome::Pending {
-                reason: format!(
-                    "voucher {} exists and no payout behind it is visible yet; this deposit is \
-                     looked at again on a later attempt",
-                    voucher.dst
-                ),
-            },
+        return Ok(Some(FinalizeVerdict::VoucherExisted {
+            voucher: voucher.dst.clone(),
         }));
     }
     if !deploy.is_success() {
-        return Ok(Some(SubmitOutcome::Rejected {
+        return Ok(Some(FinalizeVerdict::VoucherNotDeployed {
             reason: format!(
                 "{} (voucher {}, exit_code={:?}, aborted={}); nothing was minted",
                 describe_voucher_exit(deploy.exit_code),
@@ -644,26 +734,29 @@ async fn settle_finalize<C: IAckiNacki>(
         }));
     }
 
-    let confirms = client.get_internal_children(&deploy.tx_hash).await?;
+    let confirms = children_of(client, &deploy.tx_hash, reads).await?;
     let Some(confirm) = confirms.first() else {
         return Ok(None);
     };
     match &confirm.outcome {
         None => Ok(None),
-        Some(c) if c.is_success() => match payout(client, &c.tx_hash, &voucher.dst).await? {
-            Verdict::Paid => Ok(Some(SubmitOutcome::Finalized {
-                tx_hash: Some(*root),
+        Some(c) if c.is_success() => match payout(client, &c.tx_hash, reads).await? {
+            Verdict::Paid => Ok(Some(FinalizeVerdict::Credited {
+                callback: c.clone(),
             })),
-            Verdict::Released => Ok(Some(SubmitOutcome::Pending {
+            Verdict::Released => Ok(Some(FinalizeVerdict::Released {
                 reason: format!(
                     "the bridge cannot pay this deposit now (NACKL lock or token registration) \
-                     and released voucher {}; finalizeDeposit is sent again on a later attempt",
+                     and released voucher {}; nothing was credited, and finalizeDeposit can be \
+                     sent again",
                     voucher.dst
                 ),
             })),
-            _ => Ok(None),
+            Verdict::Aborted(_) | Verdict::Unknown => Ok(None),
         },
-        Some(c) => Ok(Some(aborted_confirm(c.clone(), &voucher.dst))),
+        Some(c) => Ok(Some(FinalizeVerdict::CallbackFailed {
+            reason: aborted_reason(c, &voucher.dst),
+        })),
     }
 }
 
@@ -675,24 +768,60 @@ enum Verdict {
     Unknown,
 }
 
-fn same_account(a: &str, b: &str) -> bool {
-    let id = |s: &str| s.rsplit(':').next().unwrap_or_default().to_ascii_lowercase();
-    id(a) == id(b)
-}
-
-async fn payout<C: IAckiNacki>(
+/// What the successful callback transaction `confirm` did, by the event the
+/// bridge emitted in it ([`callback_event`]). No event seen (the transaction
+/// is not indexed yet) is [`Verdict::Unknown`]. A client that reads child
+/// transactions but not events is an error, never `NotImplemented`: that one
+/// tells [`AnInterfaceSubmitter::settle`] the client reads no child
+/// transactions at all, and it would count a callback that released the
+/// voucher as finalized.
+async fn payout<C: IAckiNacki + ?Sized>(
     client: &C,
     confirm: &TxHash,
-    voucher: &str,
+    reads: ChildReads,
 ) -> Result<Verdict, AckiNackiError> {
-    let sent = client.get_internal_children(confirm).await?;
-    Ok(if sent.is_empty() {
-        Verdict::Unknown
-    } else if sent.iter().any(|m| same_account(&m.dst, voucher)) {
-        Verdict::Released
-    } else {
-        Verdict::Paid
+    let events = match reads {
+        ChildReads::Lenient => client.get_events(confirm).await,
+        ChildReads::Strict => client.get_events_strict(confirm).await,
+    }
+    .map_err(|e| match e {
+        AckiNackiError::NotImplemented => AckiNackiError::Unsupported(format!(
+            "it reads child transactions but not their events, so the callback {} cannot be told \
+             a payout from a release",
+            hex::encode(confirm)
+        )),
+        e => e,
+    })?;
+    Ok(match callback_event(&events) {
+        Some(CallbackEvent::Finalized) => Verdict::Paid,
+        Some(CallbackEvent::Refused) => Verdict::Released,
+        None => Verdict::Unknown,
     })
+}
+
+/// What a successful voucher callback did, as the bridge says it in the same
+/// transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CallbackEvent {
+    /// `DepositFinalized`: the deposit was paid.
+    Finalized,
+    /// `DepositRefused`: the bridge could not pay it and released the voucher.
+    Refused,
+}
+
+/// The event among `events` (the destinations of a callback transaction's
+/// external messages) that says what the callback did; `None` for neither,
+/// or for both. The messages the callback sent cannot tell: a deposit may
+/// name its own voucher's address as its recipient, and then the payout goes
+/// where a release goes.
+pub(crate) fn callback_event(events: &[String]) -> Option<CallbackEvent> {
+    let finalized = events.iter().any(|e| e == DEPOSIT_FINALIZED_DST);
+    let refused = events.iter().any(|e| e == DEPOSIT_REFUSED_DST);
+    match (finalized, refused) {
+        (true, false) => Some(CallbackEvent::Finalized),
+        (false, true) => Some(CallbackEvent::Refused),
+        _ => None,
+    }
 }
 
 async fn voucher_verdict<C: IAckiNacki>(
@@ -707,13 +836,18 @@ async fn voucher_verdict<C: IAckiNacki>(
     let confirms = client.get_internal_children(&deploy).await?;
     match confirms.first().and_then(|c| c.outcome.clone()) {
         None => Ok(Verdict::Unknown),
-        Some(c) if c.is_success() => payout(client, &c.tx_hash, voucher).await,
+        Some(c) if c.is_success() => payout(client, &c.tx_hash, ChildReads::Lenient).await,
         Some(c) => Ok(Verdict::Aborted(c)),
     }
 }
 
-const DEPOSIT_FINALIZED_DST: &str =
+/// Where the bridge emits `DepositFinalized` (`DepositFinalizedEmit`, 619)
+/// and `DepositRefused` (`DepositRefusedEmit`, 621), as the index writes an
+/// external address.
+pub(crate) const DEPOSIT_FINALIZED_DST: &str =
     ":000000000000000000000000000000000000000000000000000000000000026b";
+pub(crate) const DEPOSIT_REFUSED_DST: &str =
+    ":000000000000000000000000000000000000000000000000000000000000026d";
 const EVENT_PAGES: usize = 40;
 
 fn event_u256(v: &serde_json::Value) -> Option<U256> {
@@ -780,20 +914,77 @@ async fn finalized_by_event<C: IAckiNacki>(
     Ok(false)
 }
 
+fn aborted_reason(c: &ChildOutcome, voucher: &str) -> String {
+    format!(
+        "confirmDeposit failed (exit_code={:?}, aborted={}) after voucher {voucher} was deployed; \
+         nothing was minted and the voucher stays spent. A bridge in working order pays a \
+         confirmation or refuses it, so the bridge or the network is misconfigured: \
+         contracts/an/README.md, \"An aborted confirmation\"",
+        c.exit_code, c.aborted,
+    )
+}
+
 fn aborted_confirm(c: ChildOutcome, voucher: &str) -> SubmitOutcome {
     SubmitOutcome::Rejected {
-        reason: format!(
-            "confirmDeposit failed (exit_code={:?}, aborted={}) after voucher {voucher} was \
-             deployed; nothing was minted and the voucher stays spent. A bridge in working order \
-             pays a confirmation or refuses it, so the bridge or the network is misconfigured: \
-             contracts/an/README.md, \"An aborted confirmation\"",
-            c.exit_code, c.aborted,
-        ),
+        reason: aborted_reason(&c, voucher),
     }
 }
 
+/// Verdict on a `finalizeDeposit` that exited 0, for the external path: a
+/// failed voucher deploy and a failed callback are both rejections, a
+/// released voucher leaves the deposit pending, and an existing voucher is
+/// judged by what its own callback led to. `None` while either transaction is
+/// not yet visible.
+async fn settle_finalize<C: IAckiNacki>(
+    client: &C,
+    root: &TxHash,
+) -> Result<Option<SubmitOutcome>, AckiNackiError> {
+    let Some(verdict) = finalize_verdict(client, root, ChildReads::Lenient).await? else {
+        return Ok(None);
+    };
+    Ok(Some(match verdict {
+        FinalizeVerdict::Credited {
+            ..
+        } => SubmitOutcome::Finalized {
+            tx_hash: Some(*root),
+        },
+        FinalizeVerdict::VoucherExisted {
+            voucher,
+        } => match voucher_verdict(client, &voucher).await? {
+            Verdict::Paid => SubmitOutcome::AlreadyFinalized,
+            Verdict::Aborted(c) => aborted_confirm(c, &voucher),
+            Verdict::Released | Verdict::Unknown => SubmitOutcome::Pending {
+                reason: format!(
+                    "voucher {voucher} exists and no payout behind it is visible yet; this \
+                     deposit is looked at again on a later attempt"
+                ),
+            },
+        },
+        FinalizeVerdict::Released {
+            reason,
+        } => SubmitOutcome::Pending {
+            reason,
+        },
+        FinalizeVerdict::VoucherNotDeployed {
+            reason,
+        }
+        | FinalizeVerdict::CallbackFailed {
+            reason,
+        } => SubmitOutcome::Rejected {
+            reason,
+        },
+    }))
+}
+
 /// Interval between looks at the voucher and `confirmDeposit` transactions.
-const SETTLE_POLL: Duration = Duration::from_secs(2);
+pub(crate) const SETTLE_POLL: Duration = Duration::from_secs(2);
+
+/// How long the outcome of a sent `finalizeDeposit` is looked for:
+/// `confirm_timeout_secs` ([`AnSubmitConfig::confirm_timeout_secs`]), and at
+/// least a second.
+pub(crate) fn settle_timeout(confirm_timeout_secs: u64) -> Duration {
+    Duration::from_secs(confirm_timeout_secs.max(1))
+}
 
 fn parse_exit_code_loose(msg: &str) -> Option<i32> {
     if let Some(c) = acki_nacki_interface::parse_exit_code_from_message(msg) {
@@ -813,28 +1004,55 @@ fn parse_exit_code_loose(msg: &str) -> Option<i32> {
     None
 }
 
-fn accepted_block_hash_params(event: &DepositEvent) -> serde_json::Value {
+/// The external `finalizeDeposit` call of `witness` from `from` to the bridge
+/// `to`: what a signer sends and what is measured before it does.
+pub(crate) fn finalize_call(
+    from: ExtendedAddress,
+    to: ExtendedAddress,
+    witness: &DepositWitness,
+) -> ContractCallRequest {
+    ContractCallRequest {
+        from,
+        to,
+        function: "finalizeDeposit".to_string(),
+        params: witness.finalize_params(),
+    }
+}
+
+/// The bridge `bridge`'s `isAcceptedBlockHash(chainId, blockHash)`, read
+/// through `client`. A read that fails, or an answer that is not a boolean,
+/// is an `Err`.
+pub(crate) async fn accepted_block_hash<C: IAckiNacki + ?Sized>(
+    client: &C,
+    bridge: &str,
+    chain_id: u64,
+    block_hash: B256,
+) -> Result<bool, RelayerError> {
+    let output = client
+        .run_getter(
+            bridge,
+            "isAcceptedBlockHash",
+            accepted_block_hash_params(chain_id, block_hash),
+        )
+        .await?;
+    output
+        .get("value0")
+        .and_then(serde_json::Value::as_bool)
+        .ok_or_else(|| RelayerError::other("isAcceptedBlockHash: expected a boolean value0"))
+}
+
+fn accepted_block_hash_params(chain_id: u64, block_hash: B256) -> serde_json::Value {
     json!({
-        "chainId": event.source_chain_id.to_string(),
-        "blockHash": format!("{:#x}", event.block_hash),
+        "chainId": chain_id.to_string(),
+        "blockHash": format!("{block_hash:#x}"),
     })
 }
 
 #[async_trait]
 impl<C: IAckiNacki> AnSubmitter for AnInterfaceSubmitter<C> {
     async fn is_block_accepted(&self, event: &DepositEvent) -> Result<bool, RelayerError> {
-        let output = self
-            .client
-            .run_getter(
-                &self.config.token_bridge,
-                "isAcceptedBlockHash",
-                accepted_block_hash_params(event),
-            )
-            .await?;
-        output
-            .get("value0")
-            .and_then(serde_json::Value::as_bool)
-            .ok_or_else(|| RelayerError::other("isAcceptedBlockHash: expected a boolean value0"))
+        self.is_accepted_block_hash(event.source_chain_id, event.block_hash)
+            .await
     }
 
     async fn is_finalized(&self, event: &DepositEvent) -> Result<bool, RelayerError> {
@@ -852,6 +1070,11 @@ impl<C: IAckiNacki> AnSubmitter for AnInterfaceSubmitter<C> {
                 Ok(false)
             },
         }
+    }
+
+    async fn finalize_message_len(&self, witness: &DepositWitness) -> Result<usize, RelayerError> {
+        let call = self.finalize_call(witness)?;
+        Ok(self.client.encode_call(&call).await?.len())
     }
 
     async fn submit(
@@ -884,7 +1107,7 @@ mod tests {
             .parse()
             .unwrap();
         assert_eq!(
-            accepted_block_hash_params(&deposit),
+            accepted_block_hash_params(deposit.source_chain_id, deposit.block_hash),
             json!({
                 "chainId": "11155111",
                 "blockHash": "0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
@@ -966,8 +1189,12 @@ mod tests {
         }
     }
 
+    /// Over the gas credit an external message cannot carry the deposit, but a
+    /// wallet can: the refusal says so and is not final. Over a transaction's
+    /// limit nothing can carry it. Neither sends anything.
     #[tokio::test]
-    async fn an_oversized_witness_is_refused_before_anything_is_sent() {
+    async fn a_witness_over_the_gas_credit_is_refused_before_an_external_send_as_needing_a_wallet()
+    {
         use acki_nacki_interface::MockAckiNacki;
 
         let client = Arc::new(MockAckiNacki::new());
@@ -976,13 +1203,180 @@ mod tests {
             token_bridge: "unused".into(),
             confirm_timeout_secs: 1,
         });
-        let ev = event(4);
-        let big = MockWitnessBuilder::with_header_len(48 * 1024).witness_for(&ev);
+        let over_credit = DepositEvent {
+            log_index: 250,
+            ..event(4)
+        };
+        let w = witness(&over_credit);
+        assert!(w.needs_wallet());
         assert!(matches!(
-            sub.submit(&ev, &big).await,
+            sub.submit(&over_credit, &w).await,
+            Err(RelayerError::NeedsWallet(_))
+        ));
+        let over_limit = DepositEvent {
+            log_index: 6_000,
+            ..event(4)
+        };
+        assert!(matches!(
+            sub.submit(&over_limit, &witness(&over_limit)).await,
             Err(RelayerError::Unprovable(_))
         ));
         assert_eq!(client.transaction_count(), 0);
+    }
+
+    /// A client that encodes a call into a message as long as its
+    /// parameters, and remembers what it encoded.
+    struct EncodingClient {
+        inner: acki_nacki_interface::MockAckiNacki,
+        encoded: Mutex<Vec<ContractCallRequest>>,
+    }
+
+    #[async_trait]
+    impl IAckiNacki for EncodingClient {
+        async fn send_transaction(
+            &self,
+            tx: acki_nacki_interface::AckiNackiTransaction,
+        ) -> acki_nacki_interface::Result<TxHash> {
+            self.inner.send_transaction(tx).await
+        }
+
+        async fn call_contract(
+            &self,
+            call: ContractCallRequest,
+        ) -> acki_nacki_interface::Result<TxHash> {
+            self.inner.call_contract(call).await
+        }
+
+        async fn get_transaction_status(
+            &self,
+            tx_hash: &TxHash,
+        ) -> acki_nacki_interface::Result<TransactionStatus> {
+            self.inner.get_transaction_status(tx_hash).await
+        }
+
+        async fn get_transaction_receipt(
+            &self,
+            tx_hash: &TxHash,
+        ) -> acki_nacki_interface::Result<acki_nacki_interface::TransactionReceipt> {
+            self.inner.get_transaction_receipt(tx_hash).await
+        }
+
+        async fn wait_for_confirmation(
+            &self,
+            tx_hash: &TxHash,
+            timeout_secs: u64,
+        ) -> acki_nacki_interface::Result<acki_nacki_interface::TransactionReceipt> {
+            self.inner
+                .wait_for_confirmation(tx_hash, timeout_secs)
+                .await
+        }
+
+        async fn get_block_number(&self) -> acki_nacki_interface::Result<u64> {
+            self.inner.get_block_number().await
+        }
+
+        async fn get_balance(&self, address: &str) -> acki_nacki_interface::Result<u64> {
+            self.inner.get_balance(address).await
+        }
+
+        async fn run_getter(
+            &self,
+            address: &str,
+            function: &str,
+            params: serde_json::Value,
+        ) -> acki_nacki_interface::Result<serde_json::Value> {
+            self.inner.run_getter(address, function, params).await
+        }
+
+        async fn encode_call(
+            &self,
+            call: &ContractCallRequest,
+        ) -> acki_nacki_interface::Result<String> {
+            self.encoded.lock().unwrap().push(call.clone());
+            Ok("A".repeat(call.params.to_string().len()))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_external_message_is_measured_on_the_finalize_call_a_send_makes_and_not_sent() {
+        let client = Arc::new(EncodingClient {
+            inner: acki_nacki_interface::MockAckiNacki::new(),
+            encoded: Mutex::new(Vec::new()),
+        });
+        let dapp = "1a".repeat(32);
+        let sub = AnInterfaceSubmitter::new(client.clone(), AnSubmitConfig {
+            from: format!("{dapp}::{}", "ff".repeat(32)),
+            token_bridge: format!("{dapp}::{dapp}"),
+            confirm_timeout_secs: 1,
+        });
+        let w = witness(&event(5));
+        let len = sub.finalize_message_len(&w).await.unwrap();
+        assert_eq!(len, w.finalize_params().to_string().len());
+        let encoded = client.encoded.lock().unwrap().clone();
+        assert_eq!(encoded.len(), 1);
+        assert_eq!(encoded[0].function, "finalizeDeposit");
+        assert_eq!(encoded[0].params, w.finalize_params());
+        assert_eq!(encoded[0].to.to_string(), format!("{dapp}::{dapp}"));
+        assert_eq!(client.inner.transaction_count(), 0);
+    }
+
+    /// The length judged before an external send is that of the message the
+    /// live client encodes: a signed `finalizeDeposit` carrying the witness's
+    /// arguments. The interface crate cannot build its `tvm-sdk` client in the
+    /// root workspace; this crate can.
+    #[tokio::test]
+    async fn the_live_client_measures_the_finalize_deposit_it_encodes() {
+        use acki_nacki_interface::{TvmAckiNacki, TvmClientConfig};
+        use tvm_client::abi::{decode_message, ParamsOfDecodeMessage};
+
+        let ctx = voucher::offline_context().unwrap();
+        let client = Arc::new(
+            TvmAckiNacki::connect(TvmClientConfig {
+                graphql_endpoints: vec!["http://127.0.0.1:1/graphql".to_owned()],
+                keys: tvm_client::crypto::generate_random_sign_keys(ctx.clone()).unwrap(),
+                bridge_abi: crate::an_config::bridge_abi(),
+            })
+            .unwrap(),
+        );
+        let dapp = "1a".repeat(32);
+        let sub = AnInterfaceSubmitter::new(client.clone(), AnSubmitConfig {
+            from: format!("{dapp}::{}", "ff".repeat(32)),
+            token_bridge: format!("{dapp}::{dapp}"),
+            confirm_timeout_secs: 1,
+        });
+        let w = witness(&DepositEvent {
+            log_index: 7,
+            ..event(5)
+        });
+        let len = sub.finalize_message_len(&w).await.unwrap();
+        let message = client
+            .encode_call(&sub.finalize_call(&w).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(message.len(), len);
+        deposit_receipt::check_message_size(len).unwrap();
+        let decoded = decode_message(ctx, ParamsOfDecodeMessage {
+            abi: crate::an_config::bridge_abi(),
+            message,
+            allow_partial: false,
+            function_name: None,
+            data_layout: None,
+        })
+        .unwrap();
+        assert_eq!(decoded.name, "finalizeDeposit");
+        let input = decoded.value.unwrap();
+        assert_eq!(input["header"], hex::encode(&w.header));
+        assert_eq!(
+            input["receiptProof"],
+            json!(w.receipt_proof.iter().map(hex::encode).collect::<Vec<_>>())
+        );
+        assert_eq!(input["txIndex"], w.tx_index.to_string());
+        assert_eq!(input["logIndex"], "7");
+        assert_eq!(
+            input["chainId"].as_str().unwrap().parse::<U256>().unwrap(),
+            U256::from(w.chain_id)
+        );
+        assert!(decoded.header.unwrap().expire.is_some());
     }
 
     const VOUCHER_TX: TxHash = [0x11; 32];
@@ -1009,20 +1403,43 @@ mod tests {
     const EARLIER_DEPLOY: TxHash = [0x33; 32];
     const EARLIER_CONFIRM: TxHash = [0x44; 32];
 
-    fn earlier_attempt(client: &acki_nacki_interface::MockAckiNacki, sent: &str) {
+    /// The bridge's events, as the index writes their external addresses.
+    const FINALIZED: &str = DEPOSIT_FINALIZED_DST;
+    const REFUSED: &str = DEPOSIT_REFUSED_DST;
+
+    /// A callback transaction `confirm` that emitted `events`, and sent what
+    /// a callback sends with each: the payout to the recipient, or the
+    /// voucher's release.
+    fn callback_emits(
+        client: &acki_nacki_interface::MockAckiNacki,
+        confirm: TxHash,
+        events: &[&str],
+    ) {
+        let sent = events
+            .iter()
+            .map(|e| child(if *e == REFUSED { VOUCHER } else { RECIPIENT }, None))
+            .collect();
+        client.set_children(confirm, sent);
+        client.set_events(confirm, events.iter().map(|e| e.to_string()).collect());
+    }
+
+    fn earlier_attempt(client: &acki_nacki_interface::MockAckiNacki, event: &str) {
         client.set_deploy(&VOUCHER[2..], EARLIER_DEPLOY);
-        client.set_children(EARLIER_DEPLOY, vec![child(BRIDGE_AT, Some((EARLIER_CONFIRM, 0)))]);
-        client.set_children(EARLIER_CONFIRM, vec![child(sent, None)]);
+        client.set_children(EARLIER_DEPLOY, vec![child(
+            BRIDGE_AT,
+            Some((EARLIER_CONFIRM, 0)),
+        )]);
+        callback_emits(client, EARLIER_CONFIRM, &[event]);
     }
 
     async fn submit_with_chain(voucher: Option<i32>, confirm: Option<i32>) -> SubmitOutcome {
-        submit_with(voucher, confirm, &[RECIPIENT], None).await
+        submit_with(voucher, confirm, &[FINALIZED], None).await
     }
 
     async fn submit_with(
         voucher: Option<i32>,
         confirm: Option<i32>,
-        sent: &[&str],
+        events: &[&str],
         earlier: Option<&str>,
     ) -> SubmitOutcome {
         use acki_nacki_interface::MockAckiNacki;
@@ -1036,7 +1453,7 @@ mod tests {
             BRIDGE_AT,
             confirm.map(|c| (CONFIRM_TX, c)),
         )]);
-        client.set_children(CONFIRM_TX, sent.iter().map(|d| child(d, None)).collect());
+        callback_emits(&client, CONFIRM_TX, events);
         if let Some(e) = earlier {
             earlier_attempt(&client, e);
         }
@@ -1051,6 +1468,104 @@ mod tests {
         let sub = AnInterfaceSubmitter::new(client, cfg);
         let ev = event(3);
         sub.submit(&ev, &witness(&ev)).await.unwrap()
+    }
+
+    /// A client that reads child transactions but not their events:
+    /// `get_events` keeps the trait's default.
+    struct NoEventsClient(acki_nacki_interface::MockAckiNacki);
+
+    #[async_trait]
+    impl IAckiNacki for NoEventsClient {
+        async fn send_transaction(
+            &self,
+            tx: acki_nacki_interface::AckiNackiTransaction,
+        ) -> acki_nacki_interface::Result<TxHash> {
+            self.0.send_transaction(tx).await
+        }
+
+        async fn call_contract(
+            &self,
+            call: ContractCallRequest,
+        ) -> acki_nacki_interface::Result<TxHash> {
+            self.0.call_contract(call).await
+        }
+
+        async fn get_transaction_status(
+            &self,
+            tx_hash: &TxHash,
+        ) -> acki_nacki_interface::Result<TransactionStatus> {
+            self.0.get_transaction_status(tx_hash).await
+        }
+
+        async fn get_transaction_receipt(
+            &self,
+            tx_hash: &TxHash,
+        ) -> acki_nacki_interface::Result<acki_nacki_interface::TransactionReceipt> {
+            self.0.get_transaction_receipt(tx_hash).await
+        }
+
+        async fn wait_for_confirmation(
+            &self,
+            tx_hash: &TxHash,
+            timeout_secs: u64,
+        ) -> acki_nacki_interface::Result<acki_nacki_interface::TransactionReceipt> {
+            self.0.wait_for_confirmation(tx_hash, timeout_secs).await
+        }
+
+        async fn get_block_number(&self) -> acki_nacki_interface::Result<u64> {
+            self.0.get_block_number().await
+        }
+
+        async fn get_balance(&self, address: &str) -> acki_nacki_interface::Result<u64> {
+            self.0.get_balance(address).await
+        }
+
+        async fn run_getter(
+            &self,
+            address: &str,
+            function: &str,
+            params: serde_json::Value,
+        ) -> acki_nacki_interface::Result<serde_json::Value> {
+            self.0.run_getter(address, function, params).await
+        }
+
+        async fn get_internal_children(
+            &self,
+            tx_hash: &TxHash,
+        ) -> acki_nacki_interface::Result<Vec<ChildTransaction>> {
+            self.0.get_internal_children(tx_hash).await
+        }
+    }
+
+    /// A successful callback is judged by the bridge's event in it. A client
+    /// that cannot read events judges nothing: the deposit stays pending and
+    /// is tried again, never counted as finalized, whether the callback paid
+    /// it or released its voucher.
+    #[tokio::test]
+    async fn a_client_that_cannot_read_events_leaves_a_settled_callback_pending() {
+        use acki_nacki_interface::MockAckiNacki;
+
+        for events in [[FINALIZED], [REFUSED]] {
+            let mock = MockAckiNacki::new();
+            mock.set_children(MockAckiNacki::CALL_TX_HASH, vec![child(
+                VOUCHER,
+                Some((VOUCHER_TX, 0)),
+            )]);
+            mock.set_children(VOUCHER_TX, vec![child(BRIDGE_AT, Some((CONFIRM_TX, 0)))]);
+            callback_emits(&mock, CONFIRM_TX, &events);
+            let dapp = "1a".repeat(32);
+            let sub = AnInterfaceSubmitter::new(Arc::new(NoEventsClient(mock)), AnSubmitConfig {
+                from: format!("{dapp}::{}", "ff".repeat(32)),
+                token_bridge: format!("{dapp}::{dapp}"),
+                confirm_timeout_secs: 1,
+            });
+            match sub.submit_witness(&witness(&event(3))).await.unwrap() {
+                SubmitOutcome::Pending {
+                    reason,
+                } => assert!(reason.contains("events"), "{events:?}: {reason}"),
+                other => panic!("{events:?}: expected Pending, got {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]
@@ -1068,10 +1583,10 @@ mod tests {
     #[tokio::test]
     async fn duplicate_is_read_from_the_voucher_deploy() {
         assert!(matches!(
-            submit_with(Some(51), None, &[], Some(RECIPIENT)).await,
+            submit_with(Some(51), None, &[], Some(FINALIZED)).await,
             SubmitOutcome::AlreadyFinalized
         ));
-        for earlier in [Some(VOUCHER), None] {
+        for earlier in [Some(REFUSED), None] {
             match submit_with(Some(51), None, &[], earlier).await {
                 SubmitOutcome::Pending {
                     reason,
@@ -1122,14 +1637,94 @@ mod tests {
         }
     }
 
+    /// The external path reports a failed voucher deploy and a failed
+    /// callback as the same kind of rejection, each with its own text, and an
+    /// existing voucher whose payout shows as a finalized deposit.
+    #[tokio::test]
+    async fn the_external_path_keeps_its_outcomes_and_texts() {
+        let reason = |outcome: SubmitOutcome| match outcome {
+            SubmitOutcome::Rejected {
+                reason,
+            } => reason,
+            other => panic!("expected Rejected, got {other:?}"),
+        };
+        assert_eq!(
+            reason(submit_with_chain(Some(9), None).await),
+            format!(
+                "cell underflow in the voucher constructor — the bridge's _depositVoucherCode \
+                 does not match the DepositVoucher constructor it calls; compare \
+                 getDepositVoucherCodeHash() with the compiled DepositVoucher and redeploy the \
+                 pair (voucher {VOUCHER}, exit_code=Some(9), aborted=true); nothing was minted"
+            )
+        );
+        assert_eq!(
+            reason(submit_with_chain(Some(0), Some(214)).await),
+            format!(
+                "confirmDeposit failed (exit_code=Some(214), aborted=true) after voucher \
+                 {VOUCHER} was deployed; nothing was minted and the voucher stays spent. A bridge \
+                 in working order pays a confirmation or refuses it, so the bridge or the network \
+                 is misconfigured: contracts/an/README.md, \"An aborted confirmation\""
+            )
+        );
+        assert!(matches!(
+            submit_with(Some(51), None, &[], Some(FINALIZED)).await,
+            SubmitOutcome::AlreadyFinalized
+        ));
+        assert!(matches!(
+            submit_with_chain(Some(0), Some(0)).await,
+            SubmitOutcome::Finalized {
+                tx_hash: Some(hash),
+            } if hash == acki_nacki_interface::MockAckiNacki::CALL_TX_HASH
+        ));
+    }
+
     #[tokio::test]
     async fn a_released_voucher_leaves_the_deposit_pending() {
-        match submit_with(Some(0), Some(0), &[VOUCHER], None).await {
+        match submit_with(Some(0), Some(0), &[REFUSED], None).await {
             SubmitOutcome::Pending {
                 reason,
             } => assert!(reason.contains("released voucher"), "{reason}"),
             other => panic!("expected Pending, got {other:?}"),
         }
+    }
+
+    /// A deposit may name its own voucher's address as its recipient: the
+    /// payout then goes where a release goes. The bridge's event in the
+    /// callback tells them apart, and the payout is a credit; a callback whose
+    /// event is not seen is not judged.
+    #[tokio::test]
+    async fn a_payout_to_the_vouchers_own_address_is_a_credit_by_the_bridges_event() {
+        use acki_nacki_interface::MockAckiNacki;
+
+        for (events, finalized) in [(vec![FINALIZED.to_owned()], true), (vec![], false)] {
+            let client = Arc::new(MockAckiNacki::new());
+            client.set_children(MockAckiNacki::CALL_TX_HASH, vec![child(
+                VOUCHER,
+                Some((VOUCHER_TX, 0)),
+            )]);
+            client.set_children(VOUCHER_TX, vec![child(BRIDGE_AT, Some((CONFIRM_TX, 0)))]);
+            client.set_children(CONFIRM_TX, vec![child(VOUCHER, None)]);
+            client.set_events(CONFIRM_TX, events);
+            let got = verdict(&client).await;
+            assert_eq!(
+                matches!(got, Some(FinalizeVerdict::Credited { .. })),
+                finalized,
+                "{got:?}"
+            );
+            if !finalized {
+                assert_eq!(got, None);
+            }
+        }
+    }
+
+    async fn verdict(client: &acki_nacki_interface::MockAckiNacki) -> Option<FinalizeVerdict> {
+        finalize_verdict(
+            client,
+            &acki_nacki_interface::MockAckiNacki::CALL_TX_HASH,
+            ChildReads::Strict,
+        )
+        .await
+        .unwrap()
     }
 
     #[tokio::test]
@@ -1341,7 +1936,7 @@ mod tests {
         let confirm: TxHash = [0x66; 32];
         client.set_deploy(voucher, deploy);
         client.set_children(deploy, vec![child(BRIDGE_AT, Some((confirm, 0)))]);
-        client.set_children(confirm, vec![child(RECIPIENT, None)]);
+        callback_emits(&client, confirm, &[FINALIZED]);
         assert!(matches!(
             sub.submit(&ev, &witness(&ev)).await.unwrap(),
             SubmitOutcome::AlreadyFinalized
@@ -1443,10 +2038,15 @@ mod tests {
         client.set_deploy(voucher, deploy);
         client.set_children(deploy, vec![child(BRIDGE_AT, Some((confirm, 0)))]);
         client.set_children(confirm, vec![child(&format!("0:{voucher}"), None)]);
+        client.set_events(confirm, vec![REFUSED.to_owned()]);
         assert!(
             !sub.is_finalized(&ev).await.unwrap(),
             "a voucher the bridge released is not finalized"
         );
+        // Paid to the voucher's own address: the event, not the message's
+        // destination, says it was paid.
+        client.set_events(confirm, vec![FINALIZED.to_owned()]);
+        assert!(sub.is_finalized(&ev).await.unwrap());
         client.set_children(confirm, vec![child(RECIPIENT, None)]);
         assert!(sub.is_finalized(&ev).await.unwrap());
         let other = DepositEvent {

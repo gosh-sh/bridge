@@ -53,7 +53,7 @@ alloy = { version = "2.0", features = [
 acki-nacki-interface = { path = "../acki-nacki-interface" }
 # The Arbitrum chain ids, shared verbatim with the deposit relayer.
 deposit-chain-ids = { path = "../deposit-chain-ids" }
-tvm_client = { git = "https://github.com/tvmlabs/tvm-sdk.git", tag = "v3.0.6.an", default-features = false, features = [
+tvm_client = { git = "https://github.com/tvmlabs/tvm-sdk.git", tag = "v3.1.0.an", default-features = false, features = [
     "std",
     "rustls-tls-webpki-roots",
 ], optional = true }
@@ -63,7 +63,7 @@ tvm_client = { git = "https://github.com/tvmlabs/tvm-sdk.git", tag = "v3.0.6.an"
 # with a git dependency; without them cargo also pulls crates.io `halo2-axiom`
 # and upstream `axiom-crypto/halo2-lib`, and `tvm_vm` fails with
 # "EthCircuitImpl: Circuit<Fr> is not satisfied (multiple versions of
-# halo2_axiom)". Mirror of tvm-sdk `v3.0.6.an` root `Cargo.toml`.
+# halo2_axiom)". Mirror of tvm-sdk `v3.1.0.an` root `Cargo.toml`.
 [patch.crates-io]
 halo2-base = { git = "https://github.com/gosh-sh/halo2-lib-zkevm-sha256-and-bls12-381", branch = "bump-halo2-lib-v0.4.1" }
 halo2-axiom = { git = "https://github.com/gosh-sh/halo2-axiom", branch = "main" }

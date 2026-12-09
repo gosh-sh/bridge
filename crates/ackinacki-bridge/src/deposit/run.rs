@@ -1759,6 +1759,14 @@ async fn walk(
                                     via_events,
                                 }
                             },
+                            FinalizeExit::TooLarge {
+                                reason,
+                            } => {
+                                let n = Negative::Unprovable(limits::Unfinalizable::TooLarge {
+                                    reason,
+                                });
+                                return Err(negative(d, store, rec, n).await);
+                            },
                             FinalizeExit::BackToAnchor => {
                                 ui.warn(&format!(
                                     "the bridge no longer accepts the deposit's block (224); \
@@ -3236,13 +3244,20 @@ mod tests {
     async fn a_receipt_proof_over_the_gas_credit_closes_at_exit_35() {
         let mut w = World::healthy();
         let h = w.mined_deposit(7);
+        // Thirty proof nodes of a thousand bytes: over the gas credit, and
+        // short enough for a wallet's message.
         w.evm
             .witnesses
             .lock()
             .unwrap()
             .get_mut(&h)
             .unwrap()
-            .receipt_proof = vec![Bytes::from(vec![0u8; 48 * 1024])];
+            .receipt_proof = vec![Bytes::from(vec![0u8; 1000]); 30];
+        {
+            let witnesses = w.evm.witnesses.lock().unwrap();
+            assert_eq!(witnesses[&h].gas_path(), deposit_receipt::GasPath::Wallet);
+            assert_eq!(witnesses[&h].check_payload_size(), Ok(()));
+        }
         let a = w.approve_hash();
         w.wallet.send_results.extend([Ok(a), Ok(h)]);
         w.anchor_after(0);
@@ -3251,6 +3266,9 @@ mod tests {
         assert_eq!(e.exit_code(), ExitCode::DepositUnprovable, "{e}");
         let m = e.to_string();
         assert!(m.contains("before the bridge accepts it"), "{m}");
+        assert!(m.contains("deposit-relayer prove-one"), "{m}");
+        assert!(m.contains("finalize-one --an-wallet"), "{m}");
+        assert!(!m.contains("mint"), "{m}");
         assert!(m.contains("Give the bridge operator:"), "{m}");
         assert!(!m.contains("--resume"), "{m}");
         assert_eq!(*w.an.sent.lock().unwrap(), 0, "nothing was finalized");
@@ -3265,6 +3283,92 @@ mod tests {
         let again = resume(&p, &d, &target, None).await.unwrap_err();
         assert_eq!(again.exit_code(), ExitCode::DepositUnprovable, "{again}");
         assert_eq!(w.witness_builds(), 1, "not built again");
+    }
+
+    /// A proof of 100 KiB is within a wallet's gas and longer than any message
+    /// a node takes: the run closes it as one no message can finalize, and does
+    /// not send the user to a wallet that would refuse the same proof.
+    #[tokio::test]
+    async fn a_receipt_proof_too_long_for_any_message_closes_at_exit_35_without_naming_a_wallet() {
+        let mut w = World::healthy();
+        let h = w.mined_deposit(7);
+        w.evm
+            .witnesses
+            .lock()
+            .unwrap()
+            .get_mut(&h)
+            .unwrap()
+            .receipt_proof = vec![Bytes::from(vec![0u8; 100 * 1024])];
+        assert_eq!(
+            w.evm.witnesses.lock().unwrap()[&h].gas_path(),
+            deposit_receipt::GasPath::Wallet
+        );
+        let a = w.approve_hash();
+        w.wallet.send_results.extend([Ok(a), Ok(h)]);
+        w.anchor_after(0);
+        let (p, d) = on_the_real_clock(&w);
+        let e = run_with(&p, &d, &mut w.wallet).await.unwrap_err();
+        assert_eq!(e.exit_code(), ExitCode::DepositUnprovable, "{e}");
+        let m = e.to_string();
+        assert!(m.contains("no message can finalize it"), "{m}");
+        assert!(m.contains("characters in base64"), "{m}");
+        assert!(!m.contains("finalize-one"), "{m}");
+        assert!(!m.contains("mint"), "{m}");
+        assert_eq!(*w.an.sent.lock().unwrap(), 0, "nothing was finalized");
+        let rec = Store::open(&p.state_dir)
+            .unwrap()
+            .load(e.op_id().unwrap())
+            .unwrap();
+        assert_eq!(rec.stage, OpStage::Failed);
+    }
+
+    #[tokio::test]
+    async fn an_external_message_too_long_for_one_request_closes_at_exit_35() {
+        let mut w = World::healthy();
+        let h = w.mined_deposit(7);
+        // Within the gas credit, so the proof is built and sent; the node
+        // would refuse the encoded message.
+        assert_eq!(
+            w.evm.witnesses.lock().unwrap()[&h].gas_path(),
+            deposit_receipt::GasPath::External
+        );
+        w.an.sends
+            .lock()
+            .unwrap()
+            .push_back(crate::deposit::refusals::FinalizeSend::TooLarge {
+                reason: "the message is 70000 characters in base64".into(),
+            });
+        let a = w.approve_hash();
+        w.wallet.send_results.extend([Ok(a), Ok(h)]);
+        w.anchor_after(0);
+        let (p, d) = on_the_real_clock(&w);
+        let e = run_with(&p, &d, &mut w.wallet).await.unwrap_err();
+        assert_eq!(e.exit_code(), ExitCode::DepositUnprovable, "{e}");
+        let m = e.to_string();
+        assert!(m.contains("no message can finalize it"), "{m}");
+        assert!(m.contains("in base64"), "{m}");
+        assert!(m.contains("Give the bridge operator:"), "{m}");
+        assert!(!m.contains("mint"), "{m}");
+        assert_eq!(*w.an.sent.lock().unwrap(), 1, "the one attempt");
+        // Nothing left the process: the record is closed and counts no send.
+        let op = e.op_id().unwrap().to_string();
+        let rec = Store::open(&p.state_dir).unwrap().load(&op).unwrap();
+        assert_eq!(rec.stage, OpStage::Failed);
+        assert!(rec.finalize.is_none(), "{:?}", rec.finalize);
+        // A later failure of the operation is not a send that may have
+        // executed.
+        let later = in_doubt(
+            &rec,
+            err(ExitCode::AnWaitTimeout, Stage::Anchor, &op, "late"),
+        );
+        assert_eq!(later.exit_code(), ExitCode::AnWaitTimeout, "{later}");
+        // A resume answers from the record: nothing built, encoded or sent.
+        let target = OpRef::Op(op);
+        let (p, d) = resuming_on_the_real_clock(&w, &target);
+        let again = resume(&p, &d, &target, None).await.unwrap_err();
+        assert_eq!(again.exit_code(), ExitCode::DepositUnprovable, "{again}");
+        assert_eq!(w.witness_builds(), 1, "not built again");
+        assert_eq!(*w.an.sent.lock().unwrap(), 1, "not sent again");
     }
 
     #[tokio::test]

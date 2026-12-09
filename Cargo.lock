@@ -749,8 +749,8 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "api_derive"
-version = "3.0.6"
-source = "git+https://github.com/tvmlabs/tvm-sdk.git?tag=v3.0.6.an#9d69be2a6158e805659995b131f2332b2081155e"
+version = "3.1.0"
+source = "git+https://github.com/tvmlabs/tvm-sdk.git?tag=v3.1.0.an#fd76a8a928f6affcfc1aeddb7cc42f6cd11297a2"
 dependencies = [
  "api_info",
  "proc-macro2",
@@ -761,8 +761,8 @@ dependencies = [
 
 [[package]]
 name = "api_info"
-version = "3.0.6"
-source = "git+https://github.com/tvmlabs/tvm-sdk.git?tag=v3.0.6.an#9d69be2a6158e805659995b131f2332b2081155e"
+version = "3.1.0"
+source = "git+https://github.com/tvmlabs/tvm-sdk.git?tag=v3.1.0.an#fd76a8a928f6affcfc1aeddb7cc42f6cd11297a2"
 dependencies = [
  "serde",
  "serde_derive",
@@ -7382,8 +7382,8 @@ dependencies = [
 
 [[package]]
 name = "tvm_abi"
-version = "3.0.6"
-source = "git+https://github.com/tvmlabs/tvm-sdk.git?tag=v3.0.6.an#9d69be2a6158e805659995b131f2332b2081155e"
+version = "3.1.0"
+source = "git+https://github.com/tvmlabs/tvm-sdk.git?tag=v3.1.0.an#fd76a8a928f6affcfc1aeddb7cc42f6cd11297a2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7399,8 +7399,8 @@ dependencies = [
 
 [[package]]
 name = "tvm_block"
-version = "3.0.6"
-source = "git+https://github.com/tvmlabs/tvm-sdk.git?tag=v3.0.6.an#9d69be2a6158e805659995b131f2332b2081155e"
+version = "3.1.0"
+source = "git+https://github.com/tvmlabs/tvm-sdk.git?tag=v3.1.0.an#fd76a8a928f6affcfc1aeddb7cc42f6cd11297a2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7418,8 +7418,8 @@ dependencies = [
 
 [[package]]
 name = "tvm_block_json"
-version = "3.0.6"
-source = "git+https://github.com/tvmlabs/tvm-sdk.git?tag=v3.0.6.an#9d69be2a6158e805659995b131f2332b2081155e"
+version = "3.1.0"
+source = "git+https://github.com/tvmlabs/tvm-sdk.git?tag=v3.1.0.an#fd76a8a928f6affcfc1aeddb7cc42f6cd11297a2"
 dependencies = [
  "anyhow",
  "hex",
@@ -7438,8 +7438,8 @@ dependencies = [
 
 [[package]]
 name = "tvm_client"
-version = "3.0.6"
-source = "git+https://github.com/tvmlabs/tvm-sdk.git?tag=v3.0.6.an#9d69be2a6158e805659995b131f2332b2081155e"
+version = "3.1.0"
+source = "git+https://github.com/tvmlabs/tvm-sdk.git?tag=v3.1.0.an#fd76a8a928f6affcfc1aeddb7cc42f6cd11297a2"
 dependencies = [
  "aes",
  "anyhow",
@@ -7500,8 +7500,8 @@ dependencies = [
 
 [[package]]
 name = "tvm_client_processing"
-version = "3.0.6"
-source = "git+https://github.com/tvmlabs/tvm-sdk.git?tag=v3.0.6.an#9d69be2a6158e805659995b131f2332b2081155e"
+version = "3.1.0"
+source = "git+https://github.com/tvmlabs/tvm-sdk.git?tag=v3.1.0.an#fd76a8a928f6affcfc1aeddb7cc42f6cd11297a2"
 dependencies = [
  "api_derive",
  "api_info",
@@ -7520,8 +7520,8 @@ dependencies = [
 
 [[package]]
 name = "tvm_executor"
-version = "3.0.6"
-source = "git+https://github.com/tvmlabs/tvm-sdk.git?tag=v3.0.6.an#9d69be2a6158e805659995b131f2332b2081155e"
+version = "3.1.0"
+source = "git+https://github.com/tvmlabs/tvm-sdk.git?tag=v3.1.0.an#fd76a8a928f6affcfc1aeddb7cc42f6cd11297a2"
 dependencies = [
  "anyhow",
  "lazy_static",
@@ -7536,8 +7536,8 @@ dependencies = [
 
 [[package]]
 name = "tvm_sdk"
-version = "3.0.6"
-source = "git+https://github.com/tvmlabs/tvm-sdk.git?tag=v3.0.6.an#9d69be2a6158e805659995b131f2332b2081155e"
+version = "3.1.0"
+source = "git+https://github.com/tvmlabs/tvm-sdk.git?tag=v3.1.0.an#fd76a8a928f6affcfc1aeddb7cc42f6cd11297a2"
 dependencies = [
  "anyhow",
  "api_derive",
@@ -7561,8 +7561,8 @@ dependencies = [
 
 [[package]]
 name = "tvm_struct"
-version = "3.0.6"
-source = "git+https://github.com/tvmlabs/tvm-sdk.git?tag=v3.0.6.an#9d69be2a6158e805659995b131f2332b2081155e"
+version = "3.1.0"
+source = "git+https://github.com/tvmlabs/tvm-sdk.git?tag=v3.1.0.an#fd76a8a928f6affcfc1aeddb7cc42f6cd11297a2"
 dependencies = [
  "thiserror 2.0.20",
  "tvm_block",
@@ -7571,8 +7571,8 @@ dependencies = [
 
 [[package]]
 name = "tvm_types"
-version = "3.0.6"
-source = "git+https://github.com/tvmlabs/tvm-sdk.git?tag=v3.0.6.an#9d69be2a6158e805659995b131f2332b2081155e"
+version = "3.1.0"
+source = "git+https://github.com/tvmlabs/tvm-sdk.git?tag=v3.1.0.an#fd76a8a928f6affcfc1aeddb7cc42f6cd11297a2"
 dependencies = [
  "aes",
  "anyhow",
@@ -7602,8 +7602,8 @@ dependencies = [
 
 [[package]]
 name = "tvm_vm"
-version = "3.0.6"
-source = "git+https://github.com/tvmlabs/tvm-sdk.git?tag=v3.0.6.an#9d69be2a6158e805659995b131f2332b2081155e"
+version = "3.1.0"
+source = "git+https://github.com/tvmlabs/tvm-sdk.git?tag=v3.1.0.an#fd76a8a928f6affcfc1aeddb7cc42f6cd11297a2"
 dependencies = [
  "anyhow",
  "ark-bls12-381",
@@ -7651,6 +7651,7 @@ dependencies = [
  "serde_json",
  "similar",
  "thiserror 2.0.20",
+ "tiny-keccak",
  "tokio",
  "tracing",
  "tvm_abi",

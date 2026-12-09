@@ -148,29 +148,41 @@ The other nodes' APIs are no way around this: they want the token `nginx0` adds.
 
 After `run-test`, the pytest suite in `tests/e2e/local-net/arbitrum/` deploys a fresh
 `AckiNackiBridge` on Arbitrum Sepolia (421614) and sends 2 USDC from it to this network with
-`ackinacki-bridge deposit send`, then 2 USDC back with `ackinacki-bridge withdraw send`. NACKL
+`ackinacki-bridge deposit send`, then USDC back with `ackinacki-bridge withdraw send`. NACKL
 takes the same road beside it: 5 NACKL are withdrawn with `withdraw send` (locked on this
 network, minted on 421614) and 3 deposited back with `deposit send` (burned there, unlocked
 here). The relayers finalize and pay every transfer; then the CLI proves each one
 again (`deposit proof --tx-hash`, `withdraw proof --tx-hash`) and finds it finalized or paid when
-it sends: `finalize: already_finalized`, `submit.status: already_paid`. Each
+it sends: `finalize: already_finalized`, `submit.status: already_paid`. Two more deposits of
+0.01 USDC go through `EventBurst` (`contracts/ethereum/test/helpers/EventBurst.sol`), which emits
+a burst of logs before it deposits, so the receipt check on Acki Nacki costs more: behind 110 logs
+`deposit-relayer` still finalizes by an external message, behind 200 it sends `finalizeDeposit`
+from the operator's wallet. The USDC withdrawal takes back all three USDC deposits, 2.02 USDC,
+and the two deposits are checked only after it is paid, so a failure in them cannot leave the
+run's USDC in its bridge. Each
 test is one step and asserts what the step must have produced, from the chains or from the
 log of the job that did it; `-x` stops at the first failure, which names the step, what it
 waited for and the tail of the log.
 
 | Tests | Step |
 |---|---|
-| `test_00`–`02` | Clean this network's earlier deployments (their logs stay, and so do other networks' runs); the shared key signs for `ARBITRUM_SEPOLIA_E2E_ADDRESS`, and the network's deployer has gas and ≥ 2 USDC or the shared key can top it up; the Sepolia sync committee does not change within the next 2 hours |
-| `test_10`–`14` | The zerostate bridge is Active at 1.19.0; the commit is built on the prover host; a history-only GraphQL server is started on the local network (`test_11b`, see below) and serves block 128 from the block manager's history proofs store while its main database holds no block; GraphQL and every node are reachable through the tunnels, and behind `qhistory` the jobs reach that history-only server and not the network's own (`test_12`); the `top-up` job funds the network's deployer from the shared key (`test_13`); the Sepolia committee window still holds for the rest of the run (`test_14`) |
+| `test_00`–`02` | Clean this network's earlier deployments (their logs stay, and so do other networks' runs); the shared key signs for `ARBITRUM_SEPOLIA_E2E_ADDRESS`, and the network's deployer has gas and ≥ 2.02 USDC or the shared key can top it up; the Sepolia sync committee does not change within the next 2 hours |
+| `test_10`–`14` | The zerostate bridge is Active at 1.20.0; the commit is built on the prover host; a history-only GraphQL server is started on the local network (`test_11b`, see below) and serves block 128 from the block manager's history proofs store while its main database holds no block; GraphQL and every node are reachable through the tunnels, and behind `qhistory` the jobs reach that history-only server and not the network's own (`test_12`); the `top-up` job funds the network's deployer from the shared key (`test_13`); the Sepolia committee window still holds for the rest of the run (`test_14`) |
 | `test_20`–`23` | Genesis at the network's start, seq_no 0 (L2 anchoring, as the live relayer runs; zero anchor, the BK set at 0 from GraphQL, which has to serve `blockchain.latestBkSet`); the bridge, oracle and four verifiers have code and the bridge's configuration; `deployL2Verifier` records the verifier; `setTrustedL1Bridge(421614, bridge)`, and the bridge holds the genesis anchor |
-| `test_30`–`32` | The keys of `daemon-live` and `daemon-withdraw-live` (derived from the deployer's) get gas; `daemon-live` (from `BRIDGE_BOOTSTRAP_SEQNO=0`), `daemon-withdraw-live` and `arbitrum-anchors` log their start; an empty multisig |
-| `test_40`–`44` | `deposit send` (job `cli-deposit`): sent, Deposit event, the bridge on the AAVE market of 421614 (`aavePool()`, `aUSDC()`) and part of the 2 USDC supplied to it (`suppliedPrincipal() > 0`) — as soon as the network is up; then the withdrawals, alongside it: a second multisig gets 2 USDC the owner mints with `mintAndSendBridged` for 421614; `withdraw send` (job `cli-withdraw-send`, logs `cli-withdraw-send-usdc`, `-nackl`) burns the 2 USDC and the 5 NACKL; daemon-withdraw-live finds both |
+| `test_30`–`32` | The keys of `daemon-live` and `daemon-withdraw-live` (derived from the deployer's) get gas; the operator's wallet, an `UpdateCustodianMultisigWallet_v2` of one custodian, is deployed and funded; `daemon-live` (from `BRIDGE_BOOTSTRAP_SEQNO=0`), `daemon-withdraw-live`, `arbitrum-anchors` and `deposit-relayer daemon` with that wallet log their start; three empty multisigs: one for the CLI's deposit and one for each of the two deposits behind a burst of logs, so that every credit shows on a recipient of its own |
+| `test_40`–`44` | `deposit send` (job `cli-deposit`): sent, Deposit event, the bridge on the AAVE market of 421614 (`aavePool()`, `aUSDC()`) and part of the 2 USDC supplied to it (`suppliedPrincipal() > 0`) — as soon as the network is up; the two deposits through `EventBurst` (`test_41a` never fails: with the CLI's USDC already in the bridge, what goes wrong there is kept for `test_80`, and the withdrawal takes back what was really deposited); then the withdrawals, alongside them: a second multisig gets the deposited USDC, the bridge's USDC liabilities once `burst-deposit` has ended (2.02 USDC when all three deposits were made), which the owner mints with `mintAndSendBridged` for 421614; `withdraw send` (job `cli-withdraw-send`, logs `cli-withdraw-send-usdc`, `-nackl`) burns that USDC and the 5 NACKL; daemon-withdraw-live finds both |
 | `test_50`–`55` | While the deposit waits for its assertion: the light client's step proving key is generated once (`lc-keygen`) and its VK is `EthBeaconLightClient`'s `VK_BLOB`; `eth-lc-relayer prove-one` proves the latest Sepolia finality update; `deployLightClient` deployed the light client without a committee; the proven committee is set once (`set-gloas-fork-slot`, `set-committee`); the owner's anchors are off for 11155111 (`flip-owner`) and 421614, and the light client's owner rotation is off; `eth-lc-relayer daemon` gets its first checkpoint accepted |
 | `test_60`–`65` | The light client accepts a span (`submitAncestry`), the deposit block is anchored through the verifier, the deposit relayer finalizes both deposits and they are credited; `deposit proof --tx-hash` of each (job `cli-deposit-proof`, logs `cli-deposit-proof-usdc`, `-nackl`) builds the receipt proof and ends `already_finalized`; 2 USDC on the multisig |
-| `test_70`–`74` | `verifyBlock` covering both burns (the first bundle, 16384); daemon-withdraw-live proves and pays the USDC burn out of the deposit's 2 USDC, pulling what it needs back from AAVE (`WithdrawnFromAave`, nothing left booked as supplied), then the NACKL burn; `withdraw proof --tx-hash` of each (job `cli-withdraw`, logs `cli-withdraw-usdc`, `-nackl`) builds the Circuit 4 proof and ends `already_paid`; 2 USDC back on the network's deployer |
+| `test_70`–`74` | `verifyBlock` covering both burns (the first bundle, 16384); daemon-withdraw-live proves and pays the USDC burn out of what the USDC deposits brought, pulling what it needs back from AAVE (`WithdrawnFromAave`, nothing left booked as supplied), then the NACKL burn; `withdraw proof --tx-hash` of each (job `cli-withdraw`, logs `cli-withdraw-usdc`, `-nackl`) builds the Circuit 4 proof and ends `already_paid`; 2.02 USDC back on the network's deployer |
 | `test_73`, `73a`–`73d` | The USDC proof of `cli-withdraw` reads the blocks of its witness from the history-only server (`HISTORY=usdc`: `--proof-gql-endpoint http://qhistory/graphql`), the NACKL proof from the network's own; the burn is captured from the network's own in both. Each run leaves its proof as `withdraw-proof-<token>.json`, and the file is that run's own and pays what the burn withdrew: the nullifier the run reported, its token, anchor layer 2, the amount, the recipient, chain 421614 and this run's bridge (`73a`). The bridge would pay both but for their spent nullifiers: each names the Acki Nacki bridge it trusts (`bridgeWithdrawalDappFr`, `bridgeWithdrawalAccFr`), ends at a root its layer-2 window holds (`isKnownLayerAnchor`), and its `bridgeWithdrawalVerifier()` accepts it in a direct `verifyWithdrawal` call (`73b`) and answers false to the USDC proof with one bit flipped past its public inputs (`73c`); the CLI's log names `qhistory` for USDC and no proof endpoint for NACKL (`73d`) |
 | NACKL (`test_21`, `23`, `42b`, `43`, `45`, `46`, `66`, `71b`, `75`, `76`) | `deploy` adds a test NACKL token minted by the bridge, 1000 NACKL on the deployer, listed under id 1; `setBridgeToken(421614, NACKL, 1)`; a multisig gets 5 NACKL from the giver; `withdraw send` burns them, and the bridge keeps them locked for 421614 and for this bridge (`getNacklLockedTo`); `cli-deposit-nackl` (`deposit send`) deposits 3 NACKL, burned on 421614 and unlocked to the deposit's multisig; daemon-withdraw-live's `withdrawByProof` mints the 5 NACKL at once; the supply, the lock and `nacklState()` reconcile |
 | `test_77` | How long each proof took on the prover host, printed from the relayer job's log: the bundle's Circuit 1A/1B and Circuit 2 proofs, every `aggregate-proof` run, the start and end of the withdrawal's proof |
+| `test_80`–`81` | Both deposits behind a burst of logs were sent, and each receipt has the bridge's Deposit log behind 110 and 200 others; each is minted to its own recipient, 0.01 USDC and no more (the wait ends at once if `deposit-relayer` exited or gave either up) |
+| `test_82`–`84` | The deposit behind 110 logs was never sent from the wallet; the one behind 200 took exactly one `finalizeDeposit` sent from the operator's wallet (both read from the `deposit-relayer` job's log by deposit id); the relayer's own state file keeps neither deposit: no open send in `wallet_attempts`, nothing outstanding, parked or set aside, its cursor past both (`relayer-state` copies the file for the runner) |
+| `test_85` | The operator's wallet paid for its one send and nothing else: its balance is down by no more than three times the value the relayer attached; the spend is printed |
+
+`test_00_helpers.py` runs first and needs no host: it checks the helpers that read a job's log
+(tracing prints colour codes around every field), a receipt and the relayer's state file.
 
 ### The history-only GraphQL server
 
@@ -284,11 +296,11 @@ and `job` mark a commit used), or beyond the twelve used last, unless a containe
 | `ARBITRUM_SEPOLIA_E2E_PRIVATE_KEY` | the shared key on Arbitrum Sepolia. Each network's deployer and depositor is derived from it (keccak256 of the key and `local-network-<network>`, as `jobs/common.sh` `derive_key`), and that one's relayer and burner keys in turn, so runs side by side never share a nonce; the shared key itself sends only the top-ups, one at a time (a branch from before the networks were numbered still deploys with it, see above). Its address, `ARBITRUM_SEPOLIA_E2E_ADDRESS`, is public and set in the pipeline itself; `test_01` checks the key against it |
 
 The shared key needs Arbitrum Sepolia ETH and USDC: the `top-up` job (`test_13`) sends a
-network's deployer gas up to 0.009 ETH once it has less than 0.006, and USDC up to the 2 the run
-moves, one network at a time (a lock
-in the prover host's CI cache). A run deploys a bridge (~0.0013 ETH), funds the two derived
-senders and moves 2 USDC there and back; a run that fails between the deposit and the payout
-leaves its 2 USDC in its bridge, and the next run on that network takes 2 more.
+network's deployer gas up to 0.009 ETH once it has less than 0.006, and USDC up to the 2.02 the
+run moves, one network at a time (a lock
+in the prover host's CI cache). A run deploys a bridge (~0.0013 ETH) and `EventBurst`, funds the
+two derived senders and moves 2.02 USDC there and back; a run that fails between the deposits and
+the payout leaves them in its bridge, and the next run on that network takes 2.02 USDC more.
 
 Where they come from:
 

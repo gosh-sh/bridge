@@ -49,6 +49,10 @@ impl AnSubmitter for AnchorGate {
         self.inner.is_finalized(event).await
     }
 
+    async fn finalize_message_len(&self, witness: &DepositWitness) -> Result<usize, RelayerError> {
+        self.inner.finalize_message_len(witness).await
+    }
+
     async fn submit(
         &self,
         event: &DepositEvent,

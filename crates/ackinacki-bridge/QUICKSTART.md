@@ -238,8 +238,9 @@ approval, deposit or burn is requested.
 `--network` takes Sepolia and Arbitrum Sepolia in this version; Ethereum
 mainnet is not a deposit network at all. An Arbitrum Sepolia deposit waits
 35–75 minutes for its block to be anchored. The new EVM deployment must expose `deposit(address,uint256,bytes32)`
-and be paired with an AN bridge at version 1.19.0, whose limit getters this
-CLI reads. Older deployment addresses are incompatible. The RPC,
+and be paired with an AN bridge at version 1.20.0, which finalizes a deposit
+from its receipt proof and whose limit getters this CLI reads. Older deployment
+addresses are incompatible. The RPC,
 Acki Nacki endpoint and state directory come from the profile. When reusing a
 profile, replace its old deployment values before running this build.
 
@@ -327,7 +328,7 @@ recipient's balance before and after.
 | 22 | the deposit transaction reverted | not taken; gas spent |
 | 30 | the deposit transaction has not been found yet | maybe sent |
 | 31–34 | the deposit is on chain; the Acki Nacki side has not finished (32: the receipt proof could not be built from the RPC) | in the bridge; resumable |
-| 35, 37 | the CLI cannot finalize this deposit | in the bridge; only the operator can help |
+| 35, 37 | the CLI cannot finalize this deposit (35: it needs the operator's wallet, or no message can finalize it, or it is not the deposit you asked for) | in the bridge; only the operator can help |
 
 **2, 3, 20, 21 and 22: nothing is stuck.** Fix what the message names and
 run again.
@@ -340,7 +341,11 @@ exit 30", has the details.
 
 **35 and 37: go to the operator.** The message says what to give them: the
 transaction hash, the `depositId`, the amount, the bridge address and the
-operation id. After exit 37 the operator pays it out once with
+operation id. After exit 35 for a deposit with many other events in its
+transaction, the operator's relayer finalizes it from its wallet, or anyone can
+with `deposit-relayer prove-one` and `finalize-one --an-wallet`
+(`crates/deposit-relayer-daemon/docs/operator_runbook.md`); the CLI has no wallet
+path. After exit 37 the operator pays it out once with
 `mintAndSendBridged`, matching this deposit's recipient, amount and source `chainId`; that
 call credits `getTotalBridged` the way `confirmDeposit` would have.
 Ordinary `mintAndSend` does not. A second recovery invents headroom the

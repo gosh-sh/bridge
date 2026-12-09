@@ -64,6 +64,13 @@ pub enum FinalizeSend {
         /// The error text.
         message: String,
     },
+    /// The external message is longer than one request can carry, by the
+    /// deposit's header and proof alone or once encoded: nothing left the
+    /// process, and the same deposit gets the same answer every time.
+    TooLarge {
+        /// What is over which limit.
+        reason: String,
+    },
 }
 
 /// What the driver does after a send outcome.
@@ -92,6 +99,11 @@ pub enum Reaction {
     NotSent {
         /// The error text.
         message: String,
+    },
+    /// The message cannot be sent at its size, now or later; terminal.
+    TooLarge {
+        /// What is over which limit.
+        reason: String,
     },
 }
 
@@ -154,6 +166,11 @@ pub fn react(s: &FinalizeSend) -> Reaction {
             message,
         } => Reaction::NotSent {
             message: message.clone(),
+        },
+        FinalizeSend::TooLarge {
+            reason,
+        } => Reaction::TooLarge {
+            reason: reason.clone(),
         },
         FinalizeSend::Executed {
             aborted: false,

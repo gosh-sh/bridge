@@ -19,6 +19,84 @@ assigns it when the release is tagged.
 ### Fixes
 -->
 
+## [Unreleased]
+
+### Breaking Changes
+
+- `eccBridge` 1.20.0, code hash `b877c448…`, checks a deposit's receipt for less gas, with the
+  `DepositVoucher` 1.6.0 of 1.19.0: upgrade a 1.19.0 bridge with `updateCode` and an empty `userCell`,
+  which keeps every voucher address (from 1.17.0 or 1.18.0, take the 1.19.0 step of 0.10.0 first).
+  acki-nacki places the new `contracts/an/exchange/EthTrieFast.sol` (`contracts/an/place.json`). Upgrade
+  `ackinacki-bridge` and `deposit-relayer` with the bridge.
+- `ackinacki-bridge` needs `eccBridge` 1.20.0 (`MIN_BRIDGE_VERSION` and `NEWEST_KNOWN_BRIDGE_VERSION`):
+  deposit and `withdraw` preflight refuse an older bridge, shellnet's 1.19.0 included, whose receipt check
+  costs other gas than the CLI estimates. Upgrade the AN bridge before the CLI.
+- `deposit-relayer` upgrade: deposits the previous relayer put in `unprovable_deposit_ids` for the 500,000
+  gas credit alone are not revisited; finish them with `prove-one` and `finalize-one` (with `--an-wallet`
+  when the witness needs a wallet).
+- `deposit-relayer`: a deposit whose receipt check is over 500,000 and up to 10,000,000 gas, and whose
+  message fits a request, no longer goes to `unprovable_deposit_ids`: alert on
+  `deposit_relayer_wallet_deposits` above 0, where it waits while no wallet sends it.
+- `deposit-relayer` `state.json` gains `wallet_deposit_ids`, `wallet_attempts`,
+  `wallet_send_times_unix` and, in each entry of `outstanding_deposits`, `wallet_sends` and
+  `wallet_last_refusal`: do not downgrade the relayer while a wallet attempt is open or a deposit waits
+  for a wallet.
+
+### New / Improvements
+
+- `eccBridge.finalizeDeposit` takes an external message for a receipt proof estimated at up to 500,000
+  gas: 149 ERC-20 transfers of 157 bytes before the `Deposit`, 126 when it sits at the end of a large
+  block (the size of the other logs decides, not only their number). A larger one needs a message from
+  a wallet, up to 10,000,000 gas and 64,916 base64 characters (`MAX_MESSAGE_BASE64`); beyond that no
+  message finalizes it.
+  `deposit-relayer` records a deposit whose header and proof exceed 48,687 bytes as unprovable, and
+  `ackinacki-bridge` refuses it, before encoding anything; `deposit-relayer` retries, as `proof_failed`, a
+  deposit whose message it cannot encode to measure.
+- `ackinacki-bridge deposit` exit 35 for a receipt check over 500,000 gas now says the operator's
+  `deposit-relayer` wallet finalizes it (or anyone with `prove-one` and `finalize-one --an-wallet`); a
+  deposit no message can finalize (a check over 10,000,000 gas, or an external message over 64,916
+  base64 characters) also ends at exit 35, and gets no mint.
+- `deposit-relayer daemon` `--an-wallet` (`AN_WALLET`, `dapp_id::account_id`) with `--an-wallet-keys`
+  (`AN_WALLET_KEYS`) sends such a deposit from an `UpdateCustodianMultisigWallet` (1.x) or
+  `UpdateCustodianMultisigWallet_v2` (2.x) of one custodian, paid from the wallet's balance: keep it funded. `--wallet-max-sends-per-day`
+  (`WALLET_MAX_SENDS_PER_DAY`, default 20, `0` = off) and two sends per deposit cap the spending. Without a
+  wallet such a deposit waits in `wallet_deposit_ids` until the daemon starts with one (its waits:
+  operator runbook §10).
+- `deposit-relayer` counts every send from the wallet against both caps, however it ended. A deposit whose
+  last send the wallet refused is parked, after its two sends or by `--skip-after-attempts`, no sooner than
+  that message is past running.
+- `deposit-relayer finalize-one --an-wallet <addr> --an-wallet-keys <file>` (command line only) sends
+  from any `UpdateCustodianMultisigWallet` (1.x) or `UpdateCustodianMultisigWallet_v2` (2.x) of one
+  custodian, and waits up to 60 seconds for what the wallet's message led to; a non-zero exit after a
+  send says whether the message may still run and, if it may, not to run the command again before the
+  unix time it names (operator runbook §10). A deposit an external message carries is sent that way, and
+  the wallet's account and keys file are not read. `prove-one` writes the witness of such a deposit and prints
+  the value the wallet attaches.
+- `deposit-relayer` (the wallet path and `finalize-one`): a voucher the AN bridge released because it could
+  not pay the deposit (241, 236) is not a credit, and the daemon sends the deposit again once the voucher is
+  gone; a voucher whose callback failed parks the deposit for the bridge owner (`needs_owner`).
+- `deposit-relayer daemon`: a wallet that cannot send the call (no code, frozen or deleted, suspended, or
+  its own code refuses it) or a bridge that runs nothing is logged as an error, and the deposit is looked
+  at again every 5 minutes; a call over the executor's cell limit makes the deposit `unprovable`.
+- `deposit-relayer`: the text for the bridge owner after a failed voucher callback names
+  `mintAndSendBridged` for USDC only; a NACKL deposit has no recovery mint in this version (operator
+  runbook §11).
+- `deposit-relayer` metrics `deposit_relayer_wallet_deposits`, `deposit_relayer_wallet_attempts_open`,
+  `deposit_relayer_wallet_sends_total` and the `deposit_relayer_ticks_total` outcomes `wallet_waiting`,
+  `wallet_needed` and `needs_owner`; `deposit_relayer_parked_deposits` also counts deposits whose voucher
+  callback failed (they need the bridge owner, `crates/deposit-relayer-daemon/docs/operator_runbook.md`).
+- `deposit-relayer daemon`: a wallet that fails the start check, or an unreadable `AN_WALLET_KEYS` file, stops
+  the whole daemon, also with `WALLET_MAX_SENDS_PER_DAY=0`; to run without a wallet, unset both `AN_WALLET` and `AN_WALLET_KEYS` (with Docker, also drop `compose.wallet.yaml`, which sets `AN_WALLET_KEYS`).
+
+### Fixes
+
+- `deposit-relayer` no longer sends `finalizeDeposit` for ever for a deposit whose recipient is its own
+  voucher's address.
+- `deposit-relayer` (`daemon`, `prove-one`) retries a receipt proof that leads to another deposit than the
+  one the RPC's logs named, instead of taking that deposit's credit for this one's.
+- `deposit-relayer finalize-one` checks the witness and the deposit's voucher before it sends, and
+  exits 0 only for a credit the voucher's callback confirms, after an external send too.
+
 ## [0.10.0] – 2026-12-04
 
 ### Breaking Changes

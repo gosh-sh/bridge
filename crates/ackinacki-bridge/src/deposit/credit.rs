@@ -546,12 +546,8 @@ pub async fn by_events(
     bridge_tx_verdict(an, &tx, id, true).await
 }
 
-/// Step 9: follows both paths every `poll` until one confirms the credit
-/// or sees the confirmation abort (exit 37), or `timeout` passes (exit 34).
-/// With `via_events_only` (the voucher code changed, so the stored address
-/// is stale) only the events are read. The timeout covers every read and
-/// every pause; a read that fails is reported and counts as "not visible",
-/// never as a verdict.
+/// [`confirm_after`] for a deposit nobody refused before, with no accepted
+/// send to follow: the tests of step 9's two paths.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn confirm(
@@ -583,7 +579,14 @@ pub async fn confirm(
     .await
 }
 
-/// [`confirm`] for a deposit that may have been refused before. `refused`
+/// Step 9: follows both paths every `poll` until one confirms the credit
+/// (exit 0), sees the confirmation abort (exit 37) or refused (exit 38, see
+/// below), or `timeout` passes (exit 34). With `via_events_only` (the
+/// voucher code changed, so the stored address is stale) only the events
+/// are read. The timeout covers every read and every pause; a read that
+/// fails is reported and counts as "not visible", never as a verdict.
+///
+/// For a deposit that may have been refused before, `refused`
 /// names the bridge transactions whose refusal a run counted already; a
 /// refusal this call ends with (exit 38) is added to it unless it is there.
 /// `own` names the operation's accepted sends whose outcome no run has seen.
@@ -682,13 +685,14 @@ pub async fn confirm_after(
                          should have {should_have} aborted (CLI exit 37). The voucher is spent, \
                          so the deposit cannot be finalized again, and nothing was paid. {left} A \
                          bridge in working order pays a confirmation or refuses it: an abort \
-                         means the bridge or the network is misconfigured (the owner replaced the \
-                         voucher code while this confirmation was on its way, the network stopped \
-                         listing the bridge as a special account, or the bridge has no SHELL for \
-                         the payout). Only the bridge operator can settle it, after fixing the \
-                         cause: contracts/an/README.md, \"An aborted confirmation\". Give them \
-                         depositId {}, {} {units} to account {:#x}, EVM bridge {:#x}, chain {}, \
-                         operation {op_id}, Acki Nacki transaction {bridge_tx}",
+                         means the bridge or the network is misconfigured (for example, the owner \
+                         replaced the voucher code while this confirmation was on its way, the \
+                         network stopped listing the bridge as a special account, or the bridge \
+                         has no SHELL for the payout). Only the bridge operator can settle it, \
+                         after fixing the cause: contracts/an/README.md, \"An aborted \
+                         confirmation\". Give them depositId {}, {} {units} to account {:#x}, EVM \
+                         bridge {:#x}, chain {}, operation {op_id}, Acki Nacki transaction \
+                         {bridge_tx}",
                         id.deposit_id,
                         id.amount,
                         B256::from(id.account),
@@ -706,28 +710,40 @@ pub async fn confirm_after(
                 _,
             ) => {
                 let known = refused.contains(&bridge_tx);
-                // Whether every accepted send is over. A read that fails says
-                // nothing: the send counts as on its way.
+                // A read that fails says nothing, and is reported: the person
+                // sees why a refusal on the chain does not end the wait.
+                let mut said = |what: &str, r: Result<anyhow::Result<bool>, _>| match r {
+                    Ok(Ok(yes)) => yes,
+                    Ok(Err(err)) => {
+                        failures += 1;
+                        ui.retry(what, failures, &format!("{err:#}"));
+                        false
+                    },
+                    Err(tokio::time::error::Elapsed {
+                        ..
+                    }) => false,
+                };
+                // Whether every accepted send is over. One that cannot be
+                // followed counts as on its way.
                 let arrived = match own {
                     OwnSend::None => true,
                     OwnSend::Untraced => false,
                     OwnSend::Tx(sent) => {
                         let reached = sends_reached_voucher(an, sent, &voucher, &voucher_txs);
-                        matches!(
+                        said(
+                            "following the accepted finalizeDeposit to the deposit voucher",
                             tokio::time::timeout_at(deadline, reached).await,
-                            Ok(Ok(true))
                         )
                     },
                 };
-                let unpaid = arrived
-                    && matches!(
-                        tokio::time::timeout_at(
-                            deadline,
-                            finalized_event(an, bridge, id, not_before)
-                        )
-                        .await,
-                        Ok(Ok(None))
-                    );
+                let unpaid = arrived && {
+                    let event = finalized_event(an, bridge, id, not_before);
+                    let none = async { event.await.map(|e| e.is_none()) };
+                    said(
+                        "reading the bridge's DepositFinalized events",
+                        tokio::time::timeout_at(deadline, none).await,
+                    )
+                };
                 if unpaid {
                     if !known {
                         refused.push(bridge_tx.clone());

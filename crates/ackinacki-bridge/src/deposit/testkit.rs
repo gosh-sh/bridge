@@ -1398,6 +1398,10 @@ pub struct FakeAn {
     pub page_size: AtomicUsize,
     /// How many list pages were served, both kinds of list together.
     pub pages_read: AtomicU32,
+    /// How long each `transactions` call takes before it answers.
+    pub transactions_delay: Mutex<std::time::Duration>,
+    /// Transactions, by hash, whose every read fails.
+    pub failing_transactions: Mutex<HashSet<String>>,
 }
 
 impl FakeAn {
@@ -1555,6 +1559,8 @@ impl AnRead for FakeAn {
         if self.fail_transactions.load(Ordering::SeqCst) {
             anyhow::bail!("GraphQL timeout");
         }
+        let delay = *self.transactions_delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
         let due = {
             let mut pending = self.after_tx_reads.lock().unwrap();
             match pending.as_mut() {
@@ -1587,6 +1593,9 @@ impl AnRead for FakeAn {
     }
 
     async fn transaction(&self, h: &str) -> anyhow::Result<Option<TxView>> {
+        if self.failing_transactions.lock().unwrap().contains(h) {
+            anyhow::bail!("GraphQL timeout");
+        }
         Ok(self.transactions.lock().unwrap().get(h).cloned())
     }
 
@@ -2682,6 +2691,82 @@ impl World {
     /// stays deployed: the `release` never arrives.
     pub fn refused_confirmation_with_the_voucher_left(&self) {
         self.script_refusals(1, false, false);
+    }
+
+    /// The voucher whose confirmation the bridge refused is gone `after`
+    /// this much of the test's clock, and at once a voucher stands at the
+    /// address again: somebody else finalized the deposit, and its
+    /// confirmation is still on its way to the bridge.
+    pub fn a_voucher_deployed_again_after(&self, after: std::time::Duration) {
+        use crate::deposit::an::AccStatus;
+        let (voucher, _) = self.voucher_and_fields();
+        self.later(
+            after,
+            Box::new(move |an: &FakeAn| {
+                let bridge = format!("0:{}", hex::encode(W_BRIDGE_ACC));
+                an.txs
+                    .lock()
+                    .unwrap()
+                    .entry(voucher)
+                    .or_default()
+                    .push(TxListItem {
+                        hash: "deploy-again".into(),
+                        now: 9,
+                        orig_status: AccStatus::NonExist,
+                        end_status: AccStatus::Active,
+                        aborted: false,
+                        out_msgs: vec!["confirm-again".into()],
+                    });
+                let call = msg(
+                    "confirm-again",
+                    "Internal",
+                    &format!("0:{}", hex::encode(voucher)),
+                    &bridge,
+                    Some("B-confirm"),
+                );
+                an.messages
+                    .lock()
+                    .unwrap()
+                    .insert("confirm-again".into(), call);
+                an.accounts.lock().unwrap().insert(voucher, AccountInfo {
+                    status: AccStatus::Active,
+                    dapp_id: Some([0; 32]),
+                    ecc3: 0,
+                    ecc: vec![(3, 0)],
+                });
+            }),
+        );
+    }
+
+    /// The bridge refuses the confirmation of the next send and releases the
+    /// voucher; the node goes on listing the deleted account with `status`.
+    pub fn refused_confirmation_with_the_voucher_left_as(
+        &self,
+        status: crate::deposit::an::AccStatus,
+    ) {
+        let (voucher, fields) = self.voucher_and_fields();
+        self.an
+            .sends
+            .lock()
+            .unwrap()
+            .push_back(FinalizeSend::Executed {
+                tx_id: "fin-r0".into(),
+                aborted: false,
+                exit_code: Some(0),
+            });
+        self.an
+            .after_send
+            .lock()
+            .unwrap()
+            .push_back(Box::new(move |an: &FakeAn| {
+                refused_chain(an, voucher, &fields, 236, 0);
+                an.accounts.lock().unwrap().insert(voucher, AccountInfo {
+                    status,
+                    dapp_id: None,
+                    ecc3: 0,
+                    ecc: vec![],
+                });
+            }));
     }
 
     /// Somebody else — the operator's relayer — finalized the deposit before

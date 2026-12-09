@@ -24,7 +24,7 @@ use crate::{
         credit::{by_voucher, finalized_event, Credit, Identity},
         identity::BRIDGE_ABI,
         refusals::{react, FinalizeSend, Reaction},
-        retry::{base_delay, jittered, once, until},
+        retry::{base_delay, jittered, once, once_reported, until},
         store::{FinalizeInfo, OpRecord, OpStage, Store},
         ui::Ui,
     },
@@ -128,10 +128,9 @@ pub struct FinCtx {
     /// sends passes over them.
     pub refused: Vec<String>,
     /// Whether a send of this operation got no answer and may still execute,
-    /// kept by the caller across the steps of one run. `None` leaves the
-    /// step to its own rule: in doubt when the record already says
-    /// Finalizing.
-    pub doubt: Option<Arc<AtomicBool>>,
+    /// kept by the caller across the steps of one run: set from the record
+    /// when the run starts, and by this step when a send starts.
+    pub doubt: Arc<AtomicBool>,
 }
 
 /// The run stops after a refused confirmation — the sends allowed after it
@@ -171,15 +170,18 @@ fn settle(rec: &mut OpRecord, earlier_unanswered: bool, unconfirmed: bool) {
 
 /// A refused confirmation in the voucher's history that the operation does
 /// not have on record, for the caller to record: one bounded read, and a
-/// read that fails finds nothing. A refusal on record already is the index
-/// still showing it.
+/// read that fails finds nothing and is reported. A refusal on record
+/// already is the index still showing it.
 async fn refused_meanwhile(
     an: &dyn AnRead,
     cx: &FinCtx,
     deadline: Option<tokio::time::Instant>,
+    ui: &dyn Ui,
+    failures: &mut u32,
 ) -> Option<FinalizeExit> {
     let history = by_voucher(an, cx.voucher, cx.bridge, &cx.identity);
-    match once(deadline, history).await {
+    let what = "reading the deposit voucher's history";
+    match once_reported(ui, what, failures, deadline, history).await {
         Some(Credit::Refused {
             bridge_tx,
             voucher_txs,
@@ -220,9 +222,11 @@ fn refused_again(op: &str) -> CliError {
         format!(
             "the Acki Nacki bridge refused to pay this deposit when its voucher confirmed it and \
              released the voucher, and the finalizeDeposit sent again since did not get it paid: \
-             the bridge still holds less NACKL locked for the chain than the deposit (236), or \
-             refused the confirmation again. Nothing was paid and nothing is lost. Continue with \
-             --resume {op} once the bridge has room for it: that sends finalizeDeposit again."
+             the bridge refused those sends — it holds less NACKL locked for the chain than the \
+             deposit (236), the source chain's capacity is full (235), it is paused (231), or it \
+             no longer accepts the deposit's block (224) — or refused the confirmation again. \
+             Nothing was paid and nothing is lost. Continue with --resume {op} once the cause is \
+             gone: that sends finalizeDeposit again."
         ),
     )
 }
@@ -325,13 +329,20 @@ async fn is_paused(an: &dyn AnRead, bridge: [u8; 32]) -> anyhow::Result<bool> {
         .ok_or_else(|| anyhow!("isPaused answered {v}"))
 }
 
-/// Step 8. Refusals are exit 33; a message that never left is exit 32, or
-/// 34 after a send in doubt. The whole step — reads, pauses, sends — is
-/// under `cx.deadline`: out of time with a send in flight or in doubt is
-/// exit 34, otherwise exit 31. The record says Finalizing before every
-/// send, so --resume starts with the voucher check either way, and a step
-/// that starts from Finalizing starts in doubt: a send of an earlier run may
-/// have executed.
+/// Step 8. It ends with step 9 (`ToCredit`, the send accepted or the
+/// deposit finalized already), with the anchor wait (`BackToAnchor`, 224),
+/// or with a refused confirmation found in the voucher's history between two
+/// sends, for the caller to record (`RefusedMeanwhile`); or with an error:
+/// exit 33 for a refusal, exit 32 for a message that never left, exit 38
+/// once the sends allowed after a refused confirmation are spent and the
+/// deposit is unpaid. In each of these exits 34 takes the place of the
+/// verdict while a send may have executed — one without an answer
+/// (`cx.doubt`) or an accepted one of an earlier run whose outcome no run
+/// has seen — and when the events that would show the deposit paid cannot
+/// be read. The whole step — reads, pauses, sends — is under `cx.deadline`:
+/// out of time is exit 34 in the same case, otherwise exit 31. The record
+/// says Finalizing before every send, so --resume starts with the voucher
+/// check either way.
 #[allow(clippy::too_many_arguments)]
 pub async fn finalize(
     an: &dyn AnRead,
@@ -345,11 +356,7 @@ pub async fn finalize(
     let op = rec.op_id.clone();
     // The whole step is under the deadline: the reads, the pauses, the
     // backoff and the sends themselves. A send cut by it may still execute.
-    // A record already in Finalizing means an earlier run may have sent, and
-    // its send may have executed without showing yet. A refusal of another
-    // message cannot settle that earlier attempt.
-    let own = AtomicBool::new(rec.stage == OpStage::Finalizing);
-    let in_doubt: &AtomicBool = cx.doubt.as_deref().unwrap_or(&own);
+    let in_doubt: &AtomicBool = &cx.doubt;
     // The caller's flag is about sends without an answer. A send that was
     // accepted, and that no run saw credited or refused since, is not one of
     // them — and may be credited yet: nothing this step ends with may say
@@ -370,12 +377,12 @@ pub async fn finalize(
 }
 
 /// The checks and sends of step 8, until one decides. `in_doubt` says
-/// whether a send may have executed: set on entry from Finalizing and when
-/// a send starts, kept after an answer without a verdict and through a
-/// pause or capacity refusal. A refusal settles only its own send; an older
-/// unindexed attempt remains in doubt. `unconfirmed` says that an accepted
-/// send of an earlier run has no outcome on record: it counts as in doubt
-/// for everything this call ends with.
+/// whether a send without an answer may have executed: the caller's flag,
+/// set when a send starts and kept after an answer without a verdict. An
+/// answer settles only its own send; an older one without an answer stays
+/// in doubt. `unconfirmed` says that an accepted send of an earlier run has
+/// no outcome on record: it counts as in doubt for everything this call
+/// ends with.
 #[allow(clippy::too_many_arguments)]
 async fn attempts(
     an: &dyn AnRead,
@@ -394,6 +401,7 @@ async fn attempts(
     let timed_out = || out_of_time(&op, doubtful());
     let mut retries = 0u32;
     let mut warned = false;
+    let mut history_failures = 0u32;
     loop {
         let bridge_code = until(
             ui,
@@ -590,7 +598,9 @@ async fn attempts(
                 // the relayer's gives this wait the end it does not have
                 // before any refusal is on record, and the one an accepted
                 // send of this operation led to settles that send.
-                if let Some(exit) = refused_meanwhile(an, cx, deadline).await {
+                if let Some(exit) =
+                    refused_meanwhile(an, cx, deadline, ui, &mut history_failures).await
+                {
                     return Ok(exit);
                 }
                 // With the sends spent there is nothing to wait for: the
@@ -646,7 +656,9 @@ async fn attempts(
                 // caller records the refusal, and the sends after it are
                 // counted. Without that a step with no deadline could send
                 // for good.
-                if let Some(exit) = refused_meanwhile(an, cx, deadline).await {
+                if let Some(exit) =
+                    refused_meanwhile(an, cx, deadline, ui, &mut history_failures).await
+                {
                     return Ok(exit);
                 }
                 ui.retry(
@@ -801,7 +813,7 @@ mod tests {
             poll: std::time::Duration::from_secs(30),
             send_limit: None,
             refused: vec![],
-            doubt: None,
+            doubt: Arc::new(AtomicBool::new(false)),
         };
         let ui = crate::deposit::ui::RecordingUi::new(true);
         let out = finalize(&an, &an, &store, &mut rec, &cx, &witness(), &ui)
@@ -875,7 +887,7 @@ mod tests {
             poll: std::time::Duration::from_secs(30),
             send_limit: None,
             refused: vec![],
-            doubt: None,
+            doubt: Arc::new(AtomicBool::new(false)),
         };
         let ui = crate::deposit::ui::RecordingUi::new(true);
         let t0 = tokio::time::Instant::now();
@@ -949,7 +961,7 @@ mod tests {
             poll: std::time::Duration::from_secs(30),
             send_limit: None,
             refused: vec![],
-            doubt: None,
+            doubt: Arc::new(AtomicBool::new(false)),
         };
         let ui = crate::deposit::ui::RecordingUi::new(true);
         let t0 = tokio::time::Instant::now();
@@ -994,7 +1006,7 @@ mod tests {
             poll: std::time::Duration::from_secs(1),
             send_limit: None,
             refused: vec![],
-            doubt: None,
+            doubt: Arc::new(AtomicBool::new(false)),
         };
         let ui = crate::deposit::ui::RecordingUi::new(true);
         let exit = finalize(&an, &an, &store, &mut rec, &cx, &witness(), &ui)
@@ -1038,7 +1050,7 @@ mod tests {
             poll: std::time::Duration::from_secs(30),
             send_limit: None,
             refused: vec![],
-            doubt: None,
+            doubt: Arc::new(AtomicBool::new(false)),
         };
         let ui = crate::deposit::ui::RecordingUi::new(true);
         let t0 = tokio::time::Instant::now();
@@ -1089,7 +1101,7 @@ mod tests {
             poll: std::time::Duration::from_secs(30),
             send_limit: None,
             refused: vec![],
-            doubt: None,
+            doubt: Arc::new(AtomicBool::new(false)),
         };
         (an, cx)
     }
@@ -1581,7 +1593,7 @@ mod tests {
         let (an, mut cx) = plain([], 600);
         cx.deadline = None;
         cx.send_limit = Some(3);
-        cx.doubt = Some(Arc::new(AtomicBool::new(false)));
+        cx.doubt = Arc::new(AtomicBool::new(false));
         (rec, an, cx)
     }
 
@@ -1634,7 +1646,7 @@ mod tests {
         let mut rec = finalizing(&store);
         let (an, mut cx) = plain([], 600);
         cx.send_limit = Some(1);
-        cx.doubt = Some(Arc::new(AtomicBool::new(false)));
+        cx.doubt = Arc::new(AtomicBool::new(false));
         let ui = crate::deposit::ui::RecordingUi::new(true);
         let e = finalize(&an, &an, &store, &mut rec, &cx, &witness(), &ui)
             .await
@@ -1723,7 +1735,7 @@ mod tests {
         let mut rec = proved(&store);
         let (an, mut cx) = plain([answer], 10);
         let doubt = Arc::new(AtomicBool::new(doubt_before));
-        cx.doubt = Some(doubt.clone());
+        cx.doubt = doubt.clone();
         let ui = crate::deposit::ui::RecordingUi::new(true);
         // Paid, refused or timed out: the record is what is looked at.
         drop(finalize(&an, &an, &store, &mut rec, &cx, &witness(), &ui).await);
@@ -1796,7 +1808,7 @@ mod tests {
             10,
         );
         cx.send_limit = Some(1);
-        cx.doubt = Some(Arc::new(AtomicBool::new(false)));
+        cx.doubt = Arc::new(AtomicBool::new(false));
         let ui = crate::deposit::ui::RecordingUi::new(true);
         let e = finalize(&an, &an, &store, &mut rec, &cx, &witness(), &ui)
             .await
@@ -1825,7 +1837,7 @@ mod tests {
             10,
         );
         cx.send_limit = Some(1);
-        cx.doubt = Some(Arc::new(AtomicBool::new(false)));
+        cx.doubt = Arc::new(AtomicBool::new(false));
         an.on_send_accounts
             .lock()
             .unwrap()
@@ -1850,7 +1862,7 @@ mod tests {
         let mut rec = proved(&store);
         let (an, mut cx) = plain([aborted_with(224)], 10);
         cx.send_limit = Some(1);
-        cx.doubt = Some(Arc::new(AtomicBool::new(false)));
+        cx.doubt = Arc::new(AtomicBool::new(false));
         let ui = crate::deposit::ui::RecordingUi::new(true);
         // No anchor brings another send: going back to wait for one would
         // wait for nothing, without an end under `--anchor-timeout-s 0`.
@@ -1874,7 +1886,7 @@ mod tests {
             }],
             10,
         );
-        cx.doubt = Some(Arc::new(AtomicBool::new(false)));
+        cx.doubt = Arc::new(AtomicBool::new(false));
         let ui = crate::deposit::ui::RecordingUi::new(true);
         let e = finalize(&an, &an, &store, &mut rec, &cx, &witness(), &ui)
             .await
@@ -1905,7 +1917,7 @@ mod tests {
             }],
             10,
         );
-        cx.doubt = Some(Arc::new(AtomicBool::new(false)));
+        cx.doubt = Arc::new(AtomicBool::new(false));
         let ui = crate::deposit::ui::RecordingUi::new(true);
         let e = finalize(&an, &an, &store, &mut rec, &cx, &witness(), &ui)
             .await

@@ -114,6 +114,31 @@ where
         .and_then(Result::ok)
 }
 
+/// [`once`], with a read that fails or runs out reported through `ui` as
+/// the next of `failures`: the read is made again on the next look, and the
+/// person sees why nothing came of it meanwhile.
+pub async fn once_reported<T, Fut>(
+    ui: &dyn Ui,
+    what: &str,
+    failures: &mut u32,
+    deadline: Option<tokio::time::Instant>,
+    fut: Fut,
+) -> Option<T>
+where
+    Fut: Future<Output = anyhow::Result<T>>,
+{
+    let cap = tokio::time::Instant::now() + ONE_READ;
+    let end = deadline.map_or(cap, |d| d.min(cap));
+    let error = match tokio::time::timeout_at(end, fut).await {
+        Ok(Ok(v)) => return Some(v),
+        Ok(Err(e)) => format!("{e:#}"),
+        Err(_) => "no answer in time".to_owned(),
+    };
+    *failures = failures.saturating_add(1);
+    ui.retry(what, *failures, &error);
+    None
+}
+
 /// Retries `f` forever, reporting every failed attempt through `ui`.
 pub async fn transient<T, F, Fut>(ui: &dyn Ui, what: &str, f: F) -> T
 where

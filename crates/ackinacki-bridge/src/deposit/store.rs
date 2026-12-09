@@ -140,6 +140,13 @@ impl FinalizeInfo {
             .saturating_add(u32::from(self.has_untraced()))
     }
 
+    /// Whether a send may have executed that the record counts neither as
+    /// settled nor among the accepted. Counts that do not add up say nothing
+    /// either, and count as such a send.
+    pub fn has_unanswered(&self) -> bool {
+        self.settled_sends.checked_add(self.unconfirmed_sends()) != Some(self.sends)
+    }
+
     /// The bridge accepted a send, in transaction `tx`. The accepted sends
     /// nobody saw the outcome of stay on record: the bridge accepting this
     /// one says nothing of what they came to.
@@ -599,6 +606,19 @@ mod tests {
         f.forget_accepted();
         assert!(!f.has_untraced());
         assert_eq!(f.unconfirmed_sends(), 0);
+    }
+
+    #[test]
+    fn counts_that_do_not_add_up_leave_a_send_unanswered() {
+        let mut f = sent_once();
+        assert!(f.has_unanswered(), "one send, nothing settled or accepted");
+        f.settled_sends = 1;
+        assert!(!f.has_unanswered());
+        f.settled_sends = 2;
+        assert!(f.has_unanswered(), "more settled than sent says nothing");
+        f.settled_sends = u32::MAX;
+        f.accept("t");
+        assert!(f.has_unanswered(), "a sum past u32 says nothing either");
     }
 
     #[test]

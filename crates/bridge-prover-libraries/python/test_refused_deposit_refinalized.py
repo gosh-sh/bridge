@@ -398,6 +398,30 @@ def voucher_transaction_for(gql: be.GqlClient, bridge_tx: str, voucher: str):
     return next_transaction(gql, bridge_tx, voucher)
 
 
+def voucher_deploys(gql: be.GqlClient, voucher: str):
+    """The deploys in the voucher account's history, oldest first, read with the query the CLI
+    follows a refusal with (crates/ackinacki-bridge/src/deposit/an.rs, `transactions`), deleted
+    account included; None while the index shows none. A deploy takes the account from NonExist
+    or Uninit to Active and does not abort — the transactions the CLI takes for one."""
+    h = voucher.replace("::", ":").split(":")[-1]
+    found = gql_blockchain(
+        gql, 'account(account_id: "%s", dapp_id: "%s") { transactions(first: 50, archive: true) '
+             '{ edges { node { hash: id now aborted orig_status_name end_status_name out_msgs } cursor } '
+             'pageInfo { hasNextPage endCursor } } }' % (h, h)).get("account")
+    page = (found or {}).get("transactions")
+    if not isinstance(page, dict) or not isinstance(page.get("edges"), list):
+        return None
+    if (page.get("pageInfo") or {}).get("hasNextPage"):
+        fail(f"the voucher {voucher} has more than one page of transactions: {page}")
+    nodes = [e.get("node") for e in page["edges"]]
+    if not all(isinstance(n, dict) and isinstance(n.get("aborted"), bool) and n.get("orig_status_name")
+               and n.get("end_status_name") for n in nodes):
+        return None
+    deploys = [n["hash"] for n in nodes if n["orig_status_name"] in ("NonExist", "Uninit")
+               and n["end_status_name"] == "Active" and not n["aborted"]]
+    return deploys or None
+
+
 def refusal_of(gql: be.GqlClient, bridge_tx: str, voucher: str):
     """The `DepositRefused` this deposit's own confirmation ended with, or None while the
     index does not show it yet: the `finalizeDeposit` transaction `bridge_tx` deployed the
@@ -562,10 +586,20 @@ def main():
         fail(f"the two sends never overlapped in {RACE_ATTEMPTS} attempts: the refusal was not reached")
 
     tracer.log_phase(f"{refused.name()} was refused and its voucher released")
+    first_deploy = wait_for("the voucher's transaction for the refused finalizeDeposit",
+                            lambda: voucher_transaction_for(gql, bridge_transaction(sent),
+                                                            refused.voucher))["hash"]
     wait_for(f"the released voucher {refused.voucher} gone",
              lambda: not is_active(refused.voucher))
     if not read(lambda: is_active(paid.voucher)):
         fail(f"the voucher {paid.voucher} of the paid {paid.name()} is gone too")
+    if read(lambda: nackl_of(msig)) - held != paid.amount:
+        fail(f"the multisig got more than {paid.name()}'s {paid.amount}: the refused deposit was paid")
+    # The CLI reads the refusal from the history of the account the bridge just deleted.
+    deploys = wait_for(f"the deleted voucher {refused.voucher} listing its deploy",
+                       lambda: voucher_deploys(gql, refused.voucher))
+    if deploys != [first_deploy]:
+        fail(f"the deleted voucher's history lists the deploys {deploys}, not {first_deploy}")
     held, lock_left = read(lambda: nackl_of(msig)), read(locked)
     tracer.log(f"  nothing paid for it; {lock_left} locked, it needs {refused.amount}")
 
@@ -586,6 +620,15 @@ def main():
         fail(f"finalizeDeposit of the released deposit: {answer}")
     wait_for(f"{refused.name()} paid", lambda: nackl_of(msig) - held == refused.amount)
     wait_for("its voucher deployed again and kept", lambda: is_active(refused.voucher))
+    second_deploy = wait_for("the voucher's transaction for the second finalizeDeposit",
+                             lambda: voucher_transaction_for(gql, bridge_transaction(answer),
+                                                             refused.voucher))["hash"]
+    # Both lives, the older first: the CLI takes the last deploy for the voucher that stands.
+    deploys = wait_for("the voucher's history listing both deploys",
+                       lambda: (voucher_deploys(gql, refused.voucher) or [None])[-1] == second_deploy
+                       and voucher_deploys(gql, refused.voucher))
+    if deploys != [first_deploy, second_deploy]:
+        fail(f"the voucher's history lists the deploys {deploys}, not {[first_deploy, second_deploy]}")
     left = read(locked)
     if left != 0:
         fail(f"{left} NACKL still locked after both deposits were paid")

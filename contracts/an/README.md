@@ -430,9 +430,11 @@ deposit. The causes are on the operator's side or the network's:
 - The network's gas price (config parameter 21) rose so far that the 0.5 vmshell
   the voucher sends with the confirmation no longer buys the gas the bridge
   spends before it accepts the message, about 10,600: the compute phase runs
-  out of gas (-14). At the price the node ships today the message buys about
-  509,000, so the price has to rise some 300 times; it comes with a node
-  release, with no change in this repository.
+  out of gas (-14). At the prices the node ships today the message buys about
+  509,000: the first 10,000 at a flat price, the rest at about 1,000 nanovmshell
+  each. So the per-unit price has to rise some 300 times with the flat price, or
+  some 800 times alone; it comes with a node release, with no change in this
+  repository.
 
 Fix the cause first: until then every confirmation ends the same way. The
 aborted deposit itself has no call bound to it, and the owner's mint below

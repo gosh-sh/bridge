@@ -106,10 +106,11 @@ the anti-replay slot is spent, so resending the same proof is a no-op, and the
 EVM side has no refund path. Today that state is reached through a release
 mistake (see `.onboarding/decisions.md`, 2026-10-20); a change in network gas
 pricing could reach it without anyone touching this repository. For the
-bridge's leg the margin is wide: the 0.5 vmshell confirmation buys about 48
-times the gas the bridge spends before it accepts the message, at the gas
-price the node ships today (`contracts/an/README.md`, *An aborted
-confirmation*).
+bridge's leg the margin is wide: at the prices the node ships today the 0.5
+vmshell confirmation buys about 48 times the gas the bridge spends before it
+accepts the message, and since the first 10,000 gas come at a flat price, the
+per-unit price has to rise some 300 times to use that margin up
+(`contracts/an/README.md`, *An aborted confirmation*).
 
 **Shape of the change:** establish what these numbers need to cover and whether
 they still do, then either widen them with the reasoning written down, or derive

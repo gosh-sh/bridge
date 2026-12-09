@@ -1402,6 +1402,8 @@ pub struct FakeAn {
     pub transactions_delay: Mutex<std::time::Duration>,
     /// Transactions, by hash, whose every read fails.
     pub failing_transactions: Mutex<HashSet<String>>,
+    /// Transactions, by hash, whose every read never answers.
+    pub hanging_transactions: Mutex<HashSet<String>>,
 }
 
 impl FakeAn {
@@ -1595,6 +1597,9 @@ impl AnRead for FakeAn {
     async fn transaction(&self, h: &str) -> anyhow::Result<Option<TxView>> {
         if self.failing_transactions.lock().unwrap().contains(h) {
             anyhow::bail!("GraphQL timeout");
+        }
+        if self.hanging_transactions.lock().unwrap().contains(h) {
+            std::future::pending::<()>().await;
         }
         Ok(self.transactions.lock().unwrap().get(h).cloned())
     }

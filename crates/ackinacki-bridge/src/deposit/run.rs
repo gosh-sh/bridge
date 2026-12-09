@@ -5323,6 +5323,28 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn an_accepted_send_whose_trace_read_never_answers_is_not_called_unpaid() {
+        let mut w = World::healthy();
+        let op = w.proved_operation();
+        // This run's send is accepted as fin-r0 and its confirmation refused;
+        // no read of that transaction answers before step 9's time is out.
+        w.every_confirmation_refused(1);
+        w.an.hanging_transactions
+            .lock()
+            .unwrap()
+            .insert("fin-r0".into());
+        let target = OpRef::Op(op.clone());
+        let p = w.params(RunMode::Resume {
+            target: target.clone(),
+            tx_hash: None,
+        });
+        let e = resume(&p, &w.deps(), &target, None).await.unwrap_err();
+        assert_eq!(e.exit_code(), ExitCode::CreditUnconfirmed, "{e}");
+        assert_eq!(*w.an.sent.lock().unwrap(), 1);
+        assert!(finalize_record(&w, &op).refused_txs.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_voucher_deployed_again_after_the_release_is_not_taken_for_the_refused_one() {
         let mut w = World::healthy();
         let op = w.proved_operation();

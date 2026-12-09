@@ -491,6 +491,7 @@ def main():
         answers = gql.fetch_latest_block_seq_no() >= 0
         out_messages(gql, "0" * 64)
         handled_by(gql, "0" * 64)
+        voucher_deploys(gql, "0:" + "0" * 64)
     except Exception as e:  # noqa: BLE001 — any failure to read is the same refusal to start
         raise SystemExit(f"GraphQL at {GRAPHQL_URL} cannot be read: {e}")
     if not answers:

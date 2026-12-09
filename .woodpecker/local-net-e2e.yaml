@@ -4,10 +4,13 @@
 # crates/bridge-prover-libraries/python/test_deploy_and_withdraw_only.py runs there.
 # Pattern and host scripts: tests/e2e/local-net/README.md (after gosh-sh/dexdo .woodpecker/e2e.yml).
 #
-# Runs for a pull request labelled `local-network`, or when started by hand.
+# Runs for a pull request labelled with one of `local-network-i0` … `local-network-i5` (a host
+# each; i5 is shared with dexdo's e2e, and its hardware is unstable) or the deprecated plain
+# `local-network` (i5), or when started by hand with the variable LOCAL_NETWORK (i0 … i5; i5 when
+# unset). Runs on different networks go side by side; see tests/e2e/local-net/pick-network.sh.
 when:
   - event: pull_request
-    evaluate: 'CI_COMMIT_PULL_REQUEST_LABELS | split(",") | any(# == "local-network")'
+    evaluate: 'CI_COMMIT_PULL_REQUEST_LABELS | split(",") | any(# matches "^local-network(-i[0-5])?$")'
   - event: manual
 
 variables:
@@ -44,12 +47,13 @@ variables:
   - &sold_sha256 "79b43aab6ae2fdc35c1cb3b486453aa2cf4f2718c58b69ccefab1122c704853c"
   # L1 bridge address baked as the trusted pair; nothing in the withdraw-only test uses it.
   - &bridge_zs_l1_bridge "0x0000000000000000000000000000000000000001"
-  # The host is named only in the private infrastructure repository (ansible inventory,
-  # cloned below) and in the Woodpecker secrets LOCAL_NET_HOST / LOCAL_NET_CI_USER for
-  # the plain ssh steps; nothing in this public tree carries it. It is shared with dexdo's
-  # e2e: both pipelines take the same host lease (ids here are bridge-<pipeline>), each
-  # keeps its own acki-nacki checkout. The acki-nacki playbooks keep their own play vars
-  # for the two paths below, so they travel as -e extra vars.
+  # The hosts are named only in the private infrastructure repository (ansible inventory,
+  # cloned below, group bridge_e2e_<network>) and in the Woodpecker secrets LOCAL_NET_HOST_I0
+  # … _I4, LOCAL_NET_HOST (i5) and LOCAL_NET_CI_USER, which pick-network hands to the plain
+  # ssh steps; nothing in this public tree carries them. Each host has a lease of its own;
+  # i5's is shared with dexdo's e2e, both pipelines take the same lease there (ids here are
+  # bridge-pr<pull request>-<pipeline>), each keeps its own acki-nacki checkout. The acki-nacki
+  # playbooks keep their own play vars for the two paths below, so they travel as -e extra vars.
   - &inventory_branch "main"
   - &inventory ".inventory/ansible/inventory/bridge/e2e/local-net.yml"
   # The host's ssh key, pinned: ssh-keyscan output kept next to the inventory (refreshed when
@@ -62,6 +66,22 @@ variables:
   - &ssh_opts "-o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o ServerAliveInterval=30 -o ServerAliveCountMax=20 -o TCPKeepAlive=yes"
 
 steps:
+  # The network this run takes, from the pull request's label: .local-net/env for every step
+  # after it (host, CI user, inventory group, lease id). The secrets are all named here, so
+  # Woodpecker masks every host in the whole log.
+  pick-network:
+    image: *ansible_image
+    environment:
+      LOCAL_NET_HOST: { from_secret: LOCAL_NET_HOST }
+      LOCAL_NET_HOST_I0: { from_secret: LOCAL_NET_HOST_I0 }
+      LOCAL_NET_HOST_I1: { from_secret: LOCAL_NET_HOST_I1 }
+      LOCAL_NET_HOST_I2: { from_secret: LOCAL_NET_HOST_I2 }
+      LOCAL_NET_HOST_I3: { from_secret: LOCAL_NET_HOST_I3 }
+      LOCAL_NET_HOST_I4: { from_secret: LOCAL_NET_HOST_I4 }
+      LOCAL_NET_CI_USER: { from_secret: LOCAL_NET_CI_USER }
+    commands:
+      - bash tests/e2e/local-net/pick-network.sh
+
   remember-ssh-key:
     image: *ansible_image
     environment:
@@ -87,7 +107,7 @@ steps:
       - test -f "$CI_WORKSPACE/$INV" && test -s "$CI_WORKSPACE/$KNOWN_HOSTS"
 
   prepare-host:
-    depends_on: [remember-ssh-key, inventory-clone]
+    depends_on: [pick-network, remember-ssh-key, inventory-clone]
     image: *ansible_image
     environment:
       KNOWN_HOSTS: *known_hosts
@@ -101,7 +121,15 @@ steps:
       - printf 'machine github.com\nlogin x-access-token\npassword %s\n' "$GITHUB_TOKEN" > ~/.netrc && chmod 600 ~/.netrc
       - rm -rf .acki-playbooks && git clone -q --depth 1 --branch "$ACKI_BRANCH" "$ACKI_REPO" .acki-playbooks
       - rm -f ~/.netrc
-      - cd .acki-playbooks/ansible && ansible-playbook dexdo-e2e-prepare.yml -i "$CI_WORKSPACE/$INV" -e target=bridge_e2e
+      - . $CI_WORKSPACE/.local-net/env
+      # The playbooks find the host in the inventory group, the plain ssh steps and the lease in the
+      # network's secret: they must name the same host, or a teardown would hit another network.
+      - >
+        ansible-inventory -i "$CI_WORKSPACE/$INV" --list | python3 -c 'import json, os, sys;
+        d = json.load(sys.stdin); hosts = d.get(os.environ["TARGET"], {}).get("hosts", []);
+        names = [hosts[0], d.get("_meta", {}).get("hostvars", {}).get(hosts[0], {}).get("ansible_host")] if len(hosts) == 1 else [];
+        sys.exit(0 if os.environ["E2E_HOST"] in names else "the inventory group " + os.environ["TARGET"] + " does not hold exactly the host of network " + os.environ["LOCAL_NET"] + "\x27s secret")'
+      - cd .acki-playbooks/ansible && ansible-playbook dexdo-e2e-prepare.yml -i "$CI_WORKSPACE/$INV" -e target="$TARGET"
 
   # Which build of the branch: resolved where the registry login lives.
   resolve-acki:
@@ -109,14 +137,13 @@ steps:
     image: *ansible_image
     environment:
       KNOWN_HOSTS: *known_hosts
-      E2E_HOST: { from_secret: LOCAL_NET_HOST }
-      E2E_CI_USER: { from_secret: LOCAL_NET_CI_USER }
       SSH_OPTS: *ssh_opts
       REGISTRY: *registry
       TAG: *acki_image_tag
       AUX_FALLBACK_TAG: *acki_aux_fallback_tag
       WORK_ROOT: *work_root_on_host
     commands:
+      - . $CI_WORKSPACE/.local-net/env
       - mkdir -p ~/.ssh && cp -a $CI_WORKSPACE/.ssh/. ~/.ssh/ && cp $CI_WORKSPACE/$KNOWN_HOSTS ~/.ssh/known_hosts && chmod 700 ~/.ssh && chmod 600 ~/.ssh/id_ed25519
       - rm -rf .acki && mkdir -p .acki/helpers
       - >
@@ -159,23 +186,26 @@ steps:
       - export ACKI_DIR="$CI_WORKSPACE/.acki-nacki" HELPERS_DIR="$CI_WORKSPACE/.acki/helpers" BRIDGE_REPO="$CI_WORKSPACE"
       - bash tests/e2e/local-net/gen-zerostate.sh
 
-  # One network per host at a time, shared with dexdo's e2e through the same lease files;
-  # see tests/e2e/local-net/host-lease.sh. dexdo's live lease is waited out for up to 30 minutes; an earlier bridge run's is taken over at once.
+  # One network per host at a time; i5's host is shared with dexdo's e2e through the same lease
+  # files; see tests/e2e/local-net/host-lease.sh. A live lease of another run (dexdo's, another
+  # pull request's) is waited out for up to 30 minutes; an earlier run of the same pull request
+  # is taken over at once.
   lease-acquire:
     depends_on: [gen-zerostate]
     image: *ansible_image
     environment:
       KNOWN_HOSTS: *known_hosts
-      E2E_HOST: { from_secret: LOCAL_NET_HOST }
-      E2E_CI_USER: { from_secret: LOCAL_NET_CI_USER }
       SSH_OPTS: *ssh_opts
     commands:
+      - . $CI_WORKSPACE/.local-net/env
       - mkdir -p ~/.ssh && cp -a $CI_WORKSPACE/.ssh/. ~/.ssh/ && cp $CI_WORKSPACE/$KNOWN_HOSTS ~/.ssh/known_hosts && chmod 700 ~/.ssh && chmod 600 ~/.ssh/id_ed25519
       - >
         for i in $(seq 1 30); do
-        ssh $SSH_OPTS "$E2E_CI_USER@$E2E_HOST" "bash -s -- acquire bridge-$CI_PIPELINE_NUMBER" < $CI_WORKSPACE/tests/e2e/local-net/host-lease.sh && exit 0;
+        rc=0; ssh $SSH_OPTS "$E2E_CI_USER@$E2E_HOST" "bash -s -- acquire $LEASE_ID" < $CI_WORKSPACE/tests/e2e/local-net/host-lease.sh || rc=$?;
+        if [ $rc -eq 0 ]; then touch $CI_WORKSPACE/.local-net/leased; exit 0; fi;
+        if [ $rc -eq 74 ]; then echo "a later run of this pull request has network $LOCAL_NET: this one stops"; exit 1; fi;
         echo "lease busy, retry $i/30 in 60 s"; sleep 60;
-        done; echo "could not acquire the host lease in 30 minutes"; exit 1
+        done; echo "network $LOCAL_NET stayed busy for 30 minutes: another label (local-network-i0 … i5) takes another network"; exit 1
 
   net-up:
     depends_on: [lease-acquire]
@@ -185,8 +215,6 @@ steps:
       KNOWN_HOSTS: *known_hosts
       INV: *inventory
       ACKI_DIR: *acki_dir_on_host
-      E2E_HOST: { from_secret: LOCAL_NET_HOST }
-      E2E_CI_USER: { from_secret: LOCAL_NET_CI_USER }
       SSH_OPTS: *ssh_opts
       GITHUB_TOKEN: { from_secret: ACKI_NACKI_GH_TOKEN }
       ACKI_REPO: *acki_repo
@@ -194,14 +222,15 @@ steps:
       WORK_ROOT: *work_root_on_host
       DEXDO_DEPLOY_DIR: *dexdo_deploy_dir_on_host
     commands:
+      - . $CI_WORKSPACE/.local-net/env
       - mkdir -p ~/.ssh && cp -a $CI_WORKSPACE/.ssh/. ~/.ssh/ && cp $CI_WORKSPACE/$KNOWN_HOSTS ~/.ssh/known_hosts && chmod 700 ~/.ssh && chmod 600 ~/.ssh/id_ed25519
-      - ssh $SSH_OPTS "$E2E_CI_USER@$E2E_HOST" "bash -s -- assert bridge-$CI_PIPELINE_NUMBER" < $CI_WORKSPACE/tests/e2e/local-net/host-lease.sh
+      - ssh $SSH_OPTS "$E2E_CI_USER@$E2E_HOST" "bash -s -- assert $LEASE_ID" < $CI_WORKSPACE/tests/e2e/local-net/host-lease.sh
       # A run that was cancelled or timed out never reached net-down: its network may still be up,
       # and its root-owned node storage under docker/ton-live/web/storage makes the checkout's
       # `git clean` fail. net-down's own teardown first, so a run after a killed one comes up the
       # first time. Nothing to tear down is fine; anything it leaves, the checkout below reports.
       - >
-        ansible-playbook dexdo-e2e-down.yml -i "$CI_WORKSPACE/$INV" -e target=bridge_e2e
+        ansible-playbook dexdo-e2e-down.yml -i "$CI_WORKSPACE/$INV" -e target="$TARGET"
         -e acki_dir="$ACKI_DIR" -e dexdo_deploy_dir="$DEXDO_DEPLOY_DIR" -e full_cleanup=true
         || echo "teardown of a leftover network did not finish; the checkout below reports what is left"
       # The checkout on the host is ours, not the playbook's: acki-nacki at the resolved commit
@@ -220,7 +249,7 @@ steps:
         . $CI_WORKSPACE/.acki/env &&
         ansible-playbook dexdo-e2e-up.yml
         -i "$CI_WORKSPACE/$INV"
-        -e target=bridge_e2e
+        -e target="$TARGET"
         -e acki_repo=
         -e acki_dir="$ACKI_DIR"
         -e config_src="$CI_WORKSPACE/.acki-nacki/config"
@@ -239,12 +268,11 @@ steps:
     image: *ansible_image
     environment:
       KNOWN_HOSTS: *known_hosts
-      E2E_HOST: { from_secret: LOCAL_NET_HOST }
-      E2E_CI_USER: { from_secret: LOCAL_NET_CI_USER }
       SSH_OPTS: *ssh_opts
     commands:
+      - . $CI_WORKSPACE/.local-net/env
       - mkdir -p ~/.ssh && cp -a $CI_WORKSPACE/.ssh/. ~/.ssh/ && cp $CI_WORKSPACE/$KNOWN_HOSTS ~/.ssh/known_hosts && chmod 700 ~/.ssh && chmod 600 ~/.ssh/id_ed25519
-      - ssh $SSH_OPTS "$E2E_CI_USER@$E2E_HOST" "bash -s -- assert bridge-$CI_PIPELINE_NUMBER" < $CI_WORKSPACE/tests/e2e/local-net/host-lease.sh
+      - ssh $SSH_OPTS "$E2E_CI_USER@$E2E_HOST" "bash -s -- assert $LEASE_ID" < $CI_WORKSPACE/tests/e2e/local-net/host-lease.sh
       - ssh $SSH_OPTS "$E2E_CI_USER@$E2E_HOST" "bash -s" < $CI_WORKSPACE/tests/e2e/local-net/network-blocks-on-host.sh
 
   run-test:
@@ -252,18 +280,17 @@ steps:
     image: *ansible_image
     environment:
       KNOWN_HOSTS: *known_hosts
-      E2E_HOST: { from_secret: LOCAL_NET_HOST }
-      E2E_CI_USER: { from_secret: LOCAL_NET_CI_USER }
       SSH_OPTS: *ssh_opts
       ACKI_DIR: *acki_dir_on_host
       WORK_ROOT: *work_root_on_host
       TVM_CLI_VERSION: *tvm_cli_version
       TVM_CLI_SHA256: *tvm_cli_sha256
     commands:
+      - . $CI_WORKSPACE/.local-net/env
       - mkdir -p ~/.ssh && cp -a $CI_WORKSPACE/.ssh/. ~/.ssh/ && cp $CI_WORKSPACE/$KNOWN_HOSTS ~/.ssh/known_hosts && chmod 700 ~/.ssh && chmod 600 ~/.ssh/id_ed25519
       - >
         ssh $SSH_OPTS "$E2E_CI_USER@$E2E_HOST"
-        "PIPELINE_ID='bridge-$CI_PIPELINE_NUMBER' BRIDGE_SHA='$CI_COMMIT_SHA' ACKI_DIR='$ACKI_DIR' WORK_ROOT=\$HOME/'$WORK_ROOT'
+        "PIPELINE_ID='$LEASE_ID' BRIDGE_SHA='$CI_COMMIT_SHA' ACKI_DIR='$ACKI_DIR' WORK_ROOT=\$HOME/'$WORK_ROOT'
         BRIDGE_REPO='$CI_REPO_CLONE_URL' TVM_CLI_VERSION='$TVM_CLI_VERSION' TVM_CLI_SHA256='$TVM_CLI_SHA256' bash -s"
         < $CI_WORKSPACE/tests/e2e/local-net/run-test-on-host.sh
 
@@ -280,8 +307,6 @@ steps:
     depends_on: [run-test]
     image: *ansible_image
     environment:
-      E2E_HOST: { from_secret: LOCAL_NET_HOST }
-      E2E_CI_USER: { from_secret: LOCAL_NET_CI_USER }
       SSH_OPTS: *ssh_opts
       KNOWN_HOSTS: *known_hosts
       ACKI_DIR: *acki_dir_on_host
@@ -299,10 +324,16 @@ steps:
       # serves the proofs too.
       ANCHORS_ARB_RPC: { from_secret: ARB_RPC }
     commands:
+      - . $CI_WORKSPACE/.local-net/env
       - mkdir -p ~/.ssh && cp -a $CI_WORKSPACE/.ssh/. ~/.ssh/ && cp $CI_WORKSPACE/$KNOWN_HOSTS ~/.ssh/known_hosts && chmod 700 ~/.ssh && chmod 600 ~/.ssh/id_ed25519
+      # A run whose lease went to another run (a reboot, an older branch's takeover) stops here.
+      - ssh $SSH_OPTS "$E2E_CI_USER@$E2E_HOST" "bash -s -- assert $LEASE_ID" < $CI_WORKSPACE/tests/e2e/local-net/host-lease.sh
       - python3 -m pip install --quiet --no-cache-dir --break-system-packages pytest==8.3.4
       - cd $CI_WORKSPACE/tests/e2e/local-net/arbitrum && ACKI_CONFIG=$CI_WORKSPACE/.acki-nacki/config python3 -m pytest
 
+  # dump-logs and net-down touch the host only for a run that got its lease (.local-net/leased):
+  # a run that failed before, or gave up waiting, has nothing there, and may not take a free
+  # lease to tear down a network it never brought up.
   dump-logs:
     depends_on: [run-test, arbitrum-e2e]
     image: *ansible_image
@@ -310,14 +341,14 @@ steps:
       - status: [failure]
     environment:
       KNOWN_HOSTS: *known_hosts
-      E2E_HOST: { from_secret: LOCAL_NET_HOST }
-      E2E_CI_USER: { from_secret: LOCAL_NET_CI_USER }
       SSH_OPTS: *ssh_opts
       ACKI_DIR: *acki_dir_on_host
       WORK_ROOT: *work_root_on_host
     commands:
+      - '[ -f "$CI_WORKSPACE/.local-net/leased" ] || { echo "this run never held its network''s lease: nothing of it on the host"; exit 0; }'
+      - . $CI_WORKSPACE/.local-net/env
       - mkdir -p ~/.ssh && cp -a $CI_WORKSPACE/.ssh/. ~/.ssh/ && cp $CI_WORKSPACE/$KNOWN_HOSTS ~/.ssh/known_hosts && chmod 700 ~/.ssh && chmod 600 ~/.ssh/id_ed25519
-      - ssh $SSH_OPTS "$E2E_CI_USER@$E2E_HOST" "bash -s -- assert bridge-$CI_PIPELINE_NUMBER" < $CI_WORKSPACE/tests/e2e/local-net/host-lease.sh
+      - ssh $SSH_OPTS "$E2E_CI_USER@$E2E_HOST" "bash -s -- reclaim $LEASE_ID" < $CI_WORKSPACE/tests/e2e/local-net/host-lease.sh
       - >
         ssh $SSH_OPTS "$E2E_CI_USER@$E2E_HOST"
         "set +e; cd $ACKI_DIR;
@@ -349,16 +380,17 @@ steps:
       INV: *inventory
       ACKI_DIR: *acki_dir_on_host
       DEXDO_DEPLOY_DIR: *dexdo_deploy_dir_on_host
-      E2E_HOST: { from_secret: LOCAL_NET_HOST }
-      E2E_CI_USER: { from_secret: LOCAL_NET_CI_USER }
       SSH_OPTS: *ssh_opts
     commands:
+      - '[ -f "$CI_WORKSPACE/.local-net/leased" ] || { echo "this run never held its network''s lease: nothing of it on the host"; exit 0; }'
+      - . $CI_WORKSPACE/.local-net/env
       - mkdir -p ~/.ssh && cp -a $CI_WORKSPACE/.ssh/. ~/.ssh/ && cp $CI_WORKSPACE/$KNOWN_HOSTS ~/.ssh/known_hosts && chmod 700 ~/.ssh && chmod 600 ~/.ssh/id_ed25519
       # Owner check first: a lease that expired and was taken over belongs to someone else's network.
-      - ssh $SSH_OPTS "$E2E_CI_USER@$E2E_HOST" "bash -s -- assert bridge-$CI_PIPELINE_NUMBER" < $CI_WORKSPACE/tests/e2e/local-net/host-lease.sh
+      # `reclaim`: a lease a reboot emptied is taken back, the network on the host being still ours.
+      - ssh $SSH_OPTS "$E2E_CI_USER@$E2E_HOST" "bash -s -- reclaim $LEASE_ID" < $CI_WORKSPACE/tests/e2e/local-net/host-lease.sh
       # dexdo_deploy_dir MUST travel: full_cleanup removes it, and the playbook's own default is dexdo's deploy dir on this shared host
-      - rc=0; ansible-playbook dexdo-e2e-down.yml -i "$CI_WORKSPACE/$INV" -e target=bridge_e2e -e acki_dir="$ACKI_DIR" -e dexdo_deploy_dir="$DEXDO_DEPLOY_DIR" -e full_cleanup=true || rc=$?
+      - rc=0; ansible-playbook dexdo-e2e-down.yml -i "$CI_WORKSPACE/$INV" -e target="$TARGET" -e acki_dir="$ACKI_DIR" -e dexdo_deploy_dir="$DEXDO_DEPLOY_DIR" -e full_cleanup=true || rc=$?
       # the up playbook leaves ~/.netrc on the host when its clone fails; never keep a token there
       - ssh $SSH_OPTS "$E2E_CI_USER@$E2E_HOST" "rm -f ~/.netrc" || true
-      - ssh $SSH_OPTS "$E2E_CI_USER@$E2E_HOST" "bash -s -- release bridge-$CI_PIPELINE_NUMBER" < $CI_WORKSPACE/tests/e2e/local-net/host-lease.sh
+      - ssh $SSH_OPTS "$E2E_CI_USER@$E2E_HOST" "bash -s -- release $LEASE_ID" < $CI_WORKSPACE/tests/e2e/local-net/host-lease.sh
       - exit $rc

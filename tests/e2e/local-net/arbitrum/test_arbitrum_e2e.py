@@ -45,12 +45,17 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 
-from conftest import (ARB_AAVE_POOL, ARB_AUSDC, ARB_CHAIN, ARB_ROLLUP, ARB_USDC, PERIOD_SLOTS, REPO,
+from conftest import (ARB_AAVE_POOL, ARB_AUSDC, ARB_CHAIN, ARB_ROLLUP, ARB_USDC, NET, PERIOD_SLOTS, REPO,
                       SEPOLIA_BEACON_GENESIS, SEPOLIA_CHAIN, SLOT_SECS, VERIFY_WITHDRAWAL, Attempts,
                       abi_bool, deposit_log, env, evm_address, field, given_up, keccak256, kv, log_lines,
                       tail, tampered, unsettled, usdc_owed, verify_withdrawal_args, wait_for, withdrawal_pub)
 
 AMOUNT = 2_000_000          # base units: the CLI's USDC deposit, 2 USDC
+# The run's deployer gets gas from the shared key once it has less than DEPLOYER_ETH_MIN: up to
+# DEPLOYER_ETH. A network's first run takes ~0.006 (a bridge, NACKL, EventBurst, the relayers'
+# gas, the deposits); a later one ~0.002, its relayer keys being funded already.
+DEPLOYER_ETH_MIN = 6 * 10**15
+DEPLOYER_ETH = 9 * 10**15
 NACKL = 1_000_000_000
 NACKL_SUPPLY = 1000 * NACKL
 NACKL_OUT = 5 * NACKL
@@ -74,6 +79,9 @@ ANCHOR_SECS = 7200          # one or two Arbitrum Sepolia assertion intervals, p
 COVERAGE_SECS = 7800        # the next 16384-block boundary (~90 min) and its proof
 LC_PROOF_SECS = 3600        # the step key's generation, or one light-client step proof
 RUN_SECS = 2 * 3600         # how long a run may take, for the committee-period check (green runs: ~104 min)
+# What a run still needs after its queues (the build of test_11, the shared key's lock of test_13):
+# checked again at the end of test_13, before the run spends anything on Arbitrum Sepolia.
+REST_SECS = 105 * 60
 # What eth-lc-relayer logs once Sepolia's committee period has moved on: with no rotate proof and no
 # owner hop in the e2e, its light client cannot follow, and no later Sepolia block is accepted.
 PERIOD_ENDED = "committee period advanced"
@@ -83,6 +91,7 @@ GRAPHQL = "http://127.0.0.1:18080/graphql"
 # the block manager's history proofs store and an empty main database.
 GRAPHQL_HISTORY = "http://127.0.0.1:18081/graphql"
 HISTORY_SECS = 300          # the history-only server's start, and the store reaching block 128
+NET_UP_WAIT_SECS = 5400     # for a place on the prover host while three other runs are up there
 # Thread 0, as the prover names it (DEFAULT_THREAD_ID_HEX).
 THREAD0 = "0" * 68
 # Block 128 with its history proofs: the first L1 root, which the witness of a withdrawal
@@ -97,41 +106,67 @@ Q_LAST_BLOCK = "{ blockchain { blocks(last: 1) { edges { node { seq_no } } } } }
 
 
 def test_00_clean_previous_deployment(ph):
-    """Every earlier deployment is gone; earlier runs' logs stay."""
-    first = ph("clean")
-    print("  " + first.strip())
-    again = ph("clean").strip()
+    """Every earlier deployment of this local network is gone; earlier runs' logs stay, and so
+    do the runs of the other networks."""
+    # An older dispatcher takes no network: its `clean` would remove every run on the host.
+    assert not NET or ph("ping").strip().endswith("networks"), (
+        "the prover host's ci-entry predates the numbered local networks: install the current "
+        "tests/e2e/local-net/prover-host/ci-entry there first")
+    first = ph("clean", NET) if NET else ph("clean")
+    print(f"  network {NET or '(none)'}: " + first.strip())
+    again = (ph("clean", NET) if NET else ph("clean")).strip()
     assert re.search(r"removed containers=0 networks=0 run-dirs=0", again), \
         f"a second clean still found something: {again}"
 
 
-def test_01_deployer_key_matches_its_address(arb, ctx):
-    """The key in ARBITRUM_SEPOLIA_E2E_PRIVATE_KEY signs for ARBITRUM_SEPOLIA_E2E_ADDRESS, which
-    holds gas and at least the 2.02 USDC the round trip moves."""
-    address = env("ARBITRUM_SEPOLIA_E2E_ADDRESS").lower()
-    assert evm_address(env("ARBITRUM_SEPOLIA_E2E_PRIVATE_KEY")) == address, \
+def test_01_deployer_key_matches_its_address(arb, ctx, deployer):
+    """The key in ARBITRUM_SEPOLIA_E2E_PRIVATE_KEY signs for ARBITRUM_SEPOLIA_E2E_ADDRESS. The
+    run's deployer (this network's own key, derived from it) holds gas and at least the 2.02 USDC
+    the round trip moves, or the shared key has what test_13 tops it up with."""
+    shared = deployer.shared_address
+    assert evm_address(deployer.shared_key) == shared, \
         "ARBITRUM_SEPOLIA_E2E_PRIVATE_KEY is not the key of ARBITRUM_SEPOLIA_E2E_ADDRESS"
+    address = deployer.address
     eth, usdc = arb.eth(address), arb.usdc(address)
-    print(f"  {address}: {eth / 1e18:.5f} ETH, {usdc / 1e6} USDC")
-    assert eth >= 5 * 10**15, f"{address} has {eth / 1e18} ETH on Arbitrum Sepolia; a run needs ~0.005"
-    assert usdc >= WITHDRAW_AMOUNT, \
-        f"{address} has {usdc / 1e6} USDC on Arbitrum Sepolia; the run moves {WITHDRAW_AMOUNT / 1e6}"
-    ctx.update(address=address, usdc_before=usdc)
+    print(f"  deployer of network {NET or '(none)'} {address}: {eth / 1e18:.5f} ETH, {usdc / 1e6} USDC")
+    if NET:
+        shared_eth, shared_usdc = arb.eth(shared), arb.usdc(shared)
+        print(f"  shared key {shared}: {shared_eth / 1e18:.5f} ETH, {shared_usdc / 1e6} USDC")
+        if eth < DEPLOYER_ETH_MIN:
+            assert shared_eth >= DEPLOYER_ETH - eth + 10**15, (
+                f"the shared key {shared} has {shared_eth / 1e18} ETH on Arbitrum Sepolia; this network's "
+                f"deployer needs {(DEPLOYER_ETH - eth) / 1e18} from it")
+        if usdc < WITHDRAW_AMOUNT:
+            assert shared_usdc >= WITHDRAW_AMOUNT - usdc, (
+                f"the shared key {shared} has {shared_usdc / 1e6} USDC on Arbitrum Sepolia; this network's "
+                f"deployer needs {(WITHDRAW_AMOUNT - usdc) / 1e6} from it (tests/e2e/local-net/README.md, "
+                "funding)")
+    else:
+        assert eth >= 5 * 10**15, f"{address} has {eth / 1e18} ETH on Arbitrum Sepolia; a run needs ~0.005"
+        assert usdc >= WITHDRAW_AMOUNT, \
+            f"{address} has {usdc / 1e6} USDC on Arbitrum Sepolia; the run moves {WITHDRAW_AMOUNT / 1e6}"
+        ctx.update(usdc_before=usdc)
+    ctx.update(address=address)
 
 
 # ── 1 · the network ─────────────────────────────────────────────────────────
+
+
+def committee_left(needed):
+    """Asserts that the Sepolia sync committee stays the same for `needed` more seconds."""
+    slot = int((time.time() - SEPOLIA_BEACON_GENESIS) // SLOT_SECS)
+    left = (PERIOD_SLOTS - slot % PERIOD_SLOTS) * SLOT_SECS
+    change = datetime.fromtimestamp(time.time() + left, timezone.utc)
+    print(f"  Sepolia period {slot // PERIOD_SLOTS}, next committee at {change:%F %H:%M} UTC")
+    assert left > needed, (f"the Sepolia sync committee changes in {left // 60} min, at {change:%H:%M} UTC; "
+                           f"start the run after that")
 
 
 def test_02_no_sepolia_committee_change_during_the_run():
     """The Sepolia sync committee stays the same for the whole run. The light client follows a
     new committee only through a rotate proof, which the e2e does not run, or by the owner's hand,
     which test_54 forbids: a run across the change would stall at the deposit's anchor."""
-    slot = int((time.time() - SEPOLIA_BEACON_GENESIS) // SLOT_SECS)
-    left = (PERIOD_SLOTS - slot % PERIOD_SLOTS) * SLOT_SECS
-    change = datetime.fromtimestamp(time.time() + left, timezone.utc)
-    print(f"  Sepolia period {slot // PERIOD_SLOTS}, next committee at {change:%F %H:%M} UTC")
-    assert left > RUN_SECS, (f"the Sepolia sync committee changes in {left // 60} min, at {change:%H:%M} UTC; "
-                             f"start the run after that")
+    committee_left(RUN_SECS)
 
 
 def test_10_local_network_bridge_active(an):
@@ -142,8 +177,9 @@ def test_10_local_network_bridge_active(an):
 
 
 def test_11_build_on_prover_host(ph, sha):
-    """The commit's binaries, built once per commit on the prover host."""
-    print("  " + ph("build", sha, timeout=3600).strip().splitlines()[-1])
+    """The commit's binaries, built once per commit on the prover host: after up to 90 minutes in
+    the queue behind other networks' builds, one at a time."""
+    print("  " + ph("build", sha, timeout=7800).strip().splitlines()[-1])
 
 
 def test_11b_history_only_graphql_serves_the_store(an, tunnels):
@@ -171,7 +207,17 @@ def test_11b_history_only_graphql_serves_the_store(an, tunnels):
 def test_12_prover_host_reaches_the_network(ph, run, tunnels):
     """Through the tunnels and the proxies, the jobs see GraphQL and every node; and behind
     qhistory they see the history-only server, not the network's own."""
-    print("  " + ph("net-up", run.name, run.sha).strip())
+    busy = ["no answer yet"]
+
+    def up():
+        p = ph.run("net-up", run.name, run.sha)
+        if p.returncode == 75:  # "busy": the prover host has as many runs as it takes
+            busy[0] = p.stdout.strip()
+            return None
+        assert p.returncode == 0, f"prover host `net-up` exited {p.returncode}: {p.stderr.strip()[-2000:]}"
+        return p.stdout.strip()
+    print("  " + wait_for("a place on the prover host (it takes three runs at once)", up, NET_UP_WAIT_SECS,
+                          interval=60, log=lambda: busy[0]))
     run.job("probe")
     run.finish("probe", 120)
     got = kv(run.get("probe.env"))
@@ -190,6 +236,35 @@ def test_12_prover_host_reaches_the_network(ph, run, tunnels):
     blocks = probe_answer(run, "probe-nginx0-blocks.json")
     assert blocks is not None and last_block_edges(blocks), (
         f"nginx0 serves no blocks\n{run.get('probe-nginx0-blocks.json')[:500]}")
+
+
+def test_13_deployer_funded(run, arb, ctx, deployer):
+    """This network's deployer has gas and the 2.02 USDC: the `top-up` job sends what it lacks
+    from the shared key, one network at a time (a lock on the prover host), so the shared key's
+    nonce is never raced by a run on another network."""
+    if not NET:
+        return
+    run.job("top-up", stdin=deployer.shared_key, TO=deployer.address,
+            ETH_MIN=str(DEPLOYER_ETH_MIN), ETH_TARGET=str(DEPLOYER_ETH), USDC_MIN=str(WITHDRAW_AMOUNT))
+    run.finish("top-up", 2400)
+    got = kv(run.get("top-up.env"))
+    print("  " + " ".join(f"{k}={v}" for k, v in got.items()))
+    eth, usdc = int(got["DEPLOYER_ETH_WEI"]), int(got["DEPLOYER_USDC"])
+    assert eth >= DEPLOYER_ETH_MIN, f"{deployer.address} has {eth / 1e18} ETH after the top-up"
+    assert usdc >= WITHDRAW_AMOUNT, f"{deployer.address} has {usdc / 1e6} USDC after the top-up"
+    # The public RPC answers from more than one node: wait until the one this runner reaches shows
+    # the top-up too, so the USDC the round trip ends with is compared with the right start.
+    seen = Attempts(lambda: (arb.eth(deployer.address), arb.usdc(deployer.address)),
+                    lambda b: b[0] >= eth and b[1] == usdc)
+    wait_for("Arbitrum Sepolia shows the deployer's top-up to this runner", seen, 300, interval=5,
+             log=lambda: f"last read (wei, USDC base units): {seen.last}")
+    ctx.update(usdc_before=usdc)
+
+
+def test_14_no_sepolia_committee_change_for_the_rest_of_the_run():
+    """The build queue of test_11 and the shared key's lock of test_13 may have taken their time:
+    the committee window is checked again for the rest of the run, before anything is deployed."""
+    committee_left(REST_SECS)
 
 
 # ── 2 · contracts ───────────────────────────────────────────────────────────
@@ -230,10 +305,10 @@ def test_20_genesis_from_the_network(run, ctx, tunnels):
     ctx.update(genesis=g)
 
 
-def test_21_evm_contracts_deployed(run, arb, ctx):
+def test_21_evm_contracts_deployed(run, arb, ctx, deployer):
     """A new AckiNackiBridge and its oracle and four verifiers have code on Arbitrum Sepolia,
     and the bridge holds the configuration this run gave it."""
-    run.job("deploy", stdin=env("ARBITRUM_SEPOLIA_E2E_PRIVATE_KEY"))
+    run.job("deploy", stdin=deployer.key)
     run.finish("deploy", 1200)
     evm = kv(run.get("evm.env"))
     bridge = evm["BRIDGE_ADDRESS"]
@@ -287,10 +362,10 @@ def owner_keys():
         return f.read().replace("\n", "")
 
 
-def test_30_sender_keys_funded(run, arb):
+def test_30_sender_keys_funded(run, arb, deployer):
     """daemon-live has gas of its own for verifyBlock, daemon-withdraw-live for withdrawByProof:
     two keys, so neither shares the other's nonce."""
-    run.job("fund", stdin=env("ARBITRUM_SEPOLIA_E2E_PRIVATE_KEY"))
+    run.job("fund", stdin=deployer.key)
     run.finish("fund", 600)
     f = kv(run.get("fund.env"))
     for role in ("RELAYER", "WITHDRAW"):
@@ -307,14 +382,14 @@ def test_30a_operator_wallet_deployed(an, ctx):
                wallet_balance=int(got["WALLET_BALANCE"]))
 
 
-def test_31_deposit_services_started(run, ctx):
+def test_31_deposit_services_started(run, ctx, deployer):
     """daemon-live, eth-lc-relayer arbitrum-anchors and deposit-relayer daemon start from their
     images and say so in their logs. arbitrum-anchors has to run before the deposit: it takes
     the slot proofs when the deposit's batch lands, a minute or two after the deposit. The
     deposit relayer finalizes the deposits, with the operator's wallet at hand: it checks the
     wallet before its first tick and exits if the check fails. Beside daemon-live,
     daemon-withdraw-live pays out every burn that names the run's bridge."""
-    run.job("relayer", stdin=env("ARBITRUM_SEPOLIA_E2E_PRIVATE_KEY"))
+    run.job("relayer", stdin=deployer.key)
     # The ARB_RPC secret, when set, follows the keys on the job's stdin: ci-entry logs every
     # command line, so a secret never travels as a job argument.
     anchors_rpc = os.environ.get("ANCHORS_ARB_RPC", "")
@@ -419,9 +494,9 @@ def step_done(run, job, step, what, timeout):
     return wait_for(what, check, timeout, log=lambda: run.log(job))
 
 
-def test_40_deposit_sent(run, ctx):
-    """`deposit send` sends approve and deposit from ARBITRUM_SEPOLIA_E2E_ADDRESS."""
-    run.job("cli-deposit", stdin=env("ARBITRUM_SEPOLIA_E2E_PRIVATE_KEY"),
+def test_40_deposit_sent(run, ctx, deployer):
+    """`deposit send` sends approve and deposit from the run's deployer."""
+    run.job("cli-deposit", stdin=deployer.key,
             TOKEN="usdc", FROM=ctx["address"], TO=ctx["msig"], AMOUNT="2")
     state = step_done(run, "cli-deposit", "deposit", "the deposit transaction is sent", 900)
     print(f"  deposit https://sepolia.arbiscan.io/tx/{state[1]}")
@@ -445,7 +520,7 @@ def test_41_deposit_event_received(run, arb, ctx):
     ctx.update(supplied=supplied)
 
 
-def test_41a_burst_deposits_sent(run, arb, ctx):
+def test_41a_burst_deposits_sent(run, arb, ctx, deployer):
     """Two more deposits through EventBurst, each with its Deposit log behind a burst of other
     logs in the receipt: 110 for the one an external message still finalizes, 200 for the one
     that needs the operator's wallet. They leave from the deployer's key, so only now, with the
@@ -459,7 +534,7 @@ def test_41a_burst_deposits_sent(run, arb, ctx):
     but not in burst.env. It is the bridge's USDC liabilities, read once the job has ended."""
     txs, error = {}, None
     try:
-        run.job("burst-deposit", stdin=env("ARBITRUM_SEPOLIA_E2E_PRIVATE_KEY"),
+        run.job("burst-deposit", stdin=deployer.key,
                 TO_EXTERNAL=ctx["external_account"], TO_WALLET=ctx["wallet_account"], AMOUNT=BURST_AMOUNT,
                 EVENTS_EXTERNAL=EVENTS_EXTERNAL, EVENTS_WALLET=EVENTS_WALLET)
         code = run.wait("burst-deposit", BURST_JOB_SECS)
@@ -538,8 +613,8 @@ def claim_reaches(run, ctx, amount, what, done, timeout):
 
 
 def test_43_burns_by_withdraw_send(run, an, ctx):
-    """`withdraw send` burns the USDC and the 5 NACKL on Acki Nacki to
-    ARBITRUM_SEPOLIA_E2E_ADDRESS, each from its multisig, and stops once the bridge's
+    """`withdraw send` burns the USDC and the 5 NACKL on Acki Nacki to the run's deployer,
+    each from its multisig, and stops once the bridge's
     WithdrawalInitiated is captured: nothing is proven or sent to Arbitrum Sepolia."""
     sends = {"usdc": (ctx["wmsig"], ctx["wmsig_keys"], usdc_text(ctx["withdraw_amount"])),
              "nackl": (ctx["nmsig"], ctx["nmsig_keys"], str(NACKL_OUT // NACKL))}
@@ -572,13 +647,13 @@ def test_45_nackl_locked_on_acki_nacki(an, ctx):
     assert int(an("ecc", ctx["nmsig"])["ECC1"]) < NACKL_OUT, "the NACKL multisig still holds the 5 NACKL"
 
 
-def test_46_nackl_deposit_sent(run, arb, ctx):
+def test_46_nackl_deposit_sent(run, arb, ctx, deployer):
     """`deposit send --token nackl` deposits 3 of the NACKL the deployer holds to the recipient
     multisig and ends once it is confirmed."""
     at = arb.block()
     ctx["nackl_supply_before"] = arb.call(ctx["nackl"], "totalSupply()", block=at)
     ctx["nackl_minted_before"] = arb.words(ctx["bridge"], "nacklState()", block=at)[0]
-    run.job("cli-deposit-nackl", stdin=env("ARBITRUM_SEPOLIA_E2E_PRIVATE_KEY"),
+    run.job("cli-deposit-nackl", stdin=deployer.key,
             FROM=ctx["address"], TO=ctx["msig"], AMOUNT=str(NACKL_IN // NACKL))
     run.finish("cli-deposit-nackl", 900)
     got = summary(run, "cli-deposit-nackl", "deposit")
@@ -778,7 +853,7 @@ WITHDRAWAL_PAID = "0x" + keccak256(b"WithdrawalByProofExecuted(uint256,address,u
 
 
 def test_72_withdrawal_sent_from_the_relayer(run, arb, ctx):
-    """The payout went to ARBITRUM_SEPOLIA_E2E_ADDRESS in a transaction daemon-withdraw-live's own
+    """The payout went to the run's deployer in a transaction daemon-withdraw-live's own
     key sent and paid the gas for, not daemon-live's."""
     receipt = arb.receipt(ctx["withdraw_tx"])
     payer = kv(run.get("fund.env"))["WITHDRAW_ADDRESS"].lower()
@@ -807,7 +882,7 @@ def test_72a_withdrawal_pulled_from_aave(arb, ctx):
 PROVEN_TOKENS = {"usdc": 3, "nackl": 1}
 
 
-def test_73_withdraw_proofs_find_them_paid(run, ctx):
+def test_73_withdraw_proofs_find_them_paid(run, ctx, deployer):
     """`withdraw proof --tx-hash` of each burn `withdraw send` made, once daemon-withdraw-live paid both:
     the CLI builds the Circuit 4 proof, finds the burn paid out when it sends and ends in
     success, submit.status already_paid. The USDC proof reads the blocks of its witness from the
@@ -815,7 +890,7 @@ def test_73_withdraw_proofs_find_them_paid(run, ctx):
     nothing but the block manager's history proofs store stands behind the first."""
     burns = {"usdc": ctx["usdc_burn_tx"], "nackl": ctx["nackl_burn_tx"]}
     assert set(burns) == set(PROVEN_TOKENS)
-    run.job("cli-withdraw", stdin=env("ARBITRUM_SEPOLIA_E2E_PRIVATE_KEY"),
+    run.job("cli-withdraw", stdin=deployer.key,
             BURNS="+".join(f"{t}:{tx}" for t, tx in burns.items()), HISTORY="usdc")
     code = run.wait("cli-withdraw", 3600)
     # Each proof logs to a file of its own: a witness the history-only server could not serve
@@ -834,7 +909,7 @@ def test_73_withdraw_proofs_find_them_paid(run, ctx):
 def test_73a_proof_files_belong_to_their_runs(run, ctx):
     """The proof each run left for the runner is that run's own: its nullifier is the one the run
     reported, its token the run's, its anchor layer 2. One file left twice would not pass. And it
-    pays what the burn withdrew: the amount, to ARBITRUM_SEPOLIA_E2E_ADDRESS, on 421614, from this
+    pays what the burn withdrew: the amount, to the run's deployer, on 421614, from this
     run's bridge."""
     # What each burn withdrew, in base units: the amount its proof commits to.
     amounts = {"usdc": ctx["withdraw_amount"], "nackl": NACKL_OUT}
@@ -904,9 +979,8 @@ def test_73d_usdc_witness_came_from_the_history_store(run):
 
 
 def test_74_usdc_delivered(arb, an, ctx):
-    """Everything the three USDC deposits took, 2.02 USDC, is back on ARBITRUM_SEPOLIA_E2E_ADDRESS,
-    the withdrawal multisig is empty, and the CLI deposit's 2 USDC stay on the recipient
-    multisig."""
+    """Everything the three USDC deposits took, 2.02 USDC, is back on the run's deployer, the
+    withdrawal multisig is empty, and the CLI deposit's 2 USDC stay on the recipient multisig."""
     after = arb.usdc(ctx["address"])
     assert after == ctx["usdc_before"], \
         f"{ctx['address']} holds {after / 1e6} USDC, {ctx['usdc_before'] / 1e6} before the deposit"

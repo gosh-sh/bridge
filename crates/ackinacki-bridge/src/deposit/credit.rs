@@ -590,8 +590,9 @@ pub async fn confirm(
 /// names the bridge transactions whose refusal a run counted already; a
 /// refusal this call ends with (exit 38) is added to it unless it is there.
 /// `own` names the operation's accepted sends whose outcome no run has seen.
-/// With none, a refusal is reported at once, one on the list too: nothing
-/// was accepted since, so the deposit still has to be finalized again. With
+/// With none, a refusal ends the call with exit 38, one on the list too,
+/// once the bridge's events show the deposit unpaid: nothing was accepted
+/// since, so the deposit still has to be finalized again. With
 /// some, a refusal — on the list or not — is waited out like a credit not
 /// visible yet until the voucher is seen to have handled the message of
 /// every one of them: before that the index is lagging behind a send, or the
@@ -721,7 +722,11 @@ pub async fn confirm_after(
                     },
                     Err(tokio::time::error::Elapsed {
                         ..
-                    }) => false,
+                    }) => {
+                        failures += 1;
+                        ui.retry(what, failures, "no answer in time");
+                        false
+                    },
                 };
                 // Whether every accepted send is over. One that cannot be
                 // followed counts as on its way.
@@ -1259,6 +1264,70 @@ mod tests {
             json!({ "value0": stored }),
         ]);
         assert_eq!(look(an).await, Some(None), "no voucher deployed");
+    }
+
+    /// Step 9 over a refused confirmation of `i` at `VOUCHER`, nothing
+    /// accepted to follow, a minute to go.
+    async fn after_a_refusal(an: &FakeAn, i: &Identity, ui: &dyn Ui) -> CliResult<CreditInfo> {
+        refused_chain(an, VOUCHER, &fields(i, "0"), 236, 0);
+        confirm(
+            an,
+            BRIDGE,
+            VOUCHER,
+            i,
+            false,
+            0,
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(10),
+            "OP",
+            ui,
+        )
+        .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_beside_a_deposit_finalized_event_is_not_called_unpaid() {
+        let i = id(0);
+        let an = FakeAn::default();
+        // The bridge's event says the deposit was finalized, and the message
+        // behind it cannot be followed to a payout yet.
+        let mut event = msg(
+            "ev-unfollowed",
+            "ExtOut",
+            &format!("0:{}", hex::encode(BRIDGE)),
+            DEPOSIT_FINALIZED_DST,
+            Some("B-event"),
+        );
+        event.created_at = u64::MAX / 2;
+        an.ext_out
+            .lock()
+            .unwrap()
+            .entry(BRIDGE)
+            .or_default()
+            .push(event);
+        an.bodies.lock().unwrap().insert(
+            "B-event".into(),
+            ("DepositFinalized".into(), fields(&i, "0")),
+        );
+        let ui = crate::deposit::ui::RecordingUi::new(true);
+        let err = after_a_refusal(&an, &i, &ui).await.unwrap_err();
+        assert_eq!(err.exit_code(), ExitCode::CreditUnconfirmed, "{err}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_whose_events_cannot_be_read_is_not_called_unpaid() {
+        let i = id(0);
+        let an = FakeAn::default();
+        an.fail_ext_out
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let ui = crate::deposit::ui::RecordingUi::new(true);
+        let err = after_a_refusal(&an, &i, &ui).await.unwrap_err();
+        assert_eq!(err.exit_code(), ExitCode::CreditUnconfirmed, "{err}");
+        assert!(ui.events().iter().any(|e| matches!(
+            e,
+            crate::deposit::ui::UiEvent::Retry(what, _, _)
+                if what == "reading the bridge's DepositFinalized events"
+        )));
     }
 
     #[tokio::test(start_paused = true)]

@@ -211,6 +211,47 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn once_reported_counts_and_reports_a_read_that_fails_or_runs_out() {
+        let ui = RecordingUi::new(true);
+        let mut failures = 0u32;
+        assert_eq!(
+            once_reported(&ui, "a", &mut failures, None, async { Ok(7) }).await,
+            Some(7)
+        );
+        assert_eq!(failures, 0);
+        let failed = once_reported::<u8, _>(&ui, "b", &mut failures, None, async {
+            anyhow::bail!("503")
+        });
+        assert_eq!(failed.await, None);
+        let t0 = tokio::time::Instant::now();
+        let end = t0 + Duration::from_secs(5);
+        let hung =
+            once_reported::<u8, _>(&ui, "c", &mut failures, Some(end), std::future::pending());
+        assert_eq!(hung.await, None);
+        assert_eq!(t0.elapsed(), Duration::from_secs(5), "cut at the deadline");
+        let t0 = tokio::time::Instant::now();
+        let far = once_reported::<u8, _>(
+            &ui,
+            "d",
+            &mut failures,
+            Some(t0 + 10 * ONE_READ),
+            std::future::pending(),
+        );
+        assert_eq!(far.await, None);
+        assert_eq!(
+            t0.elapsed(),
+            ONE_READ,
+            "and at a minute when that is sooner"
+        );
+        assert_eq!(failures, 3);
+        assert_eq!(ui.events(), vec![
+            UiEvent::Retry("b".into(), 1, "503".into()),
+            UiEvent::Retry("c".into(), 2, "no answer in time".into()),
+            UiEvent::Retry("d".into(), 3, "no answer in time".into()),
+        ]);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn once_is_one_attempt_cut_at_the_deadline_or_a_minute() {
         assert_eq!(once(None, async { Ok(7) }).await, Some(7));
         assert_eq!(

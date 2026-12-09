@@ -1398,8 +1398,6 @@ pub struct FakeAn {
     pub page_size: AtomicUsize,
     /// How many list pages were served, both kinds of list together.
     pub pages_read: AtomicU32,
-    /// How long each `transactions` call takes before it answers.
-    pub transactions_delay: Mutex<std::time::Duration>,
     /// Transactions, by hash, whose every read fails.
     pub failing_transactions: Mutex<HashSet<String>>,
     /// Transactions, by hash, whose every read never answers.
@@ -1561,8 +1559,6 @@ impl AnRead for FakeAn {
         if self.fail_transactions.load(Ordering::SeqCst) {
             anyhow::bail!("GraphQL timeout");
         }
-        let delay = *self.transactions_delay.lock().unwrap();
-        tokio::time::sleep(delay).await;
         let due = {
             let mut pending = self.after_tx_reads.lock().unwrap();
             match pending.as_mut() {

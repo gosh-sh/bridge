@@ -326,13 +326,12 @@ pub fn parse_tx_page(v: &Value) -> Option<Page<TxListItem>> {
         .pointer("/pageInfo/hasNextPage")
         .and_then(|b| b.as_bool())
         .unwrap_or(false);
-    let cursor = more
-        .then(|| {
-            v.pointer("/pageInfo/endCursor")
-                .and_then(|c| c.as_str())
-                .map(String::from)
-        })
-        .flatten();
+    // A page that says there is more without saying where it starts would
+    // be taken for the last one: the history would end early.
+    let cursor = match more {
+        true => Some(v.pointer("/pageInfo/endCursor")?.as_str()?.to_owned()),
+        false => None,
+    };
     Some(Page {
         items,
         cursor,
@@ -979,6 +978,14 @@ mod tests {
         assert_eq!(p.items[0].orig_status, AccStatus::Uninit);
         assert_eq!(p.items[0].out_msgs, vec!["m1".to_string()]);
         assert_eq!(p.cursor.as_deref(), Some("c1"));
+    }
+
+    #[test]
+    fn a_transaction_page_with_more_and_no_cursor_is_not_read() {
+        let v = json!({ "edges": [], "pageInfo": { "hasNextPage": true, "endCursor": null } });
+        assert!(parse_tx_page(&v).is_none());
+        let last = json!({ "edges": [], "pageInfo": { "hasNextPage": false, "endCursor": null } });
+        assert!(parse_tx_page(&last).unwrap().cursor.is_none());
     }
 
     #[test]

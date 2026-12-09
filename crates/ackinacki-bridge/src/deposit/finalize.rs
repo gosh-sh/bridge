@@ -229,10 +229,9 @@ fn refused_again(op: &str) -> CliError {
             "the Acki Nacki bridge refused to pay this deposit when its voucher confirmed it and \
              released the voucher, and the finalizeDeposit sent again since did not get it paid: \
              the bridge refused those sends — it holds less NACKL locked for the chain than the \
-             deposit (236), the source chain's capacity is full (235), it is paused (231), or it \
-             no longer accepts the deposit's block (224) — or refused the confirmation again. \
-             Nothing was paid and nothing is lost. Continue with --resume {op} once the cause is \
-             gone: that sends finalizeDeposit again."
+             deposit (236), it is paused (231), or it no longer accepts the deposit's block (224) \
+             — or refused the confirmation again. Nothing was paid and nothing is lost. Continue \
+             with --resume {op} once the cause is gone: that sends finalizeDeposit again."
         ),
     )
 }
@@ -341,14 +340,15 @@ async fn is_paused(an: &dyn AnRead, bridge: [u8; 32]) -> anyhow::Result<bool> {
 /// sends, for the caller to record (`RefusedMeanwhile`); or with an error:
 /// exit 33 for a refusal, exit 32 for a message that never left, exit 38
 /// once the sends allowed after a refused confirmation are spent and the
-/// deposit is unpaid. In each of these exits 34 takes the place of the
-/// verdict while a send may have executed — one without an answer
-/// (`cx.doubt`) or an accepted one of an earlier run whose outcome no run
-/// has seen — and when the events that would show the deposit paid cannot
-/// be read. The whole step — reads, pauses, sends — is under `cx.deadline`:
-/// out of time is exit 34 in the same case, otherwise exit 31. The record
-/// says Finalizing before every send, so --resume starts with the voucher
-/// check either way.
+/// deposit is unpaid. A refusal of a send (33) is that send's verdict
+/// alone. Exits 32 and 38 say that nothing ran or nothing was paid, so 34
+/// takes their place while a send may have executed — one without an
+/// answer (`cx.doubt`) or an accepted one of an earlier run whose outcome no
+/// run has seen — and 38 also when the events that would show the deposit
+/// paid cannot be read. The whole step — reads, pauses, sends — is under
+/// `cx.deadline`: out of time is exit 34 in the same case, otherwise exit 31.
+/// The record says Finalizing before every send, so --resume starts with the
+/// voucher check either way.
 #[allow(clippy::too_many_arguments)]
 pub async fn finalize(
     an: &dyn AnRead,
@@ -387,8 +387,8 @@ pub async fn finalize(
 /// set when a send starts and kept after an answer without a verdict. An
 /// answer settles only its own send; an older one without an answer stays
 /// in doubt. `unconfirmed` says that an accepted send of an earlier run has
-/// no outcome on record: it counts as in doubt for everything this call
-/// ends with.
+/// no outcome on record: it counts as in doubt for every exit that would
+/// say nothing ran or nothing was paid.
 #[allow(clippy::too_many_arguments)]
 async fn attempts(
     an: &dyn AnRead,

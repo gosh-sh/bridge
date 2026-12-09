@@ -27,7 +27,7 @@ assigns it when the release is tagged.
 - `EthBeaconLightClient.submitUpdate` only advances the finalized head; recover historical blocks through `submitAncestry` from an authorized checkpoint or its proven ancestors (259: expired committee, 261: future header/signer, 262: endpoint needs a checkpoint).
 - The light client supports Ethereum mainnet (1), Sepolia (11155111) and Hoodi (560048). Other chain IDs return `ERR_UNKNOWN_L1` (260). The owner committee setters require a nonzero commitment for an eligible period (243 or 245), and an expired initialized client requires `reAnchorCheckpoint` (262).
 - Use `nextRecoveryHash` to list recovery checkpoints and `isAncestryAnchor` to check ancestry endpoints. `reAnchorCheckpoint` emits `CheckpointReAnchored` (708). `reAnchorsApplied` counts owner bootstrap, committee changes and checkpoint recovery.
-- `eccBridge` 1.20.0 (code hash `ca0f83df…`) embeds the updated light-client deployment layout: upgrade it and call `setLightClientCode` before deploying another light client.
+- `eccBridge` 1.20.0 (code hash `ca0f83df…`) embeds the updated light-client deployment layout: call `setLightClientCode` before deploying another light client.
 - `eth-lc-relayer` requires the matching `EthBeaconLightClient` ABI (`getTrustState`); stop the daemon to run `re-anchor-checkpoint --checkpoint <verified.json> --state-dir <state>`, then restart it to recover pending block spans.
 - NACKL (ECC id `1`) crosses the bridge (`docs/NACKL-bridge-extension.md`): redeploy
   `AckiNackiBridge` and upgrade `eccBridge`, `relayer`, `deposit-relayer` and `ackinacki-bridge`
@@ -36,10 +36,8 @@ assigns it when the release is tagged.
   clients. Support for `updateCode` is intended for future use. No upgrade of an existing
   bridge is planned. See [Upgrading the bridge](contracts/an/README.md#upgrading-the-bridge)
   for the replay-protection requirements when changing voucher code.
-- `eccBridge`: `setOutstandingByChain` refuses an amount above `2^127 - 1` with 214. `updateCode`
-  carries the counters over unchecked: before deposits resume on an upgraded bridge, read
-  `getDepositLimits(chainId)` for every chain in use and write the chain's real principal where
-  `outstanding` differs.
+- `eccBridge`: `setOutstandingByChain` refuses an amount above `2^127 - 1` with 214; what to write
+  is in [Restoring a chain's outstanding amount](contracts/an/README.md#restoring-a-chains-outstanding-amount).
 - `AckiNackiBridge` links the external library `NacklMint`: deploy with `forge script --broadcast`.
 - `AckiNackiBridge` storage: `TokenInfo` is three words (`token`/`decimals`/`depositsEnabled`,
   `tvlCap`, `liabilities`); `_nackl` takes slots 19–20 and `_withdrawalWindows` slot 21.
@@ -145,14 +143,8 @@ assigns it when the release is tagged.
 - `ackinacki-bridge withdraw --token nackl` withdraws NACKL.
 - `ackinacki-bridge withdraw` whose proof the EVM bridge refuses with `WithdrawalWindowFull` exits 13 with
   nothing spent; later, re-run the same `withdraw proof` as it is, or a `withdraw` with `--allow-retry`.
-- `ackinacki-bridge deposit` finalizes a deposit the bridge refused for now again by itself, at
-  most twice a run, once the released voucher is gone. When that does not help it exits 38
-  (`CreditRefused`), or 34 while a `finalizeDeposit` of its own may still be paid — one without
-  an answer, or one accepted and still on its way to the voucher; `--resume` does the same again
-  and confirms the credit.
-- `ackinacki-bridge deposit` exit 37 and `deposit-relayer`'s `confirmDeposit failed` rejection name
-  the cause, a misconfigured bridge or network, and point to `contracts/an/README.md`, *An aborted
-  confirmation*, instead of the owner mint.
+- `ackinacki-bridge deposit` finalizes a deposit the bridge refused for now again, twice a run at most; exit 38 (`CreditRefused`) means nothing was paid, exit 34 that a `finalizeDeposit` of its own may still be paid: continue with `--resume`.
+- `ackinacki-bridge deposit` exit 37 and `deposit-relayer`'s `confirmDeposit failed` point to `contracts/an/README.md`, *An aborted confirmation*.
 - `deposit-relayer` treats a deposit whose voucher the bridge released as pending and sends it
   again on a later attempt.
 - `ackinacki-bridge deposit --amount` takes as many fractional digits as the token has decimals (9

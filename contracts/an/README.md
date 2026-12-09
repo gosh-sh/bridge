@@ -391,9 +391,9 @@ same BOC while valid.
 A voucher's confirmation has two outcomes: the bridge pays the deposit, or it
 refuses it and releases the voucher (above). It does not abort while the bridge
 and the network are set up as this document describes. When it does abort, the
-voucher is spent, nothing is paid, and the deposit cannot be finalized again;
-the CLI ends with exit 37 and `deposit-relayer` rejects the deposit. The causes
-are on the operator's side:
+voucher is spent, nothing is paid, and the deposit cannot be finalized again
+at that voucher; the CLI ends with exit 37 and `deposit-relayer` rejects the
+deposit. The causes are on the operator's side or the network's:
 
 - The owner replaced the voucher code (`updateCode` with a non-empty
   `userCell`) while the confirmation was on its way. The bridge then expects
@@ -408,6 +408,12 @@ are on the operator's side:
 - The chain's outstanding amount was written near `2^128` before 1.20.0 and an
   upgrade carried it over: adding the deposit to it overflows (exit 4).
   *Upgrading the bridge* says to check the counters before deposits resume.
+- The network's gas price (config parameter 21) rose so far that the 0.5 vmshell
+  the voucher sends with the confirmation no longer buys the gas the bridge
+  spends before it accepts the message, about 10,600: the compute phase runs
+  out of gas (-14). At the price the node ships today the message buys about
+  509,000, so the price has to rise some 300 times; it comes with a node
+  release, with no change in this repository.
 
 Fix the cause first: until then every confirmation ends the same way. The
 aborted deposit itself has no call bound to it, and the owner's mint below
@@ -453,8 +459,8 @@ code. So, before paying the deposit by hand, in this order:
    was lost, or one another operator made from the same exit 37 report. Keep
    one record for everybody who holds the owner key, keyed by the deposit's
    `(chainId, contractAddr, depositId)`, and write the nonce into it before the
-   call is sent — `getNonces()` gives the last one used, and the call takes the
-   next. A nonce stands in the record for one deposit only. Two operators
+   call is sent — `mintNonce`, the first value `getNonces()` returns, is the
+   last one used, and the call takes the next. A nonce stands in the record for one deposit only. Two operators
    paying two deposits would otherwise both take the next nonce, and where
    the recipient, the amount and the chain are the same the two calls are
    one: it runs once, and each operator reads it as their payout. So manual
@@ -467,7 +473,7 @@ code. So, before paying the deposit by hand, in this order:
    counter to that nonce. Calls that carry it can be many: a call that aborted
    left the counter where it was, and the next call took the same number. So a
    call with the right arguments proves no payout, and a call that failed is
-   no reason to pay again. While `getNonces()` is still below the recorded
+   no reason to pay again. While `mintNonce` is still below the recorded
    nonce, no call with it ran to the end, and it is sent again with the same
    nonce. Otherwise find the one bridge transaction that did not abort and
    moved `mintNonce` to it, and read what it paid: the currency, the amount

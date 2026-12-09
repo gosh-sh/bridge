@@ -28,7 +28,7 @@ is still in use — by the Ethereum light client, not by deposits. The VkBlob wr
 finalizeDeposit(uint256 chainId, bytes header, uint16 txIndex, bytes[] receiptProof, uint16 logIndex)
 ```
 
-`contracts/an/exchange/eccBridge.sol:962`, the log parsing in `_provenDeposit` (`:1233`). In
+`contracts/an/exchange/eccBridge.sol:1048`, the log parsing in `_provenDeposit` (`:1406`). In
 order:
 
 1. **Anchor.** `keccak256(header)` must be in `_acceptedBlockHash[chainId]`, else

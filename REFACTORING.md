@@ -91,13 +91,13 @@ dependency graph as it is.
 
 ## 4. Gas amounts in the deposit path are literals
 
-**Where:** `contracts/an/exchange/eccBridge.sol:701,875` (`value: 2 vmshell`
+**Where:** `contracts/an/exchange/eccBridge.sol:1095` (`value: 2 vmshell`
 on the `DepositVoucher` deploy) and
-`contracts/an/exchange/DepositVoucher.sol:44` (`value: 0.5 vmshell` on the
+`contracts/an/exchange/DepositVoucher.sol:54` (`value: 0.5 vmshell` on the
 `confirmDeposit` callback).
 
 The bridge itself cannot run out: `ensureBalance()` mints vmshell when its
-balance falls below `MIN_BALANCE` (`eccBridge.sol:412-415`). The voucher has
+balance falls below `MIN_BALANCE` (`eccBridge.sol:262-265`). The voucher has
 no such floor — it executes on the 2 vmshell it was deployed with.
 
 These numbers do not adapt. A deposit whose mint leg runs out of gas leaves the
@@ -105,7 +105,11 @@ voucher deployed and the credit unmade, which is the state behind CLI exit 37:
 the anti-replay slot is spent, so resending the same proof is a no-op, and the
 EVM side has no refund path. Today that state is reached through a release
 mistake (see `.onboarding/decisions.md`, 2026-10-20); a change in network gas
-pricing could reach it without anyone touching this repository.
+pricing could reach it without anyone touching this repository. For the
+bridge's leg the margin is wide: the 0.5 vmshell confirmation buys about 48
+times the gas the bridge spends before it accepts the message, at the gas
+price the node ships today (`contracts/an/README.md`, *An aborted
+confirmation*).
 
 **Shape of the change:** establish what these numbers need to cover and whether
 they still do, then either widen them with the reasoning written down, or derive

@@ -121,9 +121,11 @@ crates/
   acki-nacki-interface/    traits + mocks for AN node access; BkSetClient for /v2/bk_set{,_update}
   deposit-chain-ids/       the EVM chains the deposit bridge accepts — single source of truth
   deposit-receipt/         finalizeDeposit's witness from an EVM RPC: header, receipts-trie proof,
-                           log index
+                           log index; its local check and the gas estimate that picks the external
+                           message or the operator's wallet
   eth-frontend/            Ethereum client (alloy)
-  deposit-relayer-daemon/  ETH→AN relayer: Deposit logs → receipt proof → finalizeDeposit on AN
+  deposit-relayer-daemon/  ETH→AN relayer: Deposit logs → receipt proof → finalizeDeposit on AN, from the
+                           operator's wallet when an external message cannot carry it
   eth-light-client-relayer/ finality_update → step/rotate proofs → EthBeaconLightClient on AN;
                            arbitrum-anchors: Arbitrum deposit blocks → proveBlock on AN
   bridge-prover-libraries/ AN→ETH prover workspace (gosh halo2 fork): prover lib and live driver,
@@ -170,7 +172,7 @@ Pinned in the `Cargo.toml` files; clone them next to this repository when you ne
 | Repository | Role |
 |---|---|
 | `gosh-sh/acki-nacki-to-eth-bridge-halo2-circuits` | The AN→ETH circuits (1A/1B, 2, 4). Vendored under `crates/bridge-circuits/` — nothing in this repository fetches it any more; a clone of the upstream repo is only useful if you want its issue tracker or its pre-vendor history |
-| `tvmlabs/tvm-sdk` | TVM SDK, including `tvm-debugger`, which `scripts/test_an_bridge_limits.py` runs the bridge on, and the `ZKHALO2VERIFYWITHVK` opcode the Ethereum light client's step proofs are verified with |
+| `tvmlabs/tvm-sdk` | TVM SDK (`v3.1.0.an` for the root workspace, `deposit-relayer` and `eth-lc-relayer`; `v3.0.6.an` for the prover workspace), including `tvm-debugger`, which `scripts/test_an_bridge_limits.py` runs the bridge on, and the `ZKHALO2VERIFYWITHVK` opcode the Ethereum light client's step proofs are verified with |
 | `acki-nacki` | The node. Pins a commit of this repository and places the files `contracts/an/place.json` lists |
 | `gosh-sh/halo2-lib-zkevm-sha256-and-bls12-381`, `gosh-sh/halo2-axiom`, `gosh-sh/gosh-halo2-crypto-lib`, `gosh-sh/axiom-eth`, `gosh-sh/snark-verifier` | The gosh halo2 forks and chips the circuits and provers build on |
 
@@ -229,7 +231,7 @@ cd crates/deposit-relayer-daemon && BRIDGE_DEPLOY_BLOCK=<block> SEPOLIA_RPC_URL=
 | `an-contracts.yaml` | PRs, pushes to `main` | What the TVM compiler does not check: the voucher ABI, the zerostate encoder and its module tests, `contracts/an/place.json`, the ABIs built into `eth-lc-relayer` and the CLI's `USDCBridge.abi.json` copy against the compiled contracts (`scripts/check_lc_relayer_abis.py`); the bridge's limits and the light client's committees on `tvm-debugger` |
 | `verifier_sources.yaml` | PRs, pushes touching `contracts/ethereum/verifiers/` | Every `*AggregatorVerifier.sol` compiles with `solc` 0.8.19 to its `.bin` byte for byte; EIP-170 |
 | `bridge-circuits.yaml` | PRs, pushes to `main` | Vendored halo2 circuits under `crates/bridge-circuits/`: fast MockProver step (Circuit 4 + cross-circuit block-id) plus a heavy step (attestation-BLS, layer-hashes movement, poseidon, test-data-gen) serialised with `RUST_TEST_THREADS=1` |
-| `images.yaml` | PRs (build only), pushes to `main`, tags `v*`, manual on `main` | The four service images from `docker/Dockerfile` (every Rust workspace compiles), pushed to the registry from `main` and tags; `docker/compose.yaml` checked against the example settings |
+| `images.yaml` | PRs (build only), pushes to `main`, tags `v*`, manual on `main` | The four service images from `docker/Dockerfile` (every Rust workspace compiles), pushed to the registry from `main` and tags; `docker/compose.yaml`, alone and with `docker/compose.wallet.yaml`, checked against the example settings |
 | `release.yaml` | tags `v*` | Refuses the tag while `MIN_BRIDGE_VERSION` (`crates/ackinacki-bridge/src/deposit/an_preflight.rs`) is unset or no earlier release has `kzg_bn254_21.srs`; builds `ackinacki-bridge` and `aggregate-proof`; publishes the three assets `crates/ackinacki-bridge/scripts/install.sh` downloads. Runs no test suite |
 | `request_review.yaml`, `notify_review_submitted.yaml` | PRs; cron | Re-requests stale reviews and pings reviewers and authors in Discord |
 | `local-net-e2e.yaml` | PRs labelled `local-network`; manual | A whole acki-nacki network (latest build of the acki-nacki branch the pipeline's `acki_branch` names) on one host with the PR's `contracts/an/*` in its zerostate, then `test_deploy_and_withdraw_only.py` against it (`tests/e2e/local-net/README.md`) |
@@ -258,6 +260,11 @@ run one on its own:
 - the standalone crates, each from its own directory with `cargo test`:
   `eth-light-client-prover`, `deposit-relayer-daemon`, `eth-light-client-relayer`,
   `bridge-snark-utils`, `frontend`.
+
+The tests of `crates/acki-nacki-interface` behind its `tvm-sdk` feature (`src/tvm_client.rs`) are run
+by no command of the root workspace: the root workspace builds that crate without the feature, and with
+it the root graph does not build (the note on `make lint` in the `Makefile`). The code they cover is
+exercised through `crates/deposit-relayer-daemon`'s suite, which builds the crate with the feature.
 
 `crates/bridge-circuits` is different: `bridge-circuits.yaml` runs its fast + heavy `#[test]`
 suites automatically on every PR and every push to `main`, so that sub-workspace is *not* in the

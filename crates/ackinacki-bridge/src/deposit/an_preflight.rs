@@ -34,12 +34,14 @@ impl std::fmt::Display for BridgeVersion {
     }
 }
 
-/// The first bridge whose limit getters this build reads:
+/// The oldest bridge this build works with: it reads the limit getters
 /// `getWithdrawalWindow`, six-field token configs and `getDepositLimits` as
-/// `(maxTvl, dailyLimit, outstanding)`.
-pub const MIN_BRIDGE_VERSION: Option<BridgeVersion> = Some(BridgeVersion(1, 19, 0));
+/// `(maxTvl, dailyLimit, outstanding)`, and the bridge's `finalizeDeposit`
+/// checks the deposit's receipt proof, `(chainId, header, txIndex,
+/// receiptProof, logIndex)`, at the gas cost the CLI's estimate is fitted to.
+pub const MIN_BRIDGE_VERSION: Option<BridgeVersion> = Some(BridgeVersion(1, 20, 0));
 /// The newest bridge this build was checked against.
-pub const NEWEST_KNOWN_BRIDGE_VERSION: BridgeVersion = BridgeVersion(1, 19, 0);
+pub const NEWEST_KNOWN_BRIDGE_VERSION: BridgeVersion = BridgeVersion(1, 20, 0);
 
 /// The first bridge with Arbitrum verifiers, `getL2Verifier(l2ChainId)`.
 pub const L2_VERIFIER_BRIDGE_VERSION: BridgeVersion = BridgeVersion(1, 14, 0);
@@ -570,9 +572,9 @@ mod tests {
             ecc: vec![(3, 0)],
         });
         an.getter(BRIDGE, "getVersion", vec![
-            json!({ "value0": "1.19.0", "value1": "eccBridge" }),
+            json!({ "value0": "1.20.0", "value1": "eccBridge" }),
         ]);
-        // A 1.19.0 bridge answers getL2Verifier; this chain is not a rollup,
+        // A 1.20.0 bridge answers getL2Verifier; this chain is not a rollup,
         // so it names none. Without the answer the read falls into
         // `transient`, which retries for ever.
         an.getter(BRIDGE, "getL2Verifier", vec![
@@ -622,20 +624,20 @@ mod tests {
     async fn a_bridge_that_still_verifies_a_proof_is_refused_by_version() {
         let an = healthy();
         an.getter(BRIDGE, "getVersion", vec![
-            json!({ "value0": "1.16.0", "value1": "eccBridge" }),
+            json!({ "value0": "1.19.0", "value1": "eccBridge" }),
         ]);
         let error = go(&an, [0; 32]).await.unwrap_err();
-        assert!(error.to_string().contains("1.19.0"), "{error}");
+        assert!(error.to_string().contains("1.20.0"), "{error}");
     }
 
-    /// A bridge whose version says 1.19.0 but whose code has no
+    /// A bridge whose version says 1.20.0 but whose code has no
     /// `getLightClient(chainId)`: the read must fall back once and warn, not
     /// retry for ever — `get` has no deadline.
     #[tokio::test]
     async fn a_mislabelled_bridge_without_the_per_chain_getter_falls_back() {
         let an = healthy();
         an.getter(BRIDGE, "getVersion", vec![
-            json!({ "value0": "1.19.0", "value1": "eccBridge" }),
+            json!({ "value0": "1.20.0", "value1": "eccBridge" }),
         ]);
         an.getter(BRIDGE, "isOwnerAnchorsEnabled", vec![
             json!({ "value0": true }),
@@ -681,7 +683,7 @@ mod tests {
         let an = healthy();
         // A version inside the known range, so only the resume warnings count.
         an.getter(BRIDGE, "getVersion", vec![
-            json!({ "value0": "1.19.0", "value1": "eccBridge" }),
+            json!({ "value0": "1.20.0", "value1": "eccBridge" }),
         ]);
         an.getter(BRIDGE, "isPaused", vec![json!({ "value0": true })]);
         an.getter(BRIDGE, "isTrustedL1Bridge", vec![
@@ -860,7 +862,7 @@ mod tests {
     async fn a_bridge_with_verifiers_names_its_arbitrum_verifier_or_none() {
         let an = healthy();
         an.getter(BRIDGE, "getVersion", vec![
-            json!({ "value0": "1.19.0", "value1": "eccBridge" }),
+            json!({ "value0": "1.20.0", "value1": "eccBridge" }),
         ]);
         an.getter(BRIDGE, "getL2Verifier", vec![
             json!({ "verifier": format!("0:{}", "a2".repeat(32)), "parentChainId": "11155111" }),
@@ -880,7 +882,7 @@ mod tests {
     async fn with_owner_anchors_off_a_verifier_needs_its_parent_chains_light_client() {
         let an = healthy();
         an.getter(BRIDGE, "getVersion", vec![
-            json!({ "value0": "1.19.0", "value1": "eccBridge" }),
+            json!({ "value0": "1.20.0", "value1": "eccBridge" }),
         ]);
         an.getter(BRIDGE, "isOwnerAnchorsEnabled", vec![
             json!({ "value0": false }),
@@ -910,7 +912,7 @@ mod tests {
             json!({ "value0": "1.10.0", "value1": "eccUSDCBridge" }),
         ]);
         let err = go(&an, [0; 32]).await.unwrap_err();
-        assert!(err.to_string().contains("needs 1.19.0 or newer"), "{err}");
+        assert!(err.to_string().contains("needs 1.20.0 or newer"), "{err}");
     }
 
     #[tokio::test]
@@ -921,7 +923,7 @@ mod tests {
         ]);
         let err = go(&an, [0; 32]).await.unwrap_err();
         assert_eq!(err.exit_code(), crate::errors::ExitCode::PreflightRefused);
-        assert!(err.to_string().contains("needs 1.19.0 or newer"), "{err}");
+        assert!(err.to_string().contains("needs 1.20.0 or newer"), "{err}");
     }
 
     #[tokio::test]

@@ -2158,9 +2158,9 @@ async fn walk(
                                 e
                             }
                         };
-                        if sends >= limit {
-                            return Err(unpaid(e));
-                        }
+                        // The voucher is waited for at the limit too: a voucher
+                        // that stands may be one deployed again since, and only
+                        // one seen gone leaves "nothing was paid" standing.
                         let released = voucher_released(
                             d.an.as_ref(),
                             ui,
@@ -2172,9 +2172,10 @@ async fn walk(
                             d.polls.credit,
                         )
                         .await;
-                        board.again(StepId::Credit, "");
                         match released {
+                            Released::Gone if sends >= limit => return Err(unpaid(e)),
                             Released::Gone => {
+                                board.again(StepId::Credit, "");
                                 ui.warn(
                                     "the bridge could not pay the deposit when its voucher \
                                      confirmed it and released the voucher; sending \
@@ -2183,6 +2184,7 @@ async fn walk(
                                 Phase::Finalize
                             },
                             Released::Finalized => {
+                                board.again(StepId::Credit, "");
                                 ui.status(
                                     "the deposit was finalized by somebody else after the bridge \
                                      released its voucher; confirming the credit",
@@ -4375,6 +4377,9 @@ mod tests {
         });
         let e = resume(&p, &w.deps(), &target, None).await.unwrap_err();
         assert_eq!(e.exit_code(), ExitCode::CreditRefused, "{e}");
+        // Step 9 ends it, once the last refused voucher is seen gone, and
+        // names the refusal.
+        assert!(e.to_string().contains("reason 236"), "{e}");
         assert_eq!(*w.an.sent.lock().unwrap(), 3, "the first send and two more");
         let rec = Store::open(w.state.path()).unwrap().load(&op).unwrap();
         assert!(
@@ -4726,6 +4731,48 @@ mod tests {
         let s = resume(&p, &w.deps(), &target, None).await.unwrap();
         assert!(s.confirmation.is_some());
         assert_eq!(*w.an.sent.lock().unwrap(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_voucher_that_stands_when_the_sends_are_spent_is_not_called_unpaid() {
+        let mut w = World::healthy();
+        let op = w.proved_operation();
+        // The first send is accepted, its confirmation refused and the voucher
+        // released; the next two are refused before accept. Right after the
+        // third a voucher stands at the address again — somebody else
+        // finalized the deposit — and the index shows nothing of it.
+        w.refused_confirmation_then_a_short_lock();
+        let voucher = w.voucher_id();
+        {
+            let mut changes = w.an.after_send.lock().unwrap();
+            changes.push_back(Box::new(|_: &crate::deposit::testkit::FakeAn| {}));
+            changes.push_back(Box::new(move |an: &crate::deposit::testkit::FakeAn| {
+                an.accounts
+                    .lock()
+                    .unwrap()
+                    .insert(voucher, crate::deposit::an::AccountInfo {
+                        status: AccStatus::Active,
+                        dapp_id: Some([0; 32]),
+                        ecc3: 0,
+                        ecc: vec![(3, 0)],
+                    });
+            }));
+        }
+        let target = OpRef::Op(op.clone());
+        let mut p = w.params(RunMode::Resume {
+            target: target.clone(),
+            tx_hash: None,
+        });
+        p.anchor_timeout = None;
+        let d = w.deps();
+        let e = tokio::time::timeout(Duration::from_secs(86_400), resume(&p, &d, &target, None))
+            .await
+            .expect("the run ends")
+            .unwrap_err();
+        // Its confirmation may pay: not "nothing was paid".
+        assert_eq!(e.exit_code(), ExitCode::CreditUnconfirmed, "{e}");
+        assert!(e.to_string().contains("deployed"), "{e}");
+        assert_eq!(*w.an.sent.lock().unwrap(), 3);
     }
 
     /// A run that never ends fails the test instead of hanging it.

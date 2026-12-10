@@ -30,7 +30,8 @@ assigns it when the release is tagged.
   `ackinacki-bridge` and `deposit-relayer` with the bridge.
 - `eccBridge` 1.21.0: `setOutstandingByChain` refuses an amount above `2^127 - 1` with 214; what to write
   is in [Restoring a chain's outstanding amount](contracts/an/README.md#restoring-a-chains-outstanding-amount).
-- `ackinacki-bridge` needs `eccBridge` 1.20.0 or 1.21.0 (`MIN_BRIDGE_VERSION`, `NEWEST_KNOWN_BRIDGE_VERSION`):
+- `ackinacki-bridge` needs `eccBridge` 1.20.0 (the receipt check of 1.21.0, without its `setOutstandingByChain`
+  bound) or 1.21.0 (`MIN_BRIDGE_VERSION`, `NEWEST_KNOWN_BRIDGE_VERSION`):
   deposit and `withdraw` preflight refuse an older bridge, shellnet's 1.19.0 included, whose receipt check
   costs other gas than the CLI estimates. Upgrade the AN bridge before the CLI.
 - `deposit-relayer` upgrade: deposits the previous relayer put in `unprovable_deposit_ids` for the 500,000
@@ -90,16 +91,20 @@ assigns it when the release is tagged.
 - `deposit-relayer daemon`: a wallet that fails the start check, or an unreadable `AN_WALLET_KEYS` file, stops
   the whole daemon, also with `WALLET_MAX_SENDS_PER_DAY=0`; to run without a wallet, unset both `AN_WALLET` and `AN_WALLET_KEYS` (with Docker, also drop `compose.wallet.yaml`, which sets `AN_WALLET_KEYS`).
 
+- `ackinacki-bridge deposit` sends `finalizeDeposit` again by itself, twice a run at most, for a deposit
+  the bridge refused for now; exit 38 (`CreditRefused`) means nothing was paid, exit 34 that this is not
+  known yet: continue with `--resume`.
+
 ### Fixes
 
+- `ackinacki-bridge deposit` exit 37, `deposit-relayer`'s `confirmDeposit failed` and its text after a
+  failed voucher callback point to `contracts/an/README.md`, *An aborted confirmation*.
 - `deposit-relayer` no longer sends `finalizeDeposit` for ever for a deposit whose recipient is its own
   voucher's address.
 - `deposit-relayer` (`daemon`, `prove-one`) retries a receipt proof that leads to another deposit than the
   one the RPC's logs named, instead of taking that deposit's credit for this one's.
 - `deposit-relayer finalize-one` checks the witness and the deposit's voucher before it sends, and
   exits 0 only for a credit the voucher's callback confirms, after an external send too.
-- `ackinacki-bridge deposit` sends `finalizeDeposit` again by itself, twice a run at most, for a deposit the bridge refused for now; exit 38 (`CreditRefused`) means nothing was paid, exit 34 that this is not known yet: continue with `--resume`.
-- `ackinacki-bridge deposit` exit 37, `deposit-relayer`'s `confirmDeposit failed` and its text after a failed voucher callback point to `contracts/an/README.md`, *An aborted confirmation*.
 
 ## [0.10.0] – 2026-12-04
 

@@ -411,8 +411,8 @@ A voucher's confirmation has two outcomes: the bridge pays the deposit, or it
 refuses it and releases the voucher (above). It does not abort while the bridge
 and the network are set up as this document describes. When it does abort, the
 voucher is spent, nothing is paid, and the deposit cannot be finalized again
-at that voucher; the CLI ends with exit 37 and `deposit-relayer` rejects the
-deposit. The causes are on the operator's side or the network's:
+at that voucher; the CLI ends with exit 37, and `deposit-relayer` rejects the
+deposit, or on the wallet path parks it for the bridge owner (`needs_owner`). The causes are on the operator's side or the network's:
 
 - The owner replaced the voucher code (`updateCode` with a non-empty
   `userCell`) while the confirmation was on its way. The bridge then expects
@@ -556,7 +556,7 @@ an upgrade every withdrawal is refused with 239 until the owner calls
 under the owner key, at most `2^127 - 1` (214 above that): a deposit is added
 to the counter after its voucher is spent, and the bound keeps that addition
 from overflowing. One deposit is below `2^64`, so every sum deposits can make
-fits under the bound, and no number of deposits fills the room above it. It
+fits under the bound, and no reachable number of deposits fills the room above it. It
 exists because that counter can legitimately be empty
 while the principal is still locked on L1. `onCodeUpgrade` does carry the field
 — `updateCode` hands it over as the tenth of eleven, and

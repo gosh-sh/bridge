@@ -893,9 +893,9 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
     ///                  at most `2^127 - 1` (`ERR_OVERFLOW`, 214). A deposit
     ///                  is added to this counter after its voucher is spent,
     ///                  and that addition must not overflow: one deposit is
-    ///                  below `2^64`, so no number of deposits fills the room
-    ///                  the bound leaves, while every sum deposits can make
-    ///                  fits under it.
+    ///                  below `2^64`, so no reachable number of deposits fills
+    ///                  the room the bound leaves, while every sum deposits can
+    ///                  make fits under it.
     function setOutstandingByChain(uint256 chainId, uint128 amount)
         public onlyOwnerPubkey(_ownerPubkey) accept saveMsg
     {

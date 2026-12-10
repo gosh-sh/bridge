@@ -336,8 +336,11 @@ def finalize_together(deposits: list) -> list:
 
 
 def gql_blockchain(gql: be.GqlClient, what: str) -> dict:
-    """`{ blockchain { <what> } }`; an answer without `blockchain` is an error, never "nothing"."""
+    """`{ blockchain { <what> } }`; an answer without `blockchain`, or with `errors` beside partial data, is
+    a failed read, never "nothing"."""
     answer = gql._gql("{ blockchain { %s } }" % what)
+    if isinstance(answer, dict) and answer.get("errors"):
+        raise Unread(f"GraphQL: `{what}` answered with errors: {answer['errors']}")
     try:
         found = answer["data"]["blockchain"]
     except (KeyError, TypeError):
@@ -485,7 +488,7 @@ def main():
     tracer.log_phase(f"Prechecks ({MODE})")
     tracer.log(f"  NETWORK: {network}, GRAPHQL_URL: {GRAPHQL_URL}, test chain {CHAIN}")
     # Before anything is registered or locked: the refusal and the voucher's transactions are
-    # read from this endpoint, with these two queries, and a test that cannot read them must
+    # read from this endpoint, with these three queries, and a test that cannot read them must
     # not change the network.
     try:
         answers = gql.fetch_latest_block_seq_no() >= 0

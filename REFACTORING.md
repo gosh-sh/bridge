@@ -109,7 +109,8 @@ pricing could reach it without anyone touching this repository. For the
 bridge's leg the margin is wide: at the prices the node ships today the 0.5
 vmshell confirmation buys about 48 times the gas the bridge spends before it
 accepts the message, and since the first 10,000 gas come at a flat price, the
-per-unit price has to rise some 300 times to use that margin up
+per-unit price has to rise some 300 times together with the flat price to use
+that margin up
 (`contracts/an/README.md`, *An aborted confirmation*).
 
 **Shape of the change:** establish what these numbers need to cover and whether

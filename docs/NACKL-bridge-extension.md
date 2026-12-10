@@ -107,7 +107,7 @@ bound to it; the handover precondition is checked by comparing two counters.
 | ID | Requirement |
 |---|---|
 | NB-CR-1 | The circuits, their verification keys and the public inputs of a withdrawal proof shall not change. |
-| NB-CR-2 | `Deposit` on the EVM chain and `WithdrawalInitiated` on Acki Nacki shall keep the encodings the circuits and `finalizeDeposit` bind (`AckiNackiBridge.sol:399-407`, `eccBridge.sol:80-87`). |
+| NB-CR-2 | `Deposit` on the EVM chain and `WithdrawalInitiated` on Acki Nacki shall keep the encodings the circuits and `finalizeDeposit` bind (`AckiNackiBridge.sol:396-403`, `eccBridge.sol:80-87`). |
 
 ## 8. Properties
 

@@ -35,6 +35,7 @@ use acki_nacki_interface::{TvmAckiNacki, TvmClientConfig};
 use alloy::{
     primitives::Address,
     providers::{Provider, ProviderBuilder},
+    rpc::client::ClientBuilder,
 };
 use clap::{Parser, Subcommand};
 #[cfg(feature = "live-submit")]
@@ -47,16 +48,36 @@ use eth_light_client_relayer::{
     RotateProofBundle, StepProofBundle,
 };
 use eth_light_client_relayer::{
-    arbitrum, prepare_dir, refuse_unrecognised_state, rotate::pinned_rotate_vk_sha256, AnConfig,
-    AnSubmitter, BackoffConfig, BeaconSource, EthExecutionRpc, HttpBeaconSource, MockAnSubmitter,
-    MockProofGenerator, MockRotateRunner, ProofGenerator, Relayer, RelayerConfig, RelayerMetrics,
-    RotateStageRunner, ServiceDirs, StateLock, SubprocessProofGenerator, SubprocessProverConfig,
-    SubprocessRotateConfig, SubprocessRotateRunner, ANCHORS_LOG_FILE_PREFIX,
-    ANCHORS_STATE_FILE_NAME, LOG_FILE_PREFIX, STATE_FILE_NAME,
+    arbitrum, arbitrum_metrics, metrics as relayer_metrics, prepare_dir, refuse_unrecognised_state,
+    rotate::pinned_rotate_vk_sha256, AnConfig, AnSubmitter, BackoffConfig, BeaconSource,
+    EthExecutionRpc, HttpBeaconSource, MockAnSubmitter, MockProofGenerator, MockRotateRunner,
+    ProofGenerator, Relayer, RelayerConfig, RelayerMetrics, RotateStageRunner, ServiceDirs,
+    StateLock, SubprocessProofGenerator, SubprocessProverConfig, SubprocessRotateConfig,
+    SubprocessRotateRunner, ANCHORS_LOG_FILE_PREFIX, ANCHORS_STATE_FILE_NAME, LOG_FILE_PREFIX,
+    STATE_FILE_NAME,
 };
 use tracing::{error, info, warn};
 #[cfg(feature = "live-submit")]
 use tvm_client::crypto::KeyPair;
+
+#[derive(clap::Args, Debug)]
+struct CheckpointArgs {
+    #[arg(
+        long,
+        help = "JSON with the independently verified finalized checkpoint and current committee"
+    )]
+    checkpoint: PathBuf,
+    #[arg(long, env = "ETH_LC_RELAYER_STATE_DIR")]
+    state_dir: PathBuf,
+    #[arg(long, env = "AN_GRAPHQL_URL")]
+    an_graphql_url: String,
+    #[arg(long, env = "AN_KEYS_PATH")]
+    an_keys_path: String,
+    #[arg(long, env = "AN_LIGHT_CLIENT")]
+    an_light_client: String,
+    #[arg(long, env = "AN_SENDER")]
+    an_sender: String,
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -178,6 +199,7 @@ enum Cmd {
         #[arg(long, env = "AN_SENDER")]
         an_sender: String,
     },
+    ReAnchorCheckpoint(CheckpointArgs),
     /// Owner `setCommitteeCommitment(commitment, period)` from a proven step
     /// bundle (public-input word 5 = commitment of the committee that signed
     /// the attested header). Bootstraps a fresh contract and hops periods
@@ -373,8 +395,8 @@ enum Cmd {
             value_parser = clap::value_parser!(u16).range(1..=16)
         )]
         parallel_proofs: u16,
-        /// Serve Prometheus metrics at `http://<addr>/metrics`, among them
-        /// `eth_lc_relayer_checkpoint_failures_total`. Off without it.
+        /// Serve Prometheus metrics at `http://<addr>/metrics`
+        /// (`eth_lc_relayer_*`, listed in `src/metrics.rs`). Off without it.
         #[arg(long, env = "ETH_LC_RELAYER_METRICS_ADDR")]
         metrics_addr: Option<std::net::SocketAddr>,
         /// On a period jump the contract has no rotate for, prove a step of
@@ -424,10 +446,17 @@ enum Cmd {
         /// Arbitrum One. Must serve `eth_getBlockReceipts`.
         #[arg(long, env = "PARENT_RPC_URL", hide_env_values = true)]
         parent_rpc_url: String,
-        /// Arbitrum RPC. No archive node: proofs are taken as each batch
-        /// lands, while its state is seconds old.
+        /// Arbitrum RPC for everything but `eth_getProof`: the head, the
+        /// bridge's `depositCounter` and `Deposit` logs, blocks and
+        /// NodeInterface. A public node serves it.
         #[arg(long, env = "ARBITRUM_RPC_URL", hide_env_values = true)]
         arbitrum_rpc_url: String,
+        /// Arbitrum RPC for `eth_getProof` alone, read for each batch that
+        /// ends past a deposit: one that keeps minutes of state (Alchemy
+        /// keeps 20 000 blocks; a public node about 128, half a minute).
+        /// Unset, `--arbitrum-rpc-url` serves it and has to keep that state.
+        #[arg(long, env = "ARBITRUM_PROOF_RPC_URL", hide_env_values = true)]
+        arbitrum_proof_rpc_url: Option<String>,
         /// `AckiNackiBridge` on the Arbitrum chain, whose `Deposit`s are
         /// anchored.
         #[arg(long, env = "BRIDGE_ADDRESS")]
@@ -461,6 +490,11 @@ enum Cmd {
         /// Blocks per `eth_getLogs` on the Arbitrum chain.
         #[arg(long, env = "ARBITRUM_LOG_SPAN", default_value_t = 10_000)]
         arbitrum_log_span: u64,
+        /// Serve Prometheus metrics at `http://<addr>/metrics`
+        /// (`arbitrum_anchors_*`, listed in `src/arbitrum_metrics.rs`). Off
+        /// without it.
+        #[arg(long, env = "ARBITRUM_ANCHORS_METRICS_ADDR")]
+        metrics_addr: Option<std::net::SocketAddr>,
         /// Allow non-HTTPS GraphQL endpoints (local dev only).
         #[arg(long)]
         allow_insecure_graphql: bool,
@@ -573,6 +607,7 @@ async fn real_main() -> anyhow::Result<()> {
             )
             .await
         },
+        Cmd::ReAnchorCheckpoint(args) => re_anchor_checkpoint(args).await,
         Cmd::SetCommittee {
             bundle_dir,
             period,
@@ -742,7 +777,18 @@ async fn real_main() -> anyhow::Result<()> {
                 an.usdc_bridge = v;
             }
             if let Some(addr) = metrics_addr {
-                install_metrics_exporter(addr)?;
+                install_metrics_exporter(addr, &[
+                    (
+                        relayer_metrics::STEP_PROOF_DURATION_SECONDS,
+                        relayer_metrics::STEP_PROOF_BUCKETS,
+                    ),
+                    (
+                        relayer_metrics::ROTATE_PROOF_DURATION_SECONDS,
+                        relayer_metrics::ROTATE_PROOF_BUCKETS,
+                    ),
+                ])?;
+                relayer_metrics::describe();
+                relayer_metrics::init();
             }
             run_daemon(
                 beacon_url,
@@ -779,6 +825,7 @@ async fn real_main() -> anyhow::Result<()> {
         Cmd::ArbitrumAnchors {
             parent_rpc_url,
             arbitrum_rpc_url,
+            arbitrum_proof_rpc_url,
             bridge_address,
             from_block,
             an_graphql_url,
@@ -789,6 +836,7 @@ async fn real_main() -> anyhow::Result<()> {
             poll_secs,
             parent_log_span,
             arbitrum_log_span,
+            metrics_addr,
             allow_insecure_graphql,
         } => {
             AnConfig {
@@ -805,9 +853,15 @@ async fn real_main() -> anyhow::Result<()> {
                 log_dir = %dirs.log.display(),
                 "service directories",
             );
+            if let Some(addr) = metrics_addr {
+                install_metrics_exporter(addr, &[]).map_err(log_err("arbitrum-anchors"))?;
+                arbitrum_metrics::describe();
+                arbitrum_metrics::init();
+            }
             arbitrum_anchors(
                 &parent_rpc_url,
                 &arbitrum_rpc_url,
+                arbitrum_proof_rpc_url.as_deref(),
                 bridge_address,
                 resolve_from_block(from_block),
                 AnchorsAn {
@@ -877,6 +931,84 @@ async fn beacon_watch(beacon_url: String) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn checkpoint_params(path: &std::path::Path) -> anyhow::Result<serde_json::Value> {
+    let params: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    let fields = [
+        "committeeCommitment",
+        "period",
+        "finalizedSlot",
+        "finalizedBeaconRoot",
+        "executionBlockHash",
+    ];
+    let object = params
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("checkpoint must be a JSON object"))?;
+    if object.len() != fields.len() || fields.iter().any(|name| !object.contains_key(*name)) {
+        anyhow::bail!("checkpoint requires exactly: {}", fields.join(", "));
+    }
+    for name in [
+        "committeeCommitment",
+        "finalizedBeaconRoot",
+        "executionBlockHash",
+    ] {
+        let value: alloy::primitives::U256 = params[name]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("{name} must be a uint256 string"))?
+            .parse()?;
+        if value.is_zero() {
+            anyhow::bail!("{name} must be nonzero");
+        }
+    }
+    for name in ["period", "finalizedSlot"] {
+        if params[name].as_u64().is_none() {
+            anyhow::bail!("{name} must be a uint64 JSON number");
+        }
+    }
+    Ok(params)
+}
+
+#[cfg(not(feature = "live-submit"))]
+async fn re_anchor_checkpoint(args: CheckpointArgs) -> anyhow::Result<()> {
+    checkpoint_params(&args.checkpoint)?;
+    Err(live_submit_needs_feature())
+}
+
+#[cfg(feature = "live-submit")]
+async fn re_anchor_checkpoint(args: CheckpointArgs) -> anyhow::Result<()> {
+    let params = checkpoint_params(&args.checkpoint)?;
+    prepare_dir("state", &args.state_dir).map_err(|e| anyhow::anyhow!(e))?;
+    let state = args.state_dir.join(STATE_FILE_NAME);
+    refuse_unrecognised_state(&state, STATE_FILE_NAME)?;
+    let _lock = StateLock::acquire(&state)?;
+    let mut st = RelayerState::load(&state)?.unwrap_or_default();
+    let keys: KeyPair = serde_json::from_str(&std::fs::read_to_string(&args.an_keys_path)?)?;
+    let tvm = TvmAckiNacki::connect(TvmClientConfig {
+        graphql_endpoints: vec![args.an_graphql_url],
+        keys,
+        bridge_abi: light_client_abi(),
+    })
+    .map_err(|e| anyhow::anyhow!("tvm connect: {e}"))?;
+    let submitter =
+        AnInterfaceSubmitter::new(Arc::new(tvm), eth_light_client_relayer::AnSubmitConfig {
+            from: args.an_sender,
+            light_client: args.an_light_client,
+            confirm_timeout_secs: 120,
+            usdc_bridge: None,
+        });
+    match submitter.re_anchor_checkpoint(params.clone()).await? {
+        eth_light_client_relayer::SubmitOutcome::Accepted {
+            ..
+        } => {},
+        other => {
+            anyhow::bail!("reAnchorCheckpoint: {other:?}; check the on-chain state before retrying")
+        },
+    }
+    st.record_rotate(params["period"].as_u64().expect("validated"));
+    st.save(&state)?;
+    info!(checkpoint = %args.checkpoint.display(), "trusted finalized checkpoint installed; pending block spans retained");
+    Ok(())
+}
+
 #[cfg(not(feature = "live-submit"))]
 #[allow(clippy::too_many_arguments)]
 async fn set_committee(
@@ -909,7 +1041,19 @@ async fn set_committee(
     if commitment == [0u8; 32] {
         anyhow::bail!("bundle public inputs carry a zero committee commitment");
     }
-    let period = period.unwrap_or(bundle.parsed.attested_slot / SLOTS_PER_SYNC_PERIOD);
+    // The committee is filed under the period it signs in, which the bundle
+    // does not carry: the signature slot comes after the attested one, and a
+    // header in the last epoch of a period may be signed in the next.
+    let attested = bundle.parsed.attested_slot;
+    let period = match period {
+        Some(period) => period,
+        None if attested % SLOTS_PER_SYNC_PERIOD >= SLOTS_PER_SYNC_PERIOD - 32 => anyhow::bail!(
+            "the bundle's attested slot {attested} is in the last epoch of period {}: its \
+             signature may fall in the next one; pass --period",
+            attested / SLOTS_PER_SYNC_PERIOD
+        ),
+        None => attested / SLOTS_PER_SYNC_PERIOD,
+    };
     let keys: KeyPair = serde_json::from_str(&std::fs::read_to_string(&an_keys_path)?)?;
     let abi = light_client_abi();
     let tvm = TvmAckiNacki::connect(TvmClientConfig {
@@ -1233,7 +1377,7 @@ async fn prove_one(
     if update.committee_json.is_empty() {
         if let Some(url) = &beacon_url {
             let src = HttpBeaconSource::new(url.clone())?;
-            let prev = update.period().saturating_sub(1);
+            let prev = update.committee_update_period();
             update.committee_json = src.fetch_period_update(prev).await?;
         }
     }
@@ -1703,7 +1847,7 @@ async fn run_daemon(
         })
         .map_err(|e| anyhow::anyhow!("tvm connect: {e}"))?;
         let mut submitter = AnInterfaceSubmitter::new(Arc::new(tvm), an.to_submit_config());
-        if an.is_usdc_ready() {
+        {
             let tvm_usdc = TvmAckiNacki::connect(TvmClientConfig {
                 graphql_endpoints: vec![an.graphql_url.clone()],
                 keys,
@@ -1835,6 +1979,7 @@ const ARBITRUM_RPC_TIMEOUT: Duration = Duration::from_secs(60);
 async fn arbitrum_view(
     parent_rpc_url: &str,
     arbitrum_rpc_url: &str,
+    arbitrum_proof_rpc_url: Option<&str>,
     evm_bridge: Address,
     parent_log_span: u64,
     arbitrum_log_span: u64,
@@ -1842,9 +1987,26 @@ async fn arbitrum_view(
     let http = reqwest::Client::builder()
         .timeout(ARBITRUM_RPC_TIMEOUT)
         .build()?;
-    let parent = ProviderBuilder::new().connect_reqwest(http.clone(), parent_rpc_url.parse()?);
-    let arb = ProviderBuilder::new().connect_reqwest(http, arbitrum_rpc_url.parse()?);
+    // Every request to each of the three endpoints is counted
+    // (`arbitrum_anchors_rpc_requests_total`).
+    let counted = |rpc: &'static str, url: &str| -> anyhow::Result<_> {
+        let client = ClientBuilder::default()
+            .layer(arbitrum_metrics::CountRpcRequests::new(rpc))
+            .http_with_client(http.clone(), url.parse()?);
+        Ok(ProviderBuilder::new().connect_client(client))
+    };
+    let parent = counted(arbitrum_metrics::RPC_PARENT, parent_rpc_url)?;
+    let arb = counted(arbitrum_metrics::RPC_ARBITRUM, arbitrum_rpc_url)?;
+    let arbitrum_proofs = counted(
+        arbitrum_metrics::RPC_PROOF,
+        arbitrum_proof_rpc_url.unwrap_or(arbitrum_rpc_url),
+    )?;
     let id = arb.get_chain_id().await?;
+    let proofs_id = arbitrum_proofs.get_chain_id().await?;
+    anyhow::ensure!(
+        proofs_id == id,
+        "--arbitrum-proof-rpc-url is chain {proofs_id}, --arbitrum-rpc-url chain {id}"
+    );
     let chain = *arbitrum::arbitrum_chain(id).ok_or_else(|| {
         anyhow::anyhow!(
             "chain {id} behind --arbitrum-rpc-url is not an Arbitrum chain the bridge proves"
@@ -1866,6 +2028,7 @@ async fn arbitrum_view(
     Ok(arbitrum::RpcArbitrumView {
         parent,
         arbitrum: arb,
+        arbitrum_proofs,
         chain,
         evm_bridge,
         parent_log_span,
@@ -1888,6 +2051,7 @@ struct AnchorsAn {
 async fn arbitrum_anchors(
     _parent_rpc_url: &str,
     _arbitrum_rpc_url: &str,
+    _arbitrum_proof_rpc_url: Option<&str>,
     _evm_bridge: Address,
     _from_block: u64,
     _an: AnchorsAn,
@@ -1904,6 +2068,7 @@ async fn arbitrum_anchors(
 async fn arbitrum_anchors(
     parent_rpc_url: &str,
     arbitrum_rpc_url: &str,
+    arbitrum_proof_rpc_url: Option<&str>,
     evm_bridge: Address,
     from_block: u64,
     an: AnchorsAn,
@@ -1919,6 +2084,7 @@ async fn arbitrum_anchors(
     let view = arbitrum_view(
         parent_rpc_url,
         arbitrum_rpc_url,
+        arbitrum_proof_rpc_url,
         evm_bridge,
         parent_log_span,
         arbitrum_log_span,
@@ -2037,6 +2203,7 @@ async fn arbitrum_vector(
     let view = arbitrum_view(
         parent_rpc_url,
         arbitrum_rpc_url,
+        None,
         Address::ZERO,
         parent_log_span,
         1,
@@ -2087,13 +2254,23 @@ async fn arbitrum_vector(
 }
 
 /// Serve the Prometheus text format at `http://<addr>/metrics` for the
-/// lifetime of the process.
-fn install_metrics_exporter(addr: std::net::SocketAddr) -> anyhow::Result<()> {
-    metrics_exporter_prometheus::PrometheusBuilder::new()
-        .with_http_listener(addr)
+/// lifetime of the process, each histogram in `buckets` with its own bucket
+/// bounds.
+fn install_metrics_exporter(
+    addr: std::net::SocketAddr,
+    buckets: &[(&str, &[f64])],
+) -> anyhow::Result<()> {
+    use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
+
+    let mut builder = PrometheusBuilder::new().with_http_listener(addr);
+    for (name, bounds) in buckets {
+        builder = builder
+            .set_buckets_for_metric(Matcher::Full((*name).to_string()), bounds)
+            .map_err(|e| anyhow::anyhow!("metrics exporter buckets of {name}: {e}"))?;
+    }
+    builder
         .install()
         .map_err(|e| anyhow::anyhow!("metrics exporter on {addr}: {e}"))?;
-    eth_light_client_relayer::describe_metrics();
     info!(%addr, "metrics exporter listening (GET /metrics)");
     Ok(())
 }
@@ -2109,10 +2286,20 @@ where
         "starting light-client daemon"
     );
     let metrics = RelayerMetrics::new();
-    relayer
-        .run_until_shutdown(backoff, metrics, shutdown_signal())
-        .await
-        .map_err(Into::into)
+    let run = relayer
+        .run_until_shutdown(backoff, metrics.clone(), shutdown_signal())
+        .await;
+    let count = |n: &std::sync::atomic::AtomicU64| n.load(std::sync::atomic::Ordering::Relaxed);
+    info!(
+        ticks = count(&metrics.ticks_total),
+        submitted = count(&metrics.submitted_total),
+        unchanged = count(&metrics.unchanged_total),
+        rotate_required = count(&metrics.rotate_required_total),
+        proof_failed = count(&metrics.proof_failed_total),
+        an_rejected = count(&metrics.an_rejected_total),
+        "light-client daemon stopped"
+    );
+    run.map_err(Into::into)
 }
 
 #[cfg(test)]
@@ -2120,6 +2307,36 @@ mod tests {
     use std::{os::unix::fs::PermissionsExt, path::Path};
 
     use super::*;
+
+    #[test]
+    fn checkpoint_file_requires_the_complete_explicit_nonzero_tuple() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("checkpoint.json");
+        let valid = serde_json::json!({
+            "committeeCommitment": "0xcafe", "period": 1500, "finalizedSlot": 12288000,
+            "finalizedBeaconRoot": "0x1234", "executionBlockHash": "0x5678",
+        });
+        std::fs::write(&file, serde_json::to_vec(&valid).unwrap()).unwrap();
+        assert_eq!(checkpoint_params(&file).unwrap(), valid);
+        for name in [
+            "committeeCommitment",
+            "period",
+            "finalizedSlot",
+            "finalizedBeaconRoot",
+            "executionBlockHash",
+        ] {
+            let mut bad = valid.clone();
+            bad.as_object_mut().unwrap().remove(name);
+            std::fs::write(&file, serde_json::to_vec(&bad).unwrap()).unwrap();
+            assert!(checkpoint_params(&file).is_err(), "missing {name}");
+        }
+        for bad_hash in ["0x0", "invalid", "-1"] {
+            let mut bad = valid.clone();
+            bad["executionBlockHash"] = serde_json::json!(bad_hash);
+            std::fs::write(&file, serde_json::to_vec(&bad).unwrap()).unwrap();
+            assert!(checkpoint_params(&file).is_err(), "{bad_hash}");
+        }
+    }
 
     /// A file `require_executable` accepts; nothing runs it.
     fn executable(dir: &Path, name: &str) -> PathBuf {
@@ -2319,7 +2536,7 @@ mod tests {
     /// three directories (`--anchor-state` stays hidden, for the migration
     /// hint), built the ABIs in and gave `--bridge-address` and the anchors'
     /// log spans environment variables, so a service can be configured from
-    /// an env file alone.
+    /// an env file alone; bridge-audit#133 added `--metrics-addr`.
     #[test]
     fn the_arbitrum_subcommands_keep_the_deposit_relayer_flags() {
         assert_eq!(
@@ -2327,6 +2544,8 @@ mod tests {
             want(&[
                 ("parent-rpc-url", Some("PARENT_RPC_URL"), &[]),
                 ("arbitrum-rpc-url", Some("ARBITRUM_RPC_URL"), &[]),
+                ("arbitrum-proof-rpc-url", Some("ARBITRUM_PROOF_RPC_URL"), &[
+                ]),
                 ("bridge-address", Some("BRIDGE_ADDRESS"), &[]),
                 ("from-block", None, &["0"]),
                 ("an-graphql-url", Some("AN_GRAPHQL_URL"), &[]),
@@ -2339,6 +2558,7 @@ mod tests {
                 ("poll-secs", None, &["12"]),
                 ("parent-log-span", Some("PARENT_LOG_SPAN"), &["1000"]),
                 ("arbitrum-log-span", Some("ARBITRUM_LOG_SPAN"), &["10000"]),
+                ("metrics-addr", Some("ARBITRUM_ANCHORS_METRICS_ADDR"), &[]),
                 ("allow-insecure-graphql", None, &["false"]),
             ])
         );
@@ -2365,6 +2585,7 @@ mod tests {
         let err = arbitrum_anchors(
             "http://127.0.0.1:1",
             "http://127.0.0.1:1",
+            None,
             Address::ZERO,
             1,
             AnchorsAn {

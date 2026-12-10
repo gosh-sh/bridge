@@ -44,7 +44,7 @@ different language dialect and a different chain.
 
 | Component | Source | Runs on | Notes |
 |---|---|---|---|
-| `EthBeaconLightClient` | `contracts/an/EthBeaconLightClient.sol`, `contracts/an/EthKeccak.sol` | Acki Nacki | Compiled with `sold` (Linux release `gosh_0.81.0` or newer, `--tvm-version gosh`). **This copy is not what shellnet runs**, and there is no patch that turns one into the other. Shellnet runs the variant maintained in `acki-nacki` `contracts/exchange`: sink as the `0:1a1a…` constant with a constructor sender check, versus the settable `_usdcBridge` here, which also means an extra field in the `updateCode` migration cell. The two have also drifted on ancestry: this copy still hashes with the software `EthKeccak.hash` and still takes `submitAncestry` newest-first, at most 32 headers, so the payload the relayer now builds fails on it — the shadow kit cannot exercise on-chain ancestry until the copy is ported. The standalone copy still accepts only the committee in force on `submitUpdate` and still requires a strictly later period on `submitRotate` (`ERR_STALE_PERIOD`, 245). The placed `exchange/` client lets the replaced committee advance the head for the period it served, so an early `/updates` hand-off does not freeze it. Both refuse a hand-off that does not change the committee (`ERR_SELF_ROTATION`, 253), both check the Gloas fork slot, and both carry `_piForm`, `provenQueue` and the rotate decider. What this repo hands over is not a patch: `contracts/an/place.json` places our own `contracts/an/exchange/EthKeccak.sol` and `contracts/an/exchange/EthBeaconLightClient.sol` onto `contracts/exchange/` wholesale. `scripts/check_place_manifest.py` checks that manifest, not the contents of the files it places. |
+| `EthBeaconLightClient` | `contracts/an/EthBeaconLightClient.sol`, `contracts/an/EthKeccak.sol` | Acki Nacki | Compiled with `sold` (Linux release `gosh_0.81.0` or newer, `--tvm-version gosh`). **This copy is not what shellnet runs**, and there is no patch that turns one into the other. Shellnet runs the variant maintained in `acki-nacki` `contracts/exchange`: sink as the `0:1a1a…` constant with a constructor sender check, versus the settable `_usdcBridge` here, which also means an extra field in the `updateCode` migration cell. The two have also drifted on ancestry: this copy still hashes with the software `EthKeccak.hash` and still takes `submitAncestry` newest-first, at most 32 headers, so the payload the relayer now builds fails on it — the shadow kit cannot exercise on-chain ancestry until the copy is ported. The standalone copy still accepts only the committee in force on `submitUpdate` and still requires a strictly later period on `submitRotate` (`ERR_STALE_PERIOD`, 245). The placed `exchange/` client authorizes the current Ethereum committee and the previous one for two hours after its period ends; it may also retain a prepared next commitment, which cannot sign early. Historical roots require ancestry from an authorized checkpoint. Both refuse a hand-off that does not change the committee (`ERR_SELF_ROTATION`, 253), both check the Gloas fork slot, and both carry `_piForm`, `provenQueue` and the rotate decider. What this repo hands over is not a patch: `contracts/an/place.json` places our own `contracts/an/exchange/EthKeccak.sol` and `contracts/an/exchange/EthBeaconLightClient.sol` onto `contracts/exchange/` wholesale. `scripts/check_place_manifest.py` checks that manifest, not the contents of the files it places. |
 | `ZKHALO2VERIFYWITHVK` | tvm-sdk (node VM) | every Acki Nacki node | Verifies a SHPLONK proof against a caller-supplied VkBlob (dispatch `0xC7 0x4A`, see `AGENTS.md`). The rotate proof additionally needs the KZG accumulation decider of tvm-sdk PR #284, released in tvm-sdk tag `v3.1.0.an` (the tag `acki-nacki` `dev` pins). A node built against an older tvm-sdk accepts a rotate proof without checking the inner proofs it aggregates. |
 | `USDCBridge` | `contracts/an/exchange/eccBridge.sol` (this repo) | Acki Nacki | Consumer. The zerostate installs the light-client code (`setLightClientCode`), the owner deploys it from the bridge per source chain (`deployLightClient`), and the bridge derives each address from that code salted with the chain id (`getLightClient(l1ChainId)`). Writers besides the owner's `setAcceptedBlockHash`: `acceptBlockHashFromLightClient`, `forgetBlockHashFromLightClient` (sender must be that address; idempotent `delete`), and `acceptBlockHashFromL2Verifier` (`eccBridge.sol:943`) from the `ArbitrumBlockVerifier` deployed for an Arbitrum chain (`deployL2Verifier`), which admits a block only once its parent-chain block is accepted. `disableOwnerAnchorsOn(chainId)` refuses `setAcceptedBlockHash` for one chain that has a light client or an L2 verifier (`:801-809`); every other chain keeps the owner writer. |
 | `eth-lc-relayer` | `crates/eth-light-client-relayer/` | relayer host | `cargo build --release --features live-submit` for a binary that talks to Acki Nacki; without the feature it can only `--dry-run`. |
@@ -116,10 +116,15 @@ chain. A proof the contract ran and refused (the error carries an exit code) is 
 checkpoint proven anew against what the contract holds then, so a proof pinned to a Gloas slot the
 owner has since changed does not stop the light client. A send that never reached the contract (an
 HTTP 4xx or 5xx from the gateway, a timeout, a dropped connection) goes again with the same proof.
+A send that runs on chain but whose answer is lost leaves the checkpoint on the head, and every
+resend is then refused as stale: after any send that does not come back accepted, the daemon reads
+`getHead` and `isProvenExecutionBlockHash`, and records a checkpoint the head has reached and whose
+hash is proven as on chain. The exit code of a refused message comes from the node's answer
+(`node_error.extensions.details.exit_code` in the SDK's error).
 Each failed try adds one to the counter `eth_lc_relayer_checkpoint_failures_total`, with
 `stage="prove"`, `stage="submit"`, or `stage="rotate"` while the checkpoint waits at a period
-boundary for the committee rotate, served at `GET /metrics` when `--metrics-addr` is set. The daemon
-exits with an ERROR if its watcher stops, so that its supervisor starts it again.
+boundary for the committee rotate, served at `GET /metrics` when `--metrics-addr` is set (§4.7). The
+daemon exits with an ERROR if its watcher stops, so that its supervisor starts it again.
 Checkpoints the daemon never saw, because it or the beacon node was down, are logged as an ERROR
 and their blocks are closed with `submitAncestry` (§3.4).
 
@@ -136,14 +141,14 @@ sequenceDiagram
     B-->>R: attested + finalized headers, sync_aggregate
     Note over R: a new checkpoint signed by at least 342 goes into the queue on disk
   end
-  Note over R: oldest queued checkpoint, same committee period
-  R->>B: GET /eth/v1/beacon/light_client/updates?start_period=P&count=1
-  B-->>R: current sync committee (512 pubkeys)
+  Note over R: oldest queued checkpoint, P = period of its signature slot
+  R->>B: GET /eth/v1/beacon/light_client/updates?start_period=P-1&count=1
+  B-->>R: next_sync_committee of P-1, the committee that signed (512 pubkeys)
   R->>B: GET /eth/v1/beacon/genesis, GET /eth/v1/config/spec (once, cached)
   R->>P: FINALITY_UPDATE_PATH, COMMITTEE_JSON_PATH,<br/>BEACON_FORK_VERSION, BEACON_GENESIS_VALIDATORS_ROOT,<br/>BEACON_GLOAS_FORK_SLOT
   P-->>R: step_proof.bin + step_public_inputs.bin (in the background, --parallel-proofs at once)
   R->>LC: submitUpdate(proof, publicInputs), signed external message
-  LC->>LC: parse PI, participation >= 342 of 512, fork slot, slot advances, committee
+  LC->>LC: parse PI, participation >= 342 of 512, fork slot, finalized <= attested, slot advances, committee
   LC->>LC: tvm.accept(), then zkhalo2VerifyWithVK(VK_BLOB, publicInputs, proof)
   LC-->>UB: acceptBlockHashFromLightClient(chainId, _piForm(execHash)), only when usdcBridge is set
   LC-->>R: HeadUpdated event
@@ -157,10 +162,15 @@ sequenceDiagram
 What the contract checks, in order (`contracts/an/exchange/EthBeaconLightClient.sol`, the copy
 shellnet runs): the public inputs parse; at least 342 of 512 committee members signed (also
 enforced in-circuit); a committee is anchored at all; the Gloas fork slot is set (`ERR_FORK_SLOT_UNSET`,
-256) and the proof was made for it (`ERR_WRONG_FORK_SLOT`, 255); the finalized slot moves the head
-forward, or back-fills a skipped checkpoint; then the proof's
-committee commitment equals the one in force, or the one a rotation replaced and only for a
-back-fill inside its slot window; then `tvm.accept()` and the opcode. The slot test comes before
+256) and the proof was made for it (`ERR_WRONG_FORK_SLOT`, 255); the finalized slot is not after
+the attested one (`ERR_BAD_PUBLIC_INPUTS`, 240); the finalized slot moves the head
+forward (`ERR_STALE_UPDATE`, 244), and the attested slot is not in the future (261); then the proof's
+committee commitment equals one the contract holds for the attested slot's period or the next
+one (the last header of a period is signed in the next); then that committee is the current one by Ethereum time, or its predecessor within the first
+two hours of the current period, read from the Acki Nacki block time and the network's beacon genesis time (`ERR_COMMITTEE_TOO_OLD`, 259; a network other than mainnet, Sepolia
+or Hoodi fails `ERR_UNKNOWN_L1`, 260); then `tvm.accept()` and the opcode. The
+contract retains at most three commitments (`KEPT_COMMITTEES`): previous, current and a
+prepared next committee. Storage retention does not authorize an expired or future signer. The slot test comes before
 the committee test, so a stale update from a wrong committee fails `ERR_STALE_UPDATE` (244), not
 `ERR_WRONG_COMMITTEE` (242).
 The contract pays for the verification itself, which is why it holds a balance and why a bad
@@ -207,7 +217,7 @@ flowchart TD
   B -->|"first finality_update of period P+1"| C{"how is the committee advanced?"}
   C -->|"production: submitRotate(proof)<br/>rotate circuit + tvm-sdk#284 decider on the nodes"| D["Period P+1, proven"]
   C -->|"shadow: daemon --owner-hop<br/>setCommitteeCommitment from the step of P+1"| E["Period P+1, owner-asserted (logged)"]
-  C -->|"after disableOwnerRotation, relayer lagged > 1 period:<br/>owner reAnchorCommittee (logged hatch)"| F["Period P+n, re-anchored"]
+  C -->|"signer expired after its period + 2h:<br/>owner reAnchorCheckpoint"| F["Period P+n, re-anchored"]
   D --> G["continue stepping"]
   E --> G
   F --> G
@@ -221,21 +231,26 @@ flowchart TD
   is the one the current committee signed for, so the chain of committees becomes trustless.
   The attested header's period is bound to `attestedSlot / 8192 + 1`; a beacon
   `/updates` best update (start of the old period) is a valid hand-off. The
-  replaced committee can still advance the head for the period it served, so
-  an early rotate does not freeze the rest of that period. The daemon
+  replaced committee stays until the next rotate and can still advance the head
+  for the period it served, so an early rotate does not freeze the rest
+  of a period. A rotate can land at the start of a period, so a relayer is
+  sure to keep a lagging checkpoint only while nobody rotates; one whose
+  committee was dropped is skipped and its blocks go to the span behind the next. The daemon
   starts the rotate of period P as soon as the contract holds P and the
   beacon serves `/updates?start_period=P`: it fetches that update and the
   one of P−1 (whose next committee is the current one), and runs the three
-  rotate stages in the background while steps of P keep going. The stages
-  write into `<work-dir>/rotate-<P>/`, so a restart re-runs only the stage
-  that had not finished. Before sending, the daemon checks the bundle
-  against the contract: a contract already past P drops it, a bundle whose
-  verification key is not the pinned one
-  (`eth-light-client-prover/fixtures/rotate_vkblob/rotate_vk_blob.bin.sha256`)
-  or whose current committee is not the contract's is refused and logged,
-  not sent. It needs the decider of tvm-sdk PR #284 in the node VM; on a
-  network without it `submitRotate` proves less than it claims (§2), and
-  `--no-rotate` keeps it off.
+  rotate stages in the background while steps of P keep going. The stages write into
+  `<work-dir>/rotate-<P>/`, so restart resumes completed stages. The daemon checks the
+  current committee, period, fork slot and pinned rotate verification key before submission.
+  The signing committee may act only during its Ethereum period and the next two hours.
+  A prepared next committee cannot sign before its period begins (261). Expiry is measured
+  from genesis and period number, never from message arrival; historical rotations cannot
+  restart an expired client. The daemon reads `getTrustState` before work, stops proving and
+  retains the queue while trust is inactive, and resumes after owner recovery. Checkpoints
+  rejected with 259 or a dropped committee's 242 are removed with their blocks still owed;
+  a checkpoint behind the on-chain head (244) becomes ancestry work without excluding newer
+  steps signed by the same committee. After owner recovery the daemon adopts the trusted
+  on-chain head and owes the gap back to the oldest pending checkpoint.
 
   A stage that fails is started again after 10 minutes, then after 20, each time from the
   beacon node's answers fetched anew; the third failure in a period leaves that period's
@@ -253,9 +268,79 @@ flowchart TD
   daemon stops hopping and starts or resumes the rotate of P past the boundary instead. Take
   `--owner-hop` off before calling `disableOwnerRotation`. Without `--owner-hop` the daemon
   returns `RotateRequired` on every tick until the rotate lands.
-- **Re-anchor** (`reAnchorCommittee`, `EthBeaconLightClient.sol:496`) is the emergency hatch
-  after the flip: armed only when owner rotation is disabled, period cannot go backwards, never
-  writes execution hashes, counted in `getCommitteeState().reAnchorsApplied`.
+- **Recovery checkpoint:** `reAnchorCheckpoint(committeeCommitment, period, finalizedSlot,
+  finalizedBeaconRoot, executionBlockHash)` atomically installs an owner-verified finalized
+  Ethereum checkpoint and the current committee. Both hashes use Ethereum byte order;
+  `committeeCommitment` is the numeric Poseidon field element. The owner must independently
+  verify that the finalized header, execution hash and current committee belong to the same
+  canonical Ethereum chain; this call trusts that complete tuple and does not verify an SSZ
+  committee proof. The period must equal the wall-clock period, the checkpoint must be at most
+  two hours old and cannot move the finalized head backwards. Equal-slot recovery requires
+  identical roots. It emits `CheckpointReAnchored` (708) and increments `reAnchorsApplied`.
+  The operation is available before and after `disableOwnerRotation`; it does not re-enable
+  routine owner rotation. Committee-only `reAnchorCommittee` / `setCommitteeCommitment`
+  refuse an expired initialized client with 262: after an outage they cannot replace the
+  required complete checkpoint tuple. While trust is active, committee-only resets remain
+  available under their existing owner-rotation rules and clear ancestry authorization.
+
+### Recovery and historical block authentication
+
+Each signing committee expires at `genesis + (period + 1) * 98304 + 7200` (exclusive).
+During its own period it can authenticate new finalized heads; in the next period its
+remaining grace is exactly two hours. There is no future-signer authorization. Clock checks
+use Acki Nacki block time and the configured Ethereum genesis; an unsupported chain is 260.
+The step/rotate proof format and verification keys are unchanged.
+
+`submitUpdate` never registers a root behind the current finalized head. Historical blocks
+must be linked by `submitAncestry` to a root authorized by a valid new step, by
+`reAnchorCheckpoint`, or by an earlier successful ancestry walk from such a root. Every RLP
+parent link is checked with Keccak. A forged intermediate header reverts the whole call.
+At most 33 headers (32 new predecessors) fit in one call, and callers may chain those calls.
+An unproven endpoint is 249; a cached endpoint without this provenance is 262. When trust
+has expired, ancestry also refuses with 259 until recovery. Previously accepted blocks remain
+available for deposit proofs within the existing retention window; expiry does not erase them.
+
+Owner committee resets and upgrades clear ancestry authorization, while retaining the old
+accepted hashes for already proven deposits. After an upgrade install a fresh recovery
+checkpoint before starting a new ancestry walk. A valid advancing step also works if the
+committee retained by migration is eligible at the time of the upgrade. Migration from
+1.8.0 or the earlier 1.8.1 build with code hash `4b383b84…` carries only the latest installed
+committee, which may be the prepared next committee after an early rotation. In that case,
+prepare a verified checkpoint for the current period and install it as part of the upgrade.
+Upgrades from this release preserve the held committee set. Owner
+recovery replaces the ancestry authorization set; old cached endpoints do not acquire it
+merely because they remain in the 14-day window. Ancestry checks the fixed window relative
+to the finalized head, so deposits older than that window require a separate retention decision.
+
+Stop the daemon, independently verify the checkpoint tuple, and write a file containing:
+
+```json
+{
+  "committeeCommitment": "0x<verified Poseidon commitment>",
+  "period": 1500,
+  "finalizedSlot": 12288000,
+  "finalizedBeaconRoot": "0x<verified finalized beacon root>",
+  "executionBlockHash": "0x<verified execution block hash>"
+}
+```
+
+The numbers above illustrate the format; use the current period and a finalized slot no more
+than two hours old. Get the current committee from the same canonical chain; at a period
+boundary it may differ from the finalized header's committee. Check independent full-node
+sources before signing. The command does not discover or independently authenticate that tuple:
+
+```bash
+eth-lc-relayer re-anchor-checkpoint --checkpoint verified.json --state-dir /path/to/state \
+  --an-graphql-url <endpoint> --an-keys-path <owner-keys.json> \
+  --an-light-client <client> --an-sender <sender>
+```
+
+The command needs `live-submit`, refuses an active daemon's state lock, sends the checkpoint,
+and records its committee period without deleting pending work. Restart the daemon with the
+same state directory and an execution RPC that serves the headers of the gap. It adopts the
+new on-chain checkpoint and backfills from it. A request rejected with 262 is rebased to the
+current authorized head; an expired client keeps owed spans until recovery. If the command's
+confirmation is lost, inspect `getTrustState`/`getHead` and retry only after checking the tuple.
 
 ### 3.4 From a checkpoint to a deposit
 
@@ -281,8 +366,8 @@ between adjacent checkpoints, which admits every block of the followed chain.
 header cost **64.68 M** gas through it and costs **4,722** through the `KECCAK256` instruction
 (opcode `0xC7 0x4B`). Measured on a locally built node, compute and action phase both, with the
 client at exactly its `MIN_BALANCE` floor: **748,015** gas for a 5-header span and **1,976,017**
-for a full 33-header span, against the **10 M** per-transaction limit (p20/p21). Both include the
-two anchor hashes the call does before `tvm.accept()`. A span whose far end is not a proven anchor
+for a full 33-header span, against the **10 M** per-transaction limit (p20/p21). Those measurements predate the committee deadline and ancestry-provenance checks.
+The current call hashes its authorized endpoint before `tvm.accept()`; remeasure gas on the target node. A span whose far end is not a proven anchor
 is refused inside that pre-accept credit and costs the light client nothing; one whose *middle* is
 forged still costs it the walk (1,917,462 gas measured), the same exposure `submitUpdate` has
 carried since 1.4.1. The walk goes back from the proven end, so a forged header breaks at the
@@ -336,7 +421,7 @@ that commit rather than the older tree cited at the top of this document.
 Two switches disable routine owner anchor writes and routine owner committee updates.
 They do not revoke either contract's owner key or upgrade authority. The daemon issues
 them after its first accepted `submitUpdate` only when started with `--flip-owner`
-(`src/relayer.rs:335`); `eth-lc-relayer flip-owner` does the same in one shot. Both first check
+(`src/relayer.rs:1629`); `eth-lc-relayer flip-owner` does the same in one shot. Both first check
 that `getLightClient(l1ChainId)` on the bridge is `AN_LIGHT_CLIENT`, for the chain the light client reports, and refuse otherwise.
 The relayer key must be the owner key of both contracts.
 
@@ -380,7 +465,7 @@ chain's recorded light client or L2 verifier, under the proof checks of its curr
 can also install different code with `setLightClientCode` and replace a flipped
 chain's client with `deployLightClient`; changing the stored code alone does not
 replace the writer. The light-client owner retains the logged weak-subjectivity
-recovery `reAnchorCommittee` and can replace its code with `updateCode`.
+recovery `reAnchorCheckpoint` / `reAnchorCommittee` and can replace its code with `updateCode`.
 `disableOwnerRotation` survives that client's normal migration. However, an
 owner who retains `updateCode` can install arbitrary replacement code, including
 code that changes or removes any of these checks. The current implementation
@@ -453,7 +538,7 @@ flowchart LR
 | relayer → Acki Nacki | HTTPS 443 | `/graphql` on the network gateway (`AN_GRAPHQL_URL`); tvm_client sends signed external messages and reads accounts | every submit | `src/an_config.rs:15` |
 | operator → Acki Nacki | HTTPS 443 | `tvm-cli --url <gateway host>` (REST) for deploy, funding, getters | deploy kit | `deploy/shellnet-shadow/lib.sh` |
 | self-hosted Acki Nacki node | TCP 8600 Block Keeper API (`api_addr`), UDP 10000 gossip, UDP 8500 node QUIC, gql-server TCP 3000 (`--listen`) | | | `acki-nacki` repo: `node/src/config/network_config.rs`, `gql-server/src/defaults.rs:4` |
-| relayer host inbound | the address in `ETH_LC_RELAYER_METRICS_ADDR` (`--metrics-addr`), none when unset; 9468 in `docker/compose.yaml` | `GET /metrics`, Prometheus text | each scrape | `src/bin/eth-lc-relayer.rs` |
+| relayer host inbound | the address in `ETH_LC_RELAYER_METRICS_ADDR` for `daemon` and in `ARBITRUM_ANCHORS_METRICS_ADDR` for `arbitrum-anchors` (`--metrics-addr`), none when unset; 9468 and 9469 in `docker/compose.yaml` | `GET /metrics`, Prometheus text (§4.7) | each scrape | `src/bin/eth-lc-relayer.rs` |
 
 Beacon client REST defaults are the clients' documented defaults (Lighthouse and Nimbus 5052,
 Lodestar 9596, Teku 5051, Prysm gateway 3500). Light-client data serving must be enabled on a
@@ -490,7 +575,7 @@ All settings are environment variables read by the `daemon` subcommand (each has
 | `STEP_SRS_PATH` | `kzg_bn254_19.srs` | required | required |
 | `STEP_KEY_DIR` | where the step prover keeps its proving key, `step-key/` next to the SRS when unset. The first proof of a build generates it there and every later one reads it; a key another build generated is replaced | `/data/params/step-key` in the image | |
 | `LIGHT_CLIENT_PARALLEL_PROOFS` | step proofs at once (`--parallel-proofs`, 1 to 16) | 2 | 2 |
-| `ETH_LC_RELAYER_METRICS_ADDR` | where `GET /metrics` is served (`--metrics-addr`), with `eth_lc_relayer_checkpoint_failures_total`; no metrics when unset | `0.0.0.0:9468` in `docker/compose.yaml` | unset |
+| `ETH_LC_RELAYER_METRICS_ADDR` | where `GET /metrics` is served (`--metrics-addr`), with the `eth_lc_relayer_*` metrics of §4.7; no metrics when unset | `0.0.0.0:9468` in `docker/compose.yaml` | unset |
 | `AN_GRAPHQL_URL` | Acki Nacki GraphQL endpoint (HTTPS unless `--allow-insecure-graphql`) | network gateway | shellnet gateway |
 | `AN_KEYS_PATH` | key file; must be the owner key of the light client (and of `USDCBridge` for the flip) | owner key | owner key |
 | `AN_LIGHT_CLIENT`, `AN_SENDER` | light client address as `dapp_id::account_id` (self-rooted deploy: both halves equal) | | |
@@ -539,7 +624,7 @@ Production (`scripts/ursus/eth_lc_shellnet_e2e.md`, `scripts/ursus/flip_deposit_
    `setAcceptedBlockHash` only for the light client's L1.
 
 Shadow (`crates/eth-light-client-relayer/deploy/shellnet-shadow/README.md`): a private light
-client deployed with the kit scripts (`build.sh`, `install-srs.sh`, `compile-contract.sh`,
+client built from the exchange source and deployed with the kit scripts (`build.sh`, `install-srs.sh`, `compile-contract.sh`,
 `deploy-contract.sh`, `status.sh`) instead of step 3, then steps 4 and 5; no `USDCBridge`, unit
 started with `--no-rotate --no-flip-owner --owner-hop`. Nothing it does reaches the bridge.
 
@@ -553,6 +638,49 @@ started with `--no-rotate --no-flip-owner --owner-hop`. Nothing it does reaches 
 | Reaches `finalizeDeposit` | yes | no |
 | Needs tvm-sdk #284 on nodes | yes | no |
 | Purpose | trustless canonicality for deposits | prove the pipeline beacon → proof → opcode → head on a live network |
+
+### 4.7 Metrics
+
+`eth-lc-relayer daemon --metrics-addr <addr>` serves the Prometheus text format at `GET /metrics`.
+Every name, with its type and labels, is in the table at the top of
+`crates/eth-light-client-relayer/src/metrics.rs`; dashboards and alert rules may key on them.
+
+| Question | Metrics |
+|---|---|
+| Does the loop run, and how do its rounds end? | `eth_lc_relayer_ticks_total{outcome}`, `eth_lc_relayer_last_tick_timestamp_seconds`, `eth_lc_relayer_last_successful_tick_timestamp_seconds` |
+| Does the light client keep up with the beacon chain? | `eth_lc_relayer_beacon_finalized_slot`, `eth_lc_relayer_last_finalized_slot`, `eth_lc_relayer_queued_checkpoints`, `eth_lc_relayer_last_committee_period` |
+| Does the beacon node answer? | `eth_lc_relayer_beacon_polls_total{outcome}`, `eth_lc_relayer_missed_checkpoints_total` |
+| What fails, and where? | `eth_lc_relayer_checkpoint_failures_total{stage}`, `eth_lc_relayer_an_calls_total{function,outcome}` |
+| How long do the provers take? | `eth_lc_relayer_step_proof_duration_seconds{outcome}`, `eth_lc_relayer_step_proofs_running`, `eth_lc_relayer_rotate_proof_duration_seconds{outcome}`, `eth_lc_relayer_rotate_running` |
+| Are blocks left without an anchor? | `eth_lc_relayer_owed_spans`, `eth_lc_relayer_ancestry_spans_total{outcome}` |
+
+A round that ends as `proving` counts as a good one: a prover that hangs shows in the queue and
+the head, not in the time of the last good round. Suggested alert rules; the thresholds are
+recommendations, not tested values. Gate each condition except target health with
+`and on(job, instance) (up == 1)`, using the scrape target labels in your deployment.
+
+| Condition | Meaning |
+|---|---|
+| `up == 0` for the daemon's scrape target | the daemon is down or cannot be reached |
+| `changes(eth_lc_relayer_start_timestamp_seconds[30m]) > 2` | the daemon keeps restarting |
+| `time() - (eth_lc_relayer_last_successful_tick_timestamp_seconds or eth_lc_relayer_start_timestamp_seconds) > 900` | no round has ended well for 15 minutes: every one fails, or the loop hangs. The `or` covers a daemon that has had no good round since it started |
+| `changes(eth_lc_relayer_last_finalized_slot[30m]) == 0 and (eth_lc_relayer_last_finalized_slot == eth_lc_relayer_last_finalized_slot offset 30m)` | the light client's head has not moved for half an hour; a checkpoint comes every 6.4 minutes |
+| `eth_lc_relayer_queued_checkpoints > 5` for 15 minutes | checkpoints wait more than half an hour to get on chain |
+| `increase(eth_lc_relayer_beacon_polls_total{outcome="ok"}[10m]) == 0` | the beacon node does not answer; no checkpoint is taken meanwhile, and the rounds still end as `unchanged` |
+| `increase(eth_lc_relayer_ticks_total{outcome="rotate_required"}[15m]) > 0` | the head stands at a period boundary: the rotate did not make it and no owner hop is allowed |
+| `increase(eth_lc_relayer_ancestry_spans_total{outcome="given_up"}[1h]) > 0` | a span was given up: its blocks need the owner's `setAcceptedBlockHash` (§3.4) |
+| `increase(eth_lc_relayer_missed_checkpoints_total[1h]) > 0` | the watcher missed a checkpoint while the daemon ran, or over a stop shorter than the hour; a span closes its blocks |
+| `increase(eth_lc_relayer_step_proof_duration_seconds_count{outcome="failed"}[1h]) > 2` | the step prover keeps failing |
+
+Every counter is there at zero from the start, so `increase()` sees the first event of a kind.
+The exception is an event counted before the first scrape after a start: the checkpoints missed
+over a long stop are in `eth_lc_relayer_missed_checkpoints_total` when it is first read, and are
+no increase.
+
+`eth-lc-relayer arbitrum-anchors` has its own `--metrics-addr` (`ARBITRUM_ANCHORS_METRICS_ADDR`)
+and its own names, `arbitrum_anchors_*`, in `src/arbitrum_metrics.rs` next to the daemon's; its
+alert rules are in the deposit relayer's runbook
+([§9](../crates/deposit-relayer-daemon/docs/operator_runbook.md#9-deposits-from-an-arbitrum-chain-arbitrum-anchors)).
 
 ## 5. Operating numbers
 
@@ -575,7 +703,8 @@ Measured on a 48-thread host with the shadow deployment against Sepolia (Septemb
   `executionBlockHash`, `committeeCommitment`, `updatesApplied`; `getCommitteeState()`
   returns the committee, **`prevCommittee`**, period, `ownerRotationEnabled`, `reAnchorsApplied` —
   five values, with `prevCommittee` second, so read them by name and not by position. The period
-  is the last rotate proof's, which the circuit binds to its attested slot.
+  is the last rotate proof's, which the circuit binds to its attested slot. `getCommittees()`
+  (1.8.0) returns every committee held, by the period it serves.
 - Roots come back in the contract's encoding: `(hi << 128) | lo` over little-endian 16-byte
   halves. For `executionBlockHash` that is the *stored* key, not the word `finalizeDeposit`
   looks up: the bridge holds the Ethereum-order hash (§3.4). Byte-reverse each half of a `getHead` root to get the
@@ -595,7 +724,7 @@ Measured on a 48-thread host with the shadow deployment against Sepolia (Septemb
   up` (ERROR) names blocks that need the owner. From `arbitrum-anchors`: `submitAncestry sent
   for the assertion's parent-chain block`.
 - The state file is pinned to the first `genesis_validators_root` it sees
-  (`src/watcher.rs:64`); pointing a daemon at another network fails instead of mixing heads.
+  (`src/watcher.rs:65`); pointing a daemon at another network fails instead of mixing heads.
 
 ## 7. Known limits
 

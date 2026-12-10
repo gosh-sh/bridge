@@ -15,16 +15,17 @@ accepted.
 
 ## The current deployment
 
-Arbitrum Sepolia ↔ shellnet, deployed from tag `v0.9.0`.
+Arbitrum Sepolia ↔ shellnet, deployed from tag `v0.10.0`.
 The CLI, relayers and web form take their addresses from configuration.
 
 ### Arbitrum Sepolia (chain id 421614)
 
 | | |
 |---|---|
-| `AckiNackiBridge` | `0xaf413BC4BFeb55b5dd31dD48D7AD75EC47A21aDe` |
-| deployment block | `328488622` |
+| `AckiNackiBridge` | `0xBD444F65E30A85bCd13cc4f6331Efe3BD242CD55` |
+| deployment block | `334946818` |
 | USDC | `0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d` |
+| NACKL | `0x7D99F653f7fbe63D685ab4DfdC935Efa2dA8A318` |
 | AAVE V3 pool | `0xBfC91D59fdAA134A4ED45f7B584cAf96D7792Eff` |
 | aUSDC | `0x460b97BD498E1157530AEb3086301d5225b91216` |
 
@@ -33,17 +34,17 @@ The CLI, relayers and web form take their addresses from configuration.
 | | |
 |---|---|
 | `eccBridge` | `0:1a1a…1a1a` |
-| version | `1.17.0`, code hash `c25d1ac0…` |
-| Arbitrum block verifier (421614, parent chain Sepolia) | `0:f1def367fa6bc245589bfa7bcf54937f5c926624d29e59e19826ee9033f14108` |
-| Sepolia beacon light client | `0:9121fc37c8ac55a4fc42a73bccaf725cb0d87b9a8c7dfbc6dd2be7d1690d8462` |
+| version | `1.19.0`, code hash `46def3aa…` |
+| Arbitrum block verifier (421614, parent chain Sepolia) | `0:0e0f4d3ce743d49237ff25dc91a58a6f9f1a9515e5bf9da17b1e246da08b1f33` |
+| Sepolia beacon light client | `0:fa76bee8d253174e8412d8f6bc14fd51363014ca806878021c3c6b61483f37f3` |
 | GraphQL | `https://shellnet.ackinacki.org/graphql` |
 
 ### What to set
 
 ```bash
-BRIDGE_ADDRESS=0xaf413BC4BFeb55b5dd31dD48D7AD75EC47A21aDe
-BRIDGE_DEPLOY_BLOCK=328488622
-FROM_BLOCK=328488622
+BRIDGE_ADDRESS=0xBD444F65E30A85bCd13cc4f6331Efe3BD242CD55
+BRIDGE_DEPLOY_BLOCK=334946818
+FROM_BLOCK=334946818
 RPC_URL=https://arbitrum-sepolia-rpc.publicnode.com
 ```
 
@@ -63,9 +64,12 @@ header, the receipt-trie path to the deposit transaction's receipt and the log's
 hashes the header with the VM's keccak, requires the hash to be a block hash accepted for that chain
 id (anchored by the owner, the Ethereum light client or the Arbitrum block verifier), proves the
 receipt against the header's receipts root, and reads every deposit field out of the log, which must
-be a `Deposit` event emitted by a trusted EVM bridge. Then it mints.
-Each transfer is capped at 50 USDC, and the outstanding principal at 10,000 USDC
-per L1 chain.
+be a `Deposit` event emitted by a trusted EVM bridge. Then it mints. A receipt whose check costs
+more than the 500,000 gas an external message may spend is finalized by a message from the operator's
+wallet instead (`deposit-relayer`, `crates/deposit-relayer-daemon/docs/operator_runbook.md`).
+There is no per-transfer limit; an amount only has to fit `uint64`. The owner sets
+the USDC TVL cap of each EVM bridge (`tvlCap`) and a rolling 24-hour withdrawal
+limit per token on both sides.
 
 **Acki Nacki → Ethereum (state attestation + payout).** Three permissionless entrypoints:
 
@@ -129,7 +133,7 @@ Every component and the interface each connection goes through, with its call si
 | `contracts/ethereum/src/` | The bridge, four verifier adapters, the SHPLONK shim, oracles. Solidity 0.8.19, Foundry. |
 | `contracts/ethereum/verifiers/` | Production SHPLONK Yul **creation bytecode** (`.bin`) per circuit, the generated Solidity source (`.sol`) it compiles from, and reference calldata. The `.bin` is what deploys; the `.sol` is what `aggregate-proof` self-checks a proof against. |
 | `contracts/ethereum/script/` | Deploy scripts; `ShplonkDeployLib.sol` wires `.bin` → shim → typed adapter. |
-| `crates/deposit-receipt/` | Builds the `finalizeDeposit` arguments for one deposit from an EVM RPC (block header, receipt-trie proof, log index), checking them the way the AN bridge will. |
+| `crates/deposit-receipt/` | Builds the `finalizeDeposit` arguments for one deposit from an EVM RPC (block header, receipt-trie proof, log index), checking them the way the AN bridge will (`DepositWitness::verify`), and estimating the gas the AN bridge needs to check them, which decides whether an external message or the operator's wallet sends them. |
 | `crates/deposit-relayer-daemon/` | Watches the `Deposit` log, builds the receipt proof, submits `finalizeDeposit` on AN. |
 | `crates/deposit-chain-ids/` | The single allowlist of deposit source chains, shared by the relayer and the CLI. |
 | `crates/bridge-prover-libraries/` | AN-side prover: block-id tree, bridge state, live driver, Circuit-4 event witness. Standalone workspace. |

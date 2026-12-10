@@ -6,30 +6,52 @@
 # mounts listed here and no docker socket; the verbs and their arguments are fixed here,
 # never taken from the PR.
 #
-#   ping
-#   clean                       remove every earlier deployment: containers, docker networks,
-#                               work directories. Run logs stay (run-logs/)
+#   ping                        answers "pong <time> networks": a dispatcher that knows the
+#                               local networks i0..i5 (a pull request checks it before `clean`)
+#   heartbeat <run>             the run is alive: its runner calls this every two minutes, and a
+#                               run silent for half an hour is removed by the next `clean`
+#   clean [<net>]               remove the earlier deployments of one local network: its runs'
+#                               containers, docker networks and work directories (without <net>:
+#                               the runs named without one, from a branch from before the local
+#                               networks i0..i5), and those of any network's dead run: silent
+#                               for half an hour (no `heartbeat`), or, for a run that never
+#                               sent one (a branch from before the networks), started over six
+#                               hours ago, past the pipeline's 320-minute timeout; then the
+#                               service images of commits no run has used for a day, or beyond
+#                               the twelve used last, that no container uses. Run logs stay
 #   build <sha>                 fetch the commit, build its docker/Dockerfile: the binaries as
-#                               files (/bin-ci) and the service images; forge build (build.sh)
-#   net-up <run> <sha>          docker network ci-<run> and the proxies nginx0, node0..4
+#                               files (/bin-ci) and the service images; forge build (build.sh).
+#                               One docker build at a time on this host
+#   net-up <run> <sha>          docker network ci-<run> and the proxies nginx0, qhistory, node0..4;
+#                               "busy" (exit 75, nothing started) while MAX_RUNS other numbered
+#                               runs are up here: the runner asks again until one ends
 #   job <run> <sha> <name> [K=V ...]   start tests/e2e/local-net/prover-host/jobs/<name>.sh
 #                               detached; its input (a key, a BK set) arrives on stdin, never
 #                               as an argument, and is mounted read-only as /run/input. Its
 #                               output goes to run-logs/<run>/<name>.log
-#   wait <run> <name> <secs>    block until the job exits; prints its exit code or "timeout"
+#   wait <run> <name> <secs>    block until the job exits; prints its exit code, "timeout", or
+#                               125 when its container is gone (taken down, or removed by a clean)
 #   log <run> <name> [lines]    the tail of a job's log (also after the run is down)
 #   put-log <run> <name>        append stdin to run-logs/<run>/<name>.log (the runner's own logs)
 #   get <run> <file>            print a file the jobs wrote under runs/<run>/out/
 #   down <run>                  stop the run's containers and remove its network; its work
-#                               directory goes at the next clean, its logs stay
+#                               directory goes at its network's next clean (or any clean, once
+#                               the run is dead), its logs stay
 #
-# A run is named arbitrum-e2e-<UTC timestamp>, e.g. arbitrum-e2e-20261025T213000Z: its work
-# directory is runs/<run>/ and its logs run-logs/<run>/, an external volume every job mounts
-# as /logs, so they outlive the containers and the next run's clean.
+# A run is named arbitrum-e2e-<net>-<UTC timestamp>, e.g. arbitrum-e2e-i3-20261025T213000Z,
+# where <net> is the local network it runs against, i0..i5 (tests/e2e/local-net/README.md):
+# runs against different networks run here side by side. Its work directory is runs/<run>/ and
+# its logs run-logs/<run>/, an external volume every job mounts as /logs, so they outlive the
+# containers and the next clean. A name without <net> (arbitrum-e2e-<timestamp>) is a branch
+# from before the networks were numbered: it keeps the ports below that carry no number.
 #
-# The proxies give the jobs the local network under its own names: nginx0:80 and
-# nodeN:8600 forward to 127.0.0.1:28080 and 127.0.0.1:2860N, the ports the runner's
-# `ssh -R` tunnel opens here (permitlisten in authorized_keys).
+# The proxies give the jobs the local network under its own names: nginx0:80, qhistory:80 and
+# nodeN:8600 forward to the ports the runner's `ssh -R` tunnel opens on 127.0.0.1 here
+# (permitlisten in authorized_keys), seven for each network: 28100 + 10*k for network ik's
+# nginx0, the next one for its qhistory, the five after that for node0..4 (i3: 28130-28136).
+# A run without <net>: 28080, 28081 and 28600-28604. qhistory is the local network's second
+# GraphQL server, which has the block manager's history proofs store and an empty main
+# database. prover-host/permitlisten.sh prints the authorized_keys options for all of them.
 set -euo pipefail
 # The CI directory: this file sits in its bin/.
 CI=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
@@ -45,6 +67,26 @@ SOCAT_IMAGE=alpine/socat:1.8.0.1
 LIMITS_LARGE=(--memory 40g --memory-swap 40g --cpus 12 --pids-limit 4096)
 LIMITS_PROVER=(--memory 64g --memory-swap 64g --cpus 32 --pids-limit 4096)
 LIMITS_SMALL=(--memory 8g --memory-swap 8g --cpus 4 --pids-limit 1024)
+# The host also runs the bridge's own services, whose provers have deadlines of their own. A
+# container this dispatcher starts weighs about a tenth of a default one when the cores run short
+# (256 shares are cpu.weight 10 on cgroup v2, against 100 for a container that sets none), so
+# runs side by side slow each other down before they slow those, and is the first the kernel
+# kills when memory runs out (memory is capped per container, not across runs). `docker build`
+# itself runs in the daemon at the default weight, uncapped: one at a time (the build lock below).
+LOW_PRIORITY=(--cpu-shares 256 --oom-score-adj 1000)
+# A run is dead once its runner has been silent this long (`heartbeat`). A run that never sent a
+# heartbeat (a branch from before them) is dead once it started longer ago than STALE_SECS: the
+# pipeline's timeout, 320 minutes in the repository's Woodpecker settings, ends every live run
+# before; raise this with that setting.
+HEARTBEAT_DEAD_SECS=1800
+STALE_SECS=21600
+# The service images of the commits used last are kept for runs that reuse them (`build` finds
+# them built already): those used within a day, and at most this many.
+KEEP_COMMITS=12
+# Runs with a network number this host takes at once. Three side by side were measured on
+# 2026-12-08: all green, but proofs 2.3-3 times slower and the light-client step proofs, of the
+# runs and of the bridge services here, up to ~330 s of the 384 s epoch they must fit in.
+MAX_RUNS=3
 limits() {
   case "$1" in
     build) echo large ;;
@@ -58,7 +100,36 @@ mkdir -p "$CI/logs" "$CI/run-logs" "$CI/runs"
 printf '%s %s\n' "$(date -u +%FT%TZ)" "${argv[*]:-}" >>"$CI/logs/ci-entry.log"
 
 die() { echo "ci-entry: $*" >&2; exit 64; }
-run_id() { [[ ${1:-} =~ ^arbitrum-e2e-[0-9]{8}T[0-9]{6}Z$ ]] || die "bad run name (arbitrum-e2e-YYYYMMDDTHHMMSSZ)"; echo "$1"; }
+run_id() { [[ ${1:-} =~ ^arbitrum-e2e-(i[0-5]-)?[0-9]{8}T[0-9]{6}Z$ ]] || die "bad run name (arbitrum-e2e-[i0..i5-]YYYYMMDDTHHMMSSZ)"; echo "$1"; }
+net() { [[ ${1:-} =~ ^i[0-5]$ ]] || die "bad local network (i0..i5)"; echo "$1"; }
+# The network of a run name: i0..i5, or nothing for a run named without one.
+net_of() { [[ $1 =~ ^arbitrum-e2e-(i[0-5])- ]] && echo "${BASH_REMATCH[1]}" || true; }
+# When a run started: the timestamp in its name, or in a docker name or directory made from it.
+run_epoch() {
+  [[ $1 =~ arbitrum-e2e-(i[0-5]-)?([0-9]{4})([0-9]{2})([0-9]{2})[tT]([0-9]{2})([0-9]{2})([0-9]{2})[zZ] ]] || return 1
+  date -u -d "${BASH_REMATCH[2]}-${BASH_REMATCH[3]}-${BASH_REMATCH[4]} ${BASH_REMATCH[5]}:${BASH_REMATCH[6]}:${BASH_REMATCH[7]}" +%s
+}
+# The run a docker name or directory belongs to, in lower case: the key of its heartbeat file.
+run_key() {
+  [[ $1 =~ arbitrum-e2e-(i[0-5]-)?[0-9]{8}[tT][0-9]{6}[zZ] ]] || return 1
+  tr 'A-Z' 'a-z' <<<"${BASH_REMATCH[0]}"
+}
+stale() {
+  local k t now; now=$(date -u +%s)
+  k=$(run_key "$1") || return 1
+  if [ -f "$CI/heartbeats/$k" ]; then
+    [ $((now - $(stat -c %Y "$CI/heartbeats/$k"))) -gt "$HEARTBEAT_DEAD_SECS" ]
+  else
+    t=$(run_epoch "$1") || return 1
+    [ $((now - t)) -gt "$STALE_SECS" ]
+  fi
+}
+# The tunnel ports of a network on 127.0.0.1: nginx0, qhistory, node0..4.
+ports() {
+  if [ -z "$1" ]; then echo 28080 28081 28600 28601 28602 28603 28604; return; fi
+  local b=$((28100 + 10 * ${1#i}))
+  echo "$b" $((b + 1)) $((b + 2)) $((b + 3)) $((b + 4)) $((b + 5)) $((b + 6))
+}
 # Docker names: the run name in lower case.
 dname() { tr 'A-Z' 'a-z' <<<"$1"; }
 sha() { [[ ${1:-} =~ ^[0-9a-f]{40}$ ]] || die "bad commit"; echo "$1"; }
@@ -78,47 +149,123 @@ checkout() { # <sha> -> $CI/build/<sha>/src
 gateway() { docker network inspect "ci-$1" -f '{{(index .IPAM.Config 0).Gateway}}'; }
 
 case "$verb" in
-  ping) echo "pong $(date -u +%FT%TZ)" ;;
+  ping) echo "pong $(date -u +%FT%TZ) networks" ;;
+
+  heartbeat)
+    r=$(run_id "${argv[1]:-}")
+    mkdir -p "$CI/heartbeats" && touch "$CI/heartbeats/$(dname "$r")" ;;
 
   clean)
-    containers=$(docker ps -aq --filter 'name=^ci-arbitrum-e2e-' | wc -l)
-    docker ps -aq --filter 'name=^ci-arbitrum-e2e-' | xargs -r docker rm -f >/dev/null
-    networks=$(docker network ls -q --filter 'name=^ci-arbitrum-e2e-' | wc -l)
-    docker network ls -q --filter 'name=^ci-arbitrum-e2e-' | xargs -r docker network rm >/dev/null
-    runs=$(find "$CI/runs" -mindepth 1 -maxdepth 1 | wc -l)
-    find "$CI/runs" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
-    # The service images of earlier commits (ci-<name>:<sha>); the build
-    # cache that made them stays in BuildKit's cache mounts.
-    images=$(docker images -q --filter 'reference=ci-*' | sort -u | wc -l)
-    docker images -q --filter 'reference=ci-*' | sort -u | xargs -r docker rmi -f >/dev/null 2>&1 || true
-    echo "removed containers=$containers networks=$networks run-dirs=$runs images=$images; kept run-logs=$(find "$CI/run-logs" -mindepth 1 -maxdepth 1 -type d | wc -l)" ;;
+    # One clean at a time: two networks' runs starting together would otherwise race to remove
+    # the same stale run, and one of them would find it still there on its second clean.
+    exec 6>"$CI/clean.lock"
+    flock -w 600 6 || die "another clean has held its lock for 10 minutes"
+    # One network's runs, and any network's stale ones: the other networks' live runs go on beside
+    # it. Docker names are in lower case; a run named without a network has a digit right after
+    # the prefix.
+    if [ -n "${argv[1]:-}" ]; then k=$(net "${argv[1]}"); pat="arbitrum-e2e-$k-"; else pat="arbitrum-e2e-[0-9]"; fi
+    # Counted apart: this network's own (what a run's second clean asserts to be zero) and other
+    # networks' dead runs, which may turn dead between a run's two cleans.
+    own() { [[ $1 =~ ^(ci-)?$pat ]]; }
+    containers=0 networks=0 runs=0 dead=0
+    for c in $(docker ps -a --filter 'name=^ci-arbitrum-e2e-' --format '{{.Names}}'); do
+      if own "$c"; then docker rm -f "$c" >/dev/null && containers=$((containers + 1))
+      elif stale "$c"; then docker rm -f "$c" >/dev/null && dead=$((dead + 1)); fi
+    done
+    for n in $(docker network ls --filter 'name=^ci-arbitrum-e2e-' --format '{{.Name}}'); do
+      if own "$n"; then docker network rm "$n" >/dev/null && networks=$((networks + 1))
+      elif stale "$n"; then docker network rm "$n" >/dev/null && dead=$((dead + 1)); fi
+    done
+    for d in "$CI"/runs/arbitrum-e2e-*; do
+      [ -e "$d" ] || continue
+      if own "${d##*/}"; then rm -rf "$d" && runs=$((runs + 1))
+      elif stale "${d##*/}"; then rm -rf "$d" && dead=$((dead + 1)); fi
+    done
+    find "$CI/heartbeats" -type f -mtime +7 -delete 2>/dev/null || true
+    # The service images (ci-<name>:<sha>) of commits no run has used for a day, or beyond the
+    # KEEP_COMMITS used last. `build` and `job` mark a commit used (build/<sha>/last-used), so a
+    # run that found its commit built already keeps its images until its services start; `docker
+    # rmi` without -f refuses an image a container uses. The build cache that made them stays in
+    # BuildKit's cache mounts.
+    images=0 rank=0 now=$(date +%s)
+    while read -r used s; do
+      [ -n "${s:-}" ] || continue
+      rank=$((rank + 1))
+      if [ $((now - used)) -gt 86400 ] || [ "$rank" -gt "$KEEP_COMMITS" ]; then
+        for i in $(docker images --filter "reference=ci-*:$s" --format '{{.Repository}}:{{.Tag}}'); do
+          docker rmi "$i" >/dev/null 2>&1 && images=$((images + 1))
+        done
+      fi
+    done < <(for s in $(docker images --filter 'reference=ci-*' --format '{{.Tag}}' | sort -u); do
+      echo "$(stat -c %Y "$CI/build/$s/last-used" 2>/dev/null || echo 0) $s"
+    done | sort -rn)
+    echo "removed containers=$containers networks=$networks run-dirs=$runs images=$images; of dead runs of other networks: $dead; kept run-logs=$(find "$CI/run-logs" -mindepth 1 -maxdepth 1 -type d | wc -l)" ;;
 
   build)
     s=$(sha "${argv[1]:-}"); b=$CI/build/$s
     # One build per commit at a time: a second caller waits for the first and reuses it.
-    mkdir -p "$CI/build" && exec 8>"$CI/build/$s.lock" && flock 8
+    mkdir -p "$CI/build" && exec 8>"$CI/build/$s.lock"
+    flock -w 3600 8 || die "the build of $s has held its lock for an hour"
     checkout "$s"
     mkdir -p "$b/out" "$CI/cache"
-    if [ -f "$b/out/.complete" ]; then echo "built already: $s"; exit 0; fi
+    # `clean` removes the images of commits no run has used for a day and leaves the files: such
+    # a commit run again has to build its images again. Built means both. The mark below keeps
+    # this commit's images from `clean` until this run's services start (`job` marks it again);
+    # the mark and the check happen while no clean runs (its lock, shared here).
+    exec 5>"$CI/clean.lock"
+    flock -s -w 600 5 || die "a clean has held its lock for 10 minutes"
+    touch "$b/last-used"
+    built=true
+    [ -f "$b/out/.complete" ] || built=false
+    for t in bridge-relayer bridge-eth-lc-relayer bridge-deposit-relayer; do
+      docker image inspect "ci-$t:$s" >/dev/null 2>&1 || built=false
+    done
+    exec 5>&-
+    if $built; then echo "built already: $s"; exit 0; fi
+    # Runs on other networks may build other commits: one docker build at a time, each with
+    # the host's cores to itself (the build is not capped like the jobs). Every stage of a build
+    # that hangs is ended (-k: killed a minute after the TERM), so the next one does not wait
+    # for ever: 50 minutes for the binaries, 30 for each image and for forge.
+    exec 7>"$CI/build/.docker-build.lock"
+    flock -w 5400 7 || die "other commits' builds have held the build lock for 90 minutes"
+    rm -f "$b/out/.complete"
     # One build of the commit's docker/Dockerfile: every binary as plain files (/bin-ci,
     # for the one-shot jobs and the CLI) and the three service images the service jobs run
     # from, so the e2e exercises what a host deploys. BuildKit's cache mounts keep the
     # cargo registry and the target directories between commits.
     build_args=(--build-arg "SOURCE_COMMIT=$s" --build-arg CLI_FEATURES=ackinacki-bridge/dev-unfixed-bridge)
-    DOCKER_BUILDKIT=1 docker build -f "$b/src/docker/Dockerfile" --target tools "${build_args[@]}" \
+    DOCKER_BUILDKIT=1 timeout -k 60 3000 docker build -f "$b/src/docker/Dockerfile" --target tools "${build_args[@]}" \
       --output "type=local,dest=$b/out" "$b/src"
     for t in bridge-relayer bridge-eth-lc-relayer bridge-deposit-relayer; do
-      DOCKER_BUILDKIT=1 docker build -f "$b/src/docker/Dockerfile" --target "$t" "${build_args[@]}" \
+      DOCKER_BUILDKIT=1 timeout -k 60 1800 docker build -f "$b/src/docker/Dockerfile" --target "$t" "${build_args[@]}" \
         -t "ci-$t:$s" "$b/src"
     done
     # The EVM contracts for deploy.sh (forge build with the forge the image build fetched).
-    docker run --rm --name "ci-build-${s:0:12}" "${LIMITS_LARGE[@]}" -u "$(id -u):$(id -g)" -e HOME=/cache \
+    # --init: bash as the container's PID 1 would ignore the TERM a timeout sends. Killing the
+    # client may still leave the container: it is removed before the lock is let go.
+    trap 'docker rm -f "ci-build-${s:0:12}" >/dev/null 2>&1 || true' EXIT
+    timeout -k 60 1800 docker run --rm --init --name "ci-build-${s:0:12}" "${LIMITS_LARGE[@]}" "${LOW_PRIORITY[@]}" -u "$(id -u):$(id -g)" -e HOME=/cache \
       -v "$b/src:/src:ro" -v "$CI/cache:/cache" -v "$b/out:/out" \
       "$RUST_IMAGE" bash /src/tests/e2e/local-net/prover-host/build.sh
     touch "$b/out/.complete" ;;
 
   net-up)
     r=$(run_id "${argv[1]:-}"); s=$(sha "${argv[2]:-}"); d=$(dname "$r")
+    # At most MAX_RUNS numbered runs at once: counted by their docker networks (from net-up to
+    # down), dead ones left out; under a lock, so that two runs cannot both take the last place.
+    # A run named without a network (a branch from before them) is not held back.
+    if [ -n "$(net_of "$r")" ]; then
+      exec 4>"$CI/net-up.lock"
+      flock -w 300 4 || die "another net-up has held its lock for 5 minutes"
+      up=0
+      for n in $(docker network ls --filter 'name=^ci-arbitrum-e2e-' --format '{{.Name}}'); do
+        [ "$n" = "ci-$d" ] && continue
+        stale "$n" || up=$((up + 1))
+      done
+      if [ "$up" -ge "$MAX_RUNS" ]; then echo "busy: $up runs are up on this host, at most $MAX_RUNS at once"; exit 75; fi
+    fi
+    read -r p_nginx p_qhistory p_node0 p_node1 p_node2 p_node3 p_node4 <<<"$(ports "$(net_of "$r")")"
+    p_nodes=("$p_node0" "$p_node1" "$p_node2" "$p_node3" "$p_node4")
     checkout "$s"
     mkdir -p "$CI/runs/$r/out" "$CI/runs/$r/work" "$CI/run-logs/$r"
     docker network inspect "ci-$d" >/dev/null 2>&1 || docker network create "ci-$d" >/dev/null
@@ -126,23 +273,28 @@ case "$verb" in
     # Host side: the tunnel ends on 127.0.0.1, which the bridge network cannot reach;
     # this one re-listens on the network's gateway address only.
     docker rm -f "ci-$d-gw" >/dev/null 2>&1 || true
-    fwd="socat TCP-LISTEN:28080,bind=$gw,fork,reuseaddr TCP:127.0.0.1:28080 &"
-    for n in 0 1 2 3 4; do fwd+=" socat TCP-LISTEN:2860$n,bind=$gw,fork,reuseaddr TCP:127.0.0.1:2860$n &"; done
-    docker run -d --name "ci-$d-gw" --network host --entrypoint sh "$SOCAT_IMAGE" -c "$fwd wait" >/dev/null
+    fwd="socat TCP-LISTEN:$p_nginx,bind=$gw,fork,reuseaddr TCP:127.0.0.1:$p_nginx &"
+    fwd+=" socat TCP-LISTEN:$p_qhistory,bind=$gw,fork,reuseaddr TCP:127.0.0.1:$p_qhistory &"
+    for p in "${p_nodes[@]}"; do fwd+=" socat TCP-LISTEN:$p,bind=$gw,fork,reuseaddr TCP:127.0.0.1:$p &"; done
+    docker run -d --name "ci-$d-gw" "${LOW_PRIORITY[@]}" --network host --entrypoint sh "$SOCAT_IMAGE" -c "$fwd wait" >/dev/null
     # Network side: the names and ports the AN client expects.
     docker rm -f "ci-$d-nginx0" >/dev/null 2>&1 || true
-    docker run -d --name "ci-$d-nginx0" --network "ci-$d" --network-alias nginx0 "$SOCAT_IMAGE" \
-      TCP-LISTEN:80,fork,reuseaddr "TCP:$gw:28080" >/dev/null
+    docker run -d --name "ci-$d-nginx0" "${LOW_PRIORITY[@]}" --network "ci-$d" --network-alias nginx0 "$SOCAT_IMAGE" \
+      TCP-LISTEN:80,fork,reuseaddr "TCP:$gw:$p_nginx" >/dev/null
+    docker rm -f "ci-$d-qhistory" >/dev/null 2>&1 || true
+    docker run -d --name "ci-$d-qhistory" "${LOW_PRIORITY[@]}" --network "ci-$d" --network-alias qhistory "$SOCAT_IMAGE" \
+      TCP-LISTEN:80,fork,reuseaddr "TCP:$gw:$p_qhistory" >/dev/null
     for n in 0 1 2 3 4; do
       docker rm -f "ci-$d-node$n" >/dev/null 2>&1 || true
-      docker run -d --name "ci-$d-node$n" --network "ci-$d" --network-alias "node$n" "$SOCAT_IMAGE" \
-        TCP-LISTEN:8600,fork,reuseaddr "TCP:$gw:2860$n" >/dev/null
+      docker run -d --name "ci-$d-node$n" "${LOW_PRIORITY[@]}" --network "ci-$d" --network-alias "node$n" "$SOCAT_IMAGE" \
+        TCP-LISTEN:8600,fork,reuseaddr "TCP:$gw:${p_nodes[$n]}" >/dev/null
     done
-    echo "network ci-$d up (gateway $gw)" ;;
+    echo "network ci-$d up (gateway $gw, tunnel ports $p_nginx $p_qhistory ${p_nodes[*]})" ;;
 
   job)
     r=$(run_id "${argv[1]:-}"); s=$(sha "${argv[2]:-}"); n=$(name "${argv[3]:-}"); d=$(dname "$r")
     [ -f "$CI/build/$s/out/.complete" ] || die "commit $s is not built"
+    touch "$CI/build/$s/last-used"
     w=$CI/runs/$r; mkdir -p "$w/out" "$w/work" "$CI/run-logs/$r"
     (umask 077; cat >"$w/input-$n")
     envs=()
@@ -165,7 +317,7 @@ case "$verb" in
       prover) lim=("${LIMITS_PROVER[@]}") ;;
       *) lim=("${LIMITS_SMALL[@]}") ;;
     esac
-    docker run -d --name "ci-$d-$n" "${lim[@]}" --network "ci-$d" -u "$(id -u):$(id -g)" -e HOME=/work \
+    docker run -d --name "ci-$d-$n" "${lim[@]}" "${LOW_PRIORITY[@]}" --network "ci-$d" -u "$(id -u):$(id -g)" -e HOME=/work \
       -e RUN_ID="$r" -e COMMIT="$s" -e JOB="$n" "${envs[@]}" \
       -v "$CI/build/$s/src:/src:ro" -v "$CI/build/$s/out:/bin-ci:ro" \
       -v "$CI/params:/params" -v "$CI/cache:/cache" \
@@ -177,6 +329,8 @@ case "$verb" in
   wait)
     r=$(run_id "${argv[1]:-}"); n=$(name "${argv[2]:-}"); t=${argv[3]:-600}; d=$(dname "$r")
     [[ $t =~ ^[0-9]{1,5}$ ]] || die "bad timeout"
+    # A job whose container is gone (removed by `down` or a `clean`) is no job still running.
+    docker container inspect "ci-$d-$n" >/dev/null 2>&1 || { echo 125; exit 125; }
     timeout "$t" docker wait "ci-$d-$n" || { echo "timeout"; exit 124; } ;;
 
   log)

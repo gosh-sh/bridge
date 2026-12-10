@@ -30,10 +30,16 @@ from helper.bridge_e2e import (
 def deploy_multisig(tracer, gql, *, work_dir: str, msig_key_path: str,
                     usdc_bridge_key_path: str, is_shellnet: bool,
                     verbose_faucet: bool = False, mint_bridged: bool = False,
-                    mint: bool = True):
+                    mint: bool = True, tvc_path: str = f"{MSIG_TVC_STEM}.tvc",
+                    abi_path: str = MSIG_ABI, extra_constructor: dict | None = None):
     """Genaddr → fund → deployx → top-up → mint. Returns `(msig_address, msig_abi_copy)`.
 
     `mint=False` stops before the mint: the USDC comes from a deposit instead.
+
+    `tvc_path` and `abi_path` name another multisig contract to deploy, and
+    `extra_constructor` the constructor parameters it takes on top of the
+    custodians: `UpdateCustodianMultisigWallet_v2` wants `minBalance` and
+    `targetBalance`.
 
     `mint_bridged=True` mints through `mintAndSendBridged` instead of
     `mintAndSend` (see `mint_usdc`). Only the withdraw-only test on a fresh
@@ -48,9 +54,11 @@ def deploy_multisig(tracer, gql, *, work_dir: str, msig_key_path: str,
 
     deploy_dir = os.path.join(work_dir, "msig_deploy")
     os.makedirs(deploy_dir, exist_ok=True)
-    msig_tvc_copy = os.path.join(deploy_dir, "UpdateCustodianMultisigWallet")
-    shutil.copy(f"{MSIG_TVC_STEM}.tvc", f"{msig_tvc_copy}.tvc")
-    shutil.copy(MSIG_ABI, f"{msig_tvc_copy}.abi.json")
+    # genaddr writes the key into the .tvc it is given: it gets a copy, under the contract's name.
+    contract_name = os.path.basename(tvc_path).removesuffix(".tvc")
+    msig_tvc_copy = os.path.join(deploy_dir, contract_name)
+    shutil.copy(tvc_path, f"{msig_tvc_copy}.tvc")
+    shutil.copy(abi_path, f"{msig_tvc_copy}.abi.json")
     msig_abi_copy = f"{msig_tvc_copy}.abi.json"
 
     if os.path.exists(msig_key_path):
@@ -111,6 +119,7 @@ def deploy_multisig(tracer, gql, *, work_dir: str, msig_key_path: str,
         "reqConfirms":     1,
         "reqConfirmsData": 1,
         "value":           100_000_000,
+        **(extra_constructor or {}),
     }
     common.execute_cli_cmd(
         f"deployx --abi {msig_abi_copy} --keys {msig_key_path} "

@@ -6,11 +6,14 @@
 //! resubmitting everything from `depositId = 0`:
 //!
 //! - `last_processed_deposit_id` is the high-water mark of deposits that are
-//!   done (finalized, parked, or unprovable).
+//!   done (finalized, parked, or unprovable) or set aside until a wallet can
+//!   send them (`wallet_deposit_ids`).
 //! - `outstanding_deposits` is the sparse set of ids waiting for an anchor, a
 //!   pending submission, or a retry after failure. Each entry has its own
 //!   attempt count and `retry_after_unix`. A stuck deposit stays there and
-//!   retries on its own schedule; it does not block a later id.
+//!   retries on its own schedule; it does not block a later id. It also holds
+//!   the entries of deposits with wallet sends, which carry the per-deposit
+//!   send count; an entry whose id is in `wallet_deposit_ids` is not retried.
 //! - `last_attempt_deposit_id` records the most recent attempt regardless of
 //!   outcome.
 //! - `attempts_since_progress` mirrors the attempt count of the last failed
@@ -25,6 +28,7 @@
 //! from sharing one state file.
 
 use std::{
+    collections::HashSet,
     fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -92,6 +96,75 @@ pub struct OutstandingDeposit {
     /// Receipt-local log index, with `tx_hash`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_index: Option<u64>,
+    /// Sends from the operator's wallet made for this deposit, each counted
+    /// however it ended. Kept while the deposit waits in `wallet_deposit_ids`,
+    /// so a requeue does not reset it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub wallet_sends: u32,
+    /// Why the last wallet send for this deposit was closed without a mint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wallet_last_refusal: Option<String>,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// A send from the operator's wallet that has been recorded and may be in
+/// flight. It is written to disk before the message leaves the process, so
+/// that after a crash the relayer finds it and settles it before it sends
+/// anything else for the deposit.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WalletAttempt {
+    pub deposit_id: u64,
+    pub message_id: String,
+    pub expire_unix: u64,
+    /// `dapp_id::account_id` of the wallet that sends the message.
+    pub wallet: String,
+    /// When the send was counted. [`RelayerState::reserve_wallet_attempt`]
+    /// sets it to its `now`, whatever the caller put here.
+    pub reserved_unix: u64,
+    /// `false` until the message is handed to the network. Read back from disk
+    /// after a restart, `false` proves nothing: the process may have stopped
+    /// between handing the message over and recording it here.
+    pub sent: bool,
+    /// The `time` of the message's header, unix milliseconds
+    /// ([`crate::wallet::SignedSend::time_ms`]); 0 for an attempt saved before
+    /// it was recorded.
+    #[serde(default)]
+    pub time_ms: u64,
+}
+
+/// Seconds in the window the daily send count looks back over.
+const WALLET_DAY_SECS: u64 = 24 * 60 * 60;
+
+/// The file-system steps of a durable save, behind a seam so a test can see
+/// their order and fail any of them.
+pub trait StateFs {
+    /// Create `tmp`, write `bytes` into it and `fsync` it.
+    fn write_and_sync(&self, tmp: &Path, bytes: &[u8]) -> std::io::Result<()>;
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()>;
+    /// `fsync` the directory so the new name is on disk.
+    fn sync_dir(&self, dir: &Path) -> std::io::Result<()>;
+}
+
+/// The real file system.
+pub struct RealStateFs;
+
+impl StateFs for RealStateFs {
+    fn write_and_sync(&self, tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        let mut file = File::create(tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        fs::rename(from, to)
+    }
+
+    fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+        File::open(dir)?.sync_all()
+    }
 }
 
 /// Where an outstanding deposit's `Deposit` log sits on Ethereum.
@@ -109,7 +182,8 @@ pub struct RelayerState {
     /// runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deployment: Option<DeploymentIdentity>,
-    /// Highest `depositId` known finalized, parked, or unprovable on AN.
+    /// Highest `depositId` known finalized, parked, or unprovable on AN, or
+    /// set aside in `wallet_deposit_ids` until a wallet can send it.
     /// `None` before the first such outcome of this relayer's lifetime.
     pub last_processed_deposit_id: Option<u64>,
     /// Highest `depositId` this relayer has finalized (or found finalized)
@@ -136,9 +210,12 @@ pub struct RelayerState {
     /// that block). `None` = scan from `--from-block`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan_done_through_block: Option<u64>,
-    /// Deposit ids the daemon abandoned after `--skip-after-attempts`.
-    /// Operators must finalise these manually via `finalize-one`. Parked ids
-    /// stay parked across restarts; they are not loaded back as outstanding.
+    /// Deposit ids the daemon stopped retrying, for the operator: after
+    /// `--skip-after-attempts`, or after two sends from the wallet that ended
+    /// without a credit, which `finalize-one` can finalize by hand; or because
+    /// the deposit's voucher exists and its callback failed, which only the
+    /// bridge owner can pay out (`finalize-one` cannot help). Parked ids stay
+    /// parked across restarts; they are not loaded back as outstanding.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parked_deposit_ids: Vec<u64>,
     /// Deposit ids that cannot be finalized from their receipt, advanced past
@@ -148,8 +225,22 @@ pub struct RelayerState {
     pub unprovable_deposit_ids: Vec<u64>,
     /// Deposits waiting for an anchor, a pending submission, or a retry after
     /// failure. Bounded by unfinished ids, not by every deposit ever made.
+    /// Also holds the entry of a deposit with wallet sends (created by
+    /// `reserve_wallet_attempt`); an entry whose id is in `wallet_deposit_ids`
+    /// is kept for its send count and not retried.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outstanding_deposits: Vec<OutstandingDeposit>,
+    /// Deposits that need a wallet send while none is configured or sending is
+    /// off. They are not retried until
+    /// [`RelayerState::requeue_wallet_deposits`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wallet_deposit_ids: Vec<u64>,
+    /// Wallet sends that may be in flight, at most one per deposit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wallet_attempts: Vec<WalletAttempt>,
+    /// Times of the wallet sends of the last day.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wallet_send_times_unix: Vec<u64>,
 }
 
 impl RelayerState {
@@ -206,8 +297,11 @@ impl RelayerState {
             },
             Some(stored) if stored == expected => Ok(None),
             Some(_) if force => {
+                // The daily cap protects the Acki Nacki wallet, which does not
+                // change with the EVM deployment: its sends stay counted.
                 let fresh = RelayerState {
                     deployment: Some(expected.clone()),
+                    wallet_send_times_unix: self.wallet_send_times_unix.clone(),
                     ..RelayerState::default()
                 };
                 Ok(Some(std::mem::replace(self, fresh)))
@@ -218,6 +312,251 @@ impl RelayerState {
                 stored.chain_id, stored.bridge_address, expected.chain_id, expected.bridge_address,
             ))),
         }
+    }
+
+    /// Persist so that the file survives a power loss once this returns:
+    /// `fsync` the temporary file, `rename` it over `path`, then `fsync` the
+    /// directory. An error at any step is returned; the caller must not act on
+    /// the state (send a paid message) then.
+    pub fn save_durable(&self, path: &Path) -> Result<(), RelayerError> {
+        self.save_durable_with(path, &RealStateFs)
+    }
+
+    pub fn save_durable_with(
+        &self,
+        path: &Path,
+        state_fs: &dyn StateFs,
+    ) -> Result<(), RelayerError> {
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        fs::create_dir_all(parent)?;
+        let tmp = sibling_tmp_path(path);
+        let bytes = serde_json::to_vec_pretty(self)?;
+        state_fs.write_and_sync(&tmp, &bytes)?;
+        state_fs.rename(&tmp, path)?;
+        state_fs.sync_dir(parent)?;
+        Ok(())
+    }
+
+    /// The open wallet attempt for `deposit_id`, if any.
+    pub fn open_wallet_attempt(&self, deposit_id: u64) -> Option<&WalletAttempt> {
+        self.wallet_attempts
+            .iter()
+            .find(|a| a.deposit_id == deposit_id)
+    }
+
+    /// Wallet sends made in the 24 hours before `now`. A send stamped later
+    /// than `now` (the clock went backwards) still counts.
+    pub fn wallet_sends_last_day(&self, now: u64) -> u32 {
+        let n = self
+            .wallet_send_times_unix
+            .iter()
+            .filter(|t| t.saturating_add(WALLET_DAY_SECS) > now)
+            .count();
+        u32::try_from(n).unwrap_or(u32::MAX)
+    }
+
+    /// Wallet sends counted against `deposit_id`. Zero for a deposit that is
+    /// not outstanding.
+    pub fn wallet_sends_for(&self, deposit_id: u64) -> u32 {
+        self.outstanding(deposit_id)
+            .map(|o| o.wallet_sends)
+            .unwrap_or(0)
+    }
+
+    /// Take an attempt in both counters and remember its message. The caller
+    /// saves with [`save_durable`] before the message leaves the process.
+    /// `attempt.reserved_unix` is overwritten with `now`, the time the send is
+    /// counted at.
+    ///
+    /// Fails, changing nothing, if the deposit already has an open attempt:
+    /// overwriting it would lose the id of a message that may be in flight.
+    /// Neither cap is checked here; the caller checks both first.
+    pub fn reserve_wallet_attempt(
+        &mut self,
+        mut attempt: WalletAttempt,
+        now: u64,
+    ) -> Result<(), RelayerError> {
+        let deposit_id = attempt.deposit_id;
+        if self.open_wallet_attempt(deposit_id).is_some() {
+            return Err(RelayerError::other(format!(
+                "deposit {deposit_id} already has an open wallet attempt"
+            )));
+        }
+        attempt.reserved_unix = now;
+        self.wallet_send_times_unix
+            .retain(|t| t.saturating_add(WALLET_DAY_SECS) > now);
+        self.wallet_send_times_unix.push(now);
+        self.wallet_deposit_ids.retain(|id| *id != deposit_id);
+        let entry = self.outstanding_entry(deposit_id);
+        entry.wallet_sends = entry.wallet_sends.saturating_add(1);
+        self.wallet_attempts.push(attempt);
+        self.wallet_attempts.sort_by_key(|a| a.deposit_id);
+        Ok(())
+    }
+
+    /// Re-sign before the first send: new id and expiry, counters unchanged.
+    /// The send is counted from `now`, the time of the new signing: the
+    /// attempt's `reserved_unix` and its entry in the day's sends move to it,
+    /// so the day is not counted from a message that never left. Valid only in
+    /// the run that made the reservation and has not yet handed the message to
+    /// the network; after a restart `sent == false` proves nothing (see
+    /// [`WalletAttempt::sent`]).
+    pub fn replace_unsent_wallet_message(
+        &mut self,
+        deposit_id: u64,
+        message_id: String,
+        expire_unix: u64,
+        time_ms: u64,
+        now: u64,
+    ) -> Result<(), RelayerError> {
+        let attempt = self
+            .wallet_attempts
+            .iter_mut()
+            .find(|a| a.deposit_id == deposit_id)
+            .ok_or_else(|| {
+                RelayerError::other(format!("deposit {deposit_id} has no open wallet attempt"))
+            })?;
+        if attempt.sent {
+            return Err(RelayerError::other(format!(
+                "the wallet message of deposit {deposit_id} was already sent; it cannot be \
+                 replaced"
+            )));
+        }
+        attempt.message_id = message_id;
+        attempt.expire_unix = expire_unix;
+        attempt.time_ms = time_ms;
+        let reserved = std::mem::replace(&mut attempt.reserved_unix, now);
+        if let Some(t) = self
+            .wallet_send_times_unix
+            .iter_mut()
+            .rfind(|t| **t == reserved)
+        {
+            *t = now;
+        }
+        Ok(())
+    }
+
+    /// The message of the open attempt has been handed to the node, whatever
+    /// the node answered. Fails if the deposit has no open attempt.
+    pub fn mark_wallet_attempt_sent(&mut self, deposit_id: u64) -> Result<(), RelayerError> {
+        let attempt = self
+            .wallet_attempts
+            .iter_mut()
+            .find(|a| a.deposit_id == deposit_id)
+            .ok_or_else(|| {
+                RelayerError::other(format!("deposit {deposit_id} has no open wallet attempt"))
+            })?;
+        attempt.sent = true;
+        Ok(())
+    }
+
+    /// Close the open attempt. The send stays counted in both caps, however
+    /// it ended. `reason` is kept on the deposit.
+    ///
+    /// Fails, changing nothing, if the deposit has no open attempt.
+    pub fn close_wallet_attempt(
+        &mut self,
+        deposit_id: u64,
+        reason: Option<String>,
+    ) -> Result<(), RelayerError> {
+        if self.open_wallet_attempt(deposit_id).is_none() {
+            return Err(RelayerError::other(format!(
+                "deposit {deposit_id} has no open wallet attempt"
+            )));
+        }
+        self.wallet_attempts.retain(|a| a.deposit_id != deposit_id);
+        if let Some(o) = self
+            .outstanding_deposits
+            .iter_mut()
+            .find(|o| o.deposit_id == deposit_id)
+        {
+            if reason.is_some() {
+                o.wallet_last_refusal = reason;
+            }
+        }
+        Ok(())
+    }
+
+    /// Keep an outstanding deposit from being retried before `until_unix`.
+    /// A later deadline it already has stays; a deposit that is not
+    /// outstanding is left alone.
+    pub fn hold_outstanding_until(&mut self, deposit_id: u64, until_unix: u64) {
+        if let Some(o) = self
+            .outstanding_deposits
+            .iter_mut()
+            .find(|o| o.deposit_id == deposit_id)
+        {
+            o.retry_after_unix = o.retry_after_unix.max(until_unix);
+        }
+    }
+
+    /// Drop the reservation of a message that never left the process and give
+    /// both counters back. Refused once the message was marked sent. Valid
+    /// only in the run that made the reservation and has not yet handed the
+    /// message to the network; after a restart `sent == false` proves nothing
+    /// (see [`WalletAttempt::sent`]).
+    pub fn cancel_unsent_wallet_attempt(&mut self, deposit_id: u64) -> Result<(), RelayerError> {
+        let attempt = self.open_wallet_attempt(deposit_id).ok_or_else(|| {
+            RelayerError::other(format!("deposit {deposit_id} has no open wallet attempt"))
+        })?;
+        if attempt.sent {
+            return Err(RelayerError::other(format!(
+                "the wallet message of deposit {deposit_id} was already sent; it cannot be \
+                 cancelled"
+            )));
+        }
+        let reserved = attempt.reserved_unix;
+        self.wallet_attempts.retain(|a| a.deposit_id != deposit_id);
+        if let Some(i) = self
+            .wallet_send_times_unix
+            .iter()
+            .rposition(|t| *t == reserved)
+        {
+            self.wallet_send_times_unix.remove(i);
+        }
+        if let Some(o) = self
+            .outstanding_deposits
+            .iter_mut()
+            .find(|o| o.deposit_id == deposit_id)
+        {
+            o.wallet_sends = o.wallet_sends.saturating_sub(1);
+        }
+        Ok(())
+    }
+
+    /// The deposit needs a wallet send and none can be made now. The cursor
+    /// moves past it; the deposit waits in `wallet_deposit_ids`. An existing
+    /// outstanding entry stays, with its send count, but is not retried.
+    pub fn record_wallet_needed(&mut self, deposit_id: u64) {
+        if !self.wallet_deposit_ids.contains(&deposit_id) {
+            self.wallet_deposit_ids.push(deposit_id);
+            self.wallet_deposit_ids.sort_unstable();
+        }
+        self.advance_past(deposit_id);
+    }
+
+    /// Put the deposits waiting for a wallet back into the retry queue, due
+    /// at once, and empty the list. Returns their ids.
+    pub fn requeue_wallet_deposits(&mut self) -> Vec<u64> {
+        let ids = std::mem::take(&mut self.wallet_deposit_ids);
+        for id in &ids {
+            let entry = self.outstanding_entry(*id);
+            entry.retry_after_unix = 0;
+        }
+        ids
+    }
+
+    fn outstanding_entry(&mut self, deposit_id: u64) -> &mut OutstandingDeposit {
+        if !self.outstanding_contains(deposit_id) {
+            self.upsert_outstanding(deposit_id, 0, 0, None);
+        }
+        self.outstanding_deposits
+            .iter_mut()
+            .find(|o| o.deposit_id == deposit_id)
+            .expect("the entry was just inserted")
     }
 
     /// Atomically persist to disk: write to `<path>.tmp`, fsync, then rename.
@@ -475,6 +814,8 @@ impl RelayerState {
             block_number: log.map(|l| l.block_number),
             tx_hash: log.map(|l| format!("{:#x}", l.tx_hash)),
             log_index: log.map(|l| l.log_index),
+            wallet_sends: 0,
+            wallet_last_refusal: None,
         });
         self.outstanding_deposits.sort_by_key(|o| o.deposit_id);
     }
@@ -502,10 +843,19 @@ impl RelayerState {
     /// Next outstanding id that is due, walking past `after` so a stuck low
     /// id does not take every idle tick.
     pub fn ready_outstanding_after(&self, now: u64, after: Option<u64>) -> Option<u64> {
+        // Looked up once per outstanding deposit: a set, not a scan of each
+        // list per deposit.
+        let not_retried: HashSet<u64> = self
+            .parked_deposit_ids
+            .iter()
+            .chain(&self.unprovable_deposit_ids)
+            .chain(&self.wallet_deposit_ids)
+            .copied()
+            .collect();
         let mut ready: Vec<u64> = self
             .outstanding_deposits
             .iter()
-            .filter(|o| o.retry_after_unix <= now && !self.is_skipped(o.deposit_id))
+            .filter(|o| o.retry_after_unix <= now && !not_retried.contains(&o.deposit_id))
             .map(|o| o.deposit_id)
             .collect();
         ready.sort_unstable();
@@ -990,6 +1340,513 @@ mod tests {
         assert_eq!(loaded.attempts_since_progress, 3);
         assert_eq!(loaded.outstanding_attempts(7), 3);
         assert_eq!(loaded.scan_done_through_block, Some(11800417));
+    }
+
+    fn attempt(deposit_id: u64) -> WalletAttempt {
+        WalletAttempt {
+            deposit_id,
+            message_id: format!("{deposit_id:064x}"),
+            expire_unix: 2_000_000,
+            wallet: "0:aa::bb".to_owned(),
+            reserved_unix: 1_000_000,
+            sent: false,
+            time_ms: 0,
+        }
+    }
+
+    #[test]
+    fn reserving_an_attempt_counts_it_for_the_day_and_for_the_deposit() {
+        let mut s = RelayerState::default();
+        s.reserve_wallet_attempt(attempt(7), 1_000_000).unwrap();
+        assert_eq!(s.wallet_sends_last_day(1_000_000), 1);
+        assert_eq!(s.wallet_sends_for(7), 1);
+        assert_eq!(s.wallet_sends_for(8), 0);
+        assert_eq!(
+            s.open_wallet_attempt(7).unwrap().message_id,
+            attempt(7).message_id
+        );
+        assert!(s.open_wallet_attempt(8).is_none());
+    }
+
+    #[test]
+    fn a_second_reservation_for_the_same_deposit_is_refused_and_changes_nothing() {
+        let mut s = RelayerState::default();
+        s.reserve_wallet_attempt(attempt(7), 1_000_000).unwrap();
+        s.record_wallet_needed(7);
+        let before = s.clone();
+        let mut other = attempt(7);
+        other.message_id = "other".to_owned();
+        let err = s.reserve_wallet_attempt(other, 1_000_001).unwrap_err();
+        assert!(err.to_string().contains("deposit 7"), "{err}");
+        assert_eq!(s, before);
+        assert_eq!(s.wallet_send_times_unix, vec![1_000_000]);
+        assert_eq!(s.wallet_sends_for(7), 1);
+        assert_eq!(
+            s.open_wallet_attempt(7).unwrap().message_id,
+            attempt(7).message_id
+        );
+    }
+
+    #[test]
+    fn closing_a_deposit_with_no_open_attempt_changes_nothing() {
+        let mut s = RelayerState::default();
+        s.reserve_wallet_attempt(attempt(7), 1_000_000).unwrap();
+        s.mark_wallet_attempt_sent(7).unwrap();
+        s.close_wallet_attempt(7, Some("refused".to_owned()))
+            .unwrap();
+        let before = s.clone();
+        let err = s
+            .close_wallet_attempt(7, Some("again".to_owned()))
+            .unwrap_err();
+        assert!(err.to_string().contains("deposit 7"), "{err}");
+        assert_eq!(s, before);
+        assert_eq!(s.wallet_sends_for(7), 1);
+        assert!(s.close_wallet_attempt(99, None).is_err());
+        assert_eq!(s, before);
+    }
+
+    #[test]
+    fn marking_a_deposit_with_no_open_attempt_as_sent_is_an_error() {
+        let mut s = RelayerState::default();
+        s.reserve_wallet_attempt(attempt(7), 1_000_000).unwrap();
+        let before = s.clone();
+        let err = s.mark_wallet_attempt_sent(8).unwrap_err();
+        assert!(err.to_string().contains("deposit 8"), "{err}");
+        assert_eq!(s, before);
+    }
+
+    #[test]
+    fn replacing_an_unsent_message_keeps_both_counters() {
+        let mut s = RelayerState::default();
+        s.reserve_wallet_attempt(attempt(7), 1_000_000).unwrap();
+        s.replace_unsent_wallet_message(7, "new".to_owned(), 3_000_000, 2, 1_000_050)
+            .unwrap();
+        let open = s.open_wallet_attempt(7).unwrap();
+        assert_eq!(open.message_id, "new");
+        assert_eq!(open.expire_unix, 3_000_000);
+        assert!(!open.sent);
+        assert_eq!(s.wallet_sends_last_day(1_000_050), 1);
+        assert_eq!(s.wallet_sends_for(7), 1);
+        // The send is counted from the new signing, and a cancel still finds
+        // its entry in the day's sends.
+        assert_eq!(open.reserved_unix, 1_000_050);
+        assert_eq!(s.wallet_send_times_unix, [1_000_050]);
+        s.cancel_unsent_wallet_attempt(7).unwrap();
+        assert!(s.wallet_send_times_unix.is_empty());
+    }
+
+    #[test]
+    fn a_sent_message_cannot_be_replaced() {
+        let mut s = RelayerState::default();
+        s.reserve_wallet_attempt(attempt(7), 1_000_000).unwrap();
+        s.mark_wallet_attempt_sent(7).unwrap();
+        assert!(s
+            .replace_unsent_wallet_message(7, "new".to_owned(), 3_000_000, 2, 1_000_050)
+            .is_err());
+        assert_eq!(
+            s.open_wallet_attempt(7).unwrap().message_id,
+            attempt(7).message_id
+        );
+        assert!(s
+            .replace_unsent_wallet_message(9, "x".to_owned(), 1, 1, 1)
+            .is_err());
+    }
+
+    /// However the send ended, even with its message confirmed never to have
+    /// run, it stays counted in both caps.
+    #[test]
+    fn closing_keeps_both_counters_and_the_reason() {
+        let mut s = RelayerState::default();
+        s.reserve_wallet_attempt(attempt(7), 1_000_000).unwrap();
+        s.mark_wallet_attempt_sent(7).unwrap();
+        s.close_wallet_attempt(7, Some("absent".to_owned()))
+            .unwrap();
+        assert!(s.open_wallet_attempt(7).is_none());
+        assert_eq!(s.wallet_sends_for(7), 1);
+        assert_eq!(s.wallet_sends_last_day(1_000_000), 1);
+        assert_eq!(
+            s.outstanding(7).unwrap().wallet_last_refusal.as_deref(),
+            Some("absent")
+        );
+    }
+
+    #[test]
+    fn cancelling_an_unsent_attempt_restores_both_counters() {
+        let mut s = RelayerState::default();
+        s.reserve_wallet_attempt(attempt(7), 1_000_000).unwrap();
+        s.cancel_unsent_wallet_attempt(7).unwrap();
+        assert!(s.open_wallet_attempt(7).is_none());
+        assert_eq!(s.wallet_sends_for(7), 0);
+        assert_eq!(s.wallet_sends_last_day(1_000_000), 0);
+    }
+
+    #[test]
+    fn cancelling_removes_only_its_own_send_from_the_day() {
+        let mut s = RelayerState::default();
+        s.reserve_wallet_attempt(attempt(1), 1_000_000).unwrap();
+        s.reserve_wallet_attempt(attempt(2), 1_000_005).unwrap();
+        s.cancel_unsent_wallet_attempt(2).unwrap();
+        assert_eq!(s.wallet_send_times_unix, vec![1_000_000]);
+        assert_eq!(s.wallet_sends_for(1), 1);
+    }
+
+    #[test]
+    fn a_sent_attempt_cannot_be_cancelled() {
+        let mut s = RelayerState::default();
+        s.reserve_wallet_attempt(attempt(7), 1_000_000).unwrap();
+        s.mark_wallet_attempt_sent(7).unwrap();
+        assert!(s.cancel_unsent_wallet_attempt(7).is_err());
+        assert!(s.open_wallet_attempt(7).is_some());
+        assert_eq!(s.wallet_sends_for(7), 1);
+        assert_eq!(s.wallet_sends_last_day(1_000_000), 1);
+        assert!(s.cancel_unsent_wallet_attempt(8).is_err());
+    }
+
+    #[test]
+    fn the_day_window_drops_sends_older_than_24_hours() {
+        let mut s = RelayerState::default();
+        s.reserve_wallet_attempt(attempt(1), 1_000_000).unwrap();
+        s.reserve_wallet_attempt(attempt(2), 1_050_000).unwrap();
+        assert_eq!(s.wallet_sends_last_day(1_000_000 + 86_399), 2);
+        assert_eq!(s.wallet_sends_last_day(1_000_000 + 86_400), 1);
+        assert_eq!(s.wallet_sends_last_day(1_050_000 + 86_400), 0);
+        // A reservation prunes what has left the window.
+        s.reserve_wallet_attempt(attempt(3), 1_050_000 + 86_400)
+            .unwrap();
+        assert_eq!(s.wallet_send_times_unix, vec![1_050_000 + 86_400]);
+    }
+
+    #[test]
+    fn a_clock_that_runs_backwards_neither_panics_nor_empties_the_day() {
+        let mut s = RelayerState::default();
+        s.reserve_wallet_attempt(attempt(1), 1_000_000).unwrap();
+        assert_eq!(s.wallet_sends_last_day(999_000), 1);
+        s.reserve_wallet_attempt(attempt(2), 999_000).unwrap();
+        assert_eq!(s.wallet_sends_last_day(999_000), 2);
+        assert_eq!(s.wallet_sends_last_day(0), 2);
+    }
+
+    /// Written by the relayer that had no wallet path: one outstanding
+    /// deposit, one parked id, one unprovable id and a scan cursor.
+    const STATE_BEFORE_WALLET_FIELDS: &str = r#"{
+  "last_processed_deposit_id": 6,
+  "last_attempt_deposit_id": 6,
+  "attempts_since_progress": 0,
+  "scan_done_through_block": 11800417,
+  "parked_deposit_ids": [
+    5
+  ],
+  "unprovable_deposit_ids": [
+    6
+  ],
+  "outstanding_deposits": [
+    {
+      "deposit_id": 7,
+      "attempts": 1,
+      "retry_after_unix": 1010,
+      "block_number": 42,
+      "tx_hash": "0x0101010101010101010101010101010101010101010101010101010101010101",
+      "log_index": 3
+    }
+  ]
+}"#;
+
+    #[test]
+    fn a_state_file_without_the_new_fields_loads_with_them_empty() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        fs::write(&path, STATE_BEFORE_WALLET_FIELDS).unwrap();
+        let s = RelayerState::load(&path).unwrap().unwrap();
+        assert!(s.wallet_deposit_ids.is_empty());
+        assert!(s.wallet_attempts.is_empty());
+        assert!(s.wallet_send_times_unix.is_empty());
+        assert_eq!(s.parked_deposit_ids, vec![5]);
+        assert_eq!(s.unprovable_deposit_ids, vec![6]);
+        assert_eq!(s.scan_done_through_block, Some(11800417));
+        assert_eq!(s.last_processed_deposit_id, Some(6));
+        let o = s.outstanding(7).unwrap();
+        assert_eq!(
+            (o.attempts, o.retry_after_unix, o.block_number),
+            (1, 1010, Some(42))
+        );
+        assert_eq!(o.log_index, Some(3));
+        assert_eq!(o.wallet_sends, 0);
+        assert_eq!(o.wallet_last_refusal, None);
+    }
+
+    #[test]
+    fn a_hold_only_ever_moves_a_retry_later() {
+        let mut s = RelayerState::default();
+        s.record_pending(3, 1_000, 0, None);
+        s.hold_outstanding_until(3, 1_060);
+        assert_eq!(s.outstanding(3).unwrap().retry_after_unix, 1_060);
+        s.hold_outstanding_until(3, 1_010);
+        assert_eq!(s.outstanding(3).unwrap().retry_after_unix, 1_060);
+        assert_eq!(s.ready_outstanding(1_059), None);
+        assert_eq!(s.ready_outstanding(1_060), Some(3));
+        s.hold_outstanding_until(8, 5_000);
+        assert!(s.outstanding(8).is_none());
+    }
+
+    #[test]
+    fn a_state_without_wallet_activity_writes_a_file_the_old_relayer_reads() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        fs::write(&path, STATE_BEFORE_WALLET_FIELDS).unwrap();
+        let s = RelayerState::load(&path).unwrap().unwrap();
+        let out = dir.path().join("out.json");
+        s.save_durable(&out).unwrap();
+        let written: serde_json::Value = serde_json::from_slice(&fs::read(&out).unwrap()).unwrap();
+        let original: serde_json::Value = serde_json::from_str(STATE_BEFORE_WALLET_FIELDS).unwrap();
+        assert_eq!(written, original);
+    }
+
+    #[test]
+    fn an_open_attempt_survives_save_and_load() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut s = RelayerState::default();
+        s.reserve_wallet_attempt(attempt(7), 1_000_000).unwrap();
+        s.mark_wallet_attempt_sent(7).unwrap();
+        s.record_wallet_needed(9);
+        s.save_durable(&path).unwrap();
+        let loaded = RelayerState::load(&path).unwrap().unwrap();
+        assert_eq!(loaded, s);
+        assert!(loaded.open_wallet_attempt(7).unwrap().sent);
+        assert_eq!(loaded.wallet_sends_for(7), 1);
+        assert_eq!(loaded.wallet_sends_last_day(1_000_000), 1);
+        assert_eq!(loaded.wallet_deposit_ids, vec![9]);
+    }
+
+    #[test]
+    fn an_open_attempt_serializes_to_the_documented_json() {
+        let mut s = RelayerState::default();
+        s.reserve_wallet_attempt(attempt(7), 1_000_000).unwrap();
+        let got = serde_json::to_value(&s).unwrap();
+        let want = serde_json::json!({
+            "last_processed_deposit_id": null,
+            "last_attempt_deposit_id": null,
+            "attempts_since_progress": 0,
+            "outstanding_deposits": [
+                {"deposit_id": 7, "attempts": 0, "retry_after_unix": 0, "wallet_sends": 1}
+            ],
+            "wallet_attempts": [{
+                "deposit_id": 7,
+                "message_id": format!("{:064x}", 7),
+                "expire_unix": 2_000_000,
+                "wallet": "0:aa::bb",
+                "reserved_unix": 1_000_000,
+                "sent": false,
+                "time_ms": 0
+            }],
+            "wallet_send_times_unix": [1_000_000]
+        });
+        assert_eq!(got, want);
+    }
+
+    /// An attempt saved by a relayer that did not record the message's time
+    /// loads with none: `absence` cannot judge it by the wallet's state.
+    #[test]
+    fn an_attempt_saved_without_its_messages_time_loads_with_none() {
+        let saved = serde_json::json!({
+            "deposit_id": 7,
+            "message_id": format!("{:064x}", 7),
+            "expire_unix": 2_000_000,
+            "wallet": "0:aa::bb",
+            "reserved_unix": 1_000_000,
+            "sent": true
+        });
+        let attempt: WalletAttempt = serde_json::from_value(saved).unwrap();
+        assert_eq!(attempt.time_ms, 0);
+        assert!(attempt.sent);
+    }
+
+    #[test]
+    fn wallet_deposits_requeue_into_outstanding_once() {
+        let mut s = RelayerState::default();
+        s.record_wallet_needed(4);
+        s.record_wallet_needed(4);
+        s.record_wallet_needed(3);
+        assert_eq!(s.wallet_deposit_ids, vec![3, 4]);
+        assert_eq!(s.last_processed_deposit_id, Some(4));
+        assert_eq!(s.next_target_at(0, 0), 5);
+        assert_eq!(s.ready_outstanding(u64::MAX), None);
+        assert_eq!(s.requeue_wallet_deposits(), vec![3, 4]);
+        assert!(s.wallet_deposit_ids.is_empty());
+        assert_eq!(s.ready_outstanding(0), Some(3));
+        assert!(s.requeue_wallet_deposits().is_empty());
+        assert_eq!(s.outstanding_deposits.len(), 2);
+    }
+
+    #[test]
+    fn a_forced_deployment_reset_keeps_the_sends_of_the_last_day() {
+        let mut s = RelayerState::default();
+        let old = DeploymentIdentity::new(1, Address::repeat_byte(1));
+        let new = DeploymentIdentity::new(2, Address::repeat_byte(2));
+        s.ensure_deployment(&old, false).unwrap();
+        s.reserve_wallet_attempt(attempt(7), 1_000_000).unwrap();
+        s.record_wallet_needed(9);
+        let discarded = s.ensure_deployment(&new, true).unwrap();
+        assert!(discarded.is_some());
+        assert_eq!(s.deployment, Some(new));
+        assert_eq!(s.wallet_sends_last_day(1_000_000), 1);
+        assert_eq!(s.wallet_send_times_unix, vec![1_000_000]);
+        assert!(s.wallet_attempts.is_empty());
+        assert!(s.wallet_deposit_ids.is_empty());
+        assert!(s.outstanding_deposits.is_empty());
+    }
+
+    #[test]
+    fn cancelling_with_two_sends_at_the_same_second_leaves_the_right_counts() {
+        let mut s = RelayerState::default();
+        s.reserve_wallet_attempt(attempt(1), 1_000_000).unwrap();
+        s.reserve_wallet_attempt(attempt(2), 1_000_000).unwrap();
+        s.cancel_unsent_wallet_attempt(1).unwrap();
+        assert_eq!(s.wallet_send_times_unix, vec![1_000_000]);
+        assert_eq!(s.wallet_sends_last_day(1_000_000), 1);
+        assert_eq!(s.wallet_sends_for(1), 0);
+        assert_eq!(s.wallet_sends_for(2), 1);
+        assert!(s.open_wallet_attempt(2).is_some());
+    }
+
+    #[test]
+    fn reserving_takes_the_deposit_off_the_wallet_waiting_list() {
+        let mut s = RelayerState::default();
+        s.record_wallet_needed(4);
+        s.record_wallet_needed(5);
+        s.reserve_wallet_attempt(attempt(4), 1_000_000).unwrap();
+        assert_eq!(s.wallet_deposit_ids, vec![5]);
+    }
+
+    #[test]
+    fn save_durable_accepts_a_path_with_no_directory_part() {
+        let dir = tempdir().unwrap();
+        let prev = std::env::current_dir().unwrap();
+        std::env::set_current_dir(dir.path()).unwrap();
+        let result = RelayerState::default().save_durable(Path::new("state.json"));
+        std::env::set_current_dir(prev).unwrap();
+        result.unwrap();
+        assert!(dir.path().join("state.json").exists());
+        assert!(!dir.path().join("state.json.tmp").exists());
+    }
+
+    #[test]
+    fn a_requeued_deposit_keeps_the_sends_it_had() {
+        let mut s = RelayerState::default();
+        s.reserve_wallet_attempt(attempt(4), 1_000_000).unwrap();
+        s.mark_wallet_attempt_sent(4).unwrap();
+        s.close_wallet_attempt(4, None).unwrap();
+        s.record_wallet_needed(4);
+        assert_eq!(s.wallet_sends_for(4), 1);
+        assert_eq!(s.ready_outstanding(u64::MAX), None);
+        assert_eq!(s.requeue_wallet_deposits(), vec![4]);
+        assert_eq!(s.wallet_sends_for(4), 1);
+        assert_eq!(s.ready_outstanding(0), Some(4));
+    }
+
+    #[derive(Default)]
+    struct RecordingFs {
+        calls: std::cell::RefCell<Vec<String>>,
+        fail: Option<&'static str>,
+    }
+
+    impl RecordingFs {
+        fn step(&self, name: &str, detail: String) -> std::io::Result<()> {
+            self.calls.borrow_mut().push(format!("{name} {detail}"));
+            if self.fail == Some(name) {
+                return Err(std::io::Error::other(format!("{name} failed")));
+            }
+            Ok(())
+        }
+    }
+
+    impl StateFs for RecordingFs {
+        fn write_and_sync(&self, tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
+            self.step(
+                "write_and_sync",
+                format!("{} {}", tmp.display(), !bytes.is_empty()),
+            )
+        }
+
+        fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            self.step("rename", format!("{} {}", from.display(), to.display()))
+        }
+
+        fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+            self.step("sync_dir", dir.display().to_string())
+        }
+    }
+
+    #[test]
+    fn save_durable_syncs_the_file_then_renames_then_syncs_the_directory() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let recorder = RecordingFs::default();
+        RelayerState::default()
+            .save_durable_with(&path, &recorder)
+            .unwrap();
+        let tmp = dir.path().join("state.json.tmp");
+        assert_eq!(*recorder.calls.borrow(), vec![
+            format!("write_and_sync {} true", tmp.display()),
+            format!("rename {} {}", tmp.display(), path.display()),
+            format!("sync_dir {}", dir.path().display()),
+        ]);
+    }
+
+    #[test]
+    fn save_durable_fails_when_the_directory_sync_fails() {
+        let dir = tempdir().unwrap();
+        let recorder = RecordingFs {
+            fail: Some("sync_dir"),
+            ..Default::default()
+        };
+        let r =
+            RelayerState::default().save_durable_with(&dir.path().join("state.json"), &recorder);
+        assert!(r.is_err());
+        let names: Vec<String> = recorder
+            .calls
+            .borrow()
+            .iter()
+            .map(|c| c.split(' ').next().unwrap().to_owned())
+            .collect();
+        assert_eq!(names, ["write_and_sync", "rename", "sync_dir"]);
+    }
+
+    #[test]
+    fn save_durable_fails_when_the_file_sync_fails() {
+        let dir = tempdir().unwrap();
+        let recorder = RecordingFs {
+            fail: Some("write_and_sync"),
+            ..Default::default()
+        };
+        let r =
+            RelayerState::default().save_durable_with(&dir.path().join("state.json"), &recorder);
+        assert!(r.is_err());
+        assert_eq!(recorder.calls.borrow().len(), 1);
+    }
+
+    #[test]
+    fn save_durable_fails_when_the_rename_fails_and_skips_the_directory_sync() {
+        let dir = tempdir().unwrap();
+        let recorder = RecordingFs {
+            fail: Some("rename"),
+            ..Default::default()
+        };
+        let r =
+            RelayerState::default().save_durable_with(&dir.path().join("state.json"), &recorder);
+        assert!(r.is_err());
+        assert_eq!(recorder.calls.borrow().len(), 2);
+    }
+
+    #[test]
+    fn save_durable_writes_the_file_for_real_and_leaves_no_temporary_file() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sub").join("state.json");
+        let mut s = RelayerState::default();
+        s.record_wallet_needed(2);
+        s.save_durable(&path).unwrap();
+        assert_eq!(RelayerState::load(&path).unwrap().unwrap(), s);
+        assert!(!sibling_tmp_path(&path).exists());
     }
 
     #[test]

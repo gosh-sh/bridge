@@ -11,9 +11,11 @@
 //! never consumed the BK set for anything cryptographic — the probe was
 //! purely cosmetic reachability metadata.
 
+use std::sync::Arc;
+
 use acki_nacki_interface::ExtendedAddress;
 use serde::{Deserialize, Serialize};
-use tvm_client::abi::Abi;
+use tvm_client::{abi::Abi, net::NetworkConfig, ClientConfig, ClientContext};
 
 use crate::{error::RelayerError, submitter::AnSubmitConfig};
 
@@ -56,6 +58,16 @@ pub struct AnConfig {
     /// Seconds to wait for a finalize tx to confirm.
     #[serde(default = "default_confirm_timeout_secs")]
     pub confirm_timeout_secs: u64,
+    /// The operator's `UpdateCustodianMultisigWallet` (1.x) or
+    /// `UpdateCustodianMultisigWallet_v2` (2.x), of one custodian,
+    /// that sends `finalizeDeposit` for a deposit an external message cannot
+    /// carry, in `dapp_id::account_id` form. Empty: no wallet. Set together
+    /// with `wallet_keys_path`.
+    #[serde(default)]
+    pub wallet: String,
+    /// Path to the tvm-cli keys JSON of the wallet's custodian.
+    #[serde(default)]
+    pub wallet_keys_path: String,
 }
 
 impl Default for AnConfig {
@@ -66,6 +78,8 @@ impl Default for AnConfig {
             token_bridge: String::new(),
             sender: String::new(),
             confirm_timeout_secs: default_confirm_timeout_secs(),
+            wallet: String::new(),
+            wallet_keys_path: String::new(),
         }
     }
 }
@@ -96,6 +110,46 @@ impl AnConfig {
             ));
         }
         ExtendedAddress::parse(&self.sender).map_err(RelayerError::from)
+    }
+
+    /// The operator's wallet and the path to its keys, when both are set.
+    /// One without the other is an error; a wallet address that is not in
+    /// `dapp_id::account_id` form too.
+    pub fn wallet_settings(&self) -> Result<Option<(ExtendedAddress, String)>, RelayerError> {
+        match (self.wallet.is_empty(), self.wallet_keys_path.is_empty()) {
+            (true, true) => Ok(None),
+            (false, false) => Ok(Some((
+                ExtendedAddress::parse(&self.wallet).map_err(|e| {
+                    RelayerError::other(format!(
+                        "the wallet {} is not a dapp_id::account_id address: {e}",
+                        self.wallet
+                    ))
+                })?,
+                self.wallet_keys_path.clone(),
+            ))),
+            _ => Err(RelayerError::other(
+                "the wallet and its keys are set together: --an-wallet with --an-wallet-keys",
+            )),
+        }
+    }
+
+    /// A `tvm_client` context for `graphql_url`, configured as the live
+    /// client's: what the wallet path encodes, runs locally and sends with.
+    /// Nothing is connected until a call needs the network.
+    pub fn sdk_context(&self) -> Result<Arc<ClientContext>, RelayerError> {
+        if self.graphql_url.is_empty() {
+            return Err(RelayerError::other("the GraphQL endpoint is required"));
+        }
+        ClientContext::new(ClientConfig {
+            network: NetworkConfig {
+                endpoints: Some(vec![self.graphql_url.clone()]),
+                sending_endpoint_count: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .map(Arc::new)
+        .map_err(|e| RelayerError::AckiNacki(format!("tvm_client context: {e}")))
     }
 
     /// Whether the config has enough fields for live tvm_client submission.
@@ -203,6 +257,39 @@ mod tests {
         // The voucher check reads the bridge's storage layout.
         assert!(!abi["fields"].as_array().unwrap().is_empty());
         assert!(matches!(bridge_abi(), Abi::Json(_)));
+    }
+
+    #[test]
+    fn the_wallet_and_its_keys_are_set_together() {
+        let wallet = format!("{}::{}", "cc".repeat(32), "dd".repeat(32));
+        let cfg = |wallet: &str, keys: &str| AnConfig {
+            wallet: wallet.to_owned(),
+            wallet_keys_path: keys.to_owned(),
+            ..AnConfig::default()
+        };
+        assert!(cfg("", "").wallet_settings().unwrap().is_none());
+        let (address, keys) = cfg(&wallet, "/keys.json")
+            .wallet_settings()
+            .unwrap()
+            .unwrap();
+        assert_eq!(address.to_string(), wallet);
+        assert_eq!(keys, "/keys.json");
+        assert!(cfg(&wallet, "").wallet_settings().is_err());
+        assert!(cfg("", "/keys.json").wallet_settings().is_err());
+        assert!(cfg("0:dd", "/keys.json").wallet_settings().is_err());
+        // The wallet fields are optional in a config file.
+        let parsed: AnConfig = serde_json::from_str("{}").unwrap();
+        assert!(parsed.wallet_settings().unwrap().is_none());
+    }
+
+    #[test]
+    fn the_sdk_context_needs_an_endpoint_and_connects_to_nothing_yet() {
+        assert!(AnConfig::default().sdk_context().is_err());
+        let cfg = AnConfig {
+            graphql_url: "http://127.0.0.1:1/graphql".into(),
+            ..AnConfig::default()
+        };
+        assert!(cfg.sdk_context().is_ok());
     }
 
     #[test]

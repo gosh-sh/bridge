@@ -9,13 +9,16 @@ set -euo pipefail
 export PATH=$PATH:/bin-ci
 OUT=/out WORK=/work
 GQL=http://nginx0/graphql
+# The history-only GraphQL server of the local network: the block manager's history proofs
+# store and no main database (tests/e2e/local-net/history-gql-on-host.sh).
+GQL_HISTORY=http://qhistory/graphql
 AN_BRIDGE=0000000000000000000000000000000000000000000000000000000000000000::1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a
 ARB_RPC=${ARB_RPC:-https://sepolia-rollup.arbitrum.io/rpc}
 # The deposit's RPC also has to serve eth_getBlockReceipts: the receipt proof is built from
 # every receipt of the deposit's block.
 ARB_DEPOSIT_RPC=${ARB_DEPOSIT_RPC:-https://arbitrum-sepolia-rpc.publicnode.com}
 SEPOLIA_RPC=${SEPOLIA_RPC:-https://ethereum-sepolia-rpc.publicnode.com}
-ARB_USDC=0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d
+ARB_USDC=${ARB_USDC:-0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d}
 log() { printf '[%s] %s\n' "$(date -u +%T)" "$*"; }
 load() { set -a; . "$OUT/$1"; set +a; }   # an env file an earlier job wrote
 # KEY=VALUE lines, appended to an env file in /out that later jobs and the runner read.

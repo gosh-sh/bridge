@@ -22,7 +22,9 @@
 #     withdrawal proof, Circuit 4, is built for (scripts/check_withdrawal_event_header.py);
 #   * the bridge's TVM tests pass: receipt proofs, refusals before accept,
 #     limits, the voucher, a deposit over the gas credit sent from a wallet
-#     (scripts/test_an_bridge_limits.py).
+#     (scripts/test_an_bridge_limits.py);
+#   * EthTrieFast gives the answers and refusals of EthTrie on the same proofs and
+#     receipts (scripts/test_eth_trie_fast.py).
 
 when:
   - event: pull_request
@@ -67,3 +69,5 @@ steps:
       - python3 scripts/check_an_artefacts.py
       - python3 scripts/check_withdrawal_event_header.py
       - python3 scripts/test_an_bridge_limits.py
+      - python3 scripts/test_eth_trie_fast.py
+      - python3 scripts/test_an_light_client_committees.py

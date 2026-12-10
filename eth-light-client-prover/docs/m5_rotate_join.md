@@ -22,7 +22,8 @@ Trust reduces to a single weak-subjectivity checkpoint: bootstrap
 proven the legitimate successor of the previous one. After
 `disableOwnerRotation()` the *routine* owner path is gone; `submitRotate` is the
 only permissionless writer. The owner retains `reAnchorCommittee` as an
-exceptional WS recovery hop (logged; does not write exec hashes).
+committee-only recovery hop; `reAnchorCheckpoint` installs the owner-verified finalized
+checkpoint and current committee atomically. See `docs/eth-light-client.md` for recovery.
 
 ## Trust model (R2 — self-contained rotate, chosen)
 
@@ -84,24 +85,26 @@ function getCommitteeState() external view returns (uint256, uint256, uint64, bo
    `require(currentCommitteeCommitment == _currentCommittee)` — chain to trusted;
 3. `require(nextCommitteeCommitment != _currentCommittee)` (`ERR_SELF_ROTATION`,
    253) — a hand-off has to move the committee; the proof for `next == current`
-   exists at every period boundary and would only evict `_prevCommittee`;
+   exists at every period boundary and would file the committee in force as
+   the next period's;
 4. `require(attestedSlot / 8192 + 1 == period)` (`ERR_BAD_PUBLIC_INPUTS`, 240).
    There is no end-of-period window: a `/updates` best update is a valid
    hand-off;
 5. `tvm.accept()` then `require(gosh.zkhalo2VerifyWithVK(ROTATE_VK_BLOB, publicInputs, proof))`;
-6. keep the replaced commitment in `_prevCommittee` with the head it left in
-   `_prevCommitteeHeadSlot`, advance `_currentCommittee = next`, and store
-   `_committeePeriod = period`; emit `CommitteeRotated` with that period.
+6. record the head in `_prevCommitteeHeadSlot`, advance
+   `_currentCommittee = next`, store `_committeePeriod = period` and
+   `_committees[period] = next`, and drop the committees older than the
+   last three periods (retention only; signer authorization is current period plus a two-hour grace); emit `CommitteeRotated` with that period.
 
-The replaced committee may still advance the head for the period it served
-(`attestedSlot / 8192 + 1 == _committeePeriod`).
+The previous committee may advance the head only until two hours after its Ethereum period ends: a step is accepted from the committee held for its attested slot's
+period or the next one.
 
 The **trust-reduction switch** mirrors `USDCBridge`'s
 per-chain `_ownerAnchorsDisabled` / `disableOwnerAnchors`: while `_ownerRotationEnabled` the
 owner may `setCommitteeCommitment` directly (checkpoint bootstrap / syncing before
 the VkBlob exists); `disableOwnerRotation()` clears it with no direct re-enable
 function, leaving `submitRotate` the only permissionless writer;
-`reAnchorCommittee` is the exceptional WS hatch (logged, no exec-hash write).
+`reAnchorCommittee` is the committee-only hatch; `reAnchorCheckpoint` installs a fresh owner-verified finalized checkpoint and its current committee.
 The light client's normal migration preserves the disabled flag, but its owner
 retains arbitrary code upgrades. The bridge's current migration resets its
 owner-anchor flags, and its owner can replace a recorded client. Neither switch

@@ -130,7 +130,7 @@ docker run -p 8080:80 acki-nacki-bridge-frontend
 
 Set `BRIDGE_CONTRACT_ADDRESS` when building with Trunk. It must be a new
 Sepolia deployment exposing `deposit(address,uint256,bytes32)`, paired with an
-`eccBridge` 1.17.0 or newer. The old
+`eccBridge` that proves the deposit receipt itself (bridge-audit#139). The old
 workchain-bearing deployment addresses are incompatible.
 
 There is no default bridge address. Without a valid non-zero 20-byte address,
@@ -162,6 +162,6 @@ block.
 MIT License - see LICENSE file for details
 
 
-Deposits are limited to 50 USDC. Before approval and deposit, the form reads
-`MAX_TRANSFER_AMOUNT`, `MAX_BRIDGE_TVL` and `treasuryBalance`; failed reads stop
-the request. The 10,000 USDC capacity includes principal supplied to Aave.
+There is no per-deposit limit. Before approval and deposit, the form reads the
+bridge's `tokenInfo` for USDC (`tvlCap` and `liabilities`); failed reads stop
+the request. The TVL cap includes principal supplied to Aave.

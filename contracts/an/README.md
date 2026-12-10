@@ -1,10 +1,10 @@
 # Acki Nacki contracts
 
 The TVM side of the bridge, deployed on Acki Nacki. These are the contracts in
-`exchange/` — `eccBridge` at version 1.18.0, `DepositVoucher` at 1.5.0,
-`EthBeaconLightClient` at 1.6.1 and `ArbitrumBlockVerifier` at 1.0.0:
+`exchange/` — `eccBridge` at version 1.21.0, `DepositVoucher` at 1.6.0,
+`EthBeaconLightClient` at 1.8.1 and `ArbitrumBlockVerifier` at 1.0.0:
 
-- `eccBridge`, with the `EthTrie` library — premined into the zerostate. Mints USDC on a proven
+- `eccBridge`, which walks receipts with the `EthTrieFast` library (CI checks it against the `EthTrie` reference) — premined into the zerostate. Mints USDC on a proven
   Ethereum deposit (`finalizeDeposit`, confirmed back by the voucher through
   `confirmDeposit`) once the deposit's block is in its anchor set, and burns
   USDC on `initiateWithdrawal`. A withdrawal without enough bridged or destination-chain inventory
@@ -43,7 +43,7 @@ permissionless — the receipt is the authorization. It hashes the RLP block
 `header` with `KECCAK256` and requires that hash in the anchor set of `chainId`
 (224 otherwise): the receipt places the event in a block, but cannot show that
 the block is canonical, and the anchor set is per chain, so a block of one chain
-does not prove a deposit on another. It then proves, with `EthTrie`, the receipt of transaction `txIndex` against the header's
+does not prove a deposit on another. It then proves, with `EthTrieFast`, the receipt of transaction `txIndex` against the header's
 `receiptsRoot` (`receiptProof` is the receipts-trie path, root first; errors
 300–305). The transaction must have succeeded (308). The deposit is read from
 log `logIndex` of that receipt — counted within the receipt, not the block-wide
@@ -60,17 +60,36 @@ an address is trusted under. The token and limit checks follow, and only then do
 accept the message, so a refused deposit costs it nothing. A deposit already
 finalized is not refused before accept: it passes every check, the bridge pays
 for that transaction, and it ends at its existing voucher without a second
-mint. An external message may spend 500 000 gas before it is accepted: a
-typical deposit takes 110 000 to 210 000, one with 60 ERC-20 transfers before
-the `Deposit` in its receipt 360 000 to 450 000. A deposit whose proof takes
-more cannot be finalized, and the CLI and `deposit-relayer` refuse to send it
-(`DepositWitness::check_gas` in `crates/deposit-receipt`). Only other events in
-the deposit's own transaction make a proof that large: about 65 logs before the
-`Deposit` in a block of thousands of transactions, about 88 in a small block.
+mint. The check runs before the bridge accepts the message, and an external
+message may spend 500 000 gas before that. A deposit alone takes about 93 000
+gas, one with 60 ERC-20 transfers before the `Deposit` in its receipt about
+247 000 (measured in `tvm-debugger`, `scripts/measure_finalize_gas.py`). Three
+outcomes follow from the estimate `DepositWitness::estimated_gas` in
+`crates/deposit-receipt` makes of a proof (`55 600 + 14 000` per proof node
+`+ 5` per byte of header and proof `+ 1 840` per `logIndex`):
+
+- **Up to 500 000 gas: an external message.** By the estimate, 149 transfers of
+  157 bytes before the `Deposit` fit, or 126 when the deposit sits at the end
+  of a large block (a proof of 7 nodes). The size of the other logs decides, not
+  only their number: a receipt with hundreds of very small logs is sent through
+  a wallet earlier than its real cost requires.
+- **Over 500 000 and up to 10 000 000 gas (one transaction's limit): a message
+  from a wallet.** An internal message from the operator's
+  `UpdateCustodianMultisigWallet` (1.x or `_v2` 2.x) calls `finalizeDeposit` with the same arguments and
+  attaches the value that pays for the check. `deposit-relayer` sends it from its wallet
+  (`--an-wallet`), or anyone can with `deposit-relayer prove-one` and
+  `finalize-one --an-wallet`. `ackinacki-bridge` has no wallet path and ends
+  such a deposit at exit 35.
+- **Over 10 000 000 gas: not finalizable.** No message can finalize it. A
+  message longer than 64 916 base64 characters (what one request to a node
+  carries; about 260 transfers of 157 bytes by calculation, not measured end
+  to end) is not finalizable either.
+
+Only other events in the deposit's own transaction make a proof that large.
 `AckiNackiBridge.deposit` called on its own emits three to eight, so **make
 every deposit a transaction of its own**, not one step of a batch or of another
-contract's call that emits dozens of events: the USDC of such a deposit stays
-in the EVM bridge, which has no refund.
+contract's call that emits dozens of events: a deposit that cannot be finalized
+leaves its USDC in the EVM bridge, which has no refund.
 Three writers
 fill the anchor set: the owner, the light clients and the Arbitrum block
 verifiers. The owner admits or retracts hashes with `setAcceptedBlockHash`
@@ -102,7 +121,11 @@ and repeat the intended flips after upgrading. `setLightClientCode` alone keeps
 recorded clients unchanged, but calling `deployLightClient` afterwards for the
 same chain can replace its writer even while the owner-anchor flag is off;
 `setL2VerifierCode` followed by `deployL2Verifier` does the same for an
-Arbitrum chain's verifier. The light client's owner also retains `reAnchorCommittee` and `updateCode`.
+Arbitrum chain's verifier. The light client's owner also retains `reAnchorCommittee`, `reAnchorCheckpoint` and `updateCode`.
+The placed client accepts only the current Ethereum committee plus two hours of the previous
+committee. After expiry, install a fresh owner-verified finalized checkpoint and current
+committee; recover historical blocks by ancestry. See `docs/eth-light-client.md` for the tuple,
+byte order, expiry and retention rules. Upgrading clears ancestry authorization for cached roots.
 An owner who retains `updateCode` can install arbitrary replacement code,
 including code that removes these checks. The current implementation cannot
 constrain owner-selected replacement code, even if a migration preserves the
@@ -143,17 +166,50 @@ pin is moved.
 ### Registering bridged currencies
 
 Before opening deposits from a source chain, call
-`setBridgeToken(chainId, evmToken, tokenId, maxTransfer, maxTvl, depositsEnabled)` as the AN owner.
-Only USDC can be registered, under ECC id `3`: Acki Nacki has no other currency for the bridge to
-mint, so any other id is refused with `242`. Both sides must use the same ECC id and ERC-20 address. Amounts and limits use the token's base units. The association is
-immutable; subsequent calls can raise the TVL ceiling, change the deposit transfer limit and
-the deposit switch, retaining outstanding
-inventory and the highest withdrawal allowance. USDC keeps its 50 USDC / 10,000 USDC bounds.
-`getTokenDepositConfig(chainId, evmToken)` and `getTokenWithdrawalConfig(chainId, tokenId)` expose
-the configuration and per-chain outstanding amount. Closing or throttling deposits does not
-lower the withdrawal allowance. `finalizeDeposit` reads the token from the `Deposit` log, and DepositVoucher
-1.5.0 calls `confirmTokenDeposit` to mint its registered ECC currency. `initiateWithdrawal`
+`setBridgeToken(chainId, evmToken, tokenId, maxTvl, dailyLimit, depositsEnabled)` as the AN owner.
+USDC is registered under ECC id `3` and NACKL under id `1`; any other id is refused with `242`. Both sides must use the same ECC id and ERC-20 address. Amounts and limits use the token's base units. The association is
+immutable; subsequent calls can raise `maxTvl` (lowering it is refused with `242`), change
+`dailyLimit` (it must stay above zero, `242`) and the deposit switch, retaining outstanding
+inventory. There is no per-transfer limit and no protocol constant above the owner's figures.
+`getTokenDepositConfig(chainId, evmToken)` returns `(listed, tokenId, maxTvl, dailyLimit,
+outstanding, depositsEnabled)` and `getTokenWithdrawalConfig(chainId, tokenId)` returns
+`(listed, evmToken, maxTvl, dailyLimit, outstanding, depositsEnabled)`. An unregistered pair reads
+`listed = false`, `maxTvl = 0`, `dailyLimit = 0` and deposits disabled; `outstanding` for id 3 is
+still the chain's USDC counter. Closing or throttling deposits does not touch withdrawals.
+`finalizeDeposit` reads the token from the `Deposit` log, and DepositVoucher
+1.6.0 calls `confirmTokenDeposit` to mint its registered ECC currency. `initiateWithdrawal`
 burns the attached currency and decrements only that currency's destination-chain inventory.
+A withdrawal of any token whose recipient is not 20 bytes, the only form Circuit 4 proves, is
+refunded with 246 before any burn or lock.
+
+### NACKL
+
+NACKL is Acki Nacki's own currency, so the bridge never mints or burns it
+([`docs/NACKL-bridge-extension.md`](../../docs/NACKL-bridge-extension.md)). Register it with
+`setBridgeToken(chainId, <ERC20 NACKL on that chain>, 1, maxTvl, dailyLimit, true)`. For NACKL
+`maxTvl` is the most NACKL the bridge may hold locked for that chain.
+
+- A NACKL `initiateWithdrawal` keeps the NACKL on the bridge: the lock. It adds the amount to the
+  chain's NACKL `outstanding` (`getTokenWithdrawalConfig(chainId, 1)`) and to
+  `getNacklLockedTo(chainId, evmBridge)`, the total ever locked for the EVM bridge the withdrawal
+  is bound to. It is refunded with 235 when the chain's `outstanding` plus the amount would pass
+  the owner's `maxTvl`, and with 247 above the daily limit.
+- A NACKL deposit unlocks: the bridge sends NACKL it holds from that chain's locks.
+  `finalizeDeposit` refuses one above the lock with 236 before accepting it, so the voucher stays
+  unspent and the deposit can be finalized later. One that still finds the lock short when its
+  voucher confirms it — another deposit took the lock first — is refused like any deposit the
+  bridge cannot pay at that moment (see below).
+- `mintAndSendTokenBridged` refuses id `1` with 242, and `getTotalBridged(1)` stays `(0, 0)`.
+- `updateCode` carries the locks, the amounts locked for each EVM bridge and the daily
+  withdrawal windows. From 1.17.0 the bridge starts with none of them.
+- From 1.17.0, each token config keeps `maxTvl`, `outstanding` and the deposit switch, and its
+  `dailyLimit` becomes the old `maxWithdrawal`, the largest payout one withdrawal could make
+  before. `maxTransfer` is dropped. Set the intended `dailyLimit` with `setBridgeToken` after
+  the upgrade.
+
+The owner key can still replace the code with `updateCode`, and the bridge is a special account
+that may mint ECC: only the node refusing `MintToken` and `BurnToken` with id 1 from this address
+takes that away.
 
 For an upgrade from 1.15.0, build `userCell` with
 `BridgeZerostateData.getTokenUpgradeData(newVoucherCode)` and pass it to the old `updateCode`.
@@ -215,8 +271,8 @@ assertion is what posting it costs, read from each rollup on 2026-10-26:
 | Arbitrum Sepolia | whitelisted validators only | 36 of a test token (`0xefb383126640fe4a760010c6e59c397d2b6c7141`) | 20 blocks, about 4 minutes |
 
 On Arbitrum One a false assertion locks 3 600 ETH, none has ever been posted,
-and the 10 000 USDC per-chain ceiling bounds what one could take. That holds
-only while the ceiling stays below the stake and a challenged assertion loses
+and the owner's USDC `tvlCap` of that chain's bridge bounds what one could
+take. That holds only while the cap stays below the stake and a challenged assertion loses
 it. On Arbitrum Sepolia nothing of value backs an assertion, only the
 whitelist: use its verifier on test networks only.
 
@@ -280,19 +336,44 @@ minute, and miss many batches; a free Alchemy key keeps it. When an assertion en
 
 ## Transfer and network limits
 
-Deposits and withdrawals are limited to **50 USDC** (50,000,000 base units).
+Acki Nacki sets no per-transfer limit on deposits or withdrawals; an amount only
+has to fit `uint64` (a larger withdrawal is refunded with 214).
 Each L1 bridge refuses a deposit that would take `treasuryBalance` (deposited
-principal minus completed payouts) past **10,000 USDC**, including principal
+principal minus completed payouts) past the owner's USDC `tvlCap` (set with
+`setTokenLimits`, `USDC_TVL_CAP` at deploy), including principal
 supplied to Aave. Owner `fundTreasury` and `migrateTreasury` top-ups are not
 checked against that cap. Yield and
 direct token donations do not increase that counter or its capacity.
-`MAX_DEPOSIT_AMOUNT = type(uint64).max` remains the first deposit width guard;
-the lower product ceiling is `MAX_TRANSFER_AMOUNT`.
+`MAX_DEPOSIT_AMOUNT = type(uint64).max` remains the deposit width guard.
 
-AN keeps the same 10,000 USDC ceiling separately for every EIP-155 chain id.
-`getDepositLimits(chainId)` returns `maxTransfer`, `maxTvl` and `outstanding` in
-base units. `confirmDeposit` increases that chain's outstanding amount;
-a successful `initiateWithdrawal` decreases the destination chain's amount.
+The USDC TVL cap is checked on the EVM bridge only; AN stores the USDC `maxTvl`
+but checks it nowhere. NACKL's TVL is checked on AN only, where NACKL is locked:
+`initiateWithdrawal` refunds with 235 when the chain's locked NACKL plus the
+amount would pass the owner's `maxTvl`.
+
+Withdrawals (AN → EVM) of every registered currency have an owner-set daily
+limit per destination chain and currency, the `dailyLimit` of `setBridgeToken`.
+The bridge keeps the amounts withdrawn in hourly buckets (`block.timestamp /
+3600`) and sums the current hour and the 24 before it, as `WithdrawalWindow.used`
+does on EVM for every token. A withdrawal that would take that sum past `dailyLimit` is refunded
+with 247 (`ERR_DAILY_LIMIT`) and counts for nothing; a successful one adds its
+amount to the current hour. An amount leaves the window 25 hours after the hour
+it was withdrawn in. The buckets are a ring of 25 slots per (chain, currency),
+slot `hour % 25`, so storage does not grow with time. Raising or lowering
+`dailyLimit` applies to the next withdrawal; amounts already in the window stay.
+USDC to a chain where USDC is not registered reads `dailyLimit = 0`, so it is
+refunded with 247 until the owner registers it. Deposits (EVM → AN) have no
+rate limit. `getWithdrawalWindow(chainId, tokenId)` returns `(dailyLimit, used)`.
+
+`getDepositLimits(chainId)` returns the USDC `maxTvl`, `dailyLimit` and
+`outstanding` in base units; before USDC is registered for the chain the first
+two read 0. `confirmDeposit` increases that chain's outstanding
+amount; a successful `initiateWithdrawal` decreases the destination chain's
+amount. A deposit that no longer fits when its voucher confirms it (another
+NACKL deposit took the lock first) is refused: the bridge emits `DepositRefused`
+with the reason (236 or 241) and calls the voucher's `release`, which
+deletes the voucher, so the same deposit can be finalized again once there is
+room.
 There are no deposit reservations or permanent voucher registry. A repeated
 finalization deploys the same voucher, whose consumed constructor prevents another
 confirmation. Trust only one funded L1 bridge per chain for this accounting.
@@ -306,16 +387,16 @@ writers of the counter. `setOutstandingByChain` writes it directly with no tie
 to L1, so an owner who writes a figure other than the measured L1 principal
 breaks both — see *Restoring a chain's outstanding amount* below.
 
-AN finalization rejects amounts above 50 USDC with 234 and exhausted capacity
-with 235; the latter is retryable after withdrawals. Both checks follow the
-receipt proof, since the amount and token come from it, so the bridge pays for
-the proof of a deposit it refuses; they are repeated on confirmation. A withdrawal to a chain with no
-EVM bridge set, or one that is oversized, that would burn more than bridged
-minted less bridged burned, or that exceeds its destination chain's outstanding
-amount returns the attached ECC without burning it and emits `WithdrawalRefused`
-instead of `WithdrawalInitiated`. That event carries the same fields except
-`dstBridge`, plus `reason` — the error code the call would have thrown had the
-refusal thrown: 239, 234, 233 and 236 for the four cases in that order. It calls `ensureBalance()` and sends back `min(msg.value, 0.1 vmshell)`;
+AN finalization checks the token after the receipt proof, since the amount and
+token come from it, so the bridge pays for the proof of a deposit it refuses. A
+withdrawal to a chain with no EVM bridge set, one that does not fit `uint64`,
+one that would burn more than bridged minted less bridged burned, one that
+exceeds its destination chain's outstanding amount, a NACKL lock past `maxTvl`,
+or one past the daily limit returns the attached ECC without burning it and
+emits `WithdrawalRefused` instead of `WithdrawalInitiated`. That event carries
+the same fields except `dstBridge`, plus `reason` — the error code the call
+would have thrown had the refusal thrown: 239, 214, 233, 236, 235 and 247 for
+these cases in that order. It calls `ensureBalance()` and sends back `min(msg.value, 0.1 vmshell)`;
 it uses no `rawReserve`.
 `ensureBalance()` is free. Dapp 0 contains only system contracts, and mainnet
 has an unlimited dapp configuration deployed for dapp 0. Withdrawal messages
@@ -346,13 +427,18 @@ bridge pays the burns bound to it, and `setEvmBridge` with the new bridge reopen
 them once the principal has moved — the order is in `docs/aave-yield.md`,
 "Replacing a bridge on the same chain".
 
-On the EVM side `migrateTreasury` moves USDC. USDC is the only token listed today, so
-`migrateToken(tokenId, successor)` has nothing to move: it is for a later bridge version that
-lists another token, and moves its custody and liabilities together, with
-nothing minted here. Both run on the paused old bridge, and the registry here does
-not change. The new bridge must list the token under the same id, with a withdrawal
-cap no lower than the old listing's (`FundedTokenMismatch`,
-`SuccessorWithdrawalCapTooLow`). A token left behind strands later burns:
+On the EVM side `migrateTreasury` moves USDC. NACKL (id 1) is not held in custody:
+`migrateToken(1, successor)` hands the NACKL token's minter to the successor. The contract
+checks that the successor lists the same token with a daily withdrawal limit no lower than the
+old listing's (`NacklSuccessorNotReady`, `SuccessorWithdrawalLimitTooLow`); the operator calls it only
+once `getNacklLockedTo(chainId, oldBridge)` here equals the old bridge's `nacklState().minted`
+(`docs/NACKL-bridge-extension.md`, NB-HO-3). Until then the successor refuses NACKL payouts with
+`NacklNotMinter`, leaving their nullifiers unspent, so they are sent again after the handover; the
+old bridge refuses them with `NacklMinterGone` once it has handed over. For any other listed token
+`migrateToken(tokenId, successor)` moves its custody and liabilities together, with nothing
+minted here, and the new bridge must list the token under the same id, with a daily withdrawal limit no
+lower than the old listing's (`FundedTokenMismatch`, `SuccessorWithdrawalLimitTooLow`). All of them
+run on the paused old bridge, and the registry here does not change. A token left behind strands later burns:
 `setEvmBridge` binds every currency on a chain to one address, so the old bridge
 refuses them with `WrongDstBridge`, and the new one with
 `WithdrawTreasuryShortfall` if its liabilities fall short, with the ECC already
@@ -403,26 +489,14 @@ outstanding = L1 treasuryBalance - unconfirmed deposits - unpaid burns
 
 where unconfirmed deposits are those locked on L1 but not yet credited on AN,
 and unpaid burns are withdrawals burned on AN but not yet paid out on L1. The
-counter is shared between the two directions — it is the withdrawal allowance
-and it is the deposit room, since `finalizeDeposit` and `confirmDeposit` both
-require `outstanding + amount <= MAX_BRIDGE_TVL` — so a counter above that
-figure buys withdrawal room by closing the door on deposits, and the damage is
-not symmetrical:
-
-- a new deposit fails `finalizeDeposit` with 235, which is retryable;
-- a deposit already between finalization and confirmation aborts in
-  `confirmDeposit` with 235 **after** its voucher's constructor has run, so
-  finalizing it again deploys the same voucher and cannot confirm again. That USDC is
-  locked on L1 with nothing minted on AN until the owner lowers the counter;
-- `mintAndSendBridged`, the owner's recovery path for exactly that case, is
-  capped by the same check and throws 235 too.
-
-Writing L1's balance while transfers are in flight is enough to cause this. With
-10,000 USDC on L1 of which 50 is a deposit not yet confirmed on AN, the counter
-belongs at 9,950; write 10,000 and that confirmation aborts with 235 and a spent
-voucher. So pause deposits, let the in-flight transfers on both sides settle,
-and only then measure and write — the same order this section's parent advises
-before rotating a trusted L1 contract.
+counter is the withdrawal allowance, so a counter above that figure lets
+withdrawals burn ECC that the L1 treasury cannot pay out. Writing L1's balance
+while transfers are in flight is enough to cause this: with 10,000 USDC on L1 of
+which 50 is a deposit not yet confirmed on AN, the counter belongs at 9,950.
+So pause deposits, let the in-flight transfers on both sides settle, and only
+then measure and write — the same order this section's parent advises before
+rotating a trusted L1 contract. Neither call checks the counter against a TVL
+cap: the USDC TVL is checked on the EVM bridge only.
 
 **If in doubt, write less rather than more.** An under-count only refuses
 withdrawals with 236, which return the ECC untouched and which the owner
@@ -440,8 +514,8 @@ and a `uint64` width guard, so an owner key can already create arbitrary
 ECC[3], and a call that writes a counter without minting is strictly weaker
 than one that mints. The ceiling exists to bound what a bug, a forged proof or a
 compromised L1 contract can extract, and it still does that: every path that is
-not owner-signed stays capped at 50 USDC per transfer and at the destination
-chain's outstanding amount.
+not owner-signed stays capped at the daily withdrawal limit and at the
+destination chain's outstanding amount.
 
 ### Deployment
 
@@ -451,8 +525,8 @@ upgrade tuple adds chain balances and external-message hashes; the previous
 Normal upgrades within this format retain balances and unexpired replay hashes.
 
 `mintAndSendBridged(recipient, value, nonce, chainId)` credits the aborted
-deposit's source chain as well as the global bridged total. It enforces the
-50 USDC transfer and 10,000 USDC chain limits. Match the deposit's recipient,
+deposit's source chain as well as the global bridged total. It has no transfer
+limit, only the `uint64` width guard; the USDC TVL is checked on the EVM bridge only. Match the deposit's recipient,
 amount and EIP-155 chain id exactly, once; this owner call has no deposit-id
 deduplication.
 
@@ -462,8 +536,7 @@ and check `paused() == true` before enabling its replacement. Never run two
 funded payout contracts for the same AN identity and destination chain. Moving
 custody and consumed withdrawal nullifiers is a separate migration: complete it
 before funding a replacement that accepts the same AN history, or use a fresh
-AN identity/history. That migration is not implemented. Amounts above
-50 USDC must settle before switching to the capped contracts.
+AN identity/history. That migration is not implemented.
 
 ## Rebuilding
 
@@ -546,12 +619,21 @@ going through.** The restriction ships in the upgraded code itself: a block
 cutoff, where deposits from blocks older than the upgrade are refused. What is
 rejected is the deposit, not the shape of its receipt.
 
-**The current contracts carry no such restriction, and none is needed here:**
-the voucher's code is not changed, it is installed by the zerostate, and
-`updateCode` is called with an empty `userCell` — the bridge keeps the code it
-has, voucher addresses stay put, and replay protection holds. The restriction
-arrives with the upgrade that first changes the voucher's code; no separate fix
-to the present version is required.
+**1.19.0 changes the voucher's code** (`DepositVoucher` 1.6.0 adds `release`),
+and a 1.5.0 voucher cannot be released: a deposit the bridge refuses would stay
+spent. An upgrade from 1.17.0 or 1.18.0 therefore passes the 1.6.0 voucher code in
+`userCell`, and every past deposit gets a new address. The restriction here is
+the source allowlist, which `updateCode` empties: after the upgrade trust only
+the new EVM bridge (`setTrustedL1Bridge`), whose deposits were never finalized
+under the old code, and never trust again an EVM bridge whose deposits were.
+Finish every deposit of the old EVM bridge before the upgrade.
+
+**1.20.0 and 1.21.0 keep the 1.6.0 voucher.** From 1.19.0, `updateCode` with an
+empty `userCell` keeps the voucher code, and every past deposit keeps its voucher.
+An upgrade from 1.17.0 or 1.18.0 straight to 1.20.0 or 1.21.0 follows the 1.19.0
+rule above. 1.21.0 binds each trusted address to one chain, and `updateCode`
+drops that binding together with the allowlist: trust each EVM bridge again
+under its own chain.
 
 The voucher's code can also change by accident: rebuilding `DepositVoucher.tvc`
 with a different compiler yields a different code hash.
@@ -579,10 +661,10 @@ network.
     python3 contracts/an/zerostate/test_zerostate_init.py
     scripts/check_zerostate_data_encoder.py
 
-AN `maxTvl` cannot decrease after registration: a lower ceiling could abort a confirmation
-whose voucher has already been consumed. To restrict new deposits, close them on EVM
+AN `maxTvl` cannot decrease after registration, and AN no longer bounds deposits by it.
+To restrict new deposits, close them on EVM
 (`setTokenDepositsEnabled`) or lower the EVM TVL cap; earlier deposits stay payable.
-`finalizeDeposit` reads the AN deposit switch and `maxTransfer` when the receipt arrives,
-not when the deposit was made. Closing the switch or lowering `maxTransfer` therefore also
-refuses deposits already locked on EVM, with 243 or 234, until it is reopened or raised.
-Change them only after those deposits are finalized.
+`finalizeDeposit` reads the AN deposit switch when the receipt arrives,
+not when the deposit was made. Closing the switch therefore also
+refuses deposits already locked on EVM, with 243, until it is reopened.
+Close it only after those deposits are finalized.

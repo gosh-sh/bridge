@@ -4,11 +4,15 @@
 //! Nacki blockchain. The actual implementation will be provided by the Acki
 //! Nacki team.
 
+#[cfg_attr(not(feature = "tvm-sdk"), allow(dead_code))]
+mod account_reads;
 pub mod address;
 #[cfg_attr(not(feature = "tvm-sdk"), allow(dead_code))]
 mod children;
 pub mod error;
 pub mod mock;
+#[cfg_attr(not(feature = "tvm-sdk"), allow(dead_code))]
+mod node_error;
 pub mod traits;
 #[cfg(feature = "tvm-sdk")]
 pub mod tvm_client;
@@ -24,7 +28,8 @@ pub use tvm_client::{
     HD_PATH_V3,
 };
 pub use types::{
-    AccountInfo, AckiNackiTransaction, ChildOutcome, ChildTransaction, ContractCallRequest,
+    AccountHistory, AccountInfo, AccountTransaction, AckiNackiTransaction, ChildOutcome,
+    ChildTransaction, ContractCallRequest, ExtOutMessage, ExtOutPage, MessageInfo,
     TransactionReceipt, TransactionStatus,
 };
 

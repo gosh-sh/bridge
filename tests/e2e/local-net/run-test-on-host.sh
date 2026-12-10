@@ -13,7 +13,7 @@
 # nodeN into /etc/hosts). nginx0 answers on 127.0.0.1:80.
 #
 # Required env (set by the ssh invocation):
-#   PIPELINE_ID      lease owner id (bridge-<CI_PIPELINE_NUMBER>, or "manual")
+#   PIPELINE_ID      lease owner id (the pipeline's LEASE_ID: bridge-pr<N>-<pipeline>, bridge-manual-<pipeline>)
 #   BRIDGE_SHA       gosh-sh/bridge commit under test
 #   ACKI_DIR         acki-nacki checkout the network runs from (holds
 #                    config/USDCBridge.keys.json and the giver key)

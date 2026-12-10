@@ -14,6 +14,7 @@ use tracing::{error, info, warn};
 
 use crate::{
     error::RelayerError,
+    metrics as prom,
     prover::ProofGenerator,
     rotate::{
         check_before_submit, remove_rotate_dirs_before, run_rotate, PreSubmit, RotateDir,
@@ -27,20 +28,9 @@ use crate::{
     watcher::{lock, Taken, Watcher},
 };
 
-/// Failed attempts to get a checkpoint on chain, by `stage`: `prove` (the
-/// step proof did not come out), `submit` (Acki Nacki did not take it or did
-/// not answer) or `rotate` (it waits at a period boundary for the committee
-/// rotate). The checkpoint is tried again however often this grows.
-pub const CHECKPOINT_FAILURES: &str = "eth_lc_relayer_checkpoint_failures_total";
-
-/// Describe the daemon's metrics to the exporter the binary installs.
-pub fn describe_metrics() {
-    metrics::describe_counter!(
-        CHECKPOINT_FAILURES,
-        "Failed attempts to get a checkpoint on chain: stage=prove, submit or rotate"
-    );
-}
-
+/// Where an attempt to get a checkpoint on chain failed: the `stage` label of
+/// [`prom::CHECKPOINT_FAILURES`]. The checkpoint is tried again however often
+/// that counter grows.
 #[derive(Clone, Copy)]
 enum Stage {
     Prove,
@@ -62,7 +52,7 @@ impl Stage {
 
 /// One more failed attempt at the front checkpoint in the counter.
 fn count_failure(stage: Stage) {
-    metrics::counter!(CHECKPOINT_FAILURES, "stage" => stage.label()).increment(1);
+    prom::count_checkpoint_failure(stage.label());
 }
 
 #[derive(Clone, Debug)]
@@ -293,7 +283,7 @@ const ROTATE_RETRY_BACKOFF: Duration = Duration::from_secs(10 * 60);
 struct RotateJob {
     period: u64,
     started: std::time::Instant,
-    handle: tokio::task::JoinHandle<Result<RotateOutput, RelayerError>>,
+    handle: tokio::task::JoinHandle<(Duration, Result<RotateOutput, RelayerError>)>,
 }
 
 /// A job that is dropped — superseded, or the daemon stopping — is aborted,
@@ -335,8 +325,10 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
         let taken = Arc::new(Mutex::new(Taken::new(
             queue,
             state.last_finalized_slot,
+            state.signed_from,
             state.genesis_validators_root.clone(),
         )));
+        lock(&taken).skipped_through = state.skipped_through;
         let watcher = Watcher::new(Arc::clone(&source), Arc::clone(&taken));
         Ok(Self {
             config,
@@ -418,8 +410,35 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
 
     /// One round of everything but watching the beacon node: settle the
     /// spans owed, drive the rotate, prove and send the oldest queued
-    /// checkpoint.
+    /// checkpoint. The gauges of what the daemon holds follow the round,
+    /// however it ended.
     pub async fn work(&mut self) -> Result<TickOutcome, RelayerError> {
+        let outcome = self.round().await;
+        self.publish_gauges();
+        outcome
+    }
+
+    /// The gauges of what the daemon holds now ([`prom::RoundGauges`]): after
+    /// every round, and once before the first one.
+    pub fn publish_gauges(&self) {
+        prom::RoundGauges {
+            queued_checkpoints: self.queued(),
+            last_finalized_slot: self.state.last_finalized_slot,
+            last_committee_period: self.state.last_committee_period,
+            owed_spans: self.state.owed_spans.len(),
+            // A proof that is done waits here as `Running` until its
+            // checkpoint is the front one; its prover is gone by then.
+            step_proofs_running: self
+                .proofs
+                .values()
+                .filter(|job| matches!(job, StepJob::Running(task) if !task.0.is_finished()))
+                .count(),
+            rotate_running: self.rotate.as_ref().is_some_and(|r| r.job.is_some()),
+        }
+        .publish();
+    }
+
+    async fn round(&mut self) -> Result<TickOutcome, RelayerError> {
         let (latest, pinned) = {
             let taken = lock(&self.taken);
             let pinned = taken
@@ -428,6 +447,42 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                 .filter(|_| self.state.genesis_validators_root.is_none());
             (taken.latest.clone(), pinned)
         };
+        let trust = self.submitter.get_trust_state().await?;
+        if trust.as_ref().is_some_and(|state| !state.active) {
+            if let Err(error) = self.retry_checkpoint_pushes().await {
+                warn!(%error, "could not reconcile checkpoint delivery");
+            }
+            self.proofs.clear();
+            if let Some(rotate) = self.rotate.as_mut() {
+                rotate.job = None;
+                rotate.ready = None;
+            }
+            return Ok(TickOutcome::AnRejected {
+                reason: "light-client committee expired; owner re-anchor-checkpoint required"
+                    .into(),
+            });
+        }
+        if let Some(trust) = trust.as_ref() {
+            let newer = trust.checkpoint_ready
+                && self
+                    .state
+                    .last_finalized_slot
+                    .is_none_or(|slot| slot < trust.finalized_slot);
+            let recovered = self.state.reanchors_applied != Some(trust.reanchors_applied);
+            if recovered {
+                self.reconcile_recovery(trust, newer)?;
+            } else if newer {
+                let before = self.state.clone();
+                self.adopt_checkpoint(trust)?;
+                if let Err(error) = self.persist() {
+                    self.state = before;
+                    return Err(error);
+                }
+            }
+        }
+        if let Err(error) = self.retry_checkpoint_pushes().await {
+            warn!(%error, "could not reconcile checkpoint delivery");
+        }
         // The network the watcher pinned goes into the state file.
         if let Some(network) = pinned {
             self.state.genesis_validators_root = Some(network);
@@ -441,7 +496,9 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                 "light-client lag approaching / past one sync-committee period (~27 h)"
             );
         }
-        self.cover_front_span().await;
+        if trust.as_ref().is_none_or(|state| state.checkpoint_ready) {
+            self.cover_front_span().await;
+        }
 
         if let Some(latest) = &latest {
             if let Some(outcome) = self.drive_rotate(latest).await? {
@@ -471,7 +528,7 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
             }
         }
 
-        let period = update.period();
+        let period = update.signing_period();
         if let Some(last_p) = self.state.last_committee_period {
             if period > last_p {
                 // A manual `submit-rotate` lands on chain without writing
@@ -653,7 +710,11 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
             return;
         }
         let mut job = rotate.job.take().expect("checked above");
-        match (&mut job.handle).await {
+        let joined = (&mut job.handle).await.map(|(elapsed, result)| {
+            prom::record_rotate_proof(elapsed, result.is_ok());
+            result
+        });
+        match joined {
             Ok(Ok(out)) => {
                 info!(
                     period = job.period,
@@ -764,9 +825,11 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                 }
                 let rotate = self.rotate.as_mut().expect("drive_rotate checked");
                 rotate.sends.bump(from);
+                let sent = self.submitter.submit_rotate(&out.bundle).await;
+                prom::count_an_call(prom::AnCall::SubmitRotate, &sent);
                 // A transport error says as little about the chain as a wait
                 // that timed out.
-                let outcome = match self.submitter.submit_rotate(&out.bundle).await {
+                let outcome = match sent {
                     Ok(outcome) => outcome,
                     Err(e) => SubmitOutcome::NotSent {
                         reason: format!("submitRotate: {e}"),
@@ -823,7 +886,8 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
         let rotate = self.rotate.as_ref().expect("drive_rotate checked");
         // Past the boundary the owner hop takes the period, unless the
         // contract refused it; then the rotate is the only way on.
-        let hop_takes_it = self.config.owner_hop && !rotate.hop_refused && update.period() > period;
+        let hop_takes_it =
+            self.config.owner_hop && !rotate.hop_refused && update.signing_period() > period;
         if update.signing_period() < period
             || hop_takes_it
             || rotate.refused == Some(period)
@@ -917,8 +981,11 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
         let rotate = self.rotate.as_mut().expect("drive_rotate checked");
         let runner = rotate.runner.clone();
         let job_dir = dir.clone();
-        let handle =
-            tokio::spawn(async move { run_rotate(runner.as_ref(), &job_dir, &inputs).await });
+        let handle = tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let result = run_rotate(runner.as_ref(), &job_dir, &inputs).await;
+            (started.elapsed(), result)
+        });
         rotate.job = Some(RotateJob {
             period,
             started: std::time::Instant::now(),
@@ -1092,7 +1159,7 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                             RotateDir::new(&rotate.work_dir, from_period).remove();
                         },
                         // Gloas slot unset: the proof waits for the owner.
-                        256 => {},
+                        256 | 261 => {},
                         // The contract's own refusal is not proven again by
                         // this process.
                         _ => {
@@ -1254,11 +1321,12 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
             },
         };
         let period = update.signing_period();
-        match self
+        let sent = self
             .submitter
             .set_committee_commitment(bundle.parsed.committee_commitment, period)
-            .await?
-        {
+            .await;
+        prom::count_an_call(prom::AnCall::SetCommitteeCommitment, &sent);
+        match sent? {
             SubmitOutcome::Accepted {
                 tx_hash,
             } => {
@@ -1344,7 +1412,12 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                 break;
             }
             let prover = Arc::clone(&self.prover);
-            let handle = tokio::spawn(async move { prover.generate_step(&update).await });
+            let handle = tokio::spawn(async move {
+                let started = std::time::Instant::now();
+                let proven = prover.generate_step(&update).await;
+                prom::record_step_proof(started.elapsed(), proven.is_ok());
+                proven
+            });
             self.proofs.insert(slot, StepJob::Running(StepTask(handle)));
             info!(
                 slot,
@@ -1379,6 +1452,20 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
         })
     }
 
+    /// The oldest period whose committee the contract still holds, or `None`
+    /// when it cannot be read. An upgrade or an owner reset leaves only the
+    /// committee in force.
+    async fn oldest_held_committee(&self) -> Option<u64> {
+        match self.submitter.get_committee_state().await {
+            Ok(state) if state.holds_previous => Some(state.period - 1),
+            Ok(state) => Some(state.period),
+            Err(e) => {
+                warn!(error = %e, "getCommitteeState failed; keeping the checkpoint");
+                None
+            },
+        }
+    }
+
     /// Keep a proof whose send did not go through, for the next tick.
     fn keep_proof(&mut self, finalized_slot: u64, bundle: StepProofBundle) {
         self.proofs.insert(finalized_slot, StepJob::Ready(bundle));
@@ -1397,6 +1484,244 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
         );
     }
 
+    async fn on_chain_anyway(&self, update: &FinalityUpdate) -> bool {
+        match self.submitter.get_finalized_head().await {
+            Ok(head) => head == Some((update.finalized_slot, update.execution_block_hash)),
+            Err(error) => {
+                warn!(%error, "could not read finalized head after submitUpdate");
+                false
+            },
+        }
+    }
+
+    fn reconcile_recovery(
+        &mut self,
+        trust: &crate::submitter::TrustState,
+        newer: bool,
+    ) -> Result<(), RelayerError> {
+        let before = self.state.clone();
+        if let Some(rotate) = self.rotate.as_mut() {
+            rotate.job = None;
+            rotate.ready = None;
+            rotate.refused = None;
+            rotate.sends = PeriodCount::default();
+            rotate.failures = PeriodCount::default();
+            rotate.hop_refused = false;
+            rotate.retry_at = None;
+            rotate.note = None;
+            rotate.refetch = false;
+            RotateDir::new(&rotate.work_dir, trust.committee_period).remove();
+            if let Some(period) = self.state.last_committee_period {
+                if period != trust.committee_period {
+                    RotateDir::new(&rotate.work_dir, period).remove();
+                }
+            }
+        }
+        if newer {
+            self.adopt_checkpoint(trust)?;
+        }
+        self.state.record_rotate(trust.committee_period);
+        self.state.reanchors_applied = Some(trust.reanchors_applied);
+        if let Err(error) = self.persist() {
+            self.state = before;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn queue_checkpoint_delivery(&mut self, hash: [u8; 32]) {
+        if !self.state.pending_checkpoint_pushes.contains(&hash) {
+            self.state.pending_checkpoint_pushes.push(hash);
+        }
+    }
+
+    async fn retry_checkpoint_pushes(&mut self) -> Result<(), RelayerError> {
+        let before = self.state.clone();
+        let mut cursor = self.state.recovery_delivery_cursor;
+        let mut hashes = Vec::new();
+        for _ in 0..16 {
+            let (generation, hash) = match self.submitter.next_recovery_hash(cursor).await {
+                Ok(Some(entry)) => entry,
+                Ok(None) => break,
+                Err(error) => {
+                    warn!(%error, "could not read recovery history");
+                    break;
+                },
+            };
+            cursor = generation;
+            hashes.push(hash);
+        }
+        self.state.recovery_delivery_cursor = cursor;
+        for hash in hashes {
+            self.queue_checkpoint_delivery(hash);
+        }
+        if self.state != before {
+            if let Err(error) = self.persist() {
+                self.state = before;
+                return Err(error);
+            }
+        }
+        let before = self.state.clone();
+        let finalized_slot = self.state.last_finalized_slot.unwrap_or(0);
+        let checks = self.state.ancestry_delivery_checks.len().min(32);
+        for _ in 0..checks {
+            let (hash, until) = self.state.ancestry_delivery_checks.remove(0);
+            match self.submitter.is_proven_execution_block_hash(hash).await {
+                Ok(true) => self.queue_checkpoint_delivery(hash),
+                Ok(false) if finalized_slot > until => {},
+                _ => self.state.ancestry_delivery_checks.push((hash, until)),
+            }
+        }
+        let batch = self.state.pending_checkpoint_pushes.len().min(16);
+        for _ in 0..batch {
+            let hash = self.state.pending_checkpoint_pushes.remove(0);
+            let finished = match self.submitter.checkpoint_at_sink(hash).await {
+                Ok(Some(true)) => true,
+                Ok(Some(false)) => {
+                    match self.submitter.is_proven_execution_block_hash(hash).await {
+                        Ok(false) => true,
+                        Ok(true) => {
+                            self.re_push_checkpoint(hash).await;
+                            false
+                        },
+                        Err(error) => {
+                            warn!(%error, "could not check recovered checkpoint retention");
+                            false
+                        },
+                    }
+                },
+                Ok(None) => {
+                    let sent = self.submitter.re_push_anchor(hash).await;
+                    prom::count_an_call(prom::AnCall::RePushAnchor, &sent);
+                    matches!(sent, Ok(SubmitOutcome::Accepted { .. }))
+                },
+                Err(error) => {
+                    warn!(%error, "could not confirm recovered checkpoint at bridge");
+                    false
+                },
+            };
+            if !finished {
+                self.state.pending_checkpoint_pushes.push(hash);
+            }
+        }
+        if self.state != before {
+            if let Err(error) = self.persist() {
+                self.state = before;
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn adopt_checkpoint(
+        &mut self,
+        checkpoint: &crate::submitter::TrustState,
+    ) -> Result<(), RelayerError> {
+        let queued = lock(&self.taken).queue.front().cloned();
+        let mut older = Vec::new();
+        if let (Some(hash), Some(slot)) = (
+            self.state.last_execution_block_hash,
+            self.state.last_finalized_slot,
+        ) {
+            older.push((slot, hash));
+        }
+        if let Some(dropped) = self.state.dropped_unanchored.as_ref() {
+            older.push((dropped.slot, dropped.hash));
+        }
+        if let Some(update) = queued {
+            older.push((update.finalized_slot, update.execution_block_hash));
+        }
+        for span in &self.state.owed_spans {
+            if let Some(slot) = span.older_slot {
+                older.push((slot, span.older));
+            }
+        }
+        if let Some((slot, hash)) = older
+            .into_iter()
+            .filter(|(slot, _)| *slot < checkpoint.finalized_slot)
+            .min_by_key(|(slot, _)| *slot)
+        {
+            self.owe_span(crate::state::OwedSpan {
+                older: hash,
+                newer: checkpoint.execution_block_hash,
+                older_slot: Some(slot),
+                newer_slot: Some(checkpoint.finalized_slot),
+                ..Default::default()
+            });
+            self.state.earliest_anchor = Some(crate::state::DroppedCheckpoint {
+                hash,
+                slot,
+            });
+        }
+        if !self
+            .state
+            .pending_checkpoint_pushes
+            .contains(&checkpoint.execution_block_hash)
+        {
+            self.state
+                .pending_checkpoint_pushes
+                .push(checkpoint.execution_block_hash);
+        }
+        self.state.dropped_unanchored = None;
+        self.state.record_update(
+            checkpoint.finalized_slot,
+            checkpoint.committee_period,
+            checkpoint.execution_block_hash,
+            checkpoint.finalized_slot,
+        );
+        Ok(())
+    }
+
+    fn drop_refused(
+        &mut self,
+        update: &FinalityUpdate,
+        expired_signer: bool,
+    ) -> Result<(), RelayerError> {
+        let before = self.state.clone();
+        let from = update.signing_period() + 1;
+        if expired_signer {
+            self.state.signed_from = Some(self.state.signed_from.map_or(from, |f| f.max(from)));
+        }
+        self.state.skipped_through = Some(
+            self.state
+                .skipped_through
+                .map_or(update.finalized_slot, |s| s.max(update.finalized_slot)),
+        );
+        let refused = crate::state::DroppedCheckpoint {
+            hash: update.execution_block_hash,
+            slot: update.finalized_slot,
+        };
+        if self.state.last_execution_block_hash.is_none() {
+            if self
+                .state
+                .dropped_unanchored
+                .as_ref()
+                .is_none_or(|d| refused.slot < d.slot)
+            {
+                self.state.dropped_unanchored = Some(refused);
+            }
+        } else if let Some(anchor) = self
+            .state
+            .earliest_anchor
+            .clone()
+            .filter(|a| refused.slot < a.slot)
+        {
+            self.owe_span(crate::state::OwedSpan {
+                older: refused.hash,
+                newer: anchor.hash,
+                older_slot: Some(refused.slot),
+                newer_slot: Some(anchor.slot),
+                ..Default::default()
+            });
+            self.state.earliest_anchor = Some(refused);
+        }
+        if let Err(e) = self.persist() {
+            self.state = before;
+            return Err(e);
+        }
+        self.forget_step(update.finalized_slot)
+    }
+
     /// Drop a queued checkpoint with its proof.
     fn forget_step(&mut self, finalized_slot: u64) -> Result<(), RelayerError> {
         self.proofs.remove(&finalized_slot);
@@ -1411,7 +1736,28 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
         let old_head = self.state.last_execution_block_hash;
         let old_slot = self.state.last_finalized_slot;
         let slot = update.finalized_slot;
-        match self.submitter.submit_update(&bundle).await? {
+        let sent = self.submitter.submit_update(&bundle).await;
+        prom::count_an_call(prom::AnCall::SubmitUpdate, &sent);
+        let outcome = match sent? {
+            outcome @ (SubmitOutcome::Accepted {
+                ..
+            }
+            | SubmitOutcome::AlreadyOnHead) => outcome,
+            outcome => {
+                if self.on_chain_anyway(&update).await {
+                    warn!(
+                        slot,
+                        outcome = ?outcome,
+                        "the send did not come back accepted, but the checkpoint is on chain; \
+                         recording it"
+                    );
+                    SubmitOutcome::AlreadyOnHead
+                } else {
+                    outcome
+                }
+            },
+        };
+        match outcome {
             SubmitOutcome::Accepted {
                 tx_hash,
             } => {
@@ -1422,18 +1768,24 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                 let before = self.state.clone();
                 self.state.record_update(
                     update.finalized_slot,
-                    update.period(),
+                    update.signing_period(),
                     update.execution_block_hash,
                     update.attested_slot,
                 );
-                self.queue_span(old_head, old_slot, &update);
+                let gave_up_oldest = self.queue_span(old_head, old_slot, &update);
+                self.queue_checkpoint_delivery(update.execution_block_hash);
                 if let Err(e) = self.persist() {
                     self.state = before;
                     return Err(e);
                 }
+                if gave_up_oldest {
+                    prom::count_ancestry_span(true);
+                }
                 self.forget_step(slot)?;
                 info!(slot, queued = self.queued(), "submitUpdate accepted");
-                self.re_push_checkpoint(update.execution_block_hash).await;
+                if let Err(error) = self.retry_checkpoint_pushes().await {
+                    warn!(%error, "could not reconcile checkpoint delivery");
+                }
                 self.maybe_flip_owner().await?;
                 Ok(TickOutcome::SubmittedUpdate {
                     finalized_slot: update.finalized_slot,
@@ -1450,17 +1802,23 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                 let before = self.state.clone();
                 self.state.record_update(
                     update.finalized_slot,
-                    update.period(),
+                    update.signing_period(),
                     update.execution_block_hash,
                     update.attested_slot,
                 );
-                self.queue_span(old_head, old_slot, &update);
+                let gave_up_oldest = self.queue_span(old_head, old_slot, &update);
+                self.queue_checkpoint_delivery(update.execution_block_hash);
                 if let Err(e) = self.persist() {
                     self.state = before;
                     return Err(e);
                 }
+                if gave_up_oldest {
+                    prom::count_ancestry_span(true);
+                }
                 self.forget_step(slot)?;
-                self.re_push_checkpoint(update.execution_block_hash).await;
+                if let Err(error) = self.retry_checkpoint_pushes().await {
+                    warn!(%error, "could not reconcile checkpoint delivery");
+                }
                 Ok(TickOutcome::AlreadyOnHead {
                     finalized_slot: update.finalized_slot,
                 })
@@ -1473,8 +1831,51 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
             SubmitOutcome::Rejected {
                 reason,
             } => {
-                if crate::submitter::parsed_exit_code(&reason).is_none() {
+                let code = crate::submitter::parsed_exit_code(&reason);
+                if code.is_none() {
                     self.keep_proof(slot, bundle);
+                }
+                if code == Some(259) {
+                    warn!(
+                        slot,
+                        signing_period = update.signing_period(),
+                        "the committee that signed this checkpoint is past the age the contract \
+                         takes; dropping it"
+                    );
+                    self.drop_refused(&update, true)?;
+                    return Ok(TickOutcome::AnRejected {
+                        reason,
+                    });
+                }
+                if code == Some(244)
+                    && self
+                        .submitter
+                        .get_head_finalized_slot()
+                        .await
+                        .is_ok_and(|head| head >= slot)
+                {
+                    self.drop_refused(&update, false)?;
+                    return Ok(TickOutcome::AnRejected {
+                        reason,
+                    });
+                }
+                if code == Some(242) {
+                    if let Some(held) = self.oldest_held_committee().await {
+                        if update.signing_period() < held {
+                            warn!(
+                                slot,
+                                signing_period = update.signing_period(),
+                                oldest_held = held,
+                                "the contract no longer holds the committee that signed this \
+                                 checkpoint; dropping it, its blocks are owed to the span behind \
+                                 the next one"
+                            );
+                            self.drop_refused(&update, true)?;
+                            return Ok(TickOutcome::AnRejected {
+                                reason,
+                            });
+                        }
+                    }
                 }
                 self.step_failed(slot, Stage::Submit, &reason);
                 Ok(TickOutcome::AnRejected {
@@ -1507,7 +1908,9 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
         if !self.config.flip_owner || self.state.owner_flip_done {
             return Ok(());
         }
-        match self.submitter.flip_owner().await? {
+        let sent = self.submitter.flip_owner().await;
+        prom::count_an_call(prom::AnCall::FlipOwner, &sent);
+        match sent? {
             SubmitOutcome::Accepted {
                 tx_hash,
             } => {
@@ -1549,19 +1952,38 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
     /// Between adjacent checkpoints the span is owed only with
     /// `--submit-ancestry`; across missed checkpoints it always is, because
     /// nothing else puts those blocks on the light client.
+    ///
+    /// `true` when the queue was full and its oldest span was given up for
+    /// this one: the caller counts that once the write has gone through.
     fn queue_span(
         &mut self,
         prev_head: Option<[u8; 32]>,
         prev_slot: Option<u64>,
         update: &FinalityUpdate,
-    ) {
+    ) -> bool {
         let checkpoint = update.execution_block_hash;
+        let dropped = self
+            .state
+            .dropped_unanchored
+            .take()
+            .filter(|d| prev_head.is_none() && d.slot < update.finalized_slot);
+        if prev_head.is_none() {
+            self.state.earliest_anchor =
+                Some(dropped.clone().unwrap_or(crate::state::DroppedCheckpoint {
+                    hash: checkpoint,
+                    slot: update.finalized_slot,
+                }));
+        }
+        let (prev_head, prev_slot) = match &dropped {
+            Some(d) => (Some(d.hash), Some(d.slot)),
+            None => (prev_head, prev_slot),
+        };
         let Some(older) = prev_head else {
             info!("no previous checkpoint on record; nothing behind this one is owed");
-            return;
+            return false;
         };
         if older == checkpoint {
-            return;
+            return false;
         }
         let span = crate::state::OwedSpan {
             older,
@@ -1570,10 +1992,15 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
             newer_slot: Some(update.finalized_slot),
             ..Default::default()
         };
-        if !span.has_missed_checkpoints() && !self.config.submit_ancestry {
-            return;
+        if dropped.is_none() && !span.has_missed_checkpoints() && !self.config.submit_ancestry {
+            return false;
         }
-        if self.state.owed_spans.len() >= MAX_OWED_SPANS {
+        self.owe_span(span)
+    }
+
+    fn owe_span(&mut self, span: crate::state::OwedSpan) -> bool {
+        let gave_up_oldest = self.state.owed_spans.len() >= MAX_OWED_SPANS;
+        if gave_up_oldest {
             let dropped = self.state.owed_spans.remove(0);
             error!(
                 from = %hex::encode(dropped.older),
@@ -1583,6 +2010,7 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
             );
         }
         self.state.owed_spans.push(span);
+        gave_up_oldest
     }
 
     /// Re-push the proven hash to USDCBridge. The first push often bounced
@@ -1590,7 +2018,9 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
     /// touches the state file, so losing this call costs nothing a later
     /// `rePushAnchor` cannot redo.
     async fn re_push_checkpoint(&mut self, checkpoint: [u8; 32]) {
-        match self.submitter.re_push_anchor(checkpoint).await {
+        let sent = self.submitter.re_push_anchor(checkpoint).await;
+        prom::count_an_call(prom::AnCall::RePushAnchor, &sent);
+        match sent {
             Ok(SubmitOutcome::Accepted {
                 ..
             }) => {
@@ -1614,11 +2044,19 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
     /// proven one, so a span across missed checkpoints takes several, up to
     /// [`MAX_SPAN_CALLS_PER_TICK`] in one tick.
     async fn cover_front_span(&mut self) {
+        let delivery_head = match self.submitter.get_trust_state().await {
+            Ok(Some(state)) if !state.active || !state.checkpoint_ready => return,
+            Err(e) => {
+                warn!(error = %e, "trust state unavailable; retaining ancestry work");
+                return;
+            },
+            Ok(state) => state.map(|state| state.finalized_slot),
+        };
         for _ in 0..MAX_SPAN_CALLS_PER_TICK {
             let Some(front) = self.state.owed_spans.first().cloned() else {
                 return;
             };
-            if !self.cover_span_call(front).await {
+            if !self.cover_span_call(front, delivery_head).await {
                 return;
             }
         }
@@ -1626,7 +2064,11 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
 
     /// One `submitAncestry` for the front span. `true` when it went through
     /// and the next call may follow in this tick.
-    async fn cover_span_call(&mut self, front: crate::state::OwedSpan) -> bool {
+    async fn cover_span_call(
+        &mut self,
+        front: crate::state::OwedSpan,
+        delivery_head: Option<u64>,
+    ) -> bool {
         let Some(rpc) = self.execution.clone() else {
             // Nothing will ever fetch the headers, so holding the queue would
             // only repeat this for ever.
@@ -1639,7 +2081,7 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
         // the epoch before.
         let bound = match (front.older_slot, front.newer_slot) {
             (Some(o), Some(n)) => n.saturating_sub(o) + 1,
-            _ => 33,
+            _ => 100_800,
         };
         let top = front.cursor.unwrap_or(front.newer);
         let headers = match rpc.headers_back(top, front.older, 33).await {
@@ -1662,7 +2104,17 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
             },
         };
         let reached = crate::header_rlp::keccak256(&headers[0]) == front.older;
-        if reached && headers.len() <= 2 {
+        if reached
+            && headers.len() <= 2
+            && self
+                .submitter
+                .is_proven_execution_block_hash(front.older)
+                .await
+                .unwrap_or(false)
+        {
+            if delivery_head.is_some() {
+                self.queue_checkpoint_delivery(front.older);
+            }
             self.settle_front("nothing between the two checkpoints", false);
             return true;
         }
@@ -1683,23 +2135,60 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
             self.settle_front(&format!("local link_headers refused the span: {e}"), true);
             return false;
         }
-        match self.submitter.submit_ancestry(&headers).await {
+        if let Some(head) = delivery_head {
+            let before = self.state.clone();
+            let until = head.saturating_add(crate::contract_model::PROVEN_WINDOW_SLOTS);
+            for header in &headers[..headers.len() - 1] {
+                let hash = crate::header_rlp::keccak256(header);
+                if let Some((_, existing)) = self
+                    .state
+                    .ancestry_delivery_checks
+                    .iter_mut()
+                    .find(|(h, _)| *h == hash)
+                {
+                    *existing = (*existing).max(until);
+                } else {
+                    self.state.ancestry_delivery_checks.push((hash, until));
+                }
+            }
+            if let Err(error) = self.persist() {
+                self.state = before;
+                warn!(%error, "could not record ancestry batch before submission");
+                return false;
+            }
+        }
+        let sent = self.submitter.submit_ancestry(&headers).await;
+        prom::count_an_call(prom::AnCall::SubmitAncestry, &sent);
+        match sent {
             Ok(SubmitOutcome::Accepted {
                 ..
             }) => {
-                info!(admitted, reached_older = reached, "submitAncestry accepted");
-                if reached {
-                    self.settle_front("sent", false);
-                    return true;
+                let before = self.state.clone();
+                if delivery_head.is_some() {
+                    for header in &headers[..headers.len() - 1] {
+                        let hash = crate::header_rlp::keccak256(header);
+                        self.state
+                            .ancestry_delivery_checks
+                            .retain(|(pending, _)| *pending != hash);
+                        self.queue_checkpoint_delivery(hash);
+                    }
                 }
-                if let Some(f) = self.state.owed_spans.first_mut() {
+                if reached {
+                    self.state.owed_spans.remove(0);
+                } else if let Some(f) = self.state.owed_spans.first_mut() {
                     f.cursor = Some(crate::header_rlp::keccak256(&headers[0]));
                     f.walked = f.walked.saturating_add(admitted);
                     f.paid_attempts = 0;
                 }
-                if let Err(e) = self.persist() {
-                    warn!(error = %e, "could not persist the owed-span queue");
+                if let Err(error) = self.persist() {
+                    self.state = before;
+                    warn!(%error, "could not persist ancestry progress and delivery work");
+                    return false;
                 }
+                if reached {
+                    prom::count_ancestry_span(false);
+                }
+                info!(admitted, reached_older = reached, "submitAncestry accepted");
                 true
             },
             // Everything else costs an attempt, including the outcomes that
@@ -1712,6 +2201,30 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
             // without limit and held back every span behind it. A fetch
             // failure is different and stays free — nothing of it reaches the
             // chain, which is what `retry_front_fetch` is for.
+            Ok(SubmitOutcome::Rejected {
+                reason,
+            }) if crate::submitter::parsed_exit_code(&reason) == Some(262) => {
+                if let Ok(Some(trust)) = self.submitter.get_trust_state().await {
+                    if trust.checkpoint_ready
+                        && trust.finalized_slot > front.older_slot.unwrap_or(0)
+                    {
+                        if let Some(span) = self.state.owed_spans.first_mut() {
+                            span.newer = trust.execution_block_hash;
+                            span.newer_slot = Some(trust.finalized_slot);
+                            span.cursor = None;
+                            span.walked = 0;
+                            span.paid_attempts = 0;
+                        }
+                        if let Err(e) = self.persist() {
+                            warn!(error = %e, "could not persist checkpoint ancestry rebase");
+                        }
+                    }
+                }
+                false
+            },
+            Ok(SubmitOutcome::Rejected {
+                reason,
+            }) if crate::submitter::parsed_exit_code(&reason) == Some(259) => false,
             Ok(other) => {
                 self.retry_front_paid(format!("{other:?}"));
                 false
@@ -1731,6 +2244,12 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
             return;
         }
         let span = self.state.owed_spans.remove(0);
+        if let Err(error) = self.persist() {
+            self.state.owed_spans.insert(0, span);
+            warn!(%error, "could not persist the owed-span queue");
+            return;
+        }
+        prom::count_ancestry_span(uncovered);
         if uncovered {
             error!(
                 from = %hex::encode(span.older),
@@ -1745,9 +2264,6 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                 reason,
                 "span settled"
             );
-        }
-        if let Err(e) = self.persist() {
-            warn!(error = %e, "could not persist the owed-span queue");
         }
     }
 
@@ -1811,7 +2327,10 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
     fn persist(&mut self) -> Result<(), RelayerError> {
         self.state.save(&self.config.state_path)?;
         // The watcher takes only what is newer than the head on chain.
-        lock(&self.taken).recorded = self.state.last_finalized_slot;
+        let mut taken = lock(&self.taken);
+        taken.recorded = self.state.last_finalized_slot;
+        taken.signed_from = self.state.signed_from;
+        taken.skipped_through = self.state.skipped_through;
         Ok(())
     }
 
@@ -1842,8 +2361,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        prover::MockProofGenerator, source::InMemoryBeaconSource, submitter::MockAnSubmitter,
-        types::parse_finality_update,
+        metrics::testing::Recorded, prover::MockProofGenerator, source::InMemoryBeaconSource,
+        submitter::MockAnSubmitter, types::parse_finality_update,
     };
 
     fn update(attested: u64, finalized: u64) -> FinalityUpdate {
@@ -2188,6 +2707,33 @@ mod tests {
         }
         assert_eq!(r.state().rotate_pending_period, Some(1));
     }
+    /// The first slot of the period has no block, so the checkpoint is on the
+    /// last slot of the old one; the new committee signed it.
+    #[tokio::test]
+    async fn a_checkpoint_signed_across_the_boundary_is_a_period_jump() {
+        let p = SLOTS_PER_SYNC_PERIOD;
+        let src = InMemoryBeaconSource::new(vec![update(100, 96), update(p + 64, p - 1)]);
+        let dir = tempdir().unwrap();
+        let mut cfg = RelayerConfig::new(dir.path().join("s.json"));
+        cfg.poll_interval = Duration::from_millis(1);
+        cfg.enable_rotate = false;
+        let mut r = Relayer::new(
+            cfg,
+            Arc::new(src),
+            Arc::new(MockProofGenerator::new()),
+            Arc::new(MockAnSubmitter::accepting()),
+        )
+        .unwrap();
+        r.tick().await.unwrap();
+        assert!(matches!(
+            r.tick().await.unwrap(),
+            TickOutcome::RotateRequired {
+                from_period: 0,
+                to_period: 1,
+            }
+        ));
+    }
+
     /// `/updates?start_period=P` answer with an update attested at `slot`.
     fn period_update(slot: u64) -> String {
         format!(
@@ -2326,6 +2872,496 @@ mod tests {
         ));
         assert_eq!(r.state().last_committee_period, Some(2));
         assert_eq!(r.rotate_running(), None);
+    }
+
+    #[tokio::test]
+    async fn an_expired_checkpoint_does_not_hold_a_ready_rotation() {
+        let p = SLOTS_PER_SYNC_PERIOD;
+        let dir = tempdir().unwrap();
+        let mut cfg = RelayerConfig::new(dir.path().join("state.json"));
+        cfg.poll_interval = Duration::from_millis(1);
+        cfg.enable_rotate = true;
+        let source = InMemoryBeaconSource::new(vec![
+            update(p - 60, p - 64),
+            update(p - 28, p - 32),
+            update(8 * p + 70, 8 * p + 64),
+            update(8 * p + 102, 8 * p + 96),
+        ]);
+        for period in [7, 8] {
+            source.set_period_update(period, period_update(period * p + 100));
+        }
+        let submitter = Arc::new(MockAnSubmitter::accepting());
+        // The contract rotated to period 8 while the head was in period 0.
+        submitter.set_committee_period(8);
+        let mut r = Relayer::new(
+            cfg,
+            Arc::new(source),
+            Arc::new(MockProofGenerator::new()),
+            submitter.clone(),
+        )
+        .unwrap()
+        .with_rotate(
+            Arc::new(crate::rotate::MockRotateRunner::new([0xC0; 32])),
+            dir.path().join("work"),
+            crate::rotate::MockRotateRunner::vk_pin(),
+        );
+        assert!(matches!(
+            r.tick().await.unwrap(),
+            TickOutcome::SubmittedUpdate { .. }
+        ));
+        // The checkpoint attested in period 0 does not get through.
+        submitter.set_gateway_error(true);
+        r.tick().await.unwrap();
+        r.tick().await.unwrap();
+        assert_eq!(r.rotate_running(), Some(8));
+        r.wait_for_rotate().await;
+        submitter.set_gateway_error(false);
+        submitter.refuse_aged_out_before(7);
+        let out = r.tick().await.unwrap();
+        assert!(
+            matches!(out, TickOutcome::Rotated {
+                period: 9,
+                ..
+            }),
+            "{out:?}"
+        );
+        assert_eq!(submitter.rotate_submits(), 1);
+        assert_eq!(r.queue_front().unwrap().finalized_slot, p - 32);
+
+        let out = r.tick().await.unwrap();
+        assert!(matches!(out, TickOutcome::AnRejected { .. }), "{out:?}");
+        assert_eq!(r.state.signed_from, Some(1));
+    }
+
+    #[tokio::test]
+    async fn a_proven_ancestor_is_not_the_finalized_head() {
+        let dir = tempdir().unwrap();
+        let cfg = RelayerConfig::new(dir.path().join("state.json"));
+        let submitter = Arc::new(MockAnSubmitter::accepting());
+        let ancestor = update_with_exec(90, 80, [1; 32]);
+        let head = update_with_exec(110, 100, [2; 32]);
+        let proof = MockProofGenerator::new()
+            .generate_step(&head)
+            .await
+            .unwrap();
+        submitter.submit_update(&proof).await.unwrap();
+        submitter.mark_proven(ancestor.execution_block_hash);
+        let r = Relayer::new(
+            cfg,
+            Arc::new(InMemoryBeaconSource::new(vec![])),
+            Arc::new(MockProofGenerator::new()),
+            submitter,
+        )
+        .unwrap();
+        assert!(!r.on_chain_anyway(&ancestor).await);
+        assert!(r.on_chain_anyway(&head).await);
+    }
+
+    /// A checkpoint signed by a committee the contract has dropped is refused
+    /// with `ERR_WRONG_COMMITTEE` for good. It leaves the queue, and the next
+    /// one goes on chain with the span behind it owed.
+    #[tokio::test]
+    async fn a_checkpoint_signed_by_a_dropped_committee_leaves_the_queue() {
+        let p = SLOTS_PER_SYNC_PERIOD;
+        let dir = tempdir().unwrap();
+        let mut cfg = RelayerConfig::new(dir.path().join("state.json"));
+        cfg.poll_interval = Duration::from_millis(1);
+        cfg.enable_rotate = false;
+        let submitter = Arc::new(MockAnSubmitter::accepting());
+        submitter.set_committee_period(5);
+        submitter.refuse_signed_before(4);
+        let mut r = Relayer::new(
+            cfg,
+            Arc::new(InMemoryBeaconSource::new(vec![update(
+                5 * p + 70,
+                5 * p + 64,
+            )])),
+            Arc::new(MockProofGenerator::new()),
+            submitter.clone(),
+        )
+        .unwrap();
+        lock(&r.taken)
+            .queue
+            .push(update(3 * p + 70, 3 * p + 64))
+            .unwrap();
+        let mut on_chain = Vec::new();
+        for _ in 0..6 {
+            if let TickOutcome::SubmittedUpdate {
+                finalized_slot, ..
+            } = r.tick().await.unwrap()
+            {
+                on_chain.push(finalized_slot);
+            }
+        }
+        assert_eq!(on_chain, vec![5 * p + 64]);
+        assert_eq!(r.queued(), 0);
+    }
+
+    #[tokio::test]
+    async fn equal_slot_recovery_replaces_a_prepared_committee_after_restart() {
+        let dir = tempdir().unwrap();
+        let cfg = RelayerConfig::new(dir.path().join("state.json"));
+        let hash = [3; 32];
+        RelayerState {
+            last_finalized_slot: Some(100),
+            last_execution_block_hash: Some(hash),
+            last_committee_period: Some(5),
+            rotate_in_flight_period: Some(5),
+            reanchors_applied: Some(0),
+            ..Default::default()
+        }
+        .save(&cfg.state_path)
+        .unwrap();
+
+        let submitter = Arc::new(MockAnSubmitter::accepting());
+        submitter.mark_proven(hash);
+        submitter.set_trust_state(crate::submitter::TrustState {
+            ethereum_period: 4,
+            committee_period: 4,
+            reanchors_applied: 1,
+            active: true,
+            checkpoint_ready: true,
+            finalized_slot: 100,
+            execution_block_hash: hash,
+        });
+        let mut r = Relayer::new(
+            cfg.clone(),
+            Arc::new(InMemoryBeaconSource::new(vec![])),
+            Arc::new(MockProofGenerator::new()),
+            submitter.clone(),
+        )
+        .unwrap();
+
+        r.work().await.unwrap();
+        let saved = RelayerState::load(&cfg.state_path).unwrap().unwrap();
+        assert_eq!(saved.last_finalized_slot, Some(100));
+        assert_eq!(saved.last_committee_period, Some(4));
+        assert_eq!(saved.rotate_in_flight_period, None);
+        assert_eq!(saved.reanchors_applied, Some(1));
+        assert_eq!(submitter.re_push_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn expired_trust_retains_queue_until_checkpoint_recovery_then_fills_the_gap() {
+        let dir = tempdir().unwrap();
+        let mut cfg = RelayerConfig::new(dir.path().join("state.json"));
+        cfg.enable_rotate = false;
+        cfg.poll_interval = Duration::from_millis(1);
+        let headers = crate::header_rlp::dummy_linked_chain(4);
+        let hashes: Vec<_> = headers
+            .iter()
+            .map(|h| crate::header_rlp::keccak256(h))
+            .collect();
+        let hash = |i: usize| hashes[i];
+        let submitter = Arc::new(MockAnSubmitter::accepting());
+        submitter.set_trust_state(crate::submitter::TrustState {
+            ethereum_period: 4,
+            committee_period: 3,
+            reanchors_applied: 1,
+            active: false,
+            checkpoint_ready: false,
+            finalized_slot: 0,
+            execution_block_hash: [0; 32],
+        });
+        let mut r = Relayer::new(
+            cfg.clone(),
+            Arc::new(InMemoryBeaconSource::new(vec![update_with_exec(
+                100,
+                96,
+                hash(0),
+            )])),
+            Arc::new(MockProofGenerator::new()),
+            submitter.clone(),
+        )
+        .unwrap()
+        .with_execution(Arc::new(crate::source::InMemoryExecution::single(
+            hash(3),
+            headers,
+        )));
+        for _ in 0..3 {
+            assert!(matches!(
+                r.tick().await.unwrap(),
+                TickOutcome::AnRejected { .. }
+            ));
+        }
+        assert_eq!(submitter.update_submits(), 0);
+        assert_eq!(r.queued(), 1);
+        submitter.set_committee_period(3);
+        submitter.mark_proven(hash(3));
+        submitter.set_trust_state(crate::submitter::TrustState {
+            ethereum_period: 4,
+            committee_period: 3,
+            reanchors_applied: 1,
+            active: true,
+            checkpoint_ready: true,
+            finalized_slot: 100,
+            execution_block_hash: hash(3),
+        });
+        for _ in 0..4 {
+            r.tick().await.unwrap();
+        }
+        assert_eq!(r.state.last_finalized_slot, Some(100));
+        assert_eq!(r.state.last_committee_period, Some(3));
+        assert_eq!(r.queued(), 0);
+        assert!(submitter.is_proven(&hash(0)));
+        assert_eq!(submitter.update_submits(), 0);
+        assert!(RelayerState::load(&cfg.state_path)
+            .unwrap()
+            .unwrap()
+            .owed_spans
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn late_step_does_not_exclude_newer_steps_by_the_same_signer_after_restart() {
+        let dir = tempdir().unwrap();
+        let mut cfg = RelayerConfig::new(dir.path().join("state.json"));
+        cfg.enable_rotate = false;
+        cfg.poll_interval = Duration::from_millis(1);
+        let submitter = Arc::new(MockAnSubmitter::accepting());
+        let seed = MockProofGenerator::new()
+            .generate_step(&update(110, 100))
+            .await
+            .unwrap();
+        submitter.submit_update(&seed).await.unwrap();
+        let source = Arc::new(InMemoryBeaconSource::new(vec![update(90, 80)]));
+        let mut r = Relayer::new(
+            cfg.clone(),
+            source,
+            Arc::new(MockProofGenerator::new()),
+            submitter.clone(),
+        )
+        .unwrap();
+        for _ in 0..4 {
+            r.tick().await.unwrap();
+        }
+        assert_eq!(submitter.update_submits(), 2);
+        assert_eq!(r.state.signed_from, None);
+        assert_eq!(r.state.skipped_through, Some(80));
+        drop(r);
+        let mut r = Relayer::new(
+            cfg,
+            Arc::new(InMemoryBeaconSource::new(vec![
+                update(90, 80),
+                update(130, 120),
+            ])),
+            Arc::new(MockProofGenerator::new()),
+            submitter.clone(),
+        )
+        .unwrap();
+        for _ in 0..5 {
+            r.tick().await.unwrap();
+        }
+        assert_eq!(r.state.last_finalized_slot, Some(120));
+        assert_eq!(submitter.update_submits(), 3);
+    }
+
+    async fn blocks_back_to_a_refused_checkpoint(behind_the_head: bool) {
+        let p = SLOTS_PER_SYNC_PERIOD;
+        let chain = crate::header_rlp::dummy_linked_chain(4);
+        let k = |i: usize| crate::header_rlp::keccak256(&chain[i]);
+        let dir = tempdir().unwrap();
+        let mut cfg = RelayerConfig::new(dir.path().join("state.json"));
+        cfg.poll_interval = Duration::from_millis(1);
+        cfg.enable_rotate = false;
+        let refused = update_with_exec(4 * p + 70, 4 * p + 64, k(0));
+        let head = update_with_exec(5 * p + 70, 5 * p + 64, k(3));
+        let submitter = Arc::new(MockAnSubmitter::accepting());
+        submitter.set_committee_period(5);
+        submitter.refuse_aged_out_before(5);
+        let source = if behind_the_head {
+            vec![head]
+        } else {
+            vec![refused.clone(), head]
+        };
+        let mut r = Relayer::new(
+            cfg,
+            Arc::new(InMemoryBeaconSource::new(source)),
+            Arc::new(MockProofGenerator::new()),
+            submitter.clone(),
+        )
+        .unwrap()
+        .with_execution(Arc::new(crate::source::InMemoryExecution::single(
+            k(3),
+            chain.clone(),
+        )));
+        if behind_the_head {
+            lock(&r.taken).queue.push(refused).unwrap();
+        }
+        for _ in 0..8 {
+            r.tick().await.unwrap();
+        }
+        assert_eq!(r.state.last_finalized_slot, Some(5 * p + 64));
+        assert!(submitter.ancestry_count() >= 1);
+        assert!(submitter.is_proven(&k(0)), "the refused checkpoint's block");
+        assert!(r.state.owed_spans.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_blocks_of_a_checkpoint_refused_before_any_head_are_owed() {
+        blocks_back_to_a_refused_checkpoint(false).await;
+    }
+
+    #[tokio::test]
+    async fn the_blocks_of_a_checkpoint_refused_behind_the_first_head_are_owed() {
+        blocks_back_to_a_refused_checkpoint(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_refused_for_its_committee_is_not_taken_again() {
+        let p = SLOTS_PER_SYNC_PERIOD;
+        let dir = tempdir().unwrap();
+        let mut cfg = RelayerConfig::new(dir.path().join("state.json"));
+        cfg.poll_interval = Duration::from_millis(1);
+        cfg.enable_rotate = false;
+        let refused = update(4 * p + 70, 4 * p + 64);
+        let submitter = Arc::new(MockAnSubmitter::accepting());
+        submitter.set_committee_period(5);
+        submitter.refuse_aged_out_before(5);
+        let mut r = Relayer::new(
+            cfg.clone(),
+            Arc::new(InMemoryBeaconSource::new(vec![refused.clone()])),
+            Arc::new(MockProofGenerator::new()),
+            submitter.clone(),
+        )
+        .unwrap();
+        for _ in 0..6 {
+            r.tick().await.unwrap();
+        }
+        assert_eq!(submitter.update_submits(), 1);
+        assert_eq!(r.queued(), 0);
+        assert_eq!(r.state.signed_from, Some(5));
+        drop(r);
+        let again = Arc::new(MockAnSubmitter::accepting());
+        let mut r = Relayer::new(
+            cfg,
+            Arc::new(InMemoryBeaconSource::new(vec![refused])),
+            Arc::new(MockProofGenerator::new()),
+            again.clone(),
+        )
+        .unwrap();
+        for _ in 0..3 {
+            r.tick().await.unwrap();
+        }
+        assert_eq!(again.update_submits(), 0);
+        assert_eq!(r.queued(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_signed_by_a_committee_past_its_age_leaves_the_queue() {
+        let p = SLOTS_PER_SYNC_PERIOD;
+        let dir = tempdir().unwrap();
+        let mut cfg = RelayerConfig::new(dir.path().join("state.json"));
+        cfg.poll_interval = Duration::from_millis(1);
+        cfg.enable_rotate = false;
+        let submitter = Arc::new(MockAnSubmitter::accepting());
+        submitter.set_committee_period(5);
+        submitter.refuse_aged_out_before(5);
+        let mut r = Relayer::new(
+            cfg,
+            Arc::new(InMemoryBeaconSource::new(vec![update(
+                5 * p + 70,
+                5 * p + 64,
+            )])),
+            Arc::new(MockProofGenerator::new()),
+            submitter.clone(),
+        )
+        .unwrap();
+        lock(&r.taken)
+            .queue
+            .push(update(4 * p + 70, 4 * p + 64))
+            .unwrap();
+        let mut on_chain = Vec::new();
+        for _ in 0..6 {
+            if let TickOutcome::SubmittedUpdate {
+                finalized_slot, ..
+            } = r.tick().await.unwrap()
+            {
+                on_chain.push(finalized_slot);
+            }
+        }
+        assert_eq!(on_chain, vec![5 * p + 64]);
+        assert_eq!(r.queued(), 0);
+    }
+
+    /// After an upgrade or an owner reset the contract holds only the
+    /// committee in force, and a checkpoint signed in the period before
+    /// leaves the queue too.
+    #[tokio::test]
+    async fn a_checkpoint_of_the_period_before_a_reset_leaves_the_queue() {
+        let p = SLOTS_PER_SYNC_PERIOD;
+        let dir = tempdir().unwrap();
+        let mut cfg = RelayerConfig::new(dir.path().join("state.json"));
+        cfg.poll_interval = Duration::from_millis(1);
+        cfg.enable_rotate = false;
+        let submitter = Arc::new(MockAnSubmitter::accepting());
+        submitter.set_committee_period(5);
+        submitter.drop_previous_committee();
+        submitter.refuse_signed_before(5);
+        let mut r = Relayer::new(
+            cfg,
+            Arc::new(InMemoryBeaconSource::new(vec![update(
+                5 * p + 70,
+                5 * p + 64,
+            )])),
+            Arc::new(MockProofGenerator::new()),
+            submitter.clone(),
+        )
+        .unwrap();
+        lock(&r.taken)
+            .queue
+            .push(update(4 * p + 70, 4 * p + 64))
+            .unwrap();
+        let mut on_chain = Vec::new();
+        for _ in 0..6 {
+            if let TickOutcome::SubmittedUpdate {
+                finalized_slot, ..
+            } = r.tick().await.unwrap()
+            {
+                on_chain.push(finalized_slot);
+            }
+        }
+        assert_eq!(on_chain, vec![5 * p + 64]);
+        assert_eq!(r.queued(), 0);
+    }
+
+    /// A checkpoint refused with `ERR_WRONG_COMMITTEE` while its committee is
+    /// still held stays at the front.
+    #[tokio::test]
+    async fn a_checkpoint_refused_by_a_held_committee_stays() {
+        let p = SLOTS_PER_SYNC_PERIOD;
+        let dir = tempdir().unwrap();
+        let mut cfg = RelayerConfig::new(dir.path().join("state.json"));
+        cfg.poll_interval = Duration::from_millis(1);
+        cfg.enable_rotate = false;
+        let submitter = Arc::new(MockAnSubmitter::accepting());
+        submitter.set_committee_period(5);
+        submitter.refuse_signed_before(5);
+        let mut r = Relayer::new(
+            cfg,
+            Arc::new(InMemoryBeaconSource::new(vec![update(
+                5 * p + 70,
+                5 * p + 64,
+            )])),
+            Arc::new(MockProofGenerator::new()),
+            submitter.clone(),
+        )
+        .unwrap();
+        lock(&r.taken)
+            .queue
+            .push(update(4 * p + 70, 4 * p + 64))
+            .unwrap();
+        for _ in 0..6 {
+            let out = r.tick().await.unwrap();
+            assert!(
+                !matches!(out, TickOutcome::SubmittedUpdate { .. }),
+                "{out:?}"
+            );
+        }
+        assert_eq!(
+            lock(&r.taken).queue.iter().next().unwrap().finalized_slot,
+            4 * p + 64
+        );
     }
 
     /// A restart after a stage was cut short: the finished stages are not run
@@ -3409,6 +4445,62 @@ mod tests {
         assert_eq!(r.state.owed_spans[0].newer, k(3));
     }
 
+    /// The shellnet stall: `submitUpdate` ran on chain, its answer came back
+    /// as "Unknown error", and every resend was refused as stale with no exit
+    /// code in the node's error. Reading only the error, the daemon sent the
+    /// same checkpoint every tick for ever while the head stood on it. The
+    /// chain says the checkpoint is there, so it is recorded, its span is
+    /// owed, and nothing is sent twice.
+    #[tokio::test]
+    async fn an_update_that_landed_without_its_answer_is_recorded_from_the_chain() {
+        let (mut r, mock, chain) = span_relayer(true);
+        let k = |i: usize| crate::header_rlp::keccak256(&chain[i]);
+        mock.lose_update_answers();
+
+        let out = r.tick().await.unwrap();
+        assert!(
+            matches!(out, TickOutcome::AlreadyOnHead {
+                finalized_slot: 96
+            }),
+            "{out:?}"
+        );
+        assert_eq!(r.state.last_finalized_slot, Some(96));
+
+        let out = r.tick().await.unwrap();
+        assert!(
+            matches!(out, TickOutcome::AlreadyOnHead {
+                finalized_slot: 128
+            }),
+            "{out:?}"
+        );
+        assert_eq!(r.state.last_finalized_slot, Some(128));
+        assert_eq!(r.state.last_execution_block_hash, Some(k(3)));
+        assert_eq!(
+            r.state.owed_spans.len(),
+            1,
+            "the span behind the head is owed"
+        );
+        assert_eq!(r.state.owed_spans[0].older, k(0));
+        assert_eq!(r.state.owed_spans[0].newer, k(3));
+        assert_eq!(mock.update_submits(), 2, "no checkpoint is sent twice");
+    }
+
+    /// A refusal for a checkpoint the head has not reached is a refusal, even
+    /// when its hash is already proven (a span can prove a block that a later
+    /// checkpoint then names): the head must not move to it.
+    #[tokio::test]
+    async fn a_proven_hash_the_head_has_not_reached_is_not_recorded() {
+        let (mut r, mock, chain) = span_relayer(true);
+        let k = |i: usize| crate::header_rlp::keccak256(&chain[i]);
+        mock.mark_proven(k(0));
+        mock.set_gateway_error(true);
+
+        let out = r.tick().await.unwrap();
+        assert!(matches!(out, TickOutcome::AnRejected { .. }), "{out:?}");
+        assert_eq!(r.state.last_finalized_slot, None);
+        assert!(r.state.owed_spans.is_empty());
+    }
+
     #[tokio::test]
     async fn execution_source_sends_the_span_between_two_checkpoints() {
         let (mut r, mock, chain) = span_relayer(true);
@@ -4046,7 +5138,7 @@ mod tests {
             .into_vec()
             .into_iter()
             .filter(|(key, ..)| {
-                key.key().name() == CHECKPOINT_FAILURES
+                key.key().name() == prom::CHECKPOINT_FAILURES
                     && key
                         .key()
                         .labels()
@@ -4428,5 +5520,471 @@ mod tests {
         assert_eq!(r.state.last_finalized_slot, Some(128));
         assert!(r.state.owed_spans.is_empty());
         assert_eq!(mock.ancestry_attempts(), 0);
+    }
+
+    /// Every stage a failed attempt is counted under is one `/metrics`
+    /// declares, and so shows at zero from the start.
+    #[test]
+    fn the_stages_of_a_failed_attempt_are_the_declared_ones() {
+        let labels = [Stage::Prove, Stage::Submit, Stage::Rotate].map(Stage::label);
+        assert_eq!(labels, prom::CHECKPOINT_STAGES);
+    }
+
+    /// What `/metrics` carries once the daemon's loop has put a checkpoint on
+    /// chain and gone idle: its rounds by outcome, when the last good one
+    /// ended, what was sent to Acki Nacki, and what the daemon holds.
+    #[tokio::test]
+    async fn the_loop_records_its_rounds_and_what_the_daemon_holds() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _local = metrics::set_default_local_recorder(&recorder);
+
+        let dir = tempdir().unwrap();
+        let (mut r, _source, mock) = gated_relayer(
+            vec![update(100, 96)],
+            GatedProver::open(),
+            dir.path().join("state.json"),
+        );
+        let backoff = crate::daemon::BackoffConfig {
+            initial: Duration::from_millis(5),
+            max: Duration::from_millis(5),
+            multiplier: 1,
+        };
+        let tally = crate::daemon::RelayerMetrics::new();
+        let on_chain_then_idle = {
+            let mock = mock.clone();
+            async move {
+                while mock.head_slot() != Some(96) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+        };
+        r.run_until_shutdown(backoff, tally.clone(), on_chain_then_idle)
+            .await
+            .unwrap();
+
+        let m = Recorded::take(&snapshotter);
+        let rounds = |outcome| m.get(prom::TICKS_TOTAL, &[("outcome", outcome)]);
+        assert_eq!(rounds("submitted"), Some(1.0));
+        assert!(
+            rounds("unchanged") >= Some(1.0),
+            "idle rounds: {:?}",
+            rounds("unchanged")
+        );
+        // The tally the daemon keeps in memory is these counts, grouped.
+        let tallied = |n: &AtomicU64| Some(n.load(Ordering::Relaxed) as f64);
+        assert_eq!(m.get(prom::TICKS_TOTAL, &[]), tallied(&tally.ticks_total));
+        assert_eq!(tallied(&tally.submitted_total), rounds("submitted"));
+        assert_eq!(tallied(&tally.unchanged_total), rounds("unchanged"));
+
+        let now = prom::unix_now();
+        let good = m
+            .get(prom::LAST_SUCCESSFUL_TICK_TIMESTAMP_SECONDS, &[])
+            .expect("a good round was stamped");
+        assert!(good <= now && good > now - 60.0, "{good} vs {now}");
+        assert_eq!(
+            m.get(prom::LAST_TICK_TIMESTAMP_SECONDS, &[]),
+            Some(good),
+            "the last round was a good one"
+        );
+
+        let sent = |function| {
+            m.get(prom::AN_CALLS_TOTAL, &[
+                ("function", function),
+                ("outcome", "accepted"),
+            ])
+        };
+        assert_eq!(sent("submitUpdate"), Some(1.0));
+        assert_eq!(sent("rePushAnchor"), Some(1.0));
+        assert_eq!(m.get(prom::AN_CALLS_TOTAL, &[]), Some(2.0), "nothing else");
+        assert_eq!(
+            m.get(prom::STEP_PROOF_DURATION_SECONDS, &[("outcome", "ok")]),
+            Some(1.0),
+            "one proof was timed"
+        );
+        assert!(m.get(prom::BEACON_POLLS_TOTAL, &[("outcome", "ok")]) >= Some(1.0));
+        assert_eq!(m.get(prom::BEACON_FINALIZED_SLOT, &[]), Some(96.0));
+        assert_eq!(m.get(prom::LAST_FINALIZED_SLOT, &[]), Some(96.0));
+        assert_eq!(m.get(prom::LAST_COMMITTEE_PERIOD, &[]), Some(0.0));
+        assert_eq!(m.get(prom::QUEUED_CHECKPOINTS, &[]), Some(0.0));
+        assert_eq!(m.get(prom::OWED_SPANS, &[]), Some(0.0));
+        assert_eq!(m.get(prom::STEP_PROOFS_RUNNING, &[]), Some(0.0));
+        assert_eq!(m.get(prom::ROTATE_RUNNING, &[]), Some(0.0));
+    }
+
+    /// A daemon whose every round fails still counts its rounds, but not as
+    /// good ones: the time of the last good round stands still, which is what
+    /// an alert on a stalled light client reads.
+    #[tokio::test]
+    async fn rounds_that_fail_do_not_move_the_time_of_the_last_good_one() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _local = metrics::set_default_local_recorder(&recorder);
+
+        let dir = tempdir().unwrap();
+        let mut cfg = RelayerConfig::new(dir.path().join("state.json"));
+        // A round waits for its proof, so none ends as `proving`.
+        cfg.poll_interval = Duration::from_secs(30);
+        cfg.watch_interval = Duration::from_millis(10);
+        cfg.enable_rotate = false;
+        let mock = Arc::new(MockAnSubmitter::accepting());
+        mock.set_reject(true);
+        let mut r = Relayer::new(
+            cfg,
+            Arc::new(InMemoryBeaconSource::new(vec![update(100, 96)])),
+            GatedProver::open(),
+            mock.clone(),
+        )
+        .unwrap();
+        // The checkpoint is queued before the loop starts, so no round finds
+        // the queue empty.
+        r.watcher().poll().await.unwrap();
+        let backoff = crate::daemon::BackoffConfig {
+            initial: Duration::from_millis(5),
+            max: Duration::from_millis(5),
+            multiplier: 1,
+        };
+        let refused_three_times = {
+            let mock = mock.clone();
+            async move {
+                while mock.update_submits() < 3 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        };
+        r.run_until_shutdown(
+            backoff,
+            crate::daemon::RelayerMetrics::new(),
+            refused_three_times,
+        )
+        .await
+        .unwrap();
+
+        let m = Recorded::take(&snapshotter);
+        assert!(
+            m.get(prom::TICKS_TOTAL, &[("outcome", "an_rejected")]) >= Some(2.0),
+            "the refused rounds are counted"
+        );
+        assert_eq!(
+            m.get(prom::TICKS_TOTAL, &[]),
+            m.get(prom::TICKS_TOTAL, &[("outcome", "an_rejected")]),
+            "and no round ended any other way"
+        );
+        assert!(m.get(prom::LAST_TICK_TIMESTAMP_SECONDS, &[]).is_some());
+        assert_eq!(
+            m.get(prom::LAST_SUCCESSFUL_TICK_TIMESTAMP_SECONDS, &[]),
+            None,
+            "no good round, no time of one"
+        );
+        assert!(
+            m.get(prom::AN_CALLS_TOTAL, &[
+                ("function", "submitUpdate"),
+                ("outcome", "rejected")
+            ]) >= Some(3.0)
+        );
+        assert_eq!(m.get(prom::QUEUED_CHECKPOINTS, &[]), Some(1.0));
+    }
+
+    /// Checkpoints the watcher missed are counted as it takes the next one,
+    /// and so is the span that closes their blocks, with its three calls.
+    #[tokio::test]
+    async fn missed_checkpoints_and_the_span_that_closes_them_are_counted() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _local = metrics::set_default_local_recorder(&recorder);
+
+        let chain = crate::header_rlp::dummy_linked_chain(70);
+        let k = |i: usize| crate::header_rlp::keccak256(&chain[i]);
+        let dir = tempdir().unwrap();
+        let (r, _source, _mock) = gated_relayer(
+            vec![
+                update_with_exec(100, 96, k(0)),
+                // Epochs 4 and 5 are missed: their checkpoints never arrive.
+                update_with_exec(196, 192, k(69)),
+            ],
+            GatedProver::open(),
+            dir.path().join("state.json"),
+        );
+        let mut r = r.with_execution(Arc::new(crate::source::InMemoryExecution::single(
+            k(69),
+            chain.clone(),
+        )));
+        for _ in 0..3 {
+            r.tick().await.unwrap();
+        }
+        assert!(r.state.owed_spans.is_empty());
+
+        let m = Recorded::take(&snapshotter);
+        assert_eq!(m.get(prom::MISSED_CHECKPOINTS_TOTAL, &[]), Some(2.0));
+        assert_eq!(
+            m.get(prom::AN_CALLS_TOTAL, &[
+                ("function", "submitAncestry"),
+                ("outcome", "accepted")
+            ]),
+            Some(3.0),
+            "33 + 33 + 6 headers"
+        );
+        assert_eq!(
+            m.get(prom::ANCESTRY_SPANS_TOTAL, &[("outcome", "closed")]),
+            Some(1.0)
+        );
+        assert_eq!(
+            m.get(prom::ANCESTRY_SPANS_TOTAL, &[("outcome", "given_up")]),
+            None
+        );
+        assert_eq!(m.get(prom::OWED_SPANS, &[]), Some(0.0));
+    }
+
+    /// A span Acki Nacki keeps refusing is given up after its three paid
+    /// tries, and counted apart: its blocks need the owner.
+    #[tokio::test]
+    async fn a_span_given_up_is_counted_apart() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _local = metrics::set_default_local_recorder(&recorder);
+
+        let chain = crate::header_rlp::dummy_linked_chain(70);
+        let k = |i: usize| crate::header_rlp::keccak256(&chain[i]);
+        let dir = tempdir().unwrap();
+        let (r, _source, mock) = gated_relayer(
+            vec![
+                update_with_exec(100, 96, k(0)),
+                update_with_exec(196, 192, k(69)),
+            ],
+            GatedProver::open(),
+            dir.path().join("state.json"),
+        );
+        mock.reject_ancestry();
+        let mut r = r.with_execution(Arc::new(crate::source::InMemoryExecution::single(
+            k(69),
+            chain.clone(),
+        )));
+        r.tick().await.unwrap();
+        r.tick().await.unwrap();
+        assert_eq!(r.state.owed_spans.len(), 1);
+        for _ in 0..MAX_SPAN_ATTEMPTS {
+            r.tick().await.unwrap();
+        }
+        assert!(r.state.owed_spans.is_empty(), "given up");
+
+        let m = Recorded::take(&snapshotter);
+        assert_eq!(
+            m.get(prom::ANCESTRY_SPANS_TOTAL, &[("outcome", "given_up")]),
+            Some(1.0)
+        );
+        assert_eq!(
+            m.get(prom::ANCESTRY_SPANS_TOTAL, &[("outcome", "closed")]),
+            None
+        );
+        assert_eq!(
+            m.get(prom::AN_CALLS_TOTAL, &[
+                ("function", "submitAncestry"),
+                ("outcome", "rejected")
+            ]),
+            Some(f64::from(MAX_SPAN_ATTEMPTS))
+        );
+    }
+
+    /// A rotate shows while it is being proven.
+    #[tokio::test]
+    async fn a_rotate_shows_while_it_is_proven() {
+        use crate::rotate::Stage;
+
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _local = metrics::set_default_local_recorder(&recorder);
+
+        let p = SLOTS_PER_SYNC_PERIOD;
+        let dir = tempdir().unwrap();
+        let (runner, _held) = held_runner(Stage::Tree);
+        let mut rig = rotate_rig(
+            vec![update(p + 70, p + 64), update(p + 102, p + 96)],
+            false,
+            runner,
+            dir.path(),
+        );
+        let r = &mut rig.relayer;
+        r.tick().await.unwrap();
+        r.tick().await.unwrap();
+        assert_eq!(r.rotate_running(), Some(1));
+        let m = Recorded::take(&snapshotter);
+        assert_eq!(m.get(prom::ROTATE_RUNNING, &[]), Some(1.0));
+        assert_eq!(m.get(prom::ROTATE_PROOF_DURATION_SECONDS, &[]), None);
+    }
+
+    /// A rotate is timed when it ends, and shows no more. One snapshot at the
+    /// end: the gauge read 1 while the rotate ran (the test above), so a 0
+    /// here was written after it.
+    #[tokio::test]
+    async fn a_rotate_is_timed_when_it_ends_and_shows_no_more() {
+        use crate::rotate::Stage;
+
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _local = metrics::set_default_local_recorder(&recorder);
+
+        let p = SLOTS_PER_SYNC_PERIOD;
+        let dir = tempdir().unwrap();
+        let (runner, release) = held_runner(Stage::Tree);
+        let mut rig = rotate_rig(
+            vec![update(p + 70, p + 64), update(p + 102, p + 96)],
+            false,
+            runner,
+            dir.path(),
+        );
+        let r = &mut rig.relayer;
+        r.tick().await.unwrap();
+        r.tick().await.unwrap();
+        assert_eq!(r.rotate_running(), Some(1));
+        release.notify_one();
+        r.wait_for_rotate().await;
+        assert!(matches!(r.tick().await.unwrap(), TickOutcome::Rotated {
+            period: 2,
+            ..
+        }));
+
+        let m = Recorded::take(&snapshotter);
+        assert_eq!(
+            m.get(prom::ROTATE_PROOF_DURATION_SECONDS, &[("outcome", "ok")]),
+            Some(1.0)
+        );
+        assert_eq!(
+            m.get(prom::ROTATE_PROOF_DURATION_SECONDS, &[(
+                "outcome", "failed"
+            )]),
+            None
+        );
+        assert_eq!(m.get(prom::ROTATE_RUNNING, &[]), Some(0.0));
+        assert_eq!(
+            m.get(prom::AN_CALLS_TOTAL, &[
+                ("function", "submitRotate"),
+                ("outcome", "accepted")
+            ]),
+            Some(1.0)
+        );
+        assert_eq!(m.get(prom::LAST_COMMITTEE_PERIOD, &[]), Some(2.0));
+    }
+
+    /// A proof that is done while its checkpoint is not the front one yet has
+    /// no prover left: it is not counted as running.
+    #[tokio::test]
+    async fn a_finished_proof_waiting_for_its_turn_is_not_counted_as_running() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _local = metrics::set_default_local_recorder(&recorder);
+
+        let dir = tempdir().unwrap();
+        let prover = GatedProver::open();
+        let (mut r, _source, mock) = gated_relayer(
+            vec![update(100, 96), update(132, 128)],
+            prover.clone(),
+            dir.path().join("state.json"),
+        );
+        r.watcher().poll().await.unwrap();
+        r.watcher().poll().await.unwrap();
+        assert_eq!(r.queued(), 2);
+        // Acki Nacki does not take the first one, so the second, proven
+        // beside it, waits for its turn.
+        mock.set_gateway_error(true);
+        for _ in 0..3 {
+            assert!(matches!(
+                r.work().await.unwrap(),
+                TickOutcome::AnRejected { .. }
+            ));
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(prover.started(), 2, "both were proven");
+
+        let m = Recorded::take(&snapshotter);
+        assert_eq!(m.get(prom::STEP_PROOFS_RUNNING, &[]), Some(0.0));
+        assert_eq!(m.get(prom::QUEUED_CHECKPOINTS, &[]), Some(2.0));
+        assert_eq!(
+            m.get(prom::STEP_PROOF_DURATION_SECONDS, &[("outcome", "ok")]),
+            Some(2.0)
+        );
+    }
+
+    /// A step proof that fails is timed as a failed one.
+    #[tokio::test]
+    async fn a_failed_step_proof_is_timed_as_failed() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _local = metrics::set_default_local_recorder(&recorder);
+
+        let dir = tempdir().unwrap();
+        let prover = GatedProver::open();
+        prover.fail.lock().unwrap().insert(96);
+        let (mut r, _source, _mock) =
+            gated_relayer(vec![update(100, 96)], prover, dir.path().join("state.json"));
+        let mut failed = false;
+        for _ in 0..20 {
+            if matches!(r.tick().await.unwrap(), TickOutcome::ProofFailed { .. }) {
+                failed = true;
+                break;
+            }
+        }
+        assert!(failed);
+        let m = Recorded::take(&snapshotter);
+        assert_eq!(
+            m.get(prom::STEP_PROOF_DURATION_SECONDS, &[("outcome", "failed")]),
+            Some(1.0)
+        );
+        assert_eq!(
+            m.get(prom::STEP_PROOF_DURATION_SECONDS, &[("outcome", "ok")]),
+            None
+        );
+    }
+
+    /// A poll the beacon node does not answer is counted, and leaves the
+    /// slot it last reported alone.
+    #[tokio::test]
+    async fn a_poll_the_beacon_node_does_not_answer_is_counted() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _local = metrics::set_default_local_recorder(&recorder);
+
+        let dir = tempdir().unwrap();
+        let (mut r, _source, _mock) =
+            gated_relayer(vec![], GatedProver::open(), dir.path().join("state.json"));
+        assert!(r.tick().await.is_err(), "the in-memory beacon has nothing");
+        let m = Recorded::take(&snapshotter);
+        assert_eq!(
+            m.get(prom::BEACON_POLLS_TOTAL, &[("outcome", "error")]),
+            Some(1.0)
+        );
+        assert_eq!(m.get(prom::BEACON_POLLS_TOTAL, &[("outcome", "ok")]), None);
+        assert_eq!(m.get(prom::BEACON_FINALIZED_SLOT, &[]), None);
+    }
+
+    /// A checkpoint the queue cannot take is not the beacon node's fault: the
+    /// poll counts as answered, and the node's slot is on record.
+    #[tokio::test]
+    async fn a_checkpoint_the_queue_cannot_take_is_not_a_failed_poll() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _local = metrics::set_default_local_recorder(&recorder);
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let (mut r, _source, _mock) =
+            gated_relayer(vec![update(100, 96)], GatedProver::open(), path.clone());
+        std::fs::remove_dir_all(StepQueue::dir_for(&path)).unwrap();
+        assert!(r.tick().await.is_err(), "nowhere to write the checkpoint");
+        assert_eq!(r.queued(), 0);
+
+        let m = Recorded::take(&snapshotter);
+        assert_eq!(
+            m.get(prom::BEACON_POLLS_TOTAL, &[("outcome", "ok")]),
+            Some(1.0)
+        );
+        assert_eq!(
+            m.get(prom::BEACON_POLLS_TOTAL, &[("outcome", "error")]),
+            None
+        );
+        assert_eq!(m.get(prom::BEACON_FINALIZED_SLOT, &[]), Some(96.0));
+        assert_eq!(m.get(prom::QUEUED_CHECKPOINTS, &[]), None);
     }
 }

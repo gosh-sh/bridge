@@ -85,7 +85,6 @@ time they take.
 ```bash
 export BRIDGE_CONFIG=$PWD/config/bridge_config   # endpoints and prover paths
 export BRIDGE_ADDRESS='0x<new-bridge-address>'
-export BRIDGE_DEPLOY_BLOCK='<new-bridge-deployment-block>'
 
 export WITHDRAW_FROM=<dapp_id>::<account_id>     # the AN multisig
 export WITHDRAW_FROM_KEYS=/path/to/owner.keys.json
@@ -98,7 +97,7 @@ export BURNER_PRIVATE_KEY=0x…                    # the Sepolia signer
 
 RPC and GraphQL endpoints and the prover directories come from the profile.
 The shipped profile leaves the deployment target unset: obtain `BRIDGE_ADDRESS`
-and `BRIDGE_DEPLOY_BLOCK` from the operator of the new paired deployment. Exported shell variables win over it,
+from the operator of the new paired deployment. Exported shell variables win over it,
 so if you change the profile, open a new shell or re-`export`.
 
 ## 4. Dry run
@@ -106,7 +105,7 @@ so if you change the profile, open a new shell or re-`export`.
 ```bash
 BIN=../bridge-prover-libraries/target/release/ackinacki-bridge
 
-$BIN withdraw --dry-run \
+$BIN withdraw --dry-run --token usdc \
   --from "$WITHDRAW_FROM" --from-keys "$WITHDRAW_FROM_KEYS" \
   --to "$WITHDRAW_TO" --to-chain "$WITHDRAW_TO_CHAIN" \
   --amount "$WITHDRAW_AMOUNT"
@@ -116,8 +115,8 @@ echo "exit=$?"
 Exit 0 means nothing about either chain is misconfigured: the multisig is
 active and single-custodian, the key file is readable and matches the
 on-chain custodian, ECC[3] covers the amount, the RPC answers on the right
-chain id, the bridge is deployed with a complete verifier stack, and its
-treasury can pay you.
+chain id, and the bridge is deployed with a complete verifier stack. The
+EVM bridge's treasury is not read: the Acki Nacki bridge's limits decide.
 
 It does **not** mean a real run will succeed — a dry run has no prover
 plumbing, so it never checks the verifier files, the ceremony or the key
@@ -129,7 +128,7 @@ prompts — the confirmation belongs to the burn, which a dry run skips.
 ## 5. The real withdrawal
 
 ```bash
-$BIN withdraw \
+$BIN withdraw --token usdc \
   --from "$WITHDRAW_FROM" --from-keys "$WITHDRAW_FROM_KEYS" \
   --to "$WITHDRAW_TO" --to-chain "$WITHDRAW_TO_CHAIN" \
   --amount "$WITHDRAW_AMOUNT"
@@ -226,27 +225,29 @@ With the two lines `install.sh` printed in effect (`PATH` and
 
 ```bash
 export BRIDGE_ADDRESS='0x<new-bridge-address>'      # deposit(address,uint256,bytes32)
-export BRIDGE_DEPLOY_BLOCK='<new-bridge-deployment-block>'
 export DEPOSIT_TO=<dapp_id>::<account_id>        # the Acki Nacki recipient
 export DEPOSIT_AMOUNT=1.000000                   # USDC, at most 6 decimals
 ```
 
-Transfers are limited to 50 USDC. Each L1 bridge caps deposited principal minus
-completed payouts at 10,000 USDC; AN tracks the same capacity separately per
-chain. Limit reads must succeed before an approval, deposit or burn is requested.
+There is no per-transfer limit; an amount only has to fit `uint64`. Each EVM
+bridge caps deposited principal minus completed payouts at the owner's USDC
+`tvlCap`; AN does not check the USDC TVL. Withdrawals have an owner-set rolling
+24-hour limit per token on both sides. Limit reads must succeed before an
+approval, deposit or burn is requested.
 
 `--network` takes Sepolia and Arbitrum Sepolia in this version; Ethereum
 mainnet is not a deposit network at all. An Arbitrum Sepolia deposit waits
 35–75 minutes for its block to be anchored. The new EVM deployment must expose `deposit(address,uint256,bytes32)`
-and be paired with an AN bridge at version 1.17.0, which finalizes a deposit
-from its receipt proof. Older deployment addresses are incompatible. The RPC,
+and be paired with an AN bridge at version 1.20.0, which finalizes a deposit
+from its receipt proof and whose limit getters this CLI reads. Older deployment
+addresses are incompatible. The RPC,
 Acki Nacki endpoint and state directory come from the profile. When reusing a
 profile, replace its old deployment values before running this build.
 
 ## 10. Dry run
 
 ```bash
-ackinacki-bridge deposit --dry-run --network sepolia \
+ackinacki-bridge deposit --dry-run --network sepolia --token usdc \
   --amount "$DEPOSIT_AMOUNT" --to "$DEPOSIT_TO"
 echo "exit=$?"
 ```
@@ -267,7 +268,7 @@ the same amount to the same recipient has an unknown outcome (section 12).
 ## 11. The deposit
 
 ```bash
-ackinacki-bridge deposit --network sepolia \
+ackinacki-bridge deposit --network sepolia --token usdc \
   --amount "$DEPOSIT_AMOUNT" --to "$DEPOSIT_TO"
 echo "exit=$?"
 ```
@@ -327,7 +328,7 @@ recipient's balance before and after.
 | 22 | the deposit transaction reverted | not taken; gas spent |
 | 30 | the deposit transaction has not been found yet | maybe sent |
 | 31–34 | the deposit is on chain; the Acki Nacki side has not finished (32: the receipt proof could not be built from the RPC) | in the bridge; resumable |
-| 35, 37 | the CLI cannot finalize this deposit | in the bridge; only the operator can help |
+| 35, 37 | the CLI cannot finalize this deposit (35: it needs the operator's wallet, or no message can finalize it, or it is not the deposit you asked for) | in the bridge; only the operator can help |
 
 **2, 3, 20, 21 and 22: nothing is stuck.** Fix what the message names and
 run again.
@@ -340,7 +341,11 @@ exit 30", has the details.
 
 **35 and 37: go to the operator.** The message says what to give them: the
 transaction hash, the `depositId`, the amount, the bridge address and the
-operation id. After exit 37 the operator pays it out once with
+operation id. After exit 35 for a deposit with many other events in its
+transaction, the operator's relayer finalizes it from its wallet, or anyone can
+with `deposit-relayer prove-one` and `finalize-one --an-wallet`
+(`crates/deposit-relayer-daemon/docs/operator_runbook.md`); the CLI has no wallet
+path. After exit 37 the operator pays it out once with
 `mintAndSendBridged`, matching this deposit's recipient, amount and source `chainId`; that
 call credits `getTotalBridged` the way `confirmDeposit` would have.
 Ordinary `mintAndSend` does not. A second recovery invents headroom the

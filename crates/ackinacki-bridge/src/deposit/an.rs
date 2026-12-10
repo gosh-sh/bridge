@@ -75,6 +75,7 @@ pub struct AccountInfo {
     pub dapp_id: Option<[u8; 32]>,
     /// Its ECC[3] (eccUSDC) balance, in micro-USDC.
     pub ecc3: u128,
+    pub ecc: Vec<(u32, u128)>,
 }
 
 /// A message's transaction, as a message query resolves it.
@@ -232,6 +233,10 @@ pub fn parse_account(v: &Value) -> Option<AccountInfo> {
             .find(|(c, _)| *c == 3)
             .map(|(_, v)| v.max(0) as u128)
             .unwrap_or(0),
+        ecc: ecc(&info["balance_other"])
+            .into_iter()
+            .map(|(c, v)| (c, v.max(0) as u128))
+            .collect(),
     })
 }
 
@@ -779,6 +784,16 @@ async fn encode_finalize(
     .map_err(|e| FinalizeSend::NotSent {
         message: format!("encode finalizeDeposit: {}", e.message()),
     })
+    .and_then(|(message, expires)| {
+        // A node refuses a request body over its limit, and the gas estimate
+        // does not bound the message's size: the encoded message is measured.
+        deposit_receipt::check_message_size(message.len()).map_err(|reason| {
+            FinalizeSend::TooLarge {
+                reason,
+            }
+        })?;
+        Ok((message, expires))
+    })
 }
 
 impl LiveAn {
@@ -907,6 +922,13 @@ impl AnSend for LiveAn {
         bridge_dapp: [u8; 32],
         witness: &DepositWitness,
     ) -> FinalizeSend {
+        // The message holds the header and the proof as they are: one too
+        // long by those alone is refused before anything is encoded.
+        if let Err(reason) = witness.check_payload_size() {
+            return FinalizeSend::TooLarge {
+                reason,
+            };
+        }
         let request = FinalizeRequest::new(bridge, bridge_dapp, witness);
         let message = match self.prepare_finalize(&request).await {
             Ok(message) => message,
@@ -1077,6 +1099,7 @@ mod tests {
             "balance_other": [{ "currency": 2.0, "value": "0xe8d4a51000" }, { "currency": 3.0, "value": "0x1c7ad7140" }] } }))
         .unwrap();
         assert_eq!(a.ecc3, 7_645_000_000);
+        assert_eq!(a.ecc, vec![(2, 1_000_000_000_000), (3, 7_645_000_000)]);
     }
 
     #[test]
@@ -1331,6 +1354,68 @@ mod tests {
         )
         .await;
         assert!(ok.is_ok(), "{ok:?}");
+    }
+
+    #[tokio::test]
+    async fn a_message_too_long_for_one_request_is_not_sent() {
+        let ctx = crate::deposit::identity::offline_context();
+        let encode = |nodes: usize| {
+            // Bytes that differ from cell to cell: a BOC stores equal cells once.
+            let node: Vec<u8> = (0..nodes)
+                .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+                .collect();
+            let w = deposit_receipt::DepositWitness {
+                chain_id: 1,
+                block_number: 1,
+                block_hash: Default::default(),
+                header: vec![0; 600].into(),
+                tx_index: 0,
+                receipt_proof: vec![node.into()],
+                log_index: 1,
+            };
+            let params = w.finalize_params().to_string();
+            let ctx = ctx.clone();
+            async move {
+                encode_finalize(ctx, crate::deposit::identity::BRIDGE_ABI, [1; 32], &params).await
+            }
+        };
+        // Base64 is 4 characters per 3 bytes: 40 000 bytes fit, 50 000 do not.
+        let fits = encode(40_000).await;
+        assert!(fits.is_ok(), "{fits:?}");
+        let long = encode(50_000).await;
+        match long {
+            Err(FinalizeSend::TooLarge {
+                reason,
+            }) => assert!(reason.contains("base64"), "{reason}"),
+            other => panic!("expected TooLarge, got {other:?}"),
+        }
+    }
+
+    /// A receipt of 300,000 bytes is too long for any message by its length
+    /// alone, and longer than the encoder can encode: refused as too large
+    /// before anything is encoded, with nothing kept to send again.
+    #[tokio::test]
+    async fn a_witness_too_long_for_any_message_is_refused_before_it_is_encoded() {
+        let an = LiveAn::connect("https://shellnet.ackinacki.org/graphql").unwrap();
+        let w = deposit_receipt::DepositWitness {
+            chain_id: 1,
+            block_number: 1,
+            block_hash: Default::default(),
+            header: vec![0; 600].into(),
+            tx_index: 0,
+            receipt_proof: vec![vec![0xab; 300_000].into()],
+            log_index: 1,
+        };
+        match an.send_finalize([1; 32], [2; 32], &w).await {
+            FinalizeSend::TooLarge {
+                reason,
+            } => assert!(
+                reason.contains("300600 bytes") && reason.contains("base64"),
+                "{reason}"
+            ),
+            other => panic!("expected TooLarge, got {other:?}"),
+        }
+        assert!(an.finalizations.lock().await.is_empty());
     }
 
     #[test]

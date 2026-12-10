@@ -95,6 +95,12 @@ async fn dispatch(
             let d = live_deps(p, ui, current_op)?;
             start(p, &d).await
         },
+        args::RunMode::Proof {
+            tx_hash,
+        } => {
+            let d = live_deps(p, ui, current_op)?;
+            run::run_proof(p, &d, *tx_hash).await
+        },
     }
 }
 
@@ -237,6 +243,12 @@ pub struct DepositSuccess {
     pub balance: Option<serde_json::Value>,
     /// The operation was released instead of completed.
     pub abandoned: bool,
+    /// Who finalized the deposit on Acki Nacki: `sent` when this CLI's
+    /// `finalizeDeposit` did, `already_finalized` when somebody else (a
+    /// relayer, say) had done it by the time this CLI was to send its
+    /// proof. Absent until the deposit is credited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finalize: Option<&'static str>,
 }
 
 #[cfg(test)]
@@ -442,7 +454,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_proved_operation_of_an_older_cli_builds_the_receipt_proof_instead_of_its_proof() {
         // An older CLI recorded `Proved` with proof.bin and public_inputs.bin
-        // in the work directory; the 1.17.0 bridge takes neither.
+        // in the work directory; a receipt-proof bridge takes neither.
         let mut w = World::healthy();
         let op = w.proved_operation();
         let work = w.work.path().join(&op);

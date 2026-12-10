@@ -71,6 +71,7 @@ $BRIDGE_OPT/                         # e.g. /opt/bridge-shellnet, root:bridge
   env/cli.env                        # optional, for `compose run cli`
   keys/an-owner.keys.json            # bridge:bridge 0600: the light client's owner (eth-lc-relayer)
   keys/deposit-sender.keys.json      # bridge:bridge 0600: finalizeDeposit and proveBlock signer
+  keys/deposit-wallet.keys.json      # bridge:bridge 0600, optional: the operator's wallet custodian (deposit-relayer)
   daemon-live/state/                 # relayer-state.json, prover_state.json, prover_bk_set.json
   withdraw-live/state/               # withdraw-claims.json
   deposit-relayer/state/             # deposit-relayer-state.json, .lock
@@ -118,18 +119,22 @@ sourced by its entrypoint; the other services get theirs as container environmen
 
 | File | Template | Holds |
 |---|---|---|
-| `docker/.env` (next to the compose file) | `.env.example` | `BRIDGE_NET`, registry and image tag, `BRIDGE_OPT`, `BRIDGE_DATA`, `BRIDGE_UID`/`GID`, `METRICS_LISTEN_ADDR` and the three metrics ports |
-| `$BRIDGE_OPT/env/daemon-live.env` | `env/daemon-live.env.example` | `EXPECTED_BRIDGE_COMMIT`, RPC and GraphQL endpoints, bridge address and deploy block, EOA and **private key**, every `EXPECTED_*` pin, `PARAMS_MANIFEST_SHA256`, the deployed BK-set commitment |
-| `$BRIDGE_OPT/env/withdraw-live.env` | `env/withdraw-live.env.example` | `EXPECTED_BRIDGE_COMMIT`, RPC and GraphQL endpoints, bridge address and deploy block, its own EOA and **private key** (`WITHDRAW_ADDRESS`, `WITHDRAW_PRIVATE_KEY`), the withdrawal `EXPECTED_*` pins, `PARAMS_MANIFEST_SHA256` |
-| `$BRIDGE_OPT/env/deposit-relayer.env` | `env/deposit-relayer.env.example` | RPC, bridge address and deploy block, `AN_GRAPHQL_URL`, `AN_TOKEN_BRIDGE`, `AN_SENDER` |
+| `docker/.env` (next to the compose file) | `.env.example` | `BRIDGE_NET`, registry and image tag, `BRIDGE_OPT`, `BRIDGE_DATA`, `BRIDGE_UID`/`GID`, `METRICS_LISTEN_ADDR` and the four metrics ports |
+| `$BRIDGE_OPT/env/daemon-live.env` | `env/daemon-live.env.example` | `EXPECTED_BRIDGE_COMMIT`, RPC and GraphQL endpoints, bridge address, EOA and **private key**, every `EXPECTED_*` pin, `PARAMS_MANIFEST_SHA256`, the deployed BK-set commitment |
+| `$BRIDGE_OPT/env/withdraw-live.env` | `env/withdraw-live.env.example` | `EXPECTED_BRIDGE_COMMIT`, RPC and GraphQL endpoints, bridge address, its own EOA and **private key** (`WITHDRAW_ADDRESS`, `WITHDRAW_PRIVATE_KEY`), the withdrawal `EXPECTED_*` pins, `PARAMS_MANIFEST_SHA256` |
+| `$BRIDGE_OPT/env/deposit-relayer.env` | `env/deposit-relayer.env.example` | RPC, bridge address and deploy block, `AN_GRAPHQL_URL`, `AN_TOKEN_BRIDGE`, `AN_SENDER`; optional `AN_WALLET` and `WALLET_MAX_SENDS_PER_DAY` (see [The operator's wallet](#the-operators-wallet-for-the-deposit-relayer)) |
 | `$BRIDGE_OPT/env/eth-lc-relayer.env` | `env/eth-lc-relayer.env.example` | `BEACON_URL`, `ETH_RPC_URL`, `AN_GRAPHQL_URL`, `AN_LIGHT_CLIENT`, `AN_SENDER`, `AN_USDC_BRIDGE` |
-| `$BRIDGE_OPT/env/arbitrum-anchors.env` | `env/arbitrum-anchors.env.example` | `PARENT_RPC_URL`, `ARBITRUM_RPC_URL`, bridge address and deploy block, `AN_GRAPHQL_URL`, `AN_TOKEN_BRIDGE` |
+| `$BRIDGE_OPT/env/arbitrum-anchors.env` | `env/arbitrum-anchors.env.example` | `PARENT_RPC_URL`, `ARBITRUM_RPC_URL`, `ARBITRUM_PROOF_RPC_URL`, bridge address and deploy block, `AN_GRAPHQL_URL`, `AN_TOKEN_BRIDGE` |
 | `$BRIDGE_OPT/env/cli.env` (optional) | none | endpoints and addresses for `compose run cli`; never a private key, which goes in as `run -e …` for the one run or as a file under `keys/` |
 
 `METRICS_LISTEN_ADDR` is required and is the host's address on the monitoring network: a
 `ports:` entry without an address publishes the port on every interface, past the host
-firewall. `/metrics` is served by `daemon-live` (9464), `deposit-relayer` (9467) and
-`eth-lc-relayer` (9468); the compose healthchecks read the first two.
+firewall. `/metrics` is served by `daemon-live` (9464), `deposit-relayer` (9467),
+`eth-lc-relayer` (9468) and `arbitrum-anchors` (9469); the compose healthcheck of each reads it.
+The metric names are listed where they are declared: `eth_lc_relayer_*` in
+`crates/eth-light-client-relayer/src/metrics.rs`, `arbitrum_anchors_*` in
+`src/arbitrum_metrics.rs` next to it, `deposit_relayer_*` in
+`crates/deposit-relayer-daemon/src/metrics.rs`.
 
 Flags without an environment variable (`eth-lc-relayer daemon --owner-hop --rotate-timeout-secs …`)
 are the service's `command:` in the compose file; override it in a `compose.override.yaml`
@@ -183,6 +188,47 @@ name the daemon expects** (`deposit-relayer-state.json`, `eth-lc-relayer-state.j
 refuses to start rather than begin from an empty state, and an old `--state` flag or `*_STATE`
 variable fails with the hint. `eth-lc-relayer set-committee` and `submit-rotate` write the
 daemon's state file and take its lock: stop `eth-lc-relayer` first, start it again after.
+
+## The operator's wallet for the deposit relayer
+
+A deposit whose receipt check takes more gas than an external message may spend (500 000; roughly
+126 to 149 ERC-20 transfers before the `Deposit` in its transaction) is finalized by a message
+from the operator's wallet, paid for by the wallet. Without a wallet the deposit waits in
+`wallet_deposit_ids` of the relayer's state file. `compose.wallet.yaml` adds the wallet to the
+`deposit-relayer` service:
+
+1. Have an `UpdateCustodianMultisigWallet` (1.x) or `UpdateCustodianMultisigWallet_v2` (2.x) of one
+   custodian, funded (a balance; a v2 wallet can also top itself up from a SHELL reserve with
+   `minBalance` and `targetBalance`), and the tvm-cli keys file of its custodian.
+2. Put the file at `$BRIDGE_OPT/keys/deposit-wallet.keys.json`. The service runs as
+   `${BRIDGE_UID:-998}:${BRIDGE_GID:-998}` (`compose.yaml`): that user must be able to read the file,
+   so make it that user's own, mode `0600`, like the other keys. A file that user cannot read
+   passes `docker compose config` and stops the daemon at start.
+3. Set `AN_WALLET=<dapp_id>::<account_id>` in `$BRIDGE_OPT/env/deposit-relayer.env`, and
+   optionally `WALLET_MAX_SENDS_PER_DAY` (default 20; `0` turns sending off, the wallet is still checked at start). The override
+   sets `AN_WALLET_KEYS`.
+4. Start the service with both files, from this directory:
+
+   ```bash
+   docker compose -f compose.yaml -f compose.wallet.yaml up -d deposit-relayer
+   ```
+
+   Without the override the service has `AN_WALLET` from the env file but no `AN_WALLET_KEYS`; the two
+   require each other, so the daemon refuses to start and `restart: unless-stopped` restarts it in a loop,
+   and no deposit is finalized. To make every command pick the override up, the Upgrade steps included,
+   put `COMPOSE_FILE=compose.yaml:compose.wallet.yaml` in `docker/.env` and run `docker compose`
+   from this directory without `-f`. `COMPOSE_FILE` is ignored when `-f` is given, and it is read from the
+   project directory's `.env` when the command runs from another directory with `--project-directory`, but
+   its paths then resolve against the working directory and the command fails (`compose file "compose.yaml" set
+   by COMPOSE_FILE environment variable is invalid: stat …/compose.yaml: no such file or directory`): run
+   `docker compose` from this directory. To run the service without the wallet again, remove
+   `compose.wallet.yaml` from `COMPOSE_FILE` and from the `-f` options, and unset `AN_WALLET` in the env
+   file: `AN_WALLET_KEYS` without `AN_WALLET` is refused.
+
+The daemon checks the wallet at start (active, an `UpdateCustodianMultisigWallet` 1.x or 2.x, one
+custodian, the key given) and exits
+with the reason if it fails. The runbook has the caps, the waits and what to do with a deposit that
+cannot be sent (`crates/deposit-relayer-daemon/docs/operator_runbook.md`).
 
 ## Upgrade
 

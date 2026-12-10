@@ -47,7 +47,7 @@ in `_provenDeposit`. In order:
 4. **Emitter.** The emitter must be trusted for the chain, `_trustedL1Bridge[chainId][emitter]`,
    else `ERR_UNSUPPORTED_SRC_CHAIN` (222). A zero amount or recipient is refused too.
 5. **Token and limits.** The token must be the one registered for the chain
-   (241–243), and a NACKL deposit within what is locked for its chain (236).
+   (241 or 243), and a NACKL deposit within what is locked for its chain (236).
 6. **Accept, then the voucher.** All checks run before `tvm.accept()`, so a refused deposit costs
    the bridge nothing. On an external message they run on the 500,000 gas credit; on an internal
    message from a wallet, on the attached value. The bridge then deploys the `DepositVoucher`, unchanged from before: its code is

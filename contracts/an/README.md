@@ -479,8 +479,8 @@ code. So, before paying the deposit by hand, in this order:
    nonce, so step 3 does not see an earlier manual payout: one whose answer
    was lost, or one another operator made from the same exit 37 report. Keep
    one record for everybody who holds the owner key, keyed by the deposit's
-   `(chainId, contractAddr, depositId)`, and write the nonce into it before the
-   call is sent — `mintNonce`, the first value `getNonces()` returns, is the
+   `(chainId, contractAddr, depositId)`, write the nonce into it before the
+   call is sent and the transaction after it — `mintNonce`, the first value `getNonces()` returns, is the
    last one used, and the call takes the next. A nonce stands in the record for one deposit only. Two operators
    paying two deposits would otherwise both take the next nonce, and where
    the recipient, the amount and the chain are the same the two calls are

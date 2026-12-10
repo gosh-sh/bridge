@@ -28,8 +28,13 @@ assigns it when the release is tagged.
   which keeps every voucher address (from 1.17.0 or 1.18.0, take the 1.19.0 step of 0.10.0 first).
   acki-nacki places the new `contracts/an/exchange/EthTrieFast.sol` (`contracts/an/place.json`). Upgrade
   `ackinacki-bridge` and `deposit-relayer` with the bridge.
-- `eccBridge` 1.21.0: `setOutstandingByChain` refuses an amount above `2^127 - 1` with 214; what to write
-  is in [Restoring a chain's outstanding amount](contracts/an/README.md#restoring-a-chains-outstanding-amount).
+- `eccBridge` 1.21.0: `setOutstandingByChain` refuses an amount above `2^127 - 1` with 214. An upgrade carries
+  each chain's `outstanding` over unchecked: before deposits resume, read `getDepositLimits(chainId)` for every
+  chain in use and write the right figure where it differs
+  ([Restoring a chain's outstanding amount](contracts/an/README.md#restoring-a-chains-outstanding-amount)).
+- `ackinacki-bridge deposit` adds `refused_txs`, `settled_sends`, `accepted_txs` and `accepted_untraced` to the
+  `finalize` block of `<state-dir>/<op-id>.json`; an older CLI drops them, and with them the limit on its sends:
+  do not resume an operation in `Finalizing` with one.
 - `ackinacki-bridge` needs `eccBridge` 1.20.0 (the receipt check of 1.21.0, without its `setOutstandingByChain`
   bound) or 1.21.0 (`MIN_BRIDGE_VERSION`, `NEWEST_KNOWN_BRIDGE_VERSION`):
   deposit and `withdraw` preflight refuse an older bridge, shellnet's 1.19.0 included, whose receipt check
@@ -90,10 +95,9 @@ assigns it when the release is tagged.
   callback failed (they need the bridge owner, `crates/deposit-relayer-daemon/docs/operator_runbook.md`).
 - `deposit-relayer daemon`: a wallet that fails the start check, or an unreadable `AN_WALLET_KEYS` file, stops
   the whole daemon, also with `WALLET_MAX_SENDS_PER_DAY=0`; to run without a wallet, unset both `AN_WALLET` and `AN_WALLET_KEYS` (with Docker, also drop `compose.wallet.yaml`, which sets `AN_WALLET_KEYS`).
-
 - `ackinacki-bridge deposit` sends `finalizeDeposit` again by itself, twice a run at most, for a deposit
   the bridge refused for now; exit 38 (`CreditRefused`) means nothing was paid, exit 34 that this is not
-  known yet: continue with `--resume`.
+  known yet: continue with `--resume`. `--credit-timeout-s` also bounds the wait for the released voucher.
 
 ### Fixes
 

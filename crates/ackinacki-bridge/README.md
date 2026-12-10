@@ -250,7 +250,7 @@ command itself:
 1. `$BRIDGE_CONFIG` points at a profile file for endpoints and state dirs.
    Set `BRIDGE_ADDRESS` for the new paired deployment;
    the shipped profile leaves it unset. Deposits require `deposit(address,uint256,bytes32)`
-   on EVM and `eccBridge` 1.20.0 on AN; a bridge of 1.19.0 or older is refused.
+   on EVM and `eccBridge` 1.20.0 or 1.21.0 on AN; a bridge of 1.19.0 or older is refused.
 2. The working directory is `crates/ackinacki-bridge/`, because every path
    in every shipped profile is relative to it.
 

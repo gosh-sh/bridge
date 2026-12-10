@@ -95,8 +95,9 @@ fill the anchor set: the owner, the light clients and the Arbitrum block
 verifiers. The owner admits or retracts hashes with `setAcceptedBlockHash`
 until the flip. The `Deposit` event carries no chain id, so the `chainId` a
 hash is admitted under binds its block to a chain, and the emitter must be
-trusted under that same `chainId`. An address is trusted under one chain only,
-so one deposit cannot be finalized under two chains. The emitter is compared by
+trusted under that same `chainId`. An address is trusted under one chain at a
+time, so within one code version one deposit cannot be finalized under two
+chains; `updateCode` drops that binding (see Upgrading the bridge). The emitter is compared by
 address alone, though: a block of another chain admitted under `chainId` still
 finalizes a `Deposit` logged there by a contract at a trusted bridge's address,
 such as an untrusted copy the same deployer created at the same nonce. A block
@@ -647,8 +648,11 @@ messages, the voucher code (or the one in `userCell`), the token registry, the
 NACKL locks and the withdrawal windows. Everything else starts empty, and the
 owner restores it after the upgrade:
 
-- the trusted EVM bridges, each under its own chain (`setTrustedL1Bridge`);
-  deposits fail with 222 until then;
+- the trusted EVM bridges (`setTrustedL1Bridge`); deposits fail with 222 until
+  then. Trust each address again only under the chain it was trusted under
+  before: the binding that refuses a second chain starts empty too, and a
+  voucher is keyed by chain, so a deposit finalized under one chain is not
+  protected against another;
 - the EVM bridge that pays each chain's withdrawals (`setEvmBridge`);
   withdrawals are refused with 239 until then;
 - the accepted block hashes: a deposit not yet finalized fails with 224 until

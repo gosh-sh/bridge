@@ -346,7 +346,7 @@ def gql_blockchain(gql: be.GqlClient, what: str) -> dict:
     except (KeyError, TypeError):
         found = None
     if not isinstance(found, dict):
-        raise RuntimeError(f"GraphQL: unexpected answer to `{what}`: {answer}")
+        raise Unread(f"GraphQL: unexpected answer to `{what}`: {answer}")
     return found
 
 

@@ -23,9 +23,12 @@ node agrees the block is canonical (its number maps back to the same hash) and
 has it buried at least `--min-confirmations` deep. Point `--rpc` at a node of
 the anchor's chain that you trust and that the relayer does not control;
 verifying against the same endpoint that produced the witness proves nothing.
-Which chain the deposit came from is settled by `eccBridge` itself: its emitter
-must be trusted under the anchor's `chainId`, and an address is trusted under
-one chain only.
+The script does not ask the node which chain it is on: a node of the anchor's
+chain does not hold a block of another chain, and that is what refuses it here.
+`eccBridge` refuses a deposit whose emitter is not trusted under the anchor's
+`chainId` and trusts an address under one chain only, but that keeps a block of
+another chain from finalizing anything only while no contract sits at a trusted
+bridge's address on that chain.
 
 The arguments printed are for the owner's `setAcceptedBlockHash`, the one anchor
 writer a person calls; `eccBridge` has no attester path. `--call` stays for

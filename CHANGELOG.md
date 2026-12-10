@@ -25,11 +25,14 @@ assigns it when the release is tagged.
 
 - `eccBridge` 1.21.0 (code hash `d4d6acd2…`) trusts an EVM bridge address under one chain only:
   `setTrustedL1Bridge(chainId, l1Bridge, true)` exits with 228 while `l1Bridge` is trusted under
-  another `chainId`; revoke it there first. EVM bridges on different chains must therefore be
-  deployed at different addresses. The new getter `getTrustedL1BridgeChain(uint256 l1Bridge)`
-  returns the chain an address is trusted under, or null. Upgrade a 1.19.0 or 1.20.0 bridge with
-  `updateCode` and an empty `userCell`, then re-trust each EVM bridge under its own chain; the ABI in
-  `contracts/an/0.80.1_compiled/exchange/eccBridge.abi.json` gains the getter.
+  another `chainId`; revoke it there first. Deploy EVM bridges on different chains at different
+  addresses, and leave no contract at a trusted bridge's address on another chain. The new getter
+  `getTrustedL1BridgeChain(uint256 l1Bridge)` returns the chain an address is trusted under, or null;
+  the ABI in `contracts/an/0.80.1_compiled/exchange/eccBridge.abi.json` gains it. Upgrade a 1.19.0 or
+  1.20.0 bridge with `updateCode` and an empty `userCell`, and `ackinacki-bridge` with it (an earlier
+  CLI refuses 1.21.0 at preflight); then restore what `updateCode` resets: trusted EVM bridges, each
+  under its own chain, `setEvmBridge`, anchors, light clients, Arbitrum verifiers, owner-anchor flips
+  and the pause (`contracts/an/README.md`, Upgrading the bridge).
 - `scripts/deposit_anchor_params.py --verify` does not check the node's `eth_chainId`: point `--rpc`
   at a node of the anchor's chain.
 - `eccBridge` 1.20.0, code hash `b877c448…`, checks a deposit's receipt for less gas, with the

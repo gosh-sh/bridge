@@ -95,9 +95,15 @@ fill the anchor set: the owner, the light clients and the Arbitrum block
 verifiers. The owner admits or retracts hashes with `setAcceptedBlockHash`
 until the flip. The `Deposit` event carries no chain id, so the `chainId` a
 hash is admitted under binds its block to a chain, and the emitter must be
-trusted under that same `chainId`. Since an address is trusted under one chain
-only, a block admitted under the wrong chain finalizes nothing (222), and one
-deposit cannot be finalized under two chains. `disableOwnerAnchorsOn(chainId)` turns the owner writer off
+trusted under that same `chainId`. An address is trusted under one chain only,
+so one deposit cannot be finalized under two chains. The emitter is compared by
+address alone, though: a block of another chain admitted under `chainId` still
+finalizes a `Deposit` logged there by a contract at a trusted bridge's address,
+such as an untrusted copy the same deployer created at the same nonce. A block
+admitted under the wrong chain finalizes nothing (222) only while no contract
+sits at a trusted bridge's address on another chain. The light clients and the
+Arbitrum block verifiers admit blocks under their own chain only; the owner's
+`setAcceptedBlockHash` takes the chain from its caller. `disableOwnerAnchorsOn(chainId)` turns the owner writer off
 for one chain and needs a light client or an Arbitrum block verifier deployed
 for it (`ERR_LIGHT_CLIENT_UNSET` (226) otherwise, `ERR_NOT_LIGHT_CLIENT_CHAIN` (227)
 for chain id 0). A chain with an Arbitrum block verifier closes only after its
@@ -634,6 +640,26 @@ An upgrade from 1.17.0 or 1.18.0 straight to 1.20.0 or 1.21.0 follows the 1.19.0
 rule above. 1.21.0 binds each trusted address to one chain, and `updateCode`
 drops that binding together with the allowlist: trust each EVM bridge again
 under its own chain.
+
+**What `updateCode` keeps.** The owner key, the USDC wallet, the mint counters
+and per-token totals, each chain's outstanding amount, the replay-protection
+messages, the voucher code (or the one in `userCell`), the token registry, the
+NACKL locks and the withdrawal windows. Everything else starts empty, and the
+owner restores it after the upgrade:
+
+- the trusted EVM bridges, each under its own chain (`setTrustedL1Bridge`);
+  deposits fail with 222 until then;
+- the EVM bridge that pays each chain's withdrawals (`setEvmBridge`);
+  withdrawals are refused with 239 until then;
+- the accepted block hashes: a deposit not yet finalized fails with 224 until
+  its block is admitted again;
+- the light-client code and clients (`setLightClientCode`,
+  `deployLightClient`) and the Arbitrum verifier code and verifiers
+  (`setL2VerifierCode`, `deployL2Verifier`, see Deploying a verifier);
+- the owner-anchor flips: owner anchors are on for every chain until
+  `disableOwnerAnchorsOn` is repeated, after the chain's client or verifier;
+- the pause: a paused bridge runs unpaused from the upgrade until
+  `setPaused(true)`.
 
 The voucher's code can also change by accident: rebuilding `DepositVoucher.tvc`
 with a different compiler yields a different code hash.

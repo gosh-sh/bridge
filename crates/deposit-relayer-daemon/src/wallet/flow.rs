@@ -490,14 +490,14 @@ pub fn recovery_message(d: &RecoveryDetails) -> String {
              for an earlier manual payout of this deposit. The callback minted nothing, and a new \
              finalizeDeposit cannot mint for this deposit: its voucher is spent. A recovery mint \
              does not record the depositId, so this message reads the same after a payout. Look \
-             the deposit up in that record by network, EVM bridge address and depositId, and \
-             after minting record the payout under the same three: {carried} USDC (EVM token \
-             {}).{why} A bridge in working order pays a callback or refuses it, so the bridge or \
-             the network is misconfigured: fix the cause first, and settle the deposit by the \
-             steps of contracts/an/README.md, \"An aborted confirmation\", which this record is \
-             part of. Recovery function: mintAndSendBridged(recipient, value, nonce, chainId) \
-             with that recipient, value {}, chainId {} and nonce one above the bridge's current \
-             mint nonce.",
+             the deposit up in that record by network, EVM bridge address and depositId, write \
+             the nonce into it under the same three before the call is sent, and the transaction \
+             after it: {carried} USDC (EVM token {}).{why} A bridge in working order pays a \
+             callback or refuses it, so the bridge or the network is misconfigured: fix the cause \
+             first, and settle the deposit by the steps of contracts/an/README.md, \"An aborted \
+             confirmation\", which this record is part of. Recovery function: \
+             mintAndSendBridged(recipient, value, nonce, chainId) with that recipient, value {}, \
+             chainId {} and nonce one above the bridge's current mint nonce.",
             d.evm_token, d.amount, d.chain_id,
         ),
         Some(NACKL_ECC_ID) => format!(

@@ -1156,6 +1156,10 @@ fn the_recovery_message_names_the_function_by_token_and_asks_for_the_operators_r
          earlier manual payout of this deposit."
     ));
     assert!(m.contains("mintAndSendBridged") && m.contains("record of recovery mints"));
+    // One procedure for the owner: the cause first, the nonce on record before the
+    // call.
+    assert!(m.contains("fix the cause first") && m.contains("An aborted confirmation"));
+    assert!(m.contains("write the nonce into it under the same three before the call is sent"));
     assert!(!m.contains("UsdcMinted") && !m.to_lowercase().contains("event"));
     assert!(m.contains("depositId") && m.contains("0x"));
 
@@ -1172,7 +1176,7 @@ fn the_recovery_message_names_the_function_by_token_and_asks_for_the_operators_r
     assert!(!m.contains("mintAndSendTokenBridged"), "{m}");
     assert!(
         m.contains("in that record by network, EVM bridge address and depositId")
-            && m.contains("record the payout under the same three"),
+            && m.contains("the transaction after it"),
         "{m}"
     );
     // Why the callback failed: its transaction failed (aborted, or a non-zero

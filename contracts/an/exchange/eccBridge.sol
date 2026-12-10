@@ -586,9 +586,11 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
     ///         `false` revokes it; several addresses may be trusted on the same
     ///         chain at once (rotation window). One address is trusted under
     ///         one chain only: trusting an address that is trusted under
-    ///         another `chainId` is refused with ERR_L1_BRIDGE_ON_OTHER_CHAIN
-    ///         until it is revoked there, so the EVM bridges on different
-    ///         chains must sit at different addresses. Revoking an address
+    ///         another `chainId` is refused with ERR_L1_BRIDGE_ON_OTHER_CHAIN,
+    ///         so the EVM bridges on different chains must sit at different
+    ///         addresses. Do not move an address to another chain: vouchers
+    ///         are keyed by chain, so a deposit finalized under the first
+    ///         chain would not be protected under the second. Revoking an address
     ///         under a chain it is not trusted under changes nothing. Applies
     ///         to `finalizeDeposit` only — the outbound path and the
     ///         TIP-3/owner-mint flows are unaffected.

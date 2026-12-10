@@ -54,9 +54,11 @@ words, nothing more (244 otherwise). Its emitter must be a trusted L1 bridge
 for `chainId` (`setTrustedL1Bridge`; the zerostate seeds one, see below; 222
 otherwise). The log names no chain, so one address is trusted under one chain
 only: `setTrustedL1Bridge` refuses an address trusted under another chain with
-228 until it is revoked there, and the EVM bridges on different chains must sit
-at different addresses. `getTrustedL1BridgeChain(l1Bridge)` returns the chain
-an address is trusted under. The token and limit checks follow, and only then does the bridge
+228, and the EVM bridges on different chains must sit at different addresses.
+Revoking the address there lifts the refusal, but trust an address only under
+the chain its EVM bridge is deployed on and never move it to another (see
+below). `getTrustedL1BridgeChain(l1Bridge)` returns the chain an address is
+trusted under. The token and limit checks follow, and only then does the bridge
 accept the message, so a refused deposit costs it nothing. A deposit already
 finalized is not refused before accept: it passes every check, the bridge pays
 for that transaction, and it ends at its existing voucher without a second
@@ -95,9 +97,12 @@ fill the anchor set: the owner, the light clients and the Arbitrum block
 verifiers. The owner admits or retracts hashes with `setAcceptedBlockHash`
 until the flip. The `Deposit` event carries no chain id, so the `chainId` a
 hash is admitted under binds its block to a chain, and the emitter must be
-trusted under that same `chainId`. An address is trusted under one chain at a
-time, so within one code version one deposit cannot be finalized under two
-chains; `updateCode` drops that binding (see Upgrading the bridge). The emitter is compared by
+trusted under that same `chainId`. While an address stays trusted under one
+chain, one deposit cannot be finalized under two chains. Moving its trust to
+another chain, or trusting it again under another one after `updateCode`
+(which drops the binding, see Upgrading the bridge), gives that up: a voucher
+is keyed by chain, so a deposit finalized under the first chain is not
+protected under the second. The emitter is compared by
 address alone, though: a block of another chain admitted under `chainId` still
 finalizes a `Deposit` logged there by a contract at a trusted bridge's address,
 such as an untrusted copy the same deployer created at the same nonce. A block
@@ -650,9 +655,7 @@ owner restores it after the upgrade:
 
 - the trusted EVM bridges (`setTrustedL1Bridge`); deposits fail with 222 until
   then. Trust each address again only under the chain it was trusted under
-  before: the binding that refuses a second chain starts empty too, and a
-  voucher is keyed by chain, so a deposit finalized under one chain is not
-  protected against another;
+  before: the binding that refuses a second chain starts empty too;
 - the EVM bridge that pays each chain's withdrawals (`setEvmBridge`);
   withdrawals are refused with 239 until then;
 - the accepted block hashes: a deposit not yet finalized fails with 224 until

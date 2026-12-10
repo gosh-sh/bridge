@@ -23,8 +23,10 @@ node agrees the block is canonical (its number maps back to the same hash) and
 has it buried at least `--min-confirmations` deep. Point `--rpc` at a node of
 the anchor's chain that you trust and that the relayer does not control;
 verifying against the same endpoint that produced the witness proves nothing.
-`--rpc` (and `RPC_URL`) serves every anchor of the run, so verify the anchors of
-one chain per run. The script does not ask the node which chain it is on: a node of the anchor's
+`--rpc` serves every anchor of the run, so with `--rpc` verify the anchors of one
+chain per run; without it each anchor goes to its chain's public node, or to
+`RPC_URL` for a chain that has none. The script does not ask the node which
+chain it is on: a node of the anchor's
 chain does not hold a block of another chain, and that is what refuses it here.
 `eccBridge` refuses a deposit whose emitter is not trusted under the anchor's
 `chainId` and trusts an address under one chain only, but that keeps a block of

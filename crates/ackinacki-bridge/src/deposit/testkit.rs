@@ -2694,51 +2694,6 @@ impl World {
         self.script_refusals(1, false, false);
     }
 
-    /// The voucher whose confirmation the bridge refused is gone `after`
-    /// this much of the test's clock, and at once a voucher stands at the
-    /// address again: somebody else finalized the deposit, and its
-    /// confirmation is still on its way to the bridge.
-    pub fn a_voucher_deployed_again_after(&self, after: std::time::Duration) {
-        use crate::deposit::an::AccStatus;
-        let (voucher, _) = self.voucher_and_fields();
-        self.later(
-            after,
-            Box::new(move |an: &FakeAn| {
-                let bridge = format!("0:{}", hex::encode(W_BRIDGE_ACC));
-                an.txs
-                    .lock()
-                    .unwrap()
-                    .entry(voucher)
-                    .or_default()
-                    .push(TxListItem {
-                        hash: "deploy-again".into(),
-                        now: 9,
-                        orig_status: AccStatus::NonExist,
-                        end_status: AccStatus::Active,
-                        aborted: false,
-                        out_msgs: vec!["confirm-again".into()],
-                    });
-                let call = msg(
-                    "confirm-again",
-                    "Internal",
-                    &format!("0:{}", hex::encode(voucher)),
-                    &bridge,
-                    Some("B-confirm"),
-                );
-                an.messages
-                    .lock()
-                    .unwrap()
-                    .insert("confirm-again".into(), call);
-                an.accounts.lock().unwrap().insert(voucher, AccountInfo {
-                    status: AccStatus::Active,
-                    dapp_id: Some([0; 32]),
-                    ecc3: 0,
-                    ecc: vec![(3, 0)],
-                });
-            }),
-        );
-    }
-
     /// The bridge refuses the confirmation of the next send and releases the
     /// voucher; the node goes on listing the deleted account with `status`.
     pub fn refused_confirmation_with_the_voucher_left_as(

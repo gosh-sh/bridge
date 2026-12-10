@@ -5276,10 +5276,8 @@ mod tests {
         let stands = wait_released(&an, &ui, [1u8; 32], voucher).await;
         assert_eq!(stands, Released::Stands);
         let waited = Instant::now() - t0;
-        assert!(
-            waited >= Duration::from_secs(4) && waited <= Duration::from_secs(5),
-            "waited {waited:?}"
-        );
+        // The second look comes a second before the deadline, not at it.
+        assert_eq!(waited, Duration::from_secs(4));
     }
 
     #[tokio::test(start_paused = true)]
@@ -5417,31 +5415,108 @@ mod tests {
             target: target.clone(),
             tx_hash: None,
         });
-        let e = resume(&p, &w.deps(), &target, None).await.unwrap_err();
+        let ui = std::sync::Arc::new(crate::deposit::ui::RecordingUi::new(true));
+        let mut d = w.deps();
+        d.ui = ui.clone();
+        let e = resume(&p, &d, &target, None).await.unwrap_err();
         assert_eq!(e.exit_code(), ExitCode::CreditUnconfirmed, "{e}");
         assert_eq!(*w.an.sent.lock().unwrap(), 1);
         assert!(finalize_record(&w, &op).refused_txs.is_empty());
+        assert!(
+            ui.events().iter().any(|ev| matches!(
+                ev,
+                crate::deposit::ui::UiEvent::Retry(what, _, error)
+                    if what.contains("following the accepted finalizeDeposit")
+                        && error == "no answer in time"
+            )),
+            "the read cut by the time is reported"
+        );
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_voucher_deployed_again_after_the_release_is_not_taken_for_the_refused_one() {
+    async fn a_voucher_seen_gone_and_standing_again_without_history_is_exit_34() {
         let mut w = World::healthy();
         let op = w.proved_operation();
-        // The bridge refuses the confirmation and releases the voucher; the
-        // relayer finalizes the deposit at once, and its confirmation has not
-        // run when this run's wait for the voucher ends.
-        w.refused_confirmation_with_the_voucher_left();
-        w.a_voucher_deployed_again_after(Duration::from_secs(1));
-        let target = OpRef::Op(op);
+        // The bridge refuses the confirmation and releases the voucher, and
+        // the wait sees it gone. At the look before the next send a voucher
+        // stands again — the relayer finalized the deposit — and the index
+        // shows nothing of it: the history still ends with the refusal.
+        let voucher = w.voucher_id();
+        w.every_confirmation_refused(1);
+        w.an.after_send
+            .lock()
+            .unwrap()
+            .front_mut()
+            .map(|first| {
+                let refuse =
+                    std::mem::replace(first, Box::new(|_: &crate::deposit::testkit::FakeAn| {}));
+                *first = Box::new(move |an: &crate::deposit::testkit::FakeAn| {
+                    refuse(an);
+                    an.accounts
+                        .lock()
+                        .unwrap()
+                        .insert(voucher, crate::deposit::an::AccountInfo {
+                            status: AccStatus::Active,
+                            dapp_id: Some([0; 32]),
+                            ecc3: 0,
+                            ecc: vec![(3, 0)],
+                        });
+                    an.accounts_hidden_for.lock().unwrap().insert(voucher, 1);
+                });
+            })
+            .expect("the refusal is scripted");
+        let target = OpRef::Op(op.clone());
         let p = w.params(RunMode::Resume {
             target: target.clone(),
             tx_hash: None,
         });
         let e = resume(&p, &w.deps(), &target, None).await.unwrap_err();
-        // That confirmation may pay: not "nothing was paid".
+        // The voucher that stands may pay: not "nothing was paid", and
+        // nothing is sent to it.
         assert_eq!(e.exit_code(), ExitCode::CreditUnconfirmed, "{e}");
-        assert!(e.to_string().contains("deployed again"), "{e}");
+        assert!(e.to_string().contains("release has not arrived"), "{e}");
         assert_eq!(*w.an.sent.lock().unwrap(), 1);
+        assert_eq!(finalize_record(&w, &op).refused_txs, ["btx-r0"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_deposit_somebody_else_pays_while_the_voucher_is_waited_for_at_the_limit_is_credited()
+    {
+        let mut w = World::healthy();
+        let op = w.proved_operation();
+        // As in the test above: the sends are spent when a voucher stands
+        // again, and this time its confirmation pays while the run waits.
+        w.refused_confirmation_then_a_short_lock();
+        let voucher = w.voucher_id();
+        {
+            let mut changes = w.an.after_send.lock().unwrap();
+            changes.push_back(Box::new(|_: &crate::deposit::testkit::FakeAn| {}));
+            changes.push_back(Box::new(move |an: &crate::deposit::testkit::FakeAn| {
+                an.accounts
+                    .lock()
+                    .unwrap()
+                    .insert(voucher, crate::deposit::an::AccountInfo {
+                        status: AccStatus::Active,
+                        dapp_id: Some([0; 32]),
+                        ecc3: 0,
+                        ecc: vec![(3, 0)],
+                    });
+            }));
+        }
+        w.somebody_pays_after(Duration::from_secs(20));
+        let target = OpRef::Op(op);
+        let mut p = w.params(RunMode::Resume {
+            target: target.clone(),
+            tx_hash: None,
+        });
+        p.anchor_timeout = None;
+        let d = w.deps();
+        let s = tokio::time::timeout(Duration::from_secs(86_400), resume(&p, &d, &target, None))
+            .await
+            .expect("the run ends")
+            .unwrap();
+        assert!(s.confirmation.is_some());
+        assert_eq!(*w.an.sent.lock().unwrap(), 3);
     }
 
     #[tokio::test(start_paused = true)]

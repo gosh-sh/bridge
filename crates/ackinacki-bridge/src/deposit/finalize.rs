@@ -337,8 +337,9 @@ async fn is_paused(an: &dyn AnRead, bridge: [u8; 32]) -> anyhow::Result<bool> {
 /// Step 8. It ends with step 9 (`ToCredit`, the send accepted or the
 /// deposit finalized already), with the anchor wait (`BackToAnchor`, 224),
 /// or with a refused confirmation found in the voucher's history between two
-/// sends, for the caller to record (`RefusedMeanwhile`); or with an error:
-/// exit 33 for a refusal, exit 32 for a message that never left, exit 38
+/// sends, for the caller to record (`RefusedMeanwhile`), or with a message
+/// longer than one request carries, nothing sent (`TooLarge`); or with an
+/// error: exit 33 for a refusal, exit 32 for a message that never left, exit 38
 /// once the sends allowed after a refused confirmation are spent and the
 /// deposit is unpaid. A refusal of a send (33) is that send's verdict
 /// alone. Exits 32 and 38 say that nothing ran or nothing was paid, so 34

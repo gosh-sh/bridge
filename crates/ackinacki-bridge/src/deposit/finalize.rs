@@ -368,8 +368,7 @@ pub async fn finalize(
     // accepted, and that no run saw credited or refused since, is not one of
     // them — and may be credited yet: nothing this step ends with may say
     // that nothing ran or nothing was paid.
-    let unconfirmed =
-        rec.stage == OpStage::Finalizing && rec.finalize.as_ref().is_some_and(|f| f.accepted);
+    let unconfirmed = rec.finalize.as_ref().is_some_and(|f| f.accepted);
     let steps = attempts(an, send, store, rec, cx, witness, ui, in_doubt, unconfirmed);
     match cx.deadline {
         None => steps.await,
@@ -527,28 +526,29 @@ async fn attempts(
         if rec.stage != OpStage::Finalizing {
             rec.stage = OpStage::Finalizing;
             let voucher_account = hex::encode(cx.voucher);
-            // A refusal of somebody else's finalization, recorded before this
-            // operation sent anything, stays on record: the next run takes
-            // its send limit from it.
-            let refused_txs = rec
+            // What the record holds of this voucher stays: a refusal of
+            // somebody else's finalization recorded before this operation
+            // sent anything — the next run takes its send limit from it — and
+            // the sends of a run that went back to the deposit's confirmation
+            // after a 224, with their answers and the accepted ones whose
+            // outcome no run has seen.
+            let kept = rec
                 .finalize
                 .take()
-                .filter(|f| f.voucher_account == voucher_account)
-                .map(|f| f.refused_txs)
-                .unwrap_or_default();
-            rec.finalize = Some(FinalizeInfo {
+                .filter(|f| f.voucher_account == voucher_account);
+            rec.finalize = Some(kept.unwrap_or_else(|| FinalizeInfo {
                 voucher_code_hash: hex::encode(cx.stored_code_hash),
                 voucher_account,
                 sends: 0,
                 accepted: false,
-                refused_txs,
+                refused_txs: vec![],
                 settled_sends: 0,
                 accepted_txs: vec![],
                 accepted_untraced: false,
-            });
+            }));
         }
         if let Some(f) = rec.finalize.as_mut() {
-            f.sends += 1;
+            f.sends = f.sends.saturating_add(1);
         }
         // Nothing of this attempt has left yet: a record that cannot be
         // written is a local failure like a message that cannot be encoded.
@@ -578,9 +578,15 @@ async fn attempts(
                     f.accept(tx_id);
                 }
                 if let Err(e) = store.write(rec) {
+                    let tx = match &outcome {
+                        FinalizeSend::Executed {
+                            tx_id, ..
+                        } => tx_id.as_str(),
+                        _ => "unknown",
+                    };
                     ui.warn(&format!(
-                        "finalizeDeposit was accepted, but the record could not be updated ({e}); \
-                         a resume will report the deposit as finalized by somebody else"
+                        "finalizeDeposit was accepted in transaction {tx}, but the record could \
+                         not be updated ({e}); a resume counts that send as one without an answer"
                     ));
                 }
                 return Ok(FinalizeExit::ToCredit {
@@ -1527,6 +1533,114 @@ mod tests {
         assert_eq!(*an.sent.lock().unwrap(), 0);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_record_that_cannot_be_written_after_an_unconfirmed_send_is_exit_34() {
+        use crate::deposit::store::*;
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::open(d.path()).unwrap();
+        let mut rec = finalizing(&store);
+        std::fs::remove_dir_all(d.path()).unwrap();
+        let (an, cx) = plain([], 600);
+        let ui = crate::deposit::ui::RecordingUi::new(true);
+        let e = finalize(&an, &an, &store, &mut rec, &cx, &witness(), &ui)
+            .await
+            .unwrap_err();
+        // Nothing of this attempt left, but the accepted send may yet be paid.
+        assert_eq!(e.exit_code(), ExitCode::CreditUnconfirmed, "{e}");
+        assert_eq!(*an.sent.lock().unwrap(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reads_that_fail_until_the_deadline_after_an_unconfirmed_send_are_exit_34() {
+        let d = tempfile::tempdir().unwrap();
+        let store = crate::deposit::store::Store::open(d.path()).unwrap();
+        let mut rec = finalizing(&store);
+        let (an, cx) = plain([], 10);
+        an.failing_getters
+            .lock()
+            .unwrap()
+            .insert("getDepositVoucherCodeHash".into());
+        let ui = crate::deposit::ui::RecordingUi::new(true);
+        let e = finalize(&an, &an, &store, &mut rec, &cx, &witness(), &ui)
+            .await
+            .unwrap_err();
+        assert_eq!(e.exit_code(), ExitCode::CreditUnconfirmed, "{e}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_sends_of_another_voucher_are_not_carried_over() {
+        use crate::deposit::{refusals::FinalizeSend, store::*};
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::open(d.path()).unwrap();
+        let mut rec = proved(&store);
+        rec.finalize = Some(FinalizeInfo {
+            voucher_code_hash: hex::encode(H),
+            voucher_account: hex::encode([0x77; 32]),
+            sends: 2,
+            accepted: false,
+            refused_txs: vec!["elsewhere".into()],
+            settled_sends: 2,
+            accepted_txs: vec![],
+            accepted_untraced: false,
+        });
+        store.write(&mut rec).unwrap();
+        let (an, cx) = plain(
+            [FinalizeSend::Executed {
+                tx_id: "t".into(),
+                aborted: false,
+                exit_code: Some(0),
+            }],
+            600,
+        );
+        let ui = crate::deposit::ui::RecordingUi::new(true);
+        finalize(&an, &an, &store, &mut rec, &cx, &witness(), &ui)
+            .await
+            .unwrap();
+        let f = store.load(&rec.op_id).unwrap().finalize.unwrap();
+        assert_eq!(f.voucher_account, hex::encode([0xee; 32]));
+        assert_eq!((f.sends, f.settled_sends), (1, 0));
+        assert!(f.refused_txs.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_sends_of_a_record_sent_back_before_step_8_are_kept() {
+        use crate::deposit::{refusals::FinalizeSend, store::*};
+        // A 224 and a way back to the deposit's confirmation left the record
+        // at Proved, with the sends of the earlier step 8 on it.
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::open(d.path()).unwrap();
+        let mut rec = proved(&store);
+        rec.finalize = Some(FinalizeInfo {
+            voucher_code_hash: hex::encode(H),
+            voucher_account: hex::encode([0xee; 32]),
+            sends: 2,
+            accepted: true,
+            refused_txs: vec!["btx".into()],
+            settled_sends: 1,
+            accepted_txs: vec!["tx1".into()],
+            accepted_untraced: false,
+        });
+        store.write(&mut rec).unwrap();
+        let (an, mut cx) = plain(
+            [FinalizeSend::Rejected {
+                exit_code: Some(236),
+                message: "the lock is short".into(),
+            }],
+            10,
+        );
+        cx.send_limit = Some(3);
+        let ui = crate::deposit::ui::RecordingUi::new(true);
+        let e = finalize(&an, &an, &store, &mut rec, &cx, &witness(), &ui)
+            .await
+            .unwrap_err();
+        // The accepted send is still unaccounted for: never "nothing was paid".
+        assert_eq!(e.exit_code(), ExitCode::CreditUnconfirmed, "{e}");
+        let f = store.load(&rec.op_id).unwrap().finalize.unwrap();
+        assert_eq!((f.sends, f.settled_sends), (3, 2));
+        assert_eq!(f.accepted_txs, ["tx1"]);
+        assert_eq!(f.refused_txs, ["btx"]);
+    }
+
     /// A record a previous run left in `Finalizing`: a send of that run may
     /// have gone out and executed.
     fn finalizing(store: &crate::deposit::store::Store) -> crate::deposit::store::OpRecord {
@@ -1814,6 +1928,10 @@ mod tests {
             aborted_with(302),
             FinalizeSend::NotSent {
                 message: "encode".into(),
+            },
+            FinalizeSend::Rejected {
+                exit_code: Some(236),
+                message: "the lock is short".into(),
             },
         ] {
             let (f, doubt) = after_one_send(answer.clone(), true).await;

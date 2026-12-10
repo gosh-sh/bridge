@@ -341,8 +341,9 @@ never sent it, `--abandon <op-id>` releases the operation. README.md, "After
 exit 30", has the details.
 
 **35 and 37: go to the operator.** The message says what to give them: the
-transaction hash, the `depositId`, the amount, the bridge address and the
-operation id. After exit 35 for a deposit with many other events in its
+`depositId`, the amount, the bridge address and the operation id, with the
+deposit's transaction hash after 35 and the Acki Nacki transaction that aborted
+after 37. After exit 35 for a deposit with many other events in its
 transaction, the operator's relayer finalizes it from its wallet, or anyone can
 with `deposit-relayer prove-one` and `finalize-one --an-wallet`
 (`crates/deposit-relayer-daemon/docs/operator_runbook.md`); the CLI has no wallet

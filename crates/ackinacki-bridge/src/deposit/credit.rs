@@ -1266,6 +1266,45 @@ mod tests {
         assert_eq!(look(an).await, Some(None), "no voucher deployed");
     }
 
+    #[tokio::test]
+    async fn a_send_seen_without_its_message_to_the_voucher_has_not_reached_it() {
+        let an = FakeAn::default();
+        let handled = ["deploy".to_string()];
+        let tx = |out: Vec<MsgView>| TxView {
+            hash: "fin".into(),
+            aborted: false,
+            exit_code: Some(0),
+            account: format!("0:{}", hex::encode(BRIDGE)),
+            now: 1,
+            out,
+            ecc_delta: vec![],
+        };
+        // The transaction shows, and sent nothing to the voucher.
+        an.transactions
+            .lock()
+            .unwrap()
+            .insert("fin".into(), tx(vec![]));
+        let sent = ["fin".to_string()];
+        assert!(!sends_reached_voucher(&an, &sent, &VOUCHER, &handled)
+            .await
+            .unwrap());
+        // It sent the voucher a message the node does not show yet.
+        let to_voucher = msg(
+            "to-voucher",
+            "Internal",
+            &format!("0:{}", hex::encode(BRIDGE)),
+            &format!("0:{}", hex::encode(VOUCHER)),
+            None,
+        );
+        an.transactions
+            .lock()
+            .unwrap()
+            .insert("fin".into(), tx(vec![to_voucher]));
+        assert!(!sends_reached_voucher(&an, &sent, &VOUCHER, &handled)
+            .await
+            .unwrap());
+    }
+
     /// Step 9 over a refused confirmation of `i` at `VOUCHER`, nothing
     /// accepted to follow, a minute to go.
     async fn after_a_refusal(an: &FakeAn, i: &Identity, ui: &dyn Ui) -> CliResult<CreditInfo> {

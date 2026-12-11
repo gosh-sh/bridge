@@ -36,8 +36,6 @@ assigns it when the release is tagged.
   on the new build. Then restore what `updateCode` resets: trusted EVM bridges, each
   under the chain it was trusted under before, `setEvmBridge`, anchors, light clients, Arbitrum
   verifiers, owner-anchor flips and the pause (`contracts/an/README.md`, Upgrading the bridge).
-- `scripts/deposit_anchor_params.py --verify` does not check the node's `eth_chainId`: with `--rpc`,
-  verify one chain per run and point it at a node of that chain.
 - `eccBridge` 1.21.0, code hash `de0ae85b…`, checks a deposit's receipt for less gas, with the
   `DepositVoucher` 1.6.0 of 1.19.0: upgrade a 1.19.0 bridge with `updateCode` and an empty `userCell`,
   which keeps every voucher address (from 1.17.0 or 1.18.0, take the 1.19.0 step of 0.10.0 first).

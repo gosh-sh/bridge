@@ -15,7 +15,7 @@ There is no deposit circuit and no deposit proof to generate (bridge-audit#139).
 `KECCAK256` instruction and a Merkle-Patricia walk in `contracts/an/exchange/EthTrieFast.sol`
 (`EthTrie.sol` is the reference walk: `ArbitrumBlockVerifier` uses it, and CI checks the fast walk
 against it with `scripts/test_eth_trie_fast.py`). Off chain, the only work is collecting the witness
-from an RPC node. `eccBridge` 1.20.0 is the version this describes.
+from an RPC node. `eccBridge` 1.20.0 and 1.21.0, the versions this describes, check a receipt the same way.
 
 Gone with that change: `deposit-prover/` (circuit and tools), the deposit VK and
 `scripts/embed_deposit_vk_blob.py`, error 220, `scripts/check_deposit_prover_bundle.sh`,
@@ -47,7 +47,7 @@ in `_provenDeposit`. In order:
 4. **Emitter.** The emitter must be trusted for the chain, `_trustedL1Bridge[chainId][emitter]`,
    else `ERR_UNSUPPORTED_SRC_CHAIN` (222). A zero amount or recipient is refused too.
 5. **Token and limits.** The token must be the one registered for the chain
-   (241–243), within the per-transfer cap (234) and the chain's TVL cap (235).
+   (241 or 243), and a NACKL deposit within what is locked for its chain (236).
 6. **Accept, then the voucher.** All checks run before `tvm.accept()`, so a refused deposit costs
    the bridge nothing. On an external message they run on the 500,000 gas credit; on an internal
    message from a wallet, on the attached value. The bridge then deploys the `DepositVoucher`, unchanged from before: its code is

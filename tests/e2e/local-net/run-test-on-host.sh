@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Run crates/bridge-prover-libraries/python/test_deploy_and_withdraw_only.py and
-# test_arbitrum_block_proof.py ON the local-net e2e host, against the co-located single-compose acki-nacki
+# Run crates/bridge-prover-libraries/python/test_deploy_and_withdraw_only.py,
+# test_arbitrum_block_proof.py and test_refused_deposit_refinalized.py ON the local-net e2e host, against the co-located single-compose acki-nacki
 # network that tests/dexdo/up.sh (acki-nacki) brought up there.
 #
 # Piped over ssh by .woodpecker/local-net-e2e.yaml (`bash -s`), never executed
@@ -135,7 +135,7 @@ trap 'pkill -P "$HB" 2>/dev/null || true; kill "$HB" 2>/dev/null || true' EXIT
 # must not inherit it.
 # Each test runs even when the one before it failed; the run is red if any is.
 rc=0
-for test in test_deploy_and_withdraw_only.py test_arbitrum_block_proof.py; do
+for test in test_deploy_and_withdraw_only.py test_arbitrum_block_proof.py test_refused_deposit_refinalized.py; do
   set +e
   ( cd "$PY_DIR" && python3 "$test" </dev/null )
   r=$?

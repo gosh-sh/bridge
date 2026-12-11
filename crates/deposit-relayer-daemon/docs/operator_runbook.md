@@ -176,7 +176,7 @@ interval. Per-deposit retry deadlines and age-based delays (§3) still apply.
 | `unprovable` | the deposit cannot be finalized by any message: the transaction failed, the log is not a `Deposit` in the one shape the AN bridge reads (3 topics, 4 data words), the transaction or log index is over 65535, the AN bridge's check of the receipt takes more gas than one transaction may spend (`deposit_receipt::AN_TX_GAS_LIMIT`, 10 000 000), or the message is longer than one request to a node takes (`MAX_MESSAGE_BASE64`, 64 916 base64 characters: a node's 64 KiB request less the fields tvm-sdk sends beside the message; about 260 ERC-20 transfers of 157 bytes by calculation), judged first by the header and proof alone (`DepositWitness::check_payload_size`: over 48 687 bytes no message can carry them), before anything is encoded | recorded in `unprovable_deposit_ids` and skipped at once; nothing is sent. For a deposit over one transaction's gas or too long for one request no command helps, and **no mint is made for it**: its voucher is unspent, and a message that later gets through would credit it a second time (§11). An entry written by the previous relayer for the 500 000 gas credit alone is different: finish it by hand with `prove-one` and `finalize-one`, with `--an-wallet` when the witness needs a wallet (§10) | no |
 | `wallet_needed` | the deposit's check costs more than the 500 000 gas of an external message, and no wallet is set or sending is off (`WALLET_MAX_SENDS_PER_DAY=0`); a deposit whose message is too long for any request is `unprovable` instead, wallet or not | recorded in `wallet_deposit_ids` and the cursor moves on; a start with a wallet queues it again (§10) | no |
 | `wallet_waiting` | a deposit on the wallet path was not sent in this tick: the daily cap is reached, the wallet is short of funds, the wallet cannot send the call or the bridge runs nothing (logged as an error, §10), a send is not settled, the next send after one that never ran waits, its voucher exists and the callback is not found yet, its voucher was released and is not gone yet, or a read it needs failed | retried after the deposit's own delay, no sooner than its wait in §10; not a failure | no |
-| `needs_owner` | a deposit on the wallet path: its voucher exists and its callback failed, so nothing was minted and no new `finalizeDeposit` can mint. A deposit an external message carries ends otherwise: each retry sends its `finalizeDeposit` again, meets the existing voucher and ends `an_rejected` ("confirmDeposit failed … needs the bridge owner"), counted, until the deposit is `skipped`. That text carries no payout details; `finalize-one` on the deposit sends nothing and prints them for the owner | recorded in `parked_deposit_ids`; the log carries the text for the bridge owner (§11). `finalize-one` cannot help | resets the count |
+| `needs_owner` | a deposit on the wallet path: its voucher exists and its callback failed, so nothing was minted and no new `finalizeDeposit` can mint. A deposit an external message carries ends otherwise: each retry sends its `finalizeDeposit` again, meets the existing voucher and ends `an_rejected` ("confirmDeposit failed …", naming `contracts/an/README.md`, *An aborted confirmation*), counted, until the deposit is `skipped`. That text carries no payout details; `finalize-one` on the deposit sends nothing and prints them for the owner | recorded in `parked_deposit_ids`; the log carries the text for the bridge owner (§11). `finalize-one` cannot help | resets the count |
 | `skipped` | parked after N failures, or after two sends from the wallet that ended without a credit | next deposit; manual finish (§3) | resets the count |
 | `error` | the tick itself failed (RPC down, state file unwritable) | retried with backoff | no |
 
@@ -266,6 +266,7 @@ deposit, so parking will not help; fix the setting, and parked deposits then fin
 | 9 | voucher deploy | the bridge's `_depositVoucherCode` predates the voucher ABI (the 2026-07-02 outage) | recompile and redeploy the bridge and voucher as a pair |
 | 51 | voucher deploy | the deposit's voucher exists: its callback decides | paid: `already_finalized`; released: pending, sent again once the voucher is gone; failed: `an_rejected` until parked (the `needs_owner` row) |
 | `DepositRefused` | voucher confirmation | the bridge could not pay the deposit when its voucher confirmed it (236 or 241) and released the voucher | pending; `finalizeDeposit` is sent again on a later attempt |
+| aborted | voucher confirmation | the bridge transaction that ran the confirmation aborted: the voucher is spent and nothing was paid. A bridge in working order pays or refuses, so the bridge or the network is misconfigured | rejected; fix the cause and settle the deposit as `contracts/an/README.md`, *An aborted confirmation*, describes |
 
 Settings 222 and 224 do not survive an AN bridge code upgrade. After every deploy or
 upgrade they must be set again before the first deposit can finalize.
@@ -649,8 +650,16 @@ daemon reads a voucher's callback this way only for a deposit on the wallet path
 message carries, the daemon counts an active voucher as finalized only once the payout behind its callback
 shows, or the bridge's `DepositFinalized` event for the deposit when the callback cannot be followed;
 otherwise it sends `finalizeDeposit` again, the repeat meets the voucher (exit 51) and is rejected
-with `confirmDeposit failed … needs the bridge owner`, and the deposit is retried and parked like any other
+with `confirmDeposit failed …`, which names `contracts/an/README.md`, *An aborted confirmation*, and the
+deposit is retried and parked like any other
 rejection (§3). `finalize-one` on that deposit, or the CLI's exit 37, shows the failure.
+
+**Fix the cause first, then follow one procedure.** A bridge in working order pays a callback or refuses
+it: a failed callback means the bridge or the network is misconfigured, and until that is fixed every
+callback ends the same way. `contracts/an/README.md`, *An aborted confirmation*, lists the causes and the
+steps of a manual payout — close the source if the voucher code changed, follow every accepted
+`finalizeDeposit` of the deposit, check the bridge's `DepositFinalized`, keep the shared record below —
+and the mint is the last of them.
 
 **Only the bridge owner can pay, and only USDC by a mint.** The recovery mint is for a confirmed failed
 callback of a spent voucher, and for USDC only: `mintAndSendBridged(recipient, value, nonce, chainId)` with
@@ -665,9 +674,10 @@ function: check the token's registration first.
 
 **Keep a record of recovery mints.** The message is printed again after a payout, because a recovery mint
 carries no `depositId`: neither the relayer nor the bridge can tell whether the deposit was already paid by
-hand. Before every mint, look the deposit up in **your own record** of recovery mints, keyed by network, EVM
-bridge address and `depositId`, whose value is the hash of the recovery transaction. After every mint, add the
-entry. Without an unambiguous record, a second mint is a manual investigation, not a routine step: the
+hand. Before every mint, look the deposit up in **the record** of recovery mints that everybody who holds
+the owner key shares, keyed by network, EVM bridge address and `depositId`: write the nonce into it before the
+call is sent, and the recovery transaction after it (`contracts/an/README.md`, *An aborted confirmation*, says
+how to read what became of a recorded nonce). Without an unambiguous record, a second mint is a manual investigation, not a routine step: the
 treasury does not hold headroom for a duplicate.
 
 **A deposit that cannot be finalized by size is not this case.** A deposit in `unprovable_deposit_ids` because

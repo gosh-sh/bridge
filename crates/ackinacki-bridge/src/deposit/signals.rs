@@ -131,7 +131,15 @@ pub fn interrupted(sig: Signal, state_dir: &Path, op: Option<String>) -> CliResu
         OpStage::Failed => return Err(run::terminal(&rec)),
         _ => {},
     }
-    Err(match exit_for(Some(stage)) {
+    // A send of an earlier step 8 may have executed whatever stage a way back
+    // to the deposit's confirmation left the record in.
+    let exit = match exit_for(Some(stage)) {
+        ExitCode::AnWaitTimeout | ExitCode::DepositProofFailed if run::may_have_executed(&rec) => {
+            ExitCode::CreditUnconfirmed
+        },
+        exit => exit,
+    };
+    Err(match exit {
         ExitCode::PreflightRefused => CliError::Preflight {
             reason: format!(
                 "interrupted by {} before the deposit was requested (an approve may have been \
@@ -203,12 +211,18 @@ pub mod tests_support {
             receipt_log_index: 1,
             voucher_account: "ee".repeat(32),
         });
-        rec.finalize = Some(FinalizeInfo {
-            voucher_code_hash: "bd44".into(),
-            voucher_account: "ee".repeat(32),
-            sends: 1,
-            accepted: true,
-        });
+        // A record has sends on it from step 8 on.
+        rec.finalize =
+            matches!(stage, OpStage::Finalizing | OpStage::Credited).then(|| FinalizeInfo {
+                voucher_code_hash: "bd44".into(),
+                voucher_account: "ee".repeat(32),
+                sends: 1,
+                accepted: true,
+                refused_txs: vec![],
+                settled_sends: 0,
+                accepted_txs: vec![],
+                accepted_untraced: false,
+            });
         rec.credit = Some(CreditInfo {
             confirm_tx: "c1".repeat(32),
             delivery_tx: "d1".repeat(32),
@@ -319,6 +333,31 @@ mod tests {
             assert!(m.contains(&format!("at stage {stage:?};")), "{m}");
             assert!(m.contains(&format!("--resume {op}")), "{m}");
             assert_eq!(e.op_id(), Some(op.as_str()));
+        }
+    }
+
+    #[test]
+    fn an_interruption_after_a_way_back_from_step_8_counts_the_sends_on_record() {
+        // A 224 sent the run back to the deposit's confirmation: the stage is
+        // behind Finalizing, and a send of step 8 may have executed.
+        for stage in [OpStage::Confirmed, OpStage::Anchored] {
+            let d = tempfile::tempdir().unwrap();
+            let op = record_at(d.path(), stage);
+            let store = Store::open(d.path()).unwrap();
+            let mut rec = store.load(&op).unwrap();
+            rec.finalize = Some(crate::deposit::store::FinalizeInfo {
+                voucher_code_hash: "bd44".into(),
+                voucher_account: "ee".repeat(32),
+                sends: 1,
+                accepted: false,
+                refused_txs: vec![],
+                settled_sends: 0,
+                accepted_txs: vec![],
+                accepted_untraced: false,
+            });
+            store.write(&mut rec).unwrap();
+            let e = interrupted(Signal::Term, d.path(), Some(op)).unwrap_err();
+            assert_eq!(e.exit_code(), ExitCode::CreditUnconfirmed, "{stage:?}: {e}");
         }
     }
 

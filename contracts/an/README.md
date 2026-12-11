@@ -1,7 +1,7 @@
 # Acki Nacki contracts
 
 The TVM side of the bridge, deployed on Acki Nacki. These are the contracts in
-`exchange/` — `eccBridge` at version 1.21.0, `DepositVoucher` at 1.6.0,
+`exchange/` — `eccBridge` at version 1.22.0, `DepositVoucher` at 1.6.0,
 `EthBeaconLightClient` at 1.8.1 and `ArbitrumBlockVerifier` at 1.0.0:
 
 - `eccBridge`, which walks receipts with the `EthTrieFast` library (CI checks it against the `EthTrie` reference) — premined into the zerostate. Mints USDC on a proven
@@ -422,6 +422,113 @@ expire; voucher identity remains the deposit double-mint protection. CLI and
 relayer finalizations cap expiry at 240 seconds; uncertain CLI sends reuse the
 same BOC while valid.
 
+### An aborted confirmation
+
+A voucher's confirmation has two outcomes: the bridge pays the deposit, or it
+refuses it and releases the voucher (above). It does not abort while the bridge
+and the network are set up as this document describes. When it does abort, the
+voucher is spent, nothing is paid, and the deposit cannot be finalized again
+at that voucher; the CLI ends with exit 37, and `deposit-relayer` rejects the
+deposit, or on the wallet path parks it for the bridge owner (`needs_owner`). The causes are on the operator's side or the network's:
+
+- The owner replaced the voucher code (`updateCode` with a non-empty
+  `userCell`) while the confirmation was on its way. The bridge then expects
+  another voucher address and throws 207. *Upgrading the bridge* says to finish
+  every deposit first.
+- The network no longer lists the bridge among its special accounts. Minting
+  is an action of such an account only, so the transaction's action phase
+  fails.
+- The bridge has no SHELL for the payout. `ensureBalance()` mints it against
+  the credit of dapp 0, which is unlimited on mainnet; on a network where that
+  credit is limited and spent, the action phase fails for lack of funds.
+- The chain's outstanding amount was written near `2^128` before 1.21.0 and an
+  upgrade carried it over: adding the deposit to it overflows (exit 4).
+  *Upgrading the bridge* says to check the counters before deposits resume.
+- The network's gas price (config parameter 21) rose so far that the 0.5 vmshell
+  the voucher sends with the confirmation no longer buys the gas the bridge
+  spends before it accepts the message, about 10,600: the compute phase runs
+  out of gas (-14). At the prices the node ships today the message buys about
+  509,000: the first 10,000 at a flat price, the rest at about 1,000 nanovmshell
+  each. So the per-unit price has to rise some 300 times with the flat price, or
+  some 800 times alone; it comes with a node release, with no change in this
+  repository.
+
+Fix the cause first: until then every confirmation ends the same way. The
+aborted deposit itself has no call bound to it, and the owner's mint below
+knows nothing of deposits, so the owner has to rule out a second payout by
+hand. The abort shows one thing only: the voucher at the address the deposit
+had under the voucher code of that moment paid nothing. Under any other voucher
+code the same deposit has another, unoccupied address, and while its EVM bridge
+is a trusted source anyone can finalize it there and get it paid. That is the
+case after the first cause above, and after any later change of the voucher
+code. So, before paying the deposit by hand, in this order:
+
+1. Close the deposit's source. If `getDepositVoucherCodeHash()` is no longer
+   the code the aborted voucher was deployed with, the deposit's EVM bridge
+   must not be a trusted source of its chain: `isTrustedL1Bridge(chainId,
+   l1Bridge)` has to answer `false` (`setTrustedL1Bridge(chainId, l1Bridge,
+   false)` otherwise), and it stays untrusted from now on — the rule *Upgrading
+   the bridge* gives for every EVM bridge whose deposits were finalized under
+   the old code, which a deposit paid by hand now is. While the voucher code is
+   unchanged, the spent voucher itself keeps the deposit from being finalized
+   again, and the source may stay trusted: go on with step 3.
+2. Then let every finalization the bridge accepted before that run to its end.
+   `finalizeDeposit` checks the source when it accepts the call; the voucher's
+   confirmation that follows does not check it again. A call accepted just
+   before the source was closed therefore still pays, and can do so after the
+   events were looked at. List the bridge's transactions from the first change
+   of the voucher code after the aborted voucher was deployed up to the
+   transaction that closed the source: the `setTrustedL1Bridge` of step 1, or
+   the earlier call that left it untrusted (an `updateCode` empties the list
+   of trusted sources). For each `finalizeDeposit` among
+   them whose message to a voucher address carries this deposit's `depositId`,
+   `contractAddr` and `chainId`, follow that message to the transaction that
+   handled it, and that transaction's `confirmTokenDeposit` to the bridge
+   transaction that ran it. Wait until every one of these bridge transactions
+   exists. A message handled without deploying a voucher — one stood at the
+   address already — sends no confirmation, and its finalization is over.
+3. Only then check that the bridge has not paid the deposit meanwhile: none of
+   its `DepositFinalized` events (external messages to `:…026b`) carries the
+   deposit's `chainId`, `contractAddr` and `depositId`. If one does, the
+   deposit is paid and there is nothing left to settle.
+4. Then rule out a payout made by hand already. The owner's mint emits
+   `UsdcMinted(recipient, value)`, which names neither the deposit nor the
+   nonce, so step 3 does not see an earlier manual payout: one whose answer
+   was lost, or one another operator made from the same exit 37 report. Keep
+   one record for everybody who holds the owner key, keyed by the deposit's
+   `(chainId, contractAddr, depositId)`, write the nonce into it before the
+   call is sent and the transaction after it — `mintNonce`, the first value `getNonces()` returns, is the
+   last one used, and the call takes the next. A nonce stands in the record for one deposit only. Two operators
+   paying two deposits would otherwise both take the next nonce, and where
+   the recipient, the amount and the chain are the same the two calls are
+   one: it runs once, and each operator reads it as their payout. So manual
+   payouts are made one at a time, across all deposits: the next nonce is
+   chosen only when the record shows what became of every nonce before it,
+   and the next payout starts only after the transaction of this one is
+   read. A deposit that has a record already is not paid with a new nonce:
+   find out what became of the recorded one first. The bridge takes
+   `mintNonce + 1` and nothing else, so one transaction at most ever moved the
+   counter to that nonce. Calls that carry it can be many: a call that aborted
+   left the counter where it was, and the next call took the same number. So a
+   call with the right arguments proves no payout, and a call that failed is
+   no reason to pay again. While `mintNonce` is still below the recorded
+   nonce, no call with it ran to the end, and it is sent again with the same
+   nonce. Otherwise find the one bridge transaction that did not abort and
+   moved `mintNonce` to it, and read what it paid: the currency, the amount
+   and the recipient of the transfer it sent, and the `chainId` of its call.
+   If that is the recorded payout, the deposit is settled. If it is another
+   mint, the payout did not run: record the next nonce and send.
+
+Only then, for USDC, the owner settles it with `mintAndSendBridged(recipient,
+value, nonce, chainId)`, which credits the deposit's source chain as well as
+the global bridged total. It has no transfer limit, only the `uint64` width
+guard, and no deposit-id deduplication: match the deposit's recipient, amount
+and EIP-155 chain id exactly, once. A second call, a wrong amount, or a mint
+for a deposit that is finalized as well, credits bridged inventory the EVM
+treasury does not hold. For NACKL no call pays it out —
+`mintAndSendTokenBridged` refuses id 1 — so the locked NACKL is released only
+by new bridge code; the first three steps apply to it all the same.
+
 ### Which EVM bridge pays a withdrawal
 
 `WithdrawalInitiated` names the EVM bridge that may pay it: `dstBridge`, the
@@ -463,7 +570,11 @@ an upgrade every withdrawal is refused with 239 until the owner calls
 ### Restoring a chain's outstanding amount
 
 `setOutstandingByChain(chainId, amount)` writes one chain's outstanding amount
-under the owner key. It exists because that counter can legitimately be empty
+under the owner key, at most `2^127 - 1` (214 above that): a deposit is added
+to the counter after its voucher is spent, and the bound keeps that addition
+from overflowing. One deposit is below `2^64`, so every sum deposits can make
+fits under the bound, and no reachable number of deposits fills the room above it. It
+exists because that counter can legitimately be empty
 while the principal is still locked on L1. `onCodeUpgrade` does carry the field
 — `updateCode` hands it over as the tenth of eleven, and
 `test_upgrade_preserves_both_networks` covers it — but only between builds that
@@ -536,11 +647,9 @@ upgrade tuple adds chain balances and external-message hashes; the previous
 1.12.0 tuple cannot initialize it. `BridgeZerostateData` encodes the new tuple.
 Normal upgrades within this format retain balances and unexpired replay hashes.
 
-`mintAndSendBridged(recipient, value, nonce, chainId)` credits the aborted
-deposit's source chain as well as the global bridged total. It has no transfer
-limit, only the `uint64` width guard; the USDC TVL is checked on the EVM bridge only. Match the deposit's recipient,
-amount and EIP-155 chain id exactly, once; this owner call has no deposit-id
-deduplication.
+`mintAndSendBridged(recipient, value, nonce, chainId)` is the owner's mint for
+a deposit whose confirmation aborted; *An aborted confirmation* above says when
+that happens and how to use it. The USDC TVL is checked on the EVM bridge only.
 
 Before replacing a funded pair, stop new deposits, finish every pending deposit
 and withdrawal, and verify the old books are empty. Pause every old L1 bridge
@@ -640,12 +749,22 @@ the new EVM bridge (`setTrustedL1Bridge`), whose deposits were never finalized
 under the old code, and never trust again an EVM bridge whose deposits were.
 Finish every deposit of the old EVM bridge before the upgrade.
 
-**1.20.0 and 1.21.0 keep the 1.6.0 voucher.** From 1.19.0, `updateCode` with an
-empty `userCell` keeps the voucher code, and every past deposit keeps its voucher.
-An upgrade from 1.17.0 or 1.18.0 straight to 1.20.0 or 1.21.0 follows the 1.19.0
-rule above. 1.21.0 binds each trusted address to one chain, and `updateCode`
-drops that binding together with the allowlist: trust each EVM bridge again
-under its own chain.
+**1.20.0, 1.21.0 and 1.22.0 keep the 1.6.0 voucher.** From 1.19.0, `updateCode` with an
+empty `userCell` keeps the voucher code, and every past deposit keeps its
+voucher. An upgrade from 1.17.0 or 1.18.0 straight to 1.20.0, 1.21.0 or 1.22.0
+follows the 1.19.0 rule above. 1.22.0 binds each trusted address to one chain,
+and `updateCode` drops that binding together with the allowlist: trust each EVM
+bridge again under its own chain.
+
+**An upgrade carries each chain's outstanding amount over as it is.** Before
+1.21.0 `setOutstandingByChain` took any `uint128`, and `onCodeUpgrade` copies
+what it is given. A counter near `2^128` makes the next USDC confirmation
+overflow after its voucher is spent: an aborted confirmation (above). So before
+deposits resume after an upgrade — before `setTrustedL1Bridge` admits a source
+bridge again — read `getDepositLimits(chainId)` for every chain in use, compare
+`outstanding` with the figure *Restoring a chain's outstanding amount* derives
+from the EVM treasury, and write the right one with `setOutstandingByChain`,
+which from 1.21.0 refuses a figure above `2^127 - 1`.
 
 **What `updateCode` keeps.** The owner key, the USDC wallet, the mint counters
 and per-token totals, each chain's outstanding amount, the replay-protection

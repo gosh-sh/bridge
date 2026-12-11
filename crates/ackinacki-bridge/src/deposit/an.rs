@@ -296,39 +296,42 @@ pub fn parse_tx(v: &Value) -> Option<TxView> {
 
 /// A page of an account's transactions, oldest first.
 pub fn parse_tx_page(v: &Value) -> Option<Page<TxListItem>> {
-    let items = v["edges"]
-        .as_array()?
-        .iter()
-        .filter_map(|e| {
-            let n = &e["node"];
-            Some(TxListItem {
-                hash: n["hash"].as_str()?.to_string(),
-                now: n["now"].as_u64().unwrap_or(0),
-                orig_status: AccStatus::parse(n["orig_status_name"].as_str().unwrap_or("")),
-                end_status: AccStatus::parse(n["end_status_name"].as_str().unwrap_or("")),
-                aborted: n["aborted"].as_bool().unwrap_or(true),
-                out_msgs: n["out_msgs"]
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|m| m.as_str().map(String::from))
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-            })
-        })
-        .collect();
+    let mut items = Vec::new();
+    for e in v["edges"].as_array()? {
+        let n = &e["node"];
+        let Some(hash) = n["hash"].as_str() else {
+            continue;
+        };
+        // Whether a transaction deployed an account is read from its
+        // outcome and its account states, and a refusal is followed from the
+        // last deploy: a row without them makes the page unreadable, never a
+        // row that deployed nothing.
+        items.push(TxListItem {
+            hash: hash.to_string(),
+            now: n["now"].as_u64().unwrap_or(0),
+            orig_status: AccStatus::parse(n["orig_status_name"].as_str()?),
+            end_status: AccStatus::parse(n["end_status_name"].as_str()?),
+            aborted: n["aborted"].as_bool()?,
+            out_msgs: n["out_msgs"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|m| m.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        });
+    }
     let more = v
         .pointer("/pageInfo/hasNextPage")
         .and_then(|b| b.as_bool())
         .unwrap_or(false);
-    let cursor = more
-        .then(|| {
-            v.pointer("/pageInfo/endCursor")
-                .and_then(|c| c.as_str())
-                .map(String::from)
-        })
-        .flatten();
+    // A page that says there is more without saying where it starts would
+    // be taken for the last one: the history would end early.
+    let cursor = match more {
+        true => Some(v.pointer("/pageInfo/endCursor")?.as_str()?.to_owned()),
+        false => None,
+    };
     Some(Page {
         items,
         cursor,
@@ -975,6 +978,30 @@ mod tests {
         assert_eq!(p.items[0].orig_status, AccStatus::Uninit);
         assert_eq!(p.items[0].out_msgs, vec!["m1".to_string()]);
         assert_eq!(p.cursor.as_deref(), Some("c1"));
+    }
+
+    #[test]
+    fn a_transaction_page_with_more_and_no_cursor_is_not_read() {
+        let v = json!({ "edges": [], "pageInfo": { "hasNextPage": true, "endCursor": null } });
+        assert!(parse_tx_page(&v).is_none());
+        let last = json!({ "edges": [], "pageInfo": { "hasNextPage": false, "endCursor": null } });
+        assert!(parse_tx_page(&last).unwrap().cursor.is_none());
+    }
+
+    #[test]
+    fn a_transaction_row_without_its_outcome_or_account_states_is_not_read() {
+        let row = json!({ "hash": "aa", "now": 5, "aborted": false, "orig_status_name": "NonExist",
+            "end_status_name": "Active", "out_msgs": [] });
+        let page = |node: &Value| {
+            json!({ "edges": [{ "node": node, "cursor": "c1" }],
+            "pageInfo": { "hasNextPage": false, "endCursor": null } })
+        };
+        assert!(parse_tx_page(&page(&row)).is_some());
+        for field in ["aborted", "orig_status_name", "end_status_name"] {
+            let mut cut = row.clone();
+            cut.as_object_mut().unwrap().remove(field);
+            assert!(parse_tx_page(&page(&cut)).is_none(), "{field}");
+        }
     }
 
     #[test]

@@ -1,7 +1,8 @@
 # Local acki-nacki network e2e (BRI-133): one dedicated host runs a whole acki-nacki
 # network (5 nodes + aerospike + nginx0 + block_manager, one docker compose) with THIS
 # commit's contracts/an/* baked into the zerostate, then
-# crates/bridge-prover-libraries/python/test_deploy_and_withdraw_only.py runs there.
+# crates/bridge-prover-libraries/python/test_deploy_and_withdraw_only.py,
+# test_arbitrum_block_proof.py and test_refused_deposit_refinalized.py run there.
 # Pattern and host scripts: tests/e2e/local-net/README.md (after gosh-sh/dexdo .woodpecker/e2e.yml).
 #
 # Runs for a pull request labelled with one of `local-network-i0` … `local-network-i5` (a host

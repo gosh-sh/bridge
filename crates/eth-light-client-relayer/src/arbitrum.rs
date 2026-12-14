@@ -993,6 +993,7 @@ async fn cover_parent_block<V: ArbitrumView + ?Sized, T: AnchorTarget + ?Sized>(
                 return Ok(());
             }
         },
+        Err(e) if e.failed_sender_check() => return Err(e),
         Err(e)
             if matches!(
                 crate::submitter::parsed_exit_code(&e.to_string()),
@@ -1837,9 +1838,13 @@ impl<C: IAckiNacki> AnchorTarget for TvmAnchorTarget<C> {
     }
 
     async fn submit_ancestry(&self, headers: &[Bytes]) -> Result<(), RelayerError> {
-        let Some(address) = self.signing_target().await? else {
-            return Err(RelayerError::other(
-                "the bridge has no light client for the parent chain",
+        let Some(address) = self
+            .signing_target()
+            .await
+            .map_err(RelayerError::sender_check)?
+        else {
+            return Err(RelayerError::SenderCheck(
+                "the bridge has no light client for the parent chain".into(),
             ));
         };
         // External and permissionless, like `proveBlock`: the parent-hash
@@ -2055,6 +2060,10 @@ mod tests {
             json!({"value0":format!("-1:{}", "22".repeat(32))}),
         ] {
             set_lc(bad);
+            assert!(matches!(
+                target.submit_ancestry(&[]).await,
+                Err(RelayerError::SenderCheck(_))
+            ));
             assert!(target
                 .prove_block(&call)
                 .await
@@ -2364,6 +2373,7 @@ mod tests {
         spans: Mutex<Vec<Vec<Bytes>>>,
         /// How many submitAncestry calls fail before one is sent.
         failing_spans: Mutex<u32>,
+        sender_check_fails: bool,
         /// Block hashes `is_accepted` fails for, once each.
         failing_accepted: Mutex<Vec<B256>>,
     }
@@ -2404,6 +2414,9 @@ mod tests {
             Ok(*self.head_slot.lock().unwrap())
         }
         async fn submit_ancestry(&self, headers: &[Bytes]) -> Result<(), RelayerError> {
+            if self.sender_check_fails {
+                return Err(RelayerError::SenderCheck("getConfig unavailable".into()));
+            }
             let mut failing = self.failing_spans.lock().unwrap();
             if *failing > 0 {
                 *failing -= 1;
@@ -3294,6 +3307,26 @@ mod tests {
         let mut state = AnchorState::default();
         let r = run_now(&chain, &an, &mut state).await;
         assert_eq!((r.spans_sent, r.waiting_for_parent), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn sender_check_failures_preserve_the_parent_span_budget() {
+        let (chain, _) = deposit_with_parent_chain(&[]);
+        let parent = chain.lock().unwrap().parent.clone();
+        let mut an = FakeBridge {
+            sender_check_fails: true,
+            ..Default::default()
+        };
+        accept(&an, ARB.parent_chain_id, at_slot(&parent, E0 - 1).hash);
+        accept(&an, ARB.parent_chain_id, at_slot(&parent, E0 + 31).hash);
+        *an.head_slot.lock().unwrap() = Some(E0 + 32);
+        let mut state = AnchorState::default();
+        for _ in 0..=MAX_SPAN_SENDS {
+            run_now(&chain, &an, &mut state).await;
+            assert_eq!(state.ready[0].spans_sent, 0);
+        }
+        an.sender_check_fails = false;
+        assert_eq!(run_now(&chain, &an, &mut state).await.spans_sent, 1);
     }
 
     #[tokio::test]

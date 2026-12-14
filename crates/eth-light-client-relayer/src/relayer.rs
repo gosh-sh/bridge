@@ -742,18 +742,19 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                     self.rotate_note(why);
                     return Ok(None);
                 }
-                let rotate = self.rotate.as_mut().expect("drive_rotate checked");
-                rotate.sends.bump(from);
                 let sent = self.submitter.submit_rotate(&out.bundle).await;
                 prom::count_an_call(prom::AnCall::SubmitRotate, &sent);
                 // A transport error says as little about the chain as a wait
                 // that timed out.
                 let outcome = match sent {
                     Ok(outcome) => outcome,
+                    Err(e) if e.failed_sender_check() => return Err(e),
                     Err(e) => SubmitOutcome::NotSent {
                         reason: format!("submitRotate: {e}"),
                     },
                 };
+                let rotate = self.rotate.as_mut().expect("drive_rotate checked");
+                rotate.sends.bump(from);
                 self.settle_rotate(from, out.bundle.period, outcome)
                     .map(Some)
             },
@@ -1931,7 +1932,7 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
             self.settle_front(&format!("local link_headers refused the span: {e}"), true);
             return false;
         }
-        if let Some(head) = delivery_head {
+        let before_delivery = if let Some(head) = delivery_head {
             let before = self.state.clone();
             let until = head.saturating_add(crate::contract_model::PROVEN_WINDOW_SLOTS);
             for header in &headers[..headers.len() - 1] {
@@ -1952,7 +1953,10 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                 warn!(%error, "could not record ancestry batch before submission");
                 return false;
             }
-        }
+            Some(before)
+        } else {
+            None
+        };
         let sent = self.submitter.submit_ancestry(&headers).await;
         prom::count_an_call(prom::AnCall::SubmitAncestry, &sent);
         match sent {
@@ -1986,6 +1990,16 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                 }
                 info!(admitted, reached_older = reached, "submitAncestry accepted");
                 true
+            },
+            Err(e) if e.failed_sender_check() => {
+                if let Some(before) = before_delivery {
+                    self.state = before;
+                    if let Err(error) = self.persist() {
+                        warn!(%error, "could not clear delivery checks for unsent ancestry");
+                    }
+                }
+                warn!(error = %e, "submitAncestry skipped before signing, retaining the span");
+                false
             },
             // Everything else costs an attempt, including the outcomes that
             // read like "it never got there". `call_contract` sends the
@@ -3333,6 +3347,30 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_failed_sender_check_does_not_mark_a_rotate_in_flight() {
+        let p = SLOTS_PER_SYNC_PERIOD;
+        let dir = tempdir().unwrap();
+        let mut rig = rotate_rig(
+            vec![update(p + 70, p + 64), update(p + 102, p + 96)],
+            crate::rotate::MockRotateRunner::new([0xC0; 32]),
+            dir.path(),
+        );
+        let r = &mut rig.relayer;
+        r.tick().await.unwrap();
+        r.tick().await.unwrap();
+        r.wait_for_rotate().await;
+        rig.submitter.fail_sender_check(true);
+        assert!(matches!(r.tick().await, Err(RelayerError::SenderCheck(_))));
+        assert_eq!(r.state().rotate_in_flight_period, None);
+        assert_eq!(rig.submitter.rotate_submits(), 0);
+        rig.submitter.fail_sender_check(false);
+        assert!(matches!(r.tick().await.unwrap(), TickOutcome::Rotated {
+            period: 2,
+            ..
+        }));
+    }
+
     /// `call_contract` broadcasts and waits in one call, so a wait that times
     /// out can still have left the rotation on the chain. The retry is then
     /// refused with `ERR_WRONG_COMMITTEE` (242) against the committee it
@@ -4077,6 +4115,25 @@ mod tests {
             r.state.owed_spans.iter().all(|sp| sp.older != k(0)),
             "span 0..3 must be off the queue once sent"
         );
+    }
+
+    #[tokio::test]
+    async fn sender_check_failures_preserve_the_span_and_its_paid_budget() {
+        let (mut r, mock, _) = span_relayer(true);
+        r.tick().await.unwrap();
+        r.tick().await.unwrap();
+        mock.fail_sender_check(true);
+        for _ in 0..=MAX_SPAN_ATTEMPTS {
+            let front = r.state.owed_spans[0].clone();
+            assert!(!r.cover_span_call(front, Some(128)).await);
+            assert_eq!(r.state.owed_spans[0].paid_attempts, 0);
+            assert!(r.state.ancestry_delivery_checks.is_empty());
+        }
+        assert_eq!(mock.ancestry_attempts(), 0);
+        mock.fail_sender_check(false);
+        r.tick().await.unwrap();
+        assert_eq!(mock.ancestry_count(), 1);
+        assert!(r.state.owed_spans.is_empty());
     }
 
     /// Two owed spans must not be merged into one impossible request, and

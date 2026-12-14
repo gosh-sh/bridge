@@ -147,6 +147,7 @@ struct MockInner {
     reject_ancestry: bool,
     not_send_ancestry: bool,
     error_ancestry: bool,
+    sender_check_fails: bool,
     ancestry_attempts: u32,
     re_push_count: u32,
     ancestry_count: u32,
@@ -197,6 +198,7 @@ impl MockAnSubmitter {
                 reject_ancestry: false,
                 not_send_ancestry: false,
                 error_ancestry: false,
+                sender_check_fails: false,
                 ancestry_attempts: 0,
                 re_push_count: 0,
                 ancestry_count: 0,
@@ -332,7 +334,11 @@ impl MockAnSubmitter {
             .clone()
     }
 
-    /// Refuse only `submitAncestry`, so an update still lands.
+    #[cfg(test)]
+    pub(crate) fn fail_sender_check(&self, fail: bool) {
+        self.inner.lock().expect("poisoned").sender_check_fails = fail;
+    }
+
     /// Fail the `submitAncestry` call itself, the way a transport error does
     /// after the message has already gone out.
     pub fn error_ancestry(&self) {
@@ -493,6 +499,9 @@ impl AnSubmitter for MockAnSubmitter {
         bundle: &RotateProofBundle,
     ) -> Result<SubmitOutcome, RelayerError> {
         let mut inner = self.inner.lock().expect("poisoned");
+        if inner.sender_check_fails {
+            return Err(RelayerError::SenderCheck("getConfig unavailable".into()));
+        }
         inner.rotate_submits += 1;
         if let Some(scripted) = inner.rotate_script.pop_front() {
             return Ok(scripted);
@@ -525,6 +534,9 @@ impl AnSubmitter for MockAnSubmitter {
     ) -> Result<SubmitOutcome, RelayerError> {
         let (_, newer) = crate::header_rlp::link_headers(header_rlps)?;
         let mut inner = self.inner.lock().expect("poisoned");
+        if inner.sender_check_fails {
+            return Err(RelayerError::SenderCheck("getConfig unavailable".into()));
+        }
         inner.ancestry_attempts += 1;
         if inner.error_ancestry {
             return Err(RelayerError::other(
@@ -686,6 +698,13 @@ mod set_committee_tests {
         assert!(shadow.check_sender().await.unwrap().is_none());
         shadow.bridge_address = bridge;
         assert!(shadow.check_sender().await.is_err());
+        assert!(matches!(
+            shadow
+                .submit_ancestry(&crate::header_rlp::dummy_linked_chain(4))
+                .await,
+            Err(RelayerError::SenderCheck(_))
+        ));
+        assert_eq!(shadow.client.transaction_count(), 0);
     }
 
     #[tokio::test]
@@ -1002,7 +1021,9 @@ impl<C: IAckiNacki> AnInterfaceSubmitter<C> {
         function: &str,
         params: serde_json::Value,
     ) -> Result<SubmitOutcome, RelayerError> {
-        self.check_sender().await?;
+        self.check_sender()
+            .await
+            .map_err(RelayerError::sender_check)?;
         self.config
             .call_on(
                 self.client.as_ref(),

@@ -380,10 +380,14 @@ an older node the light client throws on an unknown opcode. `EthKeccak.sol` keep
 **What a span needs.** Its newest header proven and inside the window. The contract also still
 accepts a skipped checkpoint behind the head with its own proof and its own slot (the signer may
 be the committee in force or the one the last rotation replaced); the daemon does not send those,
-it closes missed checkpoints with ancestry instead. A span the daemon cannot close — its headers
-stay unfetchable past the grace, the chain refuses it three times, or the older checkpoint is not
-behind the newer one — is given up with an ERROR naming both ends, and a deposit in those blocks
-fails `finalizeDeposit` with `ERR_UNKNOWN_BLOCK` (224) until the owner's `setAcceptedBlockHash`.
+it closes missed checkpoints with ancestry instead. Both `daemon` and `arbitrum-anchors` keep
+the span queued if they cannot verify the sender before signing. These checks do not count
+toward the three `submitAncestry` attempts. A timeout after broadcast can count as an attempt.
+The daemon gives up if the headers stay unfetchable past the grace period, it exhausts the
+attempts, or the older checkpoint is missing from the chain behind the newer one. It logs both
+ends at ERROR level. Until the block is anchored, `finalizeDeposit` fails with
+`ERR_UNKNOWN_BLOCK` (224). The owner can use `setAcceptedBlockHash` only while owner anchors
+are enabled for that chain.
 First `EthKeccak` defects found on shellnet 2026-09-11
 ([PR #36](https://github.com/gosh-sh/bridge/pull/36)).
 

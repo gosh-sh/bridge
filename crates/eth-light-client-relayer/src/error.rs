@@ -7,6 +7,9 @@ pub enum RelayerError {
     #[error("AN_KEYS_PATH is the {0} owner key; use an unprivileged sender key")]
     OwnerKey(&'static str),
 
+    #[error("sender check failed: {0}")]
+    SenderCheck(String),
+
     #[error("beacon source error: {0}")]
     Beacon(String),
 
@@ -40,6 +43,18 @@ impl From<acki_nacki_interface::AckiNackiError> for RelayerError {
 }
 
 impl RelayerError {
+    pub(crate) fn sender_check(self) -> Self {
+        match self {
+            Self::OwnerKey(_) => self,
+            other => Self::SenderCheck(other.to_string()),
+        }
+    }
+
+    /// The signer was never called, so there is no broadcast to account for.
+    pub(crate) fn failed_sender_check(&self) -> bool {
+        matches!(self, Self::OwnerKey(_) | Self::SenderCheck(_))
+    }
+
     pub fn other(msg: impl Into<String>) -> Self {
         Self::Other(msg.into())
     }

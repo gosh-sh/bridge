@@ -69,6 +69,14 @@ download.
 
 ## 2. Setup that avoids the known problems
 
+Use separate unprivileged keys for `AN_KEYS_PATH` and the optional wallet custodian.
+Both `daemon` and `finalize-one` check the signing keys they load against
+`eccBridge.getOwnerPubkey()` and the light client's `getConfig().ownerPubkey`.
+For L2 deposits the relevant light client follows the parent chain.
+The daemon checks at startup and again before preparing each deposit for submission.
+This also covers a client deployed after startup. A missing or malformed getter response
+or a zero owner key blocks submission. A matching owner key stops the daemon.
+
 | Setting | Value | Why |
 |---|---|---|
 | Daemons per AN bridge | **exactly one** | `StateLock` (an advisory `flock` on `<state>.lock`) only stops a second daemon on the *same host and file*. Two hosts with the same keys would both submit every deposit. The vouchers keep that safe, but the bridge pays gas twice and the two senders compete. |
@@ -378,7 +386,7 @@ bridge operator.
 | `ARBITRUM_RPC_URL` | any Arbitrum node, a public one included (`sepolia-rollup.arbitrum.io`, publicnode); `--arbitrum-log-span` within its `eth_getLogs` range | The head, the bridge's `depositCounter`, its `Deposit` logs, blocks and NodeInterface. The counter is read each tick, and the logs only when it moved. |
 | `ARBITRUM_PROOF_RPC_URL` | a node that serves `eth_getProof` on blocks a few minutes old, such as an Alchemy key | Only `eth_getProof`, read when a batch lands past a deposit, 40–60 s after its last block. Public nodes keep about 128 blocks of state, half a minute on Arbitrum, and miss many batches; a missed batch waits for the next one. Unset, `ARBITRUM_RPC_URL` serves the proofs and has to keep that state. |
 | `--bridge-address`, `--from-block` | `AckiNackiBridge` on the Arbitrum chain and its deploy block | Its `Deposit` logs are the blocks to anchor. Without a state file the relayer refuses to start without `--from-block`. |
-| `AN_GRAPHQL_URL`, `AN_KEYS_PATH`, `AN_TOKEN_BRIDGE` | as for `daemon` | Any key signs: `proveBlock` is permissionless. The bridge and verifier ABIs are built in; the verifier's address comes from the bridge (`getL2Verifier`), and the relayer refuses to start before `deployL2Verifier` or when the verifier's `getConfig()` names another chain, parent chain or rollup. |
+| `AN_GRAPHQL_URL`, `AN_KEYS_PATH`, `AN_TOKEN_BRIDGE` | as for `daemon` | Use a key distinct from both the bridge and parent light-client owners. The bridge and verifier ABIs are built in; the verifier's address comes from the bridge (`getL2Verifier`), and the relayer refuses to start before `deployL2Verifier` or when the verifier's `getConfig()` names another chain, parent chain or rollup. |
 | `ARBITRUM_ANCHORS_STATE_DIR`, `ARBITRUM_ANCHORS_WORK_DIR`, `ARBITRUM_ANCHORS_LOG_DIR` | three absolute directories on persistent disk (`--state-dir`, `--work-dir`, `--log-dir`) | The state directory holds `arbitrum-anchors-state.json`, backed up like the deposit relayer's: it keeps the proofs taken at batch time until their assertion lands, 30–60 min later, and they cannot be fetched again. The work directory stays empty (the command starts no prover); the log directory holds its own log. |
 | `ARBITRUM_ANCHORS_METRICS_ADDR` | loopback or a monitoring-only interface (`--metrics-addr`); 9469 in `docker/compose.yaml` | Prometheus `GET /metrics`; unset, no metrics. The names are listed below. |
 

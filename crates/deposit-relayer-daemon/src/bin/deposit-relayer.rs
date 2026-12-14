@@ -48,6 +48,7 @@ use deposit_relayer_daemon::{
     bridge_abi, fetch_deposit_from_receipt, manual,
     measuring::MeasuringClient,
     prepare_dir, refuse_unrecognised_state, resolve_from_block,
+    sender::{deposit_client_abi, SenderCheck},
     state::unix_now_secs,
     wallet::sdk::{SdkWalletIo, SdkWalletRead},
     AnConfig, AnInterfaceSubmitter, AnSubmitter, BackoffConfig, DeploymentIdentity, DepositSource,
@@ -220,7 +221,8 @@ enum Cmd {
         /// `http://127.0.0.1:11000/graphql`.
         #[arg(long, env = "AN_GRAPHQL_URL")]
         an_graphql_url: Option<String>,
-        /// Path to tvm-cli keys JSON (signer for `finalizeDeposit`).
+        /// Path to the unprivileged sender keys for `finalizeDeposit`.
+        /// The bridge and light-client owners cannot sign for this service.
         #[arg(long, env = "AN_KEYS_PATH")]
         an_keys_path: Option<String>,
         /// Bridge contract address (`dapp_id::account_id`, SDK 3.0 form).
@@ -307,8 +309,8 @@ enum Cmd {
         #[arg(long, env = "AN_GRAPHQL_URL")]
         an_graphql_url: String,
         /// Path to a tvm-cli keys JSON that signs the external
-        /// `finalizeDeposit` message: any key pair, since the bridge takes
-        /// that message from anyone and pays for its check itself. Given with
+        /// `finalizeDeposit` message. Use a key distinct from both the
+        /// bridge and light-client owners, also for the wallet. Given with
         /// `--an-sender`. It can be left out with `--an-wallet` and
         /// `--an-wallet-keys`; then a deposit an external message carries is
         /// refused, and nothing is sent.
@@ -579,19 +581,27 @@ async fn finalize_one(bundle_dir: PathBuf, an_cfg: AnConfig) -> anyhow::Result<(
         let client = Arc::new(MeasuringClient::connect(
             &an_cfg.graphql_url,
             an_cfg.token_bridge_address()?,
-            bridge_abi(),
+            deposit_client_abi(),
         )?);
         send_one(
             &witness,
             client.clone(),
             &an_cfg,
+            None,
             manual::External::ChecksOnly(client.as_ref()),
         )
         .await?
     } else {
-        let (tvm, _) = live_client(&an_cfg)?;
+        let (tvm, sender) = live_client(&an_cfg)?;
         let submitter = AnInterfaceSubmitter::new(tvm.clone(), an_cfg.to_submit_config());
-        send_one(&witness, tvm, &an_cfg, manual::External::Sender(&submitter)).await?
+        send_one(
+            &witness,
+            tvm,
+            &an_cfg,
+            Some(sender),
+            manual::External::Sender(&submitter),
+        )
+        .await?
     };
     info!("{}", outcome.report(&found));
     Ok(())
@@ -605,10 +615,11 @@ async fn send_one<C: IAckiNacki + 'static>(
     witness: &DepositWitness,
     client: Arc<C>,
     an_cfg: &AnConfig,
+    sender: Option<[u8; 32]>,
     external: manual::External<'_>,
 ) -> anyhow::Result<manual::FinalizeOneOutcome> {
     let (reader, io) = if witness.needs_wallet() {
-        build_paid_path(client, an_cfg)?
+        build_paid_path(client.clone(), an_cfg)?
     } else {
         if let Some((address, _)) = an_cfg.wallet_settings()? {
             info!(
@@ -618,8 +629,16 @@ async fn send_one<C: IAckiNacki + 'static>(
                  not read",
             );
         }
-        (build_reader(client, an_cfg)?, None)
+        (build_reader(client.clone(), an_cfg)?, None)
     };
+    SenderCheck::start(
+        client,
+        an_cfg.token_bridge_address()?,
+        witness.chain_id,
+        sender,
+        io.as_ref().map(SdkWalletIo::public_key),
+    )
+    .await?;
     if let Some(io) = &io {
         info!(
             wallet = %io.wallet(),
@@ -662,32 +681,12 @@ fn live_client(an_cfg: &AnConfig) -> anyhow::Result<(Arc<TvmAckiNacki>, [u8; 32]
             TvmAckiNacki::connect(TvmClientConfig {
                 graphql_endpoints: vec![an_cfg.graphql_url.clone()],
                 keys,
-                bridge_abi: bridge_abi(),
+                bridge_abi: deposit_client_abi(),
             })
             .map_err(|e| anyhow::anyhow!("connect tvm_client: {e}"))?,
         ),
         public,
     ))
-}
-
-async fn check_daemon_sender<C: IAckiNacki>(
-    client: &C,
-    bridge: &str,
-    sender: [u8; 32],
-) -> anyhow::Result<[u8; 32]> {
-    let output = client
-        .run_getter(bridge, "getOwnerPubkey", serde_json::json!({}))
-        .await?;
-    let owner = output["value0"]
-        .as_str()
-        .and_then(|v| v.parse::<alloy::primitives::U256>().ok())
-        .ok_or_else(|| anyhow::anyhow!("invalid eccBridge.getOwnerPubkey response"))?
-        .to_be_bytes::<32>();
-    anyhow::ensure!(
-        owner != sender,
-        "AN_KEYS_PATH is the eccBridge owner key; use an unprivileged sender"
-    );
-    Ok(owner)
 }
 
 async fn ensure_supported_rpc_chain(
@@ -851,6 +850,7 @@ fn daemon_an_config(
 
 /// The wallet path of a live daemon.
 struct PaidPath {
+    sender_check: SenderCheck,
     /// Reads that need neither the wallet nor its keys: always set, so that
     /// a recorded send is settled by the wallet recorded with it, whatever
     /// wallet is configured now, or none.
@@ -925,9 +925,18 @@ async fn live_paid_path<C: IAckiNacki + 'static>(
     client: Arc<C>,
     an_cfg: &AnConfig,
     max_sends_per_day: u32,
-    owner: [u8; 32],
+    chain_id: u64,
+    sender: [u8; 32],
 ) -> anyhow::Result<PaidPath> {
-    let (reader, io) = build_paid_path(client, an_cfg)?;
+    let (reader, io) = build_paid_path(client.clone(), an_cfg)?;
+    let sender_check = SenderCheck::start(
+        client,
+        an_cfg.token_bridge_address()?,
+        chain_id,
+        Some(sender),
+        io.as_ref().map(SdkWalletIo::public_key),
+    )
+    .await?;
     let wallet = match io {
         None => {
             info!(
@@ -938,10 +947,6 @@ async fn live_paid_path<C: IAckiNacki + 'static>(
             None
         },
         Some(io) => {
-            anyhow::ensure!(
-                !io.public_key().eq_ignore_ascii_case(&hex::encode(owner)),
-                "the wallet custodian is the eccBridge owner; use a separate key"
-            );
             io.check_wallet().await?;
             info!(
                 wallet = %io.wallet(),
@@ -958,6 +963,7 @@ async fn live_paid_path<C: IAckiNacki + 'static>(
         },
     };
     Ok(PaidPath {
+        sender_check,
         reader: Arc::new(reader),
         wallet,
     })
@@ -973,7 +979,9 @@ where
     let Some(paid) = paid else {
         return relayer;
     };
-    let relayer = relayer.with_wallet_reader(paid.reader);
+    let relayer = relayer
+        .with_sender_check(paid.sender_check)
+        .with_wallet_reader(paid.reader);
     match paid.wallet {
         Some((io, max_sends_per_day)) => relayer.with_wallet(io, max_sends_per_day),
         None => relayer,
@@ -1071,13 +1079,14 @@ async fn run_daemon(
             );
         }
         let (tvm, sender) = live_client(&an_cfg)?;
-        let owner = check_daemon_sender(
-            tvm.as_ref(),
-            &an_cfg.token_bridge_address()?.to_string(),
+        let paid = live_paid_path(
+            tvm.clone(),
+            &an_cfg,
+            wallet_max_sends_per_day,
+            chain_id,
             sender,
         )
         .await?;
-        let paid = live_paid_path(tvm.clone(), &an_cfg, wallet_max_sends_per_day, owner).await?;
         let submit_cfg = an_cfg.to_submit_config();
         let submitter =
             AnInterfaceSubmitter::new(tvm, submit_cfg).with_voucher_check(bridge_abi())?;
@@ -1785,26 +1794,89 @@ mod tests {
         assert!(!err.contains(&secret), "{err}");
     }
 
+    fn mock_owners(client: &MockAckiNacki, cfg: &AnConfig, owner: &str, lc_owner: &str) {
+        use serde_json::json;
+        let address = cfg.token_bridge_address().unwrap();
+        let bridge = address.to_string();
+        client.set_getter(
+            &bridge,
+            "getOwnerPubkey",
+            json!({}),
+            json!({"value0":owner}),
+        );
+        client.set_getter(
+            &bridge,
+            "getL2Verifier",
+            json!({"l2ChainId":"421614"}),
+            json!({"verifier":format!("0:{}", "ab".repeat(32)), "parentChainId":"0xaa36a7"}),
+        );
+        let lc = "34".repeat(32);
+        client.set_getter(
+            &bridge,
+            "getLightClient",
+            json!({"l1ChainId":"11155111"}),
+            json!({"value0":if lc_owner.is_empty(){String::new()}else{format!("0:{lc}")}}),
+        );
+        client.set_getter(
+            &format!("{}::{lc}", address.dapp_id()),
+            "getConfig",
+            json!({}),
+            json!({"ownerPubkey":lc_owner}),
+        );
+    }
+
     #[tokio::test]
-    async fn daemon_rejects_bridge_owner_and_unreadable_owner() {
+    async fn daemon_checks_both_owners_and_rechecks_after_deployment() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = live_config(&wallet_args(daemon(&[]).unwrap()));
         cfg.keys_path = keys_file(dir.path()).display().to_string();
-        let public = &read_keys(&cfg.keys_path, "test").unwrap().public;
+        let public = format!("0x{}", read_keys(&cfg.keys_path, "test").unwrap().public);
         let (_, sender) = live_client(&cfg).unwrap();
-        let client = MockAckiNacki::new();
-        let bridge = cfg.token_bridge_address().unwrap().to_string();
-        assert!(check_daemon_sender(&client, &bridge, sender).await.is_err());
-        client.set_getter_response(serde_json::json!({"value0":format!("0x{public}")}));
-        let err = check_daemon_sender(&client, &bridge, sender)
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("eccBridge owner"));
-        client.set_getter_response(serde_json::json!({"value0":"42"}));
-        assert_eq!(
-            check_daemon_sender(&client, &bridge, sender).await.unwrap()[31],
-            42
-        );
+        let client = Arc::new(MockAckiNacki::new());
+        let start = || live_paid_path(client.clone(), &cfg, 0, 421614, sender);
+        assert!(start().await.is_err());
+        for (owner, lc_owner, contract) in [
+            (public.as_str(), "1", "eccBridge"),
+            ("1", public.as_str(), "EthBeaconLightClient"),
+        ] {
+            mock_owners(&client, &cfg, owner, lc_owner);
+            assert!(start()
+                .await
+                .err()
+                .unwrap()
+                .to_string()
+                .contains(&format!("{contract} owner")));
+        }
+        mock_owners(&client, &cfg, "1", "2");
+        let live = start().await.unwrap();
+        mock_owners(&client, &cfg, "1", "0");
+        assert!(start().await.is_err());
+        let build = |paid| {
+            let source = Arc::new(InMemoryDepositSource::new());
+            source.insert(wallet_deposit(0));
+            with_paid_path(
+                Relayer::new(
+                    RelayerConfig::new(dir.path().join("state.json")),
+                    source,
+                    Arc::new(MockWitnessBuilder::new()),
+                    Arc::new(MockAnSubmitter::accepting()),
+                )
+                .unwrap(),
+                Some(paid),
+            )
+        };
+        mock_owners(&client, &cfg, &public, "2");
+        assert!(matches!(
+            build(live).tick().await,
+            Err(deposit_relayer_daemon::RelayerError::OwnerKey { .. })
+        ));
+        mock_owners(&client, &cfg, "1", "");
+        let mut relayer = build(start().await.unwrap());
+        mock_owners(&client, &cfg, "1", &public);
+        assert!(matches!(
+            relayer.tick().await,
+            Err(deposit_relayer_daemon::RelayerError::OwnerKey { .. })
+        ));
     }
 
     fn keys_file(dir: &Path) -> PathBuf {
@@ -1945,10 +2017,14 @@ mod tests {
         async fn run_getter(
             &self,
             _: &str,
-            _: &str,
+            method: &str,
             _: serde_json::Value,
         ) -> acki_nacki_interface::Result<serde_json::Value> {
-            Err(AckiNackiError::NotImplemented)
+            match method {
+                "getOwnerPubkey" => Ok(serde_json::json!({"value0":"1"})),
+                "getLightClient" => Ok(serde_json::json!({"value0":""})),
+                _ => Err(AckiNackiError::NotImplemented),
+            }
         }
 
         async fn get_message(
@@ -2032,7 +2108,7 @@ mod tests {
 
         let none = wallet_args(daemon(&[]).unwrap());
         let client = Arc::new(RecordingClient::default());
-        let paid = live_paid_path(client.clone(), &live_config(&none), 20, [1; 32])
+        let paid = live_paid_path(client.clone(), &live_config(&none), 20, 11155111, [1; 32])
             .await
             .unwrap();
         assert!(paid.wallet.is_none());
@@ -2103,7 +2179,31 @@ mod tests {
         let w = witness_after(0);
         assert_eq!(w.gas_path(), deposit_receipt::GasPath::External);
         let external = Recorded::default();
-        let got = send_one(&w, client, &cfg, manual::External::Sender(&external)).await;
+        let sender = [7; 32];
+        mock_owners(&client, &cfg, "1", &format!("0x{}", hex::encode(sender)));
+        let refused = send_one(
+            &w,
+            client.clone(),
+            &cfg,
+            Some(sender),
+            manual::External::Sender(&external),
+        )
+        .await;
+        assert!(refused
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("EthBeaconLightClient owner"));
+        assert!(external.0.lock().unwrap().is_empty());
+        mock_owners(&client, &cfg, "1", "2");
+        let got = send_one(
+            &w,
+            client,
+            &cfg,
+            Some(sender),
+            manual::External::Sender(&external),
+        )
+        .await;
         let err = got.err().map(|e| e.to_string()).unwrap_or_default();
         assert!(!err.contains("not active"), "{err}");
         assert!(
@@ -2111,6 +2211,43 @@ mod tests {
             "{:?}: {err}",
             external.0.lock().unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn wallet_only_finalize_checks_both_owners_before_using_the_wallet() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = keys_file(dir.path());
+        let keys = path.to_str().unwrap();
+        let cfg = finalize_one_parse(&[
+            "--an-wallet",
+            &wallet(&"dd".repeat(32)),
+            "--an-wallet-keys",
+            keys,
+        ])
+        .unwrap();
+        let public = format!("0x{}", read_keys(keys, "test").unwrap().public);
+        let client = Arc::new(MockAckiNacki::new());
+        let checks = Recorded::default();
+        for (bridge, lc, contract) in [
+            (public.as_str(), "1", "eccBridge"),
+            ("1", public.as_str(), "EthBeaconLightClient"),
+        ] {
+            mock_owners(&client, &cfg, bridge, lc);
+            let result = send_one(
+                &wallet_path_witness(),
+                client.clone(),
+                &cfg,
+                None,
+                manual::External::ChecksOnly(&checks),
+            )
+            .await;
+            assert!(result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains(&format!("wallet custodian is the {contract} owner")));
+            assert!(checks.0.lock().unwrap().is_empty());
+        }
     }
 
     #[tokio::test]
@@ -2140,16 +2277,24 @@ mod tests {
             code_hash: None,
             data: None,
         });
-        let owner = hex::decode(&read_keys(keys.to_str().unwrap(), "test").unwrap().public)
-            .unwrap()
-            .try_into()
-            .unwrap();
-        let err = live_paid_path(client.clone(), &an_cfg, 0, owner)
+        let owner = format!(
+            "0x{}",
+            read_keys(keys.to_str().unwrap(), "test").unwrap().public
+        );
+        mock_owners(&client, &an_cfg, &owner, "2");
+        let err = live_paid_path(client.clone(), &an_cfg, 0, 11155111, [1; 32])
             .await
             .err()
             .unwrap();
         assert!(err.to_string().contains("eccBridge owner"));
-        let err = live_paid_path(client, &an_cfg, 0, [1; 32])
+        mock_owners(&client, &an_cfg, "1", &owner);
+        let err = live_paid_path(client.clone(), &an_cfg, 0, 11155111, [1; 32])
+            .await
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("EthBeaconLightClient owner"));
+        mock_owners(&client, &an_cfg, "1", "2");
+        let err = live_paid_path(client, &an_cfg, 0, 11155111, [1; 32])
             .await
             .err()
             .unwrap()

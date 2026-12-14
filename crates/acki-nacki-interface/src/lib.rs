@@ -7,6 +7,7 @@
 #[cfg_attr(not(feature = "tvm-sdk"), allow(dead_code))]
 mod account_reads;
 pub mod address;
+pub mod bridge;
 #[cfg_attr(not(feature = "tvm-sdk"), allow(dead_code))]
 mod children;
 pub mod error;

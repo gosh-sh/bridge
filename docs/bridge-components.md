@@ -82,6 +82,8 @@ Paths are relative to the repository root.
 | `ArbitrumBlockVerifier` | `eccBridge` | `acceptBlockHashFromL2Verifier` | `contracts/an/exchange/ArbitrumBlockVerifier.sol:136` |
 | `EthBeaconLightClient` | `eccBridge` | `acceptBlockHashFromLightClient` | `contracts/an/exchange/EthBeaconLightClient.sol`: `_notifySink` |
 | `DepositVoucher` | `eccBridge` | `confirmTokenDeposit` | `contracts/an/exchange/DepositVoucher.sol:54` |
+| `eccBridge` | `DepositVoucher` | `pay(tokenId)` with ECC | `contracts/an/exchange/eccBridge.sol`, `_confirmTokenDeposit` |
+| `DepositVoucher` | recipient | Plain non-bouncing ECC payout | `contracts/an/exchange/DepositVoucher.sol`, `pay` |
 | `eccBridge` | `DepositVoucher` | `release` | `contracts/an/exchange/eccBridge.sol:1168`, in `confirmTokenDeposit` when `_depositRefusal` (`:830`) refuses the deposit |
 
 `deposit-receipt` also tells which way a deposit can go: an external message (up to 500,000 gas of receipt
@@ -169,3 +171,7 @@ container layout is in [`docker/README.md`](../docker/README.md).
   with `transfer` on `withdraw`, and mints and burns aUSDC. That is AAVE's code, not this
   repository's.
 - `finalizeDeposit` deploying the `DepositVoucher`: the creation arrow is left out.
+
+The unreleased deposit path is `eccBridge -> DepositVoucher -> eccBridge -> DepositVoucher -> recipient`.
+`DepositFinalized` carries the voucher address; the CLI follows its payout before confirming delivery.
+The executable deployment topology is unchanged.

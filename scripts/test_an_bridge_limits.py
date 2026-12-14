@@ -137,7 +137,8 @@ class BridgeLimits(unittest.TestCase):
     mapping(uint256 => uint32) _testFinalizedCount;
     mapping(uint256 => TvmCell) _testFinalizedFields;
     function _testRecordFinalized(uint256 depositId, uint256 contractAddr, uint256 dappId,
-                                  uint256 chainId, uint128 amount, uint256 anAccount) private {
+                                  uint256 chainId, uint128 amount, uint256 anAccount, address voucher) private {
+        require(voucher == msg.sender, ERR_INVALID_SENDER);
         _testFinalizedCount[depositId] += 1;
         _testFinalizedFields[depositId] = abi.encode(contractAddr, dappId, chainId, amount, anAccount);
     }
@@ -435,15 +436,14 @@ class BridgeLimits(unittest.TestCase):
         self.assertEqual(int(self.call("testRefused", {"depositId": str(deposit)})["response"]["reason"]),
                          reason)
 
-    def paid(self, result, amount, recipient="0:" + "00" * 31 + "2b"):
-        sent = []
-        for m in result["messages"]:
-            if m.get("destination") != recipient:
-                continue
-            decoded = json.loads(command(["tvm-cli", "-j", "decode", "msg", m["boc"],
-                                          "--abi", str(self.abi)]))["Header"]
-            sent.append(int(decoded["value"]["other"]["1"]))
-        self.assertEqual(sent, [amount])
+    def funded_nackl_voucher(self, result, amount):
+        self.assertEqual(len(result["messages"]), 1)
+        message = result["messages"][0]
+        self.assertNotEqual(message["destination"], "0:" + "00" * 31 + "2b")
+        decoded = json.loads(command(["tvm-cli", "-j", "decode", "msg", message["boc"],
+                                      "--abi", str(self.voucher_abi)]))
+        self.assertEqual(decoded["BodyCall"]["pay"], {"tokenId": "1"})
+        self.assertEqual(int(decoded["Header"]["value"]["other"]["1"]), amount)
         self.credit(-amount)
 
     def test_nb_an_register_nackl_without_usdc_bounds(self):
@@ -490,7 +490,7 @@ class BridgeLimits(unittest.TestCase):
         self.nackl(max_tvl=cap + NACKL, daily_limit=10 * cap)
         self.assertEqual(self.lock(NACKL)["messages"], [])
         self.assertEqual(self.locked(), cap + NACKL)
-        self.paid(self.confirm_nackl(2 * NACKL), 2 * NACKL)
+        self.funded_nackl_voucher(self.confirm_nackl(2 * NACKL), 2 * NACKL)
         self.assertEqual(self.lock(2 * NACKL)["messages"], [])
         self.assertEqual(self.locked(), cap + NACKL)
 
@@ -518,7 +518,7 @@ class BridgeLimits(unittest.TestCase):
     def test_nb_an_unlock_pays_from_the_lock(self):
         self.nackl()
         self.lock(10 * NACKL)
-        self.paid(self.confirm_nackl(4 * NACKL), 4 * NACKL)
+        self.funded_nackl_voucher(self.confirm_nackl(4 * NACKL), 4 * NACKL)
         self.assertEqual(self.locked(), 6 * NACKL)
         self.assertEqual(self.nackl_balance(), 6 * NACKL)
         self.assertEqual(self.locked_to(), 10 * NACKL)
@@ -541,7 +541,7 @@ class BridgeLimits(unittest.TestCase):
         self.assertEqual(self.nackl_balance(), 3 * NACKL)
         self.assertEqual(int(self.call("testFinalized", {"depositId": "300"})["response"]["count"]), 0)
         self.lock(2 * NACKL)
-        self.paid(self.confirm_nackl(5 * NACKL), 5 * NACKL)
+        self.funded_nackl_voucher(self.confirm_nackl(5 * NACKL), 5 * NACKL)
         self.finalized(300, 5 * NACKL)
         self.assertEqual(self.locked(), 0)
 
@@ -549,7 +549,7 @@ class BridgeLimits(unittest.TestCase):
         self.nackl()
         self.lock(3 * NACKL)
         self.refused(self.confirm_nackl(5 * NACKL, deposit=400), 400, 236)
-        self.paid(self.confirm_nackl(2 * NACKL, deposit=401), 2 * NACKL)
+        self.funded_nackl_voucher(self.confirm_nackl(2 * NACKL, deposit=401), 2 * NACKL)
         self.finalized(401, 2 * NACKL)
         self.assertEqual(self.locked(), NACKL)
 
@@ -585,7 +585,7 @@ class BridgeLimits(unittest.TestCase):
         self.assertEqual(self.locked_to(), 4 * NACKL)
         self.bind(1)
         self.lock(4 * NACKL)
-        self.paid(self.confirm_nackl(8 * NACKL), 8 * NACKL)
+        self.funded_nackl_voucher(self.confirm_nackl(8 * NACKL), 8 * NACKL)
         self.finalized(300, 8 * NACKL)
 
     def test_nb_an_upgrade_from_1_17_reads_the_three_field_registry(self):
@@ -1100,6 +1100,112 @@ class BridgeLimits(unittest.TestCase):
         self.withdraw_token(amount)
         self.assertEqual(int(self.token_limits()["outstanding"]), 0)
         self.assertEqual(self.limits()["outstanding"], usdc_before)
+
+    def build_payout_voucher(self, token=USDC_TOKEN, amount=TRANSFER, deposit=0):
+        deploy = self.finalize(deposit=deposit, token=token, amount=amount)["messages"][0]
+        state = self.root / "payout-voucher.tvc"
+        state.write_bytes(base64.b64decode(deploy["state_init"]))
+        params = {"depositId": str(deposit), "contractAddr": "42", "dappId": "0", "chainId": "1",
+                  "amount": str(amount), "anAccount": "43", "evmToken": str(token)}
+        result = json.loads(command([
+            DEBUGGER, "run", "-i", str(state), "-a", str(self.voucher_abi), "--json",
+            "--address", deploy["destination"], "--internal", "--message-source", BRIDGE,
+            "--message-value", "2000000000", "-m", "constructor", "-p", json.dumps(params)]))
+        self.assertEqual(result["exit_code"], 0)
+        self.assertEqual(len(result["messages"]), 1)
+        callback = json.loads(command(["tvm-cli", "-j", "decode", "msg",
+                                       result["messages"][0]["boc"], "--abi", str(self.abi)]))
+        self.assertEqual(callback["Header"]["source"], deploy["destination"])
+        self.assertEqual(callback["Header"]["destination"], BRIDGE)
+        self._voucher_callback_shell = int(callback["Header"]["value"])
+        self.assertEqual(self._voucher_callback_shell, 500_000_000)
+        self._voucher_constructor_gas = result["gas_used"]
+        self._voucher_constructor_messages = result["messages"]
+        self.record_payout_evidence("voucher-constructor", result)
+        return state, deploy["destination"], callback["BodyCall"]["confirmTokenDeposit"]
+
+    def voucher_call(self, state, address, method, params, *, source=BRIDGE, ecc=None):
+        args = [DEBUGGER, "run", "-i", str(state), "-a", str(self.voucher_abi), "--json",
+                "--address", address, "--internal", "--message-source", source,
+                "--message-value", "1000000000", "-m", method, "-p", json.dumps(params)]
+        if ecc is not None:
+            args += ["--message-ecc", json.dumps(ecc)]
+        return json.loads(command(args))
+
+    def record_payout_evidence(self, phase, result):
+        path = os.environ.get("BRIDGE_PAYOUT_EVIDENCE")
+        if path:
+            with open(path, "a") as output:
+                output.write(json.dumps({"test": self.id(), "phase": phase, "result": result}) + "\n")
+
+    def assert_voucher_payout(self, token, token_id, amount):
+        state, address, body = self.build_payout_voucher(token, amount)
+        confirmation = self.call("confirmTokenDeposit", body, source=address,
+                                 shell=self._voucher_callback_shell)
+        self.record_payout_evidence("bridge-confirmation", confirmation)
+        self.assertEqual([m["destination"] for m in confirmation["messages"]], [address])
+        funded = json.loads(command(["tvm-cli", "-j", "decode", "msg",
+                                     confirmation["messages"][0]["boc"], "--abi", str(self.voucher_abi)]))
+        self.assertEqual(funded["Header"]["source"], BRIDGE)
+        self.assertEqual(funded["BodyCall"]["pay"], {"tokenId": str(token_id)})
+        self.assertEqual(int(funded["Header"]["value"]["other"][str(token_id)]), amount)
+        paid = self.voucher_call(state, address, "pay", {"tokenId": token_id},
+                                 ecc={str(token_id): str(amount)})
+        self.record_payout_evidence("voucher-payment", paid)
+        # Conservative budget at 10,000 nano-VMSHELL per gas, ten times
+        # the ordinary-chain fixture price. Count every serialized BOC byte
+        # as a separate cell as an upper bound on forwarding charges.
+        def upper_forward_fee(messages):
+            return sum(10_000_000 + len(base64.b64decode(m["boc"])) * 1_080_000
+                       for m in messages)
+        def upper_compute_fee(gas):
+            return 10_000_000 + max(0, gas - 10_000) * 10_000
+        remaining = (2_000_000_000 - 500_000_000
+                     - upper_compute_fee(self._voucher_constructor_gas)
+                     - upper_forward_fee(self._voucher_constructor_messages)
+                     + 1_000_000_000 - 1_000_000_000
+                     - upper_compute_fee(paid["gas_used"])
+                     - upper_forward_fee(paid["messages"]))
+        self.assertGreater(remaining, 500_000_000)
+        self.assertEqual(paid["exit_code"], 0)
+        self.assertEqual(len(paid["messages"]), 1)
+        payout = json.loads(command(["tvm-cli", "-j", "decode", "msg",
+                                     paid["messages"][0]["boc"], "--abi", str(self.voucher_abi)]))
+        self.assertEqual(payout["Header"]["source"], address)
+        self.assertNotEqual(payout["Header"]["source"], BRIDGE)
+        self.assertEqual(payout["Header"]["destination"], "0:" + "00" * 31 + "2b")
+        self.assertEqual(int(payout["Header"]["value"]["other"][str(token_id)]), amount)
+        self.assertEqual(payout["Header"]["bounce"], "false")
+        for method, params in [("pay", {"tokenId": token_id}), ("release", {})]:
+            replay = self.voucher_call(state, address, method, params)
+            self.assertEqual(replay["exit_code"], 400)
+            self.assertEqual(replay["messages"], [])
+
+    def test_usdc_payout_uses_four_message_voucher_path(self):
+        self.assert_voucher_payout(USDC_TOKEN, 3, TRANSFER)
+
+    def test_nackl_payout_uses_four_message_voucher_path(self):
+        self.nackl()
+        self.lock(TRANSFER)
+        self.assert_voucher_payout(NACKL_TOKEN, 1, TRANSFER)
+        self.assertEqual(self.locked(), 0)
+
+    def test_voucher_payout_rejects_wrong_sender_and_currency_before_spending(self):
+        state, address, _ = self.build_payout_voucher()
+        cases = [(SENDER, {"3": str(TRANSFER)}, 3, 207),
+                 (BRIDGE, {}, 3, 217),
+                 (BRIDGE, {"4": str(TRANSFER)}, 3, 221),
+                 (BRIDGE, {"3": str(TRANSFER - 1)}, 3, 204),
+                 (BRIDGE, {"3": str(TRANSFER), "4": "1"}, 3, 217)]
+        for source, ecc, token, code in cases:
+            with self.subTest(source=source, ecc=ecc):
+                result = self.voucher_call(state, address, "pay", {"tokenId": token},
+                                           source=source, ecc=ecc)
+                self.assertEqual(result["exit_code"], code)
+                self.assertEqual(result["messages"], [])
+        valid = self.voucher_call(state, address, "pay", {"tokenId": 3}, ecc={"3": str(TRANSFER)})
+        self.assertEqual(valid["exit_code"], 0)
+        self.assertEqual(len(valid["messages"]), 1)
 
     def test_voucher_constructor_replay_cannot_send_a_second_confirmation(self):
         deploy = self.finalize()["messages"][0]

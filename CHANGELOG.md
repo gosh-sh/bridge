@@ -23,6 +23,11 @@ assigns it when the release is tagged.
 
 ### Breaking Changes
 
+- AN deposits now pay through `DepositVoucher.pay(uint32 tokenId)` in four internal messages:
+  bridge -> voucher -> bridge -> voucher -> recipient. `DepositFinalized` adds `address voucher`;
+  update event consumers and the CLI together. Install the rebuilt bridge and voucher code as a
+  pair before enabling deposits. Voucher addresses change: finish old-source deposits first,
+  then admit only a new EVM bridge as described in `contracts/an/README.md`.
 - `eccBridge` 1.22.0 (code hash `2715643a…`) trusts an EVM bridge address under one chain only:
   `setTrustedL1Bridge(chainId, l1Bridge, true)` exits with 228 while `l1Bridge` is trusted under
   another `chainId`. Deploy EVM bridges on different chains at different addresses, trust each

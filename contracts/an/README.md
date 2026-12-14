@@ -38,6 +38,33 @@ The TVM side of the bridge, deployed on Acki Nacki. These are the contracts in
   has already admitted, and pushes the block's hash into the anchor set. See
   *Arbitrum blocks* below.
 
+### Voucher-mediated payout
+
+The unreleased payout path uses four internal messages:
+
+1. `eccBridge` deploys the deposit voucher with the proven recipient and amount.
+2. The voucher calls `confirmTokenDeposit` on the bridge.
+3. The bridge checks inventory, mints or unlocks ECC and funds `DepositVoucher.pay(tokenId)`.
+4. The voucher forwards that exact ECC amount to its stored recipient without bounce.
+
+The final payment originates from the voucher, which has no authority over the bridge's
+TIP-3 wallet. TIP-3 exchange notifications and owner-authorized wallet operations are unchanged.
+Only the bridge can call `pay`; a voucher pays once and cannot be released after payment.
+A refused confirmation still calls `release` before payment and can be retried.
+`DepositFinalized` includes the voucher address. It reports bridge confirmation and funding;
+recipient delivery requires following the voucher's outgoing transfer. The CLI follows that hop
+and does not report a credit merely because the voucher was funded.
+
+The bridge supplies 2 VMSHELL for deployment; the constructor sends 0.5 VMSHELL with confirmation,
+and the bridge funds `pay` with 1 VMSHELL plus ECC. The voucher forwards 1 VMSHELL plus ECC to the
+recipient using its remaining deployment balance for fees. The bridge calls `ensureBalance()`
+before funding; the voucher does not need mint authority.
+
+This change replaces voucher code and storage, even though release version assignment is
+pending. Rebuild and install both contracts together; do not keep the old voucher code with the
+new bridge. Apply the source cutover in *Upgrading the bridge* below. The first EVM launch has no
+old EVM deposits; an existing Exchange deployment still needs its separate migration payload.
+
 `finalizeDeposit(chainId, header, txIndex, receiptProof, logIndex)` is
 permissionless — the receipt is the authorization. It hashes the RLP block
 `header` with `KECCAK256` and requires that hash in the anchor set of `chainId`

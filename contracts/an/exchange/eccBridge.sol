@@ -108,7 +108,8 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
         uint256 dappId,
         uint256 chainId,
         uint128 amount,
-        uint256 anAccount
+        uint256 anAccount,
+        address voucher
     );
 
     /// @notice Deposit fields read out of the proven `Deposit` log.
@@ -1125,7 +1126,7 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
     }
 
     /// @notice Internal callback from a freshly deployed `DepositVoucher`. Mints
-    ///         registered ECC and sends it to the proof-bound AN recipient. The caller
+    ///         registered ECC and funds the voucher to pay its proof-bound AN recipient. The caller
     ///         must be the deterministic voucher address derived from the
     ///         deposit identity — replay attempts hit the existing voucher
     ///         account whose constructor was already consumed. If the bridge
@@ -1174,20 +1175,25 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
         }
 
         if (tokenId == NACKL_ECC_ID) {
-            require(_unlockNackl(chainId, amount, anAccount), ERR_CHAIN_BALANCE_EXCEEDED);
+            require(_unlockNackl(chainId, amount), ERR_CHAIN_BALANCE_EXCEEDED);
         } else {
             gosh.mintecc(uint64(amount), tokenId);
             _creditToken(chainId, tokenId, amount);
-            _sendEcc(anAccount, tokenId, amount);
         }
+
+        mapping(uint32 => varuint32) payout;
+        payout[tokenId] = varuint32(amount);
+        DepositVoucher(msg.sender).pay{
+            value: 1 vmshell, flag: 1, bounce: false, currencies: payout
+        }(tokenId);
 
         address addrExtern = address.makeAddrExtern(DepositFinalizedEmit, bitCntAddress);
         emit DepositFinalized{dest: addrExtern}(
-            depositId, contractAddr, dappId, chainId, amount, anAccount
+            depositId, contractAddr, dappId, chainId, amount, anAccount, msg.sender
         );
     }
 
-    function _unlockNackl(uint256 chainId, uint128 amount, uint256 anAccount)
+    function _unlockNackl(uint256 chainId, uint128 amount)
         private returns (bool)
     {
         uint128 locked = _bridgeTokens[chainId][NACKL_ECC_ID].outstanding;
@@ -1195,19 +1201,7 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
             return false;
         }
         _bridgeTokens[chainId][NACKL_ECC_ID].outstanding = locked - amount;
-        _sendEcc(anAccount, NACKL_ECC_ID, amount);
         return true;
-    }
-
-    function _sendEcc(uint256 anAccount, uint32 tokenId, uint128 amount) private pure {
-        mapping(uint32 => varuint32) ecc;
-        ecc[tokenId] = varuint32(amount);
-        address.makeAddrStd(0, anAccount).transfer({
-            value: 1 vmshell,
-            bounce: false,
-            flag: 1,
-            currencies: ecc
-        });
     }
 
     // DepositVoucher code rotation is intentionally not exposed as a

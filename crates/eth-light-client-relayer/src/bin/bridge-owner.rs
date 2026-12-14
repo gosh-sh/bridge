@@ -84,7 +84,10 @@ fn connect(
     path: &std::path::Path,
     abi: tvm_client::abi::Abi,
 ) -> anyhow::Result<(Arc<TvmAckiNacki>, U256)> {
-    let keys: KeyPair = serde_json::from_slice(&std::fs::read(path)?)?;
+    let bytes = std::fs::read(path).map_err(|e| anyhow::anyhow!("read {}: {e}", path.display()))?;
+    // A JSON parser error can quote the secret.
+    let keys: KeyPair = serde_json::from_slice(&bytes)
+        .map_err(|_| anyhow::anyhow!("invalid keys file {}", path.display()))?;
     let public = keys
         .decode()
         .map_err(|_| anyhow::anyhow!("invalid key pair in {}", path.display()))?
@@ -107,21 +110,6 @@ async fn run(args: Args) -> anyhow::Result<()> {
     use anyhow::Context;
     let url = args.an_graphql_url.context("missing --an-graphql-url")?;
     let key = args.an_keys_path.context("missing --an-keys-path")?;
-    let usdc = match &args.cmd {
-        Cmd::FlipOwner {
-            an_usdc_bridge,
-            an_bridge_keys_path,
-        } => Some((
-            an_usdc_bridge.clone(),
-            connect(
-                &url,
-                an_bridge_keys_path.as_deref().unwrap_or(&key),
-                bridge_abi(),
-            )?
-            .0,
-        )),
-        _ => None,
-    };
     let (client, public_key) = connect(&url, &key, light_client_abi())?;
     let owner = Owner {
         client,
@@ -130,9 +118,8 @@ async fn run(args: Args) -> anyhow::Result<()> {
             from: args.an_sender.context("missing --an-sender")?,
             light_client: args.an_light_client.context("missing --an-light-client")?,
             confirm_timeout_secs: 120,
-            usdc_bridge: usdc.as_ref().map(|(address, _)| address.clone()),
+            usdc_bridge: None,
         },
-        usdc,
     };
     // The daemon reconciles periods and re-anchors from the chain. Never
     // require access to its host or a copy of its state file.
@@ -160,22 +147,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
             if commitment == [0u8; 32] {
                 anyhow::bail!("bundle public inputs carry a zero committee commitment");
             }
-            // The committee is filed under the period it signs in, which the bundle
-            // does not carry: the signature slot comes after the attested one, and a
-            // header in the last epoch of a period may be signed in the next.
-            let attested = bundle.parsed.attested_slot;
-            let period = match period {
-                Some(period) => period,
-                None if attested % SLOTS_PER_SYNC_PERIOD >= SLOTS_PER_SYNC_PERIOD - 32 => {
-                    anyhow::bail!(
-                        "the bundle's attested slot {attested} is in the last epoch of period {}: \
-                         its signature may fall in the next one; pass --period",
-                        attested / SLOTS_PER_SYNC_PERIOD
-                    )
-                },
-                None => attested / SLOTS_PER_SYNC_PERIOD,
-            };
-
+            let period = signing_period(bundle.parsed.attested_slot, period)?;
             info!(period, commitment = %le_word_to_uint256_hex(&commitment), "setCommitteeCommitment");
             owner
                 .call(
@@ -188,8 +160,19 @@ async fn run(args: Args) -> anyhow::Result<()> {
                 .await?
         },
         Cmd::FlipOwner {
-            ..
-        } => owner.flip_owner().await?,
+            an_usdc_bridge,
+            an_bridge_keys_path,
+        } => {
+            let path = bridge_keys(&key, an_bridge_keys_path.as_deref());
+            let (bridge, _) = connect(&url, path, bridge_abi())?;
+            Flip {
+                owner,
+                bridge,
+                address: an_usdc_bridge,
+            }
+            .flip_owner()
+            .await?
+        },
     };
     match outcome {
         SubmitOutcome::Accepted {
@@ -200,6 +183,32 @@ async fn run(args: Args) -> anyhow::Result<()> {
         },
     }
     Ok(())
+}
+
+fn bridge_keys<'a>(
+    light_client: &'a std::path::Path,
+    bridge: Option<&'a std::path::Path>,
+) -> &'a std::path::Path {
+    bridge.unwrap_or(light_client)
+}
+
+// The signature can cross a period boundary in the last epoch. Only the
+// attested slot is in the bundle, so require the operator's signing period
+// then.
+fn signing_period(attested: u64, period: Option<u64>) -> anyhow::Result<u64> {
+    let period = match period {
+        Some(period) => period,
+        None if attested % SLOTS_PER_SYNC_PERIOD >= SLOTS_PER_SYNC_PERIOD - 32 => {
+            anyhow::bail!(
+                "the bundle's attested slot {attested} is in the last epoch of period {}: its \
+                 signature may fall in the next one; pass --period",
+                attested / SLOTS_PER_SYNC_PERIOD
+            )
+        },
+        None => attested / SLOTS_PER_SYNC_PERIOD,
+    };
+
+    Ok(period)
 }
 
 fn checkpoint_params(path: &std::path::Path) -> anyhow::Result<serde_json::Value> {
@@ -242,7 +251,6 @@ struct Owner<C> {
     client: Arc<C>,
     public_key: U256,
     config: AnSubmitConfig,
-    usdc: Option<(String, Arc<C>)>,
 }
 
 impl<C: IAckiNacki> Owner<C> {
@@ -260,23 +268,27 @@ impl<C: IAckiNacki> Owner<C> {
             )
             .await
     }
+}
 
+struct Flip<C> {
+    owner: Owner<C>,
+    bridge: Arc<C>,
+    address: String,
+}
+
+impl<C: IAckiNacki> Flip<C> {
     async fn flip_owner(&self) -> Result<SubmitOutcome, RelayerError> {
-        // `disableOwnerRotation` alone would report a flip while the owner
-        // still admits anchors, so both contracts are required.
-        let Some((usdc_addr, usdc_client)) = &self.usdc else {
-            return Ok(SubmitOutcome::Rejected {
-                reason: "flip-owner needs USDCBridge (AN_USDC_BRIDGE)".into(),
-            });
-        };
+        let usdc_addr = &self.address;
+        let usdc_client = &self.bridge;
+        let owner = &self.owner;
         let expected =
-            ExtendedAddress::parse(&self.config.light_client).map_err(RelayerError::from)?;
+            ExtendedAddress::parse(&owner.config.light_client).map_err(RelayerError::from)?;
         // The bridge keeps one light client per source chain, so every read
         // here is keyed by the chain this client follows rather than by
         // `getAnchorConfig`, which names only the one deployed last.
-        let lc_cfg = match self
+        let lc_cfg = match owner
             .client
-            .run_getter(&self.config.light_client, "getConfig", json!({}))
+            .run_getter(&owner.config.light_client, "getConfig", json!({}))
             .await
         {
             Ok(cfg) => cfg,
@@ -322,14 +334,14 @@ impl<C: IAckiNacki> Owner<C> {
         // The bridge and light client take separate transactions. Check the
         // second transaction's owner and bootstrap requirements before the first.
         let uint = |v: &serde_json::Value| v.as_str().and_then(|s| s.parse::<U256>().ok());
-        if uint(&lc_cfg["ownerPubkey"]) != Some(self.public_key) {
+        if uint(&lc_cfg["ownerPubkey"]) != Some(owner.public_key) {
             return Ok(SubmitOutcome::Rejected {
                 reason: "AN_KEYS_PATH must hold the light-client owner key".into(),
             });
         }
-        let committee = self
+        let committee = owner
             .client
-            .run_getter(&self.config.light_client, "getCommitteeState", json!({}))
+            .run_getter(&owner.config.light_client, "getCommitteeState", json!({}))
             .await?;
         if uint(&committee["currentCommittee"]).is_none_or(|value| value.is_zero()) {
             return Ok(SubmitOutcome::Rejected {
@@ -354,8 +366,10 @@ impl<C: IAckiNacki> Owner<C> {
                 })
             },
         };
-        if !already_off {
-            match self
+        let anchors = if already_off {
+            format!("eccBridge owner anchors already disabled on chain {chain_id}")
+        } else {
+            match owner
                 .config
                 .call_on(
                     usdc_client.as_ref(),
@@ -366,12 +380,32 @@ impl<C: IAckiNacki> Owner<C> {
                 .await?
             {
                 SubmitOutcome::Accepted {
-                    ..
-                } => {},
+                    tx_hash,
+                } => format!(
+                    "eccBridge owner anchors disabled on chain {chain_id} (disableOwnerAnchorsOn \
+                     tx {})",
+                    tx_hash.map(hex::encode).unwrap_or_else(|| "unknown".into())
+                ),
                 other => return Ok(other),
             }
+        };
+        info!("{anchors}");
+        let failure = |details: String| {
+            RelayerError::other(format!(
+                "{anchors}. disableOwnerRotation was not confirmed ({details}). Check \
+                 getCommitteeState.ownerRotationEnabled. If still enabled, rerun bridge-owner \
+                 flip-owner to finish the second step."
+            ))
+        };
+        match owner.call("disableOwnerRotation", json!({})).await {
+            Ok(
+                accepted @ SubmitOutcome::Accepted {
+                    ..
+                },
+            ) => Ok(accepted),
+            Ok(other) => Err(failure(format!("{other:?}"))),
+            Err(error) => Err(failure(error.to_string())),
         }
-        self.call("disableOwnerRotation", json!({})).await
     }
 }
 #[cfg(test)]
@@ -386,7 +420,6 @@ mod tests {
         TransactionStatus,
     };
     use async_trait::async_trait;
-    use eth_light_client_relayer::{AnInterfaceSubmitter, AnSubmitter};
     use serde_json::{json, Value};
 
     use super::*;
@@ -603,80 +636,33 @@ mod tests {
         }
     }
 
-    fn submitter(
-        script: RecordingClient,
-        with_usdc: bool,
-    ) -> (Owner<RecordingClient>, Arc<RecordingClient>) {
-        submitter_for(script, with_usdc, lc())
+    fn submitter(script: RecordingClient) -> (Flip<RecordingClient>, Arc<RecordingClient>) {
+        submitter_for(script, lc())
     }
 
-    /// `light_client` is `AN_LIGHT_CLIENT`'s account. The returned client is
-    /// the light-client one; its log also holds the bridge client's calls.
     fn submitter_for(
         script: RecordingClient,
-        with_usdc: bool,
         light_client: String,
-    ) -> (Owner<RecordingClient>, Arc<RecordingClient>) {
-        let lc_client = Arc::new(script.serving(light_client.clone()));
-
-        let config = AnSubmitConfig {
-            from: extended(&"33".repeat(32)),
-            light_client: extended(&light_client),
-            confirm_timeout_secs: 1,
-            usdc_bridge: with_usdc.then(|| extended(&bridge())),
-        };
-        let s = Owner {
-            client: lc_client.clone(),
+    ) -> (Flip<RecordingClient>, Arc<RecordingClient>) {
+        let client = Arc::new(script.serving(light_client.clone()));
+        let owner = Owner {
+            client: client.clone(),
             public_key: U256::from(1),
-            config,
-            usdc: with_usdc.then(|| (extended(&bridge()), Arc::new(script.serving(bridge())))),
+            config: AnSubmitConfig {
+                from: extended(&"33".repeat(32)),
+                light_client: extended(&light_client),
+                confirm_timeout_secs: 1,
+                usdc_bridge: None,
+            },
         };
-        (s, lc_client)
-    }
-
-    #[tokio::test]
-    async fn daemon_rejects_either_owner_before_sending() {
-        for (sender, allowed) in [(1, false), (2, false), (3, true)] {
-            let client = script(&lc(), true).getter("getOwnerPubkey", Ok(json!({"value0":"2"})));
-            let (s, log) = submitter(client, true);
-            let (address, bridge_client) = s.usdc.unwrap();
-            let relayer =
-                AnInterfaceSubmitter::new(s.client, s.config).with_usdc(address, bridge_client);
-            let mut key = [0; 32];
-            key[31] = sender;
-            assert_eq!(relayer.check_sender(key).await.is_ok(), allowed);
-            let mut expected = vec![call(lc(), "getConfig")];
-            if sender != 1 {
-                expected.push(call(bridge(), "getOwnerPubkey"));
-            }
-            assert_eq!(log.calls(), expected);
-        }
-    }
-
-    #[tokio::test]
-    async fn trust_getter_preserves_ethereum_hash_byte_order_and_rejects_partial_output() {
-        let hash: [u8; 32] = std::array::from_fn(|i| i as u8);
-        let output = json!({
-            "ethereumPeriod": "1500", "committeePeriod": "1499", "reAnchorsApplied": "1",
-            "active": "true", "checkpointReady": true,
-            "finalizedSlot": "12288000", "executionBlockHash": format!("0x{}", hex::encode(hash)),
-        });
-        let (s, _) = submitter(RecordingClient::new(Ok(output.clone())), false);
-        let state = AnInterfaceSubmitter::new(s.client, s.config)
-            .get_trust_state()
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(state.execution_block_hash, hash);
-        assert_eq!(state.ethereum_period, 1500);
-        assert!(state.active && state.checkpoint_ready);
-        let mut partial = output;
-        partial.as_object_mut().unwrap().remove("active");
-        let (s, _) = submitter(RecordingClient::new(Ok(partial)), false);
-        assert!(AnInterfaceSubmitter::new(s.client, s.config)
-            .get_trust_state()
-            .await
-            .is_err());
+        (
+            Flip {
+                owner,
+                address: extended(&bridge()),
+                bridge: Arc::new(script.serving(bridge())),
+            },
+            client,
+        )
     }
 
     /// Sepolia, as the light client reports it from `getConfig`.
@@ -726,7 +712,7 @@ mod tests {
             script(&lc(), true).getter("getCommitteeState", Ok(json!({"currentCommittee":"0"}))),
             script(&lc(), true).getter("getCommitteeState", Ok(json!({}))),
         ] {
-            let (owner, client) = submitter(scenario, true);
+            let (owner, client) = submitter(scenario);
             assert!(matches!(
                 owner.flip_owner().await.unwrap(),
                 SubmitOutcome::Rejected { .. }
@@ -740,7 +726,7 @@ mod tests {
 
     #[tokio::test]
     async fn flips_bridge_anchors_then_light_client_rotation() {
-        let (s, client) = submitter(script(&lc(), true), true);
+        let (s, client) = submitter(script(&lc(), true));
         assert!(matches!(
             s.flip_owner().await.unwrap(),
             SubmitOutcome::Accepted { .. }
@@ -765,7 +751,7 @@ mod tests {
             "getAnchorConfig",
             Ok(json!({ "lightClient": format!("0:{other}"), "ownerAnchorsEnabled": true })),
         );
-        let (s, client) = submitter(s, true);
+        let (s, client) = submitter(s);
         assert!(matches!(
             s.flip_owner().await.unwrap(),
             SubmitOutcome::Accepted { .. }
@@ -783,7 +769,7 @@ mod tests {
     #[tokio::test]
     async fn another_light_client_on_the_bridge_sends_nothing() {
         let other = "44".repeat(32);
-        let (s, client) = submitter(script(&other, true), true);
+        let (s, client) = submitter(script(&other, true));
         match s.flip_owner().await.unwrap() {
             SubmitOutcome::Rejected {
                 reason,
@@ -803,7 +789,7 @@ mod tests {
     async fn no_client_deployed_for_the_chain_sends_nothing() {
         // `AN_LIGHT_CLIENT` is zero too, so only the zero check can refuse.
         let zero = "00".repeat(32);
-        let (s, client) = submitter_for(script(&zero, true), true, zero.clone());
+        let (s, client) = submitter_for(script(&zero, true), zero.clone());
         assert!(matches!(
             s.flip_owner().await.unwrap(),
             SubmitOutcome::Rejected { .. }
@@ -816,10 +802,8 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_getter_output_sends_nothing() {
-        let (s, client) = submitter(
-            script(&lc(), true).getter("getLightClient", Ok(json!({ "nope": 1 }))),
-            true,
-        );
+        let (s, client) =
+            submitter(script(&lc(), true).getter("getLightClient", Ok(json!({ "nope": 1 }))));
         assert!(matches!(
             s.flip_owner().await.unwrap(),
             SubmitOutcome::Rejected { .. }
@@ -832,10 +816,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_light_client_without_a_chain_id_sends_nothing() {
-        let (s, client) = submitter(
-            script(&lc(), true).getter("getConfig", Ok(json!({ "usdcBridge": "0:1" }))),
-            true,
-        );
+        let (s, client) =
+            submitter(script(&lc(), true).getter("getConfig", Ok(json!({ "usdcBridge": "0:1" }))));
         assert!(matches!(
             s.flip_owner().await.unwrap(),
             SubmitOutcome::Rejected { .. }
@@ -845,7 +827,7 @@ mod tests {
 
     #[tokio::test]
     async fn owner_anchors_already_off_goes_straight_to_rotation() {
-        let (s, client) = submitter(script(&lc(), false), true);
+        let (s, client) = submitter(script(&lc(), false));
         assert!(matches!(
             s.flip_owner().await.unwrap(),
             SubmitOutcome::Accepted { .. }
@@ -863,7 +845,6 @@ mod tests {
     async fn missing_owner_anchors_flag_still_disables_them() {
         let (s, client) = submitter(
             script(&lc(), true).getter("isOwnerAnchorsEnabled", Ok(json!({ "nope": 1 }))),
-            true,
         );
         assert!(matches!(
             s.flip_owner().await.unwrap(),
@@ -881,7 +862,7 @@ mod tests {
             "ab".repeat(30)
         );
         let client = script(&lc(), true).reply("disableOwnerAnchorsOn", Reply::Err(text));
-        let (s, client) = submitter(client, true);
+        let (s, client) = submitter(client);
         assert!(matches!(
             s.flip_owner().await.unwrap(),
             SubmitOutcome::Rejected { .. }
@@ -899,7 +880,7 @@ mod tests {
     async fn reverted_or_pending_disable_stops_before_rotation() {
         for reply in [Reply::Reverted(225), Reply::Pending] {
             let client = script(&lc(), true).reply("disableOwnerAnchorsOn", reply);
-            let (s, client) = submitter(client, true);
+            let (s, client) = submitter(client);
             let out = s.flip_owner().await.unwrap();
             assert!(
                 matches!(
@@ -914,10 +895,8 @@ mod tests {
 
     #[tokio::test]
     async fn getter_failure_is_a_rejection_not_an_error() {
-        let (s, client) = submitter(
-            script(&lc(), true).getter("getLightClient", Err("empty boc".into())),
-            true,
-        );
+        let (s, client) =
+            submitter(script(&lc(), true).getter("getLightClient", Err("empty boc".into())));
         match s.flip_owner().await.unwrap() {
             SubmitOutcome::Rejected {
                 reason,
@@ -932,16 +911,13 @@ mod tests {
 
     #[tokio::test]
     async fn unscheduled_gloas_still_flips() {
-        let (s, client) = submitter(
-            script(&lc(), true).getter(
-                "getGloasForkSlot",
-                Ok(json!({
-                    "gloasForkSlot": eth_light_client_relayer::types::GLOAS_NOT_SCHEDULED.to_string(),
-                    "isSet": true
-                })),
-            ),
-            true,
-        );
+        let (s, client) = submitter(script(&lc(), true).getter(
+            "getGloasForkSlot",
+            Ok(json!({
+                "gloasForkSlot": eth_light_client_relayer::types::GLOAS_NOT_SCHEDULED.to_string(),
+                "isSet": true
+            })),
+        ));
         assert!(matches!(
             s.flip_owner().await.unwrap(),
             SubmitOutcome::Accepted { .. }
@@ -953,13 +929,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ambiguous_period_needs_the_signing_period() {
+        let p = SLOTS_PER_SYNC_PERIOD;
+        assert_eq!(signing_period(2 * p - 33, None).unwrap(), 1);
+        assert!(signing_period(2 * p - 32, None).is_err());
+        assert_eq!(signing_period(2 * p - 1, Some(2)).unwrap(), 2);
+        assert_eq!(signing_period(2 * p, None).unwrap(), 2);
+    }
+
+    #[test]
+    fn bridge_key_defaults_to_the_light_client_key() {
+        let lc = std::path::Path::new("lc.json");
+        let bridge = std::path::Path::new("bridge.json");
+        assert_eq!(bridge_keys(lc, None), lc);
+        assert_eq!(bridge_keys(lc, Some(bridge)), bridge);
+    }
+
     #[tokio::test]
-    async fn without_the_bridge_client_nothing_is_sent() {
-        let (s, client) = submitter(script(&lc(), true), false);
-        assert!(matches!(
-            s.flip_owner().await.unwrap(),
-            SubmitOutcome::Rejected { .. }
-        ));
-        assert!(client.calls().is_empty());
+    async fn unfinished_flip_reports_the_confirmed_transaction_and_recovery() {
+        for reply in [
+            Reply::Pending,
+            Reply::Reverted(225),
+            Reply::Err("RPC error".into()),
+        ] {
+            let (s, _) = submitter(script(&lc(), true).reply("disableOwnerRotation", reply));
+            let message = s.flip_owner().await.unwrap_err().to_string();
+            for expected in [
+                "anchors disabled",
+                &"05".repeat(32),
+                "disableOwnerRotation",
+                "rerun bridge-owner flip-owner",
+            ] {
+                assert!(message.contains(expected), "{message}");
+            }
+        }
     }
 }

@@ -1065,6 +1065,40 @@ fn live_submit_needs_feature() -> anyhow::Error {
     anyhow::anyhow!("rebuild with `--features live-submit` to submit to AN (or pass --dry-run)")
 }
 
+#[cfg(feature = "live-submit")]
+fn sender_keys(path: &str) -> anyhow::Result<KeyPair> {
+    let bytes =
+        std::fs::read(path).map_err(|e| anyhow::anyhow!("read AN_KEYS_PATH {path}: {e}"))?;
+    serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid keys file {path}"))
+}
+
+/// Both the daemon and one-shot commands must validate the key they actually
+/// load.
+#[cfg(feature = "live-submit")]
+async fn live_submitter<C: acki_nacki_interface::IAckiNacki>(
+    an: &AnConfig,
+    connect: impl Fn(TvmClientConfig) -> acki_nacki_interface::Result<C>,
+) -> anyhow::Result<AnInterfaceSubmitter<C>> {
+    let keys = sender_keys(&an.keys_path)?;
+    let public_key = keys
+        .decode()
+        .map_err(|_| anyhow::anyhow!("invalid AN_KEYS_PATH key pair"))?
+        .verifying_key()
+        .to_bytes();
+    let client = |abi| {
+        connect(TvmClientConfig {
+            graphql_endpoints: vec![an.graphql_url.clone()],
+            keys: keys.clone(),
+            bridge_abi: abi,
+        })
+        .map(Arc::new)
+    };
+    let submitter = AnInterfaceSubmitter::new(client(light_client_abi())?, an.to_submit_config())
+        .with_usdc(an.usdc_bridge.clone(), client(bridge_abi())?);
+    submitter.check_sender(public_key).await?;
+    Ok(submitter)
+}
+
 #[cfg(not(feature = "live-submit"))]
 async fn submit_one(
     _bundle_dir: PathBuf,
@@ -1085,21 +1119,17 @@ async fn submit_one(
     an_sender: String,
 ) -> anyhow::Result<()> {
     let bundle = StepProofBundle::from_dir(&bundle_dir)?;
-    let keys: KeyPair = serde_json::from_str(&std::fs::read_to_string(&an_keys_path)?)?;
-    let abi = light_client_abi();
-    let tvm = TvmAckiNacki::connect(TvmClientConfig {
-        graphql_endpoints: vec![an_graphql_url],
-        keys,
-        bridge_abi: abi,
-    })
-    .map_err(|e| anyhow::anyhow!("tvm connect: {e}"))?;
-    let submitter =
-        AnInterfaceSubmitter::new(Arc::new(tvm), eth_light_client_relayer::AnSubmitConfig {
-            from: an_sender,
+    let submitter = live_submitter(
+        &AnConfig {
+            graphql_url: an_graphql_url,
+            keys_path: an_keys_path,
             light_client: an_light_client,
-            confirm_timeout_secs: 120,
-            usdc_bridge: None,
-        });
+            sender: an_sender,
+            ..AnConfig::default()
+        },
+        TvmAckiNacki::connect,
+    )
+    .await?;
     match submitter.submit_update(&bundle).await? {
         eth_light_client_relayer::SubmitOutcome::Accepted {
             tx_hash,
@@ -1133,21 +1163,17 @@ async fn submit_rotate(
     an_sender: String,
 ) -> anyhow::Result<()> {
     let bundle = RotateProofBundle::from_dir(&bundle_dir)?;
-    let keys: KeyPair = serde_json::from_str(&std::fs::read_to_string(&an_keys_path)?)?;
-    let abi = light_client_abi();
-    let tvm = TvmAckiNacki::connect(TvmClientConfig {
-        graphql_endpoints: vec![an_graphql_url],
-        keys,
-        bridge_abi: abi,
-    })
-    .map_err(|e| anyhow::anyhow!("tvm connect: {e}"))?;
-    let submitter =
-        AnInterfaceSubmitter::new(Arc::new(tvm), eth_light_client_relayer::AnSubmitConfig {
-            from: an_sender,
+    let submitter = live_submitter(
+        &AnConfig {
+            graphql_url: an_graphql_url,
+            keys_path: an_keys_path,
             light_client: an_light_client,
-            confirm_timeout_secs: 120,
-            usdc_bridge: None,
-        });
+            sender: an_sender,
+            ..AnConfig::default()
+        },
+        TvmAckiNacki::connect,
+    )
+    .await?;
     // Check and lock the state directory before sending.
     prepare_dir("state", &state_dir).map_err(|e| anyhow::anyhow!(e))?;
     let state = state_dir.join(STATE_FILE_NAME);
@@ -1237,21 +1263,17 @@ async fn submit_ancestry_cmd(
                  adjacent with nothing between them"
             )
         })?;
-    let keys: KeyPair = serde_json::from_str(&std::fs::read_to_string(&an_keys_path)?)?;
-    let abi = light_client_abi();
-    let tvm = TvmAckiNacki::connect(TvmClientConfig {
-        graphql_endpoints: vec![an_graphql_url],
-        keys,
-        bridge_abi: abi,
-    })
-    .map_err(|e| anyhow::anyhow!("tvm connect: {e}"))?;
-    let submitter =
-        AnInterfaceSubmitter::new(Arc::new(tvm), eth_light_client_relayer::AnSubmitConfig {
-            from: an_sender,
+    let submitter = live_submitter(
+        &AnConfig {
+            graphql_url: an_graphql_url,
+            keys_path: an_keys_path,
             light_client: an_light_client,
-            confirm_timeout_secs: 120,
-            usdc_bridge: None,
-        });
+            sender: an_sender,
+            ..AnConfig::default()
+        },
+        TvmAckiNacki::connect,
+    )
+    .await?;
     match submitter.submit_ancestry(&headers).await? {
         eth_light_client_relayer::SubmitOutcome::Accepted {
             tx_hash,
@@ -1398,30 +1420,7 @@ async fn run_daemon(
                  pass --dry-run)"
             );
         }
-        let keys: KeyPair = serde_json::from_str(&std::fs::read_to_string(&an.keys_path)?)?;
-        let public_key = keys
-            .decode()
-            .map_err(|_| anyhow::anyhow!("invalid AN_KEYS_PATH key pair"))?
-            .verifying_key()
-            .to_bytes();
-        let tvm = TvmAckiNacki::connect(TvmClientConfig {
-            graphql_endpoints: vec![an.graphql_url.clone()],
-            keys: keys.clone(),
-            bridge_abi: light_client_abi(),
-        })
-        .map_err(|e| anyhow::anyhow!("tvm connect: {e}"))?;
-        let mut submitter = AnInterfaceSubmitter::new(Arc::new(tvm), an.to_submit_config());
-        {
-            let tvm_usdc = TvmAckiNacki::connect(TvmClientConfig {
-                graphql_endpoints: vec![an.graphql_url.clone()],
-                keys,
-                bridge_abi: bridge_abi(),
-            })
-            .map_err(|e| anyhow::anyhow!("tvm connect USDC: {e}"))?;
-            submitter = submitter.with_usdc(an.usdc_bridge.clone(), Arc::new(tvm_usdc));
-        }
-        submitter.check_sender(public_key).await?;
-        let submitter = Arc::new(submitter);
+        let submitter = Arc::new(live_submitter(&an, TvmAckiNacki::connect).await?);
 
         if mock_prove {
             let relayer =
@@ -1656,7 +1655,7 @@ async fn arbitrum_anchors(
     )
     .await?;
     let chain = view.chain;
-    let keys: KeyPair = serde_json::from_str(&std::fs::read_to_string(&an.keys_path)?)?;
+    let keys = sender_keys(&an.keys_path)?;
     anyhow::ensure!(
         !an.token_bridge.is_empty(),
         "token_bridge is required (dapp_id::account_id form)"
@@ -1716,6 +1715,7 @@ async fn arbitrum_anchors(
         match arbitrum::tick(&chain, &view, &target, &mut state, &cfg).await {
             Ok(r) if r != arbitrum::TickReport::default() => info!(?r, "arbitrum-anchors tick"),
             Ok(_) => {},
+            Err(e @ eth_light_client_relayer::RelayerError::OwnerKey(_)) => return Err(e.into()),
             Err(e) => warn!(error = %e, "arbitrum-anchors tick failed; retrying"),
         }
         state.batch_txs = view
@@ -1937,6 +1937,46 @@ mod tests {
         assert!(rotate_config(false, none, None, 1, logs.clone())
             .unwrap()
             .is_none());
+    }
+
+    #[cfg(feature = "live-submit")]
+    #[tokio::test]
+    async fn live_startup_checks_the_key_file_against_both_owners() {
+        use acki_nacki_interface::MockAckiNacki;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sender.json");
+        let ctx = tvm_client::ClientContext::new(Default::default()).unwrap();
+        let keys = tvm_client::crypto::generate_random_sign_keys(Arc::new(ctx)).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&keys).unwrap()).unwrap();
+        let an = AnConfig {
+            keys_path: path.display().to_string(),
+            light_client: format!("{0}::{0}", "22".repeat(32)),
+            ..AnConfig::default()
+        };
+        let public = format!("0x{}", keys.public);
+        for (lc, bridge, refused) in [
+            (&public[..], "2", "EthBeaconLightClient"),
+            ("1", &public[..], "eccBridge"),
+            ("1", "2", ""),
+        ] {
+            let result = live_submitter(&an, |config| {
+                assert_eq!(config.keys.public, keys.public);
+                let client = MockAckiNacki::new();
+                client.set_getter_response(serde_json::json!({"ownerPubkey":lc,
+                    "usdcBridge":format!("0:{}", "1a".repeat(32)), "value0":bridge}));
+                Ok(client)
+            })
+            .await;
+            if refused.is_empty() {
+                assert!(result.is_ok());
+            } else {
+                assert!(result
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains(&format!("{refused} owner")));
+            }
+        }
     }
 
     #[test]

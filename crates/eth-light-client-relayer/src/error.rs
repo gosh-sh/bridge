@@ -4,6 +4,9 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum RelayerError {
+    #[error("AN_KEYS_PATH is the {0} owner key; use an unprivileged sender key")]
+    OwnerKey(&'static str),
+
     #[error("beacon source error: {0}")]
     Beacon(String),
 

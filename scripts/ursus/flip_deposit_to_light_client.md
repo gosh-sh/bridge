@@ -20,7 +20,8 @@ checkpoints are often two or more epochs apart — fails
 
 Run [`bridge-owner`](../../crates/eth-light-client-relayer/README.md#owner-operations) on the
 owner's machine. The daemon uses an unprivileged key. Keep the light-client owner's
-`AN_KEYS_PATH` and bridge owner's `AN_BRIDGE_KEYS_PATH` off the relayer host.
+`AN_KEYS_PATH` off the relayer host. For a separate bridge owner, export
+`AN_BRIDGE_KEYS_PATH` on the owner's machine. Otherwise leave it unset.
 
 1. The bridge is `eccBridge` from the zerostate. The zerostate installs the
    light-client code (`setLightClientCode`); the address of a chain's client
@@ -45,8 +46,7 @@ owner's machine. The daemon uses an unprivileged key. Keep the light-client owne
    Run the following on the owner's machine.
 
 ```bash
-bridge-owner flip-owner --an-usdc-bridge "$AN_USDC_BRIDGE" \
-  --an-bridge-keys-path "$AN_BRIDGE_KEYS_PATH"
+bridge-owner flip-owner --an-usdc-bridge "$AN_USDC_BRIDGE"
 ```
 
 The command uses the built-in ABIs and makes these calls in order.

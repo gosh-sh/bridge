@@ -38,13 +38,14 @@ background (`export_shard_snark`, `export_step_snark`, `rotate_tree_n8`;
 and sends `submitRotate` when the bundle passes its checks against the
 contract (`docs/eth-light-client.md` §3.3). It may prepare the next committee early, but
 only the current committee and the previous one within its two-hour grace may sign.
-`--no-rotate` turns automatic rotation off. At a missed hand-off, the daemon keeps its queue,
+With `--no-rotate`, arrange a manual rotation every sync period (about 27 hours)
+unless another relayer submits the proof. At a missed hand-off, the daemon keeps its queue,
 reports `RotateRequired` and waits for the on-chain committee. It continues the normal rotate
 retry policy when rotation is enabled. If trust expires, it suspends proving until the owner
 installs a verified checkpoint. The JSON tuple, hash byte
 order, age checks and required independent verification are in `docs/eth-light-client.md`
-§Recovery and historical block authentication. This command does not verify the tuple's
-canonicality itself. Old blocks are filled only by ancestry from an authorized checkpoint;
+§Recovery and historical block authentication. The owner must verify the tuple against
+the canonical chain before running `bridge-owner re-anchor-checkpoint`. Old blocks are filled only by ancestry from an authorized checkpoint;
 standalone late step proofs are refused. Rejected late checkpoints do not exclude newer steps
 from the same signing period.
 The nodes need tvm-sdk#284's decider (tvm-sdk `v3.1.0.an`).
@@ -68,8 +69,12 @@ Keep owner keys on a separate machine. Build there from this crate with
 The commands use `AN_GRAPHQL_URL`, `AN_LIGHT_CLIENT`, `AN_SENDER` and the light-client
 owner's `AN_KEYS_PATH`. The equivalent flags are `--an-graphql-url`, `--an-light-client`,
 `--an-sender` and `--an-keys-path`. Set these in the owner's environment only.
-Use a fresh non-owner sender key for the relayer. Its live daemon checks the key against
-`getConfig().ownerPubkey` and the connected bridge's `getOwnerPubkey()` at startup.
+Use a fresh non-owner sender key for the relayer. The live daemon, `submit-one`,
+`submit-rotate` and `submit-ancestry` check it against `getConfig().ownerPubkey` and
+the connected bridge's `getOwnerPubkey()`. A shadow client without a bridge checks only
+its own owner and logs a warning. A zero bridge with `AN_USDC_BRIDGE` configured
+stops daemon startup. `arbitrum-anchors` checks its sender against the bridge owner
+and the parent light client's owner, even if the client is deployed after startup.
 
 - Run `bridge-owner set-gloas-fork-slot --slot <slot>` after deployment.
 - To bootstrap, or to advance a still-active committee with owner rotation enabled, independently
@@ -81,6 +86,9 @@ Use a fresh non-owner sender key for the relayer. Its live daemon checks the key
 - Before `bridge-owner flip-owner`, read the [restrictions](../../scripts/ursus/flip_deposit_to_light_client.md).
   Pass `--an-usdc-bridge` (`AN_USDC_BRIDGE`) and, for a different bridge owner,
   `--an-bridge-keys-path` (`AN_BRIDGE_KEYS_PATH`). Otherwise both calls use `AN_KEYS_PATH`.
+  The two changes are separate transactions. If the first succeeds and the second is
+  unconfirmed, check `getCommitteeState().ownerRotationEnabled`. If still enabled, rerun
+  `flip-owner`. It skips already disabled anchors and finishes the light-client step.
 
 ## How it runs
 

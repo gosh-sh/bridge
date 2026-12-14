@@ -346,13 +346,15 @@ pub struct CommitteeState {
     pub period: u64,
     /// Whether the committee of `period - 1` is still held (`prevCommittee`).
     pub holds_previous: bool,
+    /// Whether a manual setCommitteeCommitment is still allowed.
+    pub owner_rotation_enabled: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PreSubmit {
     Send,
-    /// The contract moved past the period this proof rotates from: an owner
-    /// hop or a manual `submit-rotate` got there first.
+    /// The contract moved past the period this proof rotates from. A committee
+    /// correction or a manual `submit-rotate` got there first.
     Stale {
         on_chain: u64,
     },

@@ -512,8 +512,9 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                 // A manual `submit-rotate` lands on chain without writing
                 // this process's state. Read the contract so the next tick
                 // submits a step instead of staying in RotateRequired.
-                match self.submitter.get_committee_period().await {
-                    Ok(on_chain) if on_chain >= period => {
+                match self.submitter.get_committee_state().await {
+                    Ok(chain) if chain.period >= period => {
+                        let on_chain = chain.period;
                         self.state.record_rotate(on_chain);
                         self.persist()?;
                         self.drop_rotate_before(on_chain);
@@ -522,16 +523,20 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                             last_p, "committee already rotated on chain; recording it"
                         );
                     },
-                    // Not knowing whether the rotate landed is no reason to
-                    // hop over it; the next tick reads the contract again.
-                    Err(e) if self.config.enable_rotate => {
+                    Err(e) => {
                         warn!(error = %e, "getCommitteeState at the period boundary failed; next tick");
                         count_failure(Stage::Submit);
                         return Ok(TickOutcome::AnPending {
                             reason: format!("getCommitteeState at the period boundary: {e}"),
                         });
                     },
-                    _ => return self.handle_period_jump(last_p, period),
+                    Ok(chain) => {
+                        return self.handle_period_jump(
+                            last_p,
+                            period,
+                            chain.owner_rotation_enabled,
+                        )
+                    },
                 }
             }
         }
@@ -552,6 +557,7 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
         &mut self,
         from_period: u64,
         to_period: u64,
+        owner_rotation_enabled: bool,
     ) -> Result<TickOutcome, RelayerError> {
         count_failure(Stage::Rotate);
         self.state.record_rotate_pending(to_period);
@@ -561,13 +567,13 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
         } else {
             "automatic rotation disabled".to_owned()
         };
-        warn!(
-            from_period,
-            to_period,
-            %reason,
-            "committee period advanced, waiting for submitRotate. With owner rotation enabled, \
-             the owner can run bridge-owner set-committee with a verified bundle"
-        );
+        let action = if owner_rotation_enabled {
+            "waiting for submitRotate. The owner can also run bridge-owner set-committee with a \
+             verified bundle"
+        } else {
+            "waiting for submitRotate. Owner rotation is disabled"
+        };
+        warn!(from_period, to_period, %reason, "committee period advanced, {action}");
         Ok(TickOutcome::RotateRequired {
             from_period,
             to_period,
@@ -2310,18 +2316,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn period_jump_without_rotate_flag_blocks() {
+    async fn without_auto_rotate_a_manual_committee_update_releases_the_queue() {
         // period 0 (slot 96) then period 1 (slot 8192).
         let src = InMemoryBeaconSource::new(vec![update(100, 96), update(9000, 8192)]);
         let dir = tempdir().unwrap();
         let mut cfg = RelayerConfig::new(dir.path().join("s.json"));
         cfg.poll_interval = Duration::from_millis(1);
         cfg.enable_rotate = false;
+        let submitter = Arc::new(MockAnSubmitter::accepting());
         let mut r = Relayer::new(
             cfg,
             Arc::new(src),
             Arc::new(MockProofGenerator::new()),
-            Arc::new(MockAnSubmitter::accepting()),
+            submitter.clone(),
         )
         .unwrap();
         r.tick().await.unwrap();
@@ -2336,7 +2343,54 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(r.state().rotate_pending_period, Some(1));
+        assert_eq!(r.queued(), 1);
+        // setCommitteeCommitment advances reAnchorsApplied but leaves the head alone.
+        submitter.set_committee_period(1);
+        submitter.set_trust_state(crate::submitter::TrustState {
+            ethereum_period: 1,
+            committee_period: 1,
+            reanchors_applied: 1,
+            active: true,
+            checkpoint_ready: true,
+            finalized_slot: 96,
+            execution_block_hash: r.state().last_execution_block_hash.unwrap(),
+        });
+        let result = r.work().await.unwrap();
+        assert!(
+            matches!(result, TickOutcome::SubmittedUpdate {
+                finalized_slot: 8192,
+                ..
+            }),
+            "{result:?}"
+        );
+        assert_eq!(r.state().rotate_pending_period, None);
+        assert_eq!(r.state().reanchors_applied, Some(1));
+        assert_eq!(r.queued(), 0);
+        assert_eq!(submitter.rotate_submits(), 0);
     }
+
+    #[tokio::test]
+    async fn manual_rotation_mode_reports_a_failed_committee_read() {
+        let dir = tempdir().unwrap();
+        let mut cfg = RelayerConfig::new(dir.path().join("state.json"));
+        cfg.enable_rotate = false;
+        let submitter = Arc::new(MockAnSubmitter::accepting());
+        let src = InMemoryBeaconSource::new(vec![update(100, 96), update(9000, 8192)]);
+        let mut r = Relayer::new(
+            cfg,
+            Arc::new(src),
+            Arc::new(MockProofGenerator::new()),
+            submitter.clone(),
+        )
+        .unwrap();
+        r.tick().await.unwrap();
+        submitter.fail_committee_period_reads();
+        assert!(
+            matches!(r.tick().await.unwrap(),TickOutcome::AnPending { reason } if reason.contains("getCommitteeState"))
+        );
+        assert_eq!(r.queued(), 1);
+    }
+
     /// The first slot of the period has no block, so the checkpoint is on the
     /// last slot of the old one; the new committee signed it.
     #[tokio::test]
@@ -3072,8 +3126,8 @@ mod tests {
         assert_eq!(r.state().last_finalized_slot, Some(2 * p + 8));
     }
 
-    /// The committee moved on chain while the rotate was proven — an owner
-    /// hop or a manual `submit-rotate`: the finished proof is not sent.
+    /// A manual rotation or committee correction moved the committee while
+    /// the rotate was proven. The finished proof is discarded.
     #[tokio::test]
     async fn a_rotate_finished_after_the_contract_moved_on_is_not_sent() {
         use crate::rotate::Stage;
@@ -3433,6 +3487,45 @@ mod tests {
         assert!(matches!(out, TickOutcome::Rotated { .. }), "{out:?}");
         assert_eq!(rig.submitter.rotate_submits(), 1);
         assert_eq!(rig.runner.runs().len(), 6);
+    }
+
+    #[tokio::test]
+    async fn rotate_can_start_after_the_boundary_and_release_the_first_checkpoint() {
+        let p = SLOTS_PER_SYNC_PERIOD;
+        let dir = tempdir().unwrap();
+        let runner = crate::rotate::MockRotateRunner::new([0xC0; 32]);
+        let mut rig = rotate_rig(vec![update(2 * p + 40, 2 * p + 8)], runner, dir.path());
+        rig.submitter.set_trust_state(crate::submitter::TrustState {
+            ethereum_period: 2,
+            committee_period: 1,
+            reanchors_applied: 1,
+            active: true,
+            checkpoint_ready: false,
+            finalized_slot: 0,
+            execution_block_hash: [0; 32],
+        });
+        let r = &mut rig.relayer;
+        let out = r.tick().await.unwrap();
+        assert!(
+            matches!(out, TickOutcome::RotateRequired {
+                from_period: 1,
+                to_period: 2
+            }),
+            "{out:?}"
+        );
+        assert_eq!(r.rotate_running(), Some(1));
+        r.wait_for_rotate().await;
+        assert!(matches!(r.work().await.unwrap(), TickOutcome::Rotated {
+            period: 2,
+            ..
+        }));
+        let out = r.work().await.unwrap();
+        assert!(
+            matches!(out, TickOutcome::SubmittedUpdate { .. }),
+            "{out:?}"
+        );
+        assert_eq!(r.state().last_finalized_slot, Some(2 * p + 8));
+        assert_eq!(r.queued(), 0);
     }
 
     /// Not knowing whether a rotate landed is no reason to hop over it.

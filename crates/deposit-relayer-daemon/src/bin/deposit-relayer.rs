@@ -1851,9 +1851,12 @@ mod tests {
         let live = start().await.unwrap();
         mock_owners(&client, &cfg, "1", "0");
         assert!(start().await.is_err());
-        let build = |paid| {
+        let build = |paid, source_chain_id| {
             let source = Arc::new(InMemoryDepositSource::new());
-            source.insert(wallet_deposit(0));
+            source.insert(DepositEvent {
+                source_chain_id,
+                ..wallet_deposit(0)
+            });
             with_paid_path(
                 Relayer::new(
                     RelayerConfig::new(dir.path().join("state.json")),
@@ -1865,13 +1868,22 @@ mod tests {
                 Some(paid),
             )
         };
+        mock_owners(&client, &cfg, "1", "2");
+        let err = build(start().await.unwrap(), 42161)
+            .tick()
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("deposit chain 42161 differs"),
+            "{err}"
+        );
         mock_owners(&client, &cfg, &public, "2");
         assert!(matches!(
-            build(live).tick().await,
+            build(live, 421614).tick().await,
             Err(deposit_relayer_daemon::RelayerError::OwnerKey { .. })
         ));
         mock_owners(&client, &cfg, "1", "");
-        let mut relayer = build(start().await.unwrap());
+        let mut relayer = build(start().await.unwrap(), 421614);
         mock_owners(&client, &cfg, "1", &public);
         assert!(matches!(
             relayer.tick().await,
@@ -2078,7 +2090,10 @@ mod tests {
         let path = dir.path().join("state.json");
         // A send recorded from wallet A, then a start with no wallet at all.
         let saved = wallet(&"aa".repeat(32));
-        let deposit = wallet_deposit(0);
+        let deposit = DepositEvent {
+            source_chain_id: 11155111,
+            ..wallet_deposit(0)
+        };
         let mut state = RelayerState::default();
         state.record_pending(
             0,
@@ -2151,6 +2166,28 @@ mod tests {
             "still open"
         );
         assert!(!submitter.calls().contains(&"submit"));
+    }
+
+    #[tokio::test]
+    async fn finalize_one_refuses_a_witness_from_an_unsupported_chain() {
+        let cfg = finalize_one_parse(&SIGNER).unwrap();
+        let mut witness = witness_after(0);
+        witness.chain_id = 560_048; // Hoodi
+        let external = Recorded::default();
+        let result = send_one(
+            &witness,
+            Arc::new(MockAckiNacki::new()),
+            &cfg,
+            Some([7; 32]),
+            manual::External::Sender(&external),
+        )
+        .await;
+        assert!(result
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("unsupported deposit chain 560048"));
+        assert!(external.0.lock().unwrap().is_empty());
     }
 
     /// `finalize-one --an-wallet` for a deposit an external message carries

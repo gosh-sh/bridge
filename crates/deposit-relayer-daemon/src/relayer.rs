@@ -455,6 +455,10 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
             });
         }
 
+        if let Some(check) = &self.sender_check {
+            check.require_chain(event.source_chain_id)?;
+        }
+
         // 2. A send from the operator's wallet recorded for this deposit comes first:
         //    until its fate is known nothing else is looked at, and nothing new is
         //    sent.
@@ -558,6 +562,7 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
         // The bridge may deploy a light client or rotate either owner after
         // startup. Recheck before either path signs, including size measurement.
         if let Some(check) = &self.sender_check {
+            check.require_chain(witness.chain_id)?;
             check.verify().await?;
         }
 

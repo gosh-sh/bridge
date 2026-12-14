@@ -57,6 +57,12 @@ impl SenderCheck {
         sender: Option<[u8; 32]>,
         wallet: Option<&str>,
     ) -> Result<Self, RelayerError> {
+        if !deposit_chain_ids::is_supported_deposit_chain(chain_id) {
+            return Err(RelayerError::other(format!(
+                "unsupported deposit chain {chain_id}, expected one of {}",
+                deposit_chain_ids::supported_deposit_chains_display()
+            )));
+        }
         let wallet = wallet
             .map(|s| {
                 hex::decode(s)
@@ -74,6 +80,16 @@ impl SenderCheck {
         };
         check.verify().await?;
         Ok(check)
+    }
+
+    pub(crate) fn require_chain(&self, chain_id: u64) -> Result<(), RelayerError> {
+        if chain_id != self.chain_id {
+            return Err(RelayerError::other(format!(
+                "deposit chain {chain_id} differs from the checked sender chain {}",
+                self.chain_id
+            )));
+        }
+        Ok(())
     }
 
     fn reject_owner(&self, value: &Value, contract: &'static str) -> Result<(), RelayerError> {

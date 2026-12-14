@@ -29,6 +29,7 @@ assigns it when the release is tagged.
 - Use an unprivileged `AN_KEYS_PATH` for `eth-lc-relayer daemon`, `submit-one`, `submit-rotate` and `submit-ancestry`. They refuse the light-client and connected bridge owner keys. In Compose replace `keys/an-owner.keys.json` with a fresh `keys/lc-sender.keys.json`.
 - Leave `AN_USDC_BRIDGE` empty on a shadow client. The daemon refuses to start if this variable is set and `getConfig().usdcBridge` is zero.
 - `deposit-relayer daemon`, `deposit-relayer finalize-one` and `eth-lc-relayer arbitrum-anchors` reject both the `eccBridge` owner and the relevant light-client owner. Check `keys/deposit-sender.keys.json` and the optional wallet custodian in `keys/deposit-wallet.keys.json`.
+- `deposit-relayer finalize-one` accepts only the deposit chains supported by `prove-one`. The live daemon refuses to sign deposits from a different chain than the one it checked at startup.
 - Remove queries for the `setCommitteeCommitment` and `flipOwner` values of the `function` label on `eth_lc_relayer_an_calls_total`.
 - For the optional Compose `cli` service, move CLI user keys to `$BRIDGE_OPT/cli/keys/` to keep using `/run/keys`.
 - Shellnet shadow `deploy-contract.sh` now requires `--keys` on the owner's machine.

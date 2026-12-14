@@ -605,7 +605,7 @@ impl AnSubmitter for MockAnSubmitter {
             current_committee: inner.current_committee,
             period,
             holds_previous: period > 0 && !inner.previous_dropped,
-            owner_rotation_enabled: false,
+            owner_rotation_enabled: Some(false),
         })
     }
 
@@ -632,38 +632,60 @@ mod set_committee_tests {
     fn mock_submitter(output: serde_json::Value) -> AnInterfaceSubmitter<MockAckiNacki> {
         let client = Arc::new(MockAckiNacki::new());
         client.set_getter_response(output);
-        AnInterfaceSubmitter::new(client, AnSubmitConfig {
-            from: format!("{0}::{0}", "33".repeat(32)),
-            light_client: format!("{0}::{0}", "22".repeat(32)),
-            confirm_timeout_secs: 1,
-            usdc_bridge: None,
-        })
+        AnInterfaceSubmitter {
+            client,
+            sender: [3; 32],
+            bridge: Arc::new(MockAckiNacki::new()),
+            bridge_address: String::new(),
+            config: AnSubmitConfig {
+                from: format!("{0}::{0}", "33".repeat(32)),
+                light_client: format!("{0}::{0}", "22".repeat(32)),
+                confirm_timeout_secs: 1,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_owner_rotation_flag_is_unknown() {
+        let output = json!({"committeePeriod":"1", "currentCommittee":"2","prevCommittee":"0"});
+        assert_eq!(
+            mock_submitter(output)
+                .get_committee_state()
+                .await
+                .unwrap()
+                .owner_rotation_enabled,
+            None
+        );
     }
 
     #[tokio::test]
     async fn daemon_rejects_either_owner_before_sending() {
-        let bridge = Arc::new(MockAckiNacki::new());
-        bridge.set_getter_response(json!({"value0":"2"}));
-        let client = mock_submitter(
+        let mut client = mock_submitter(
             json!({"usdcBridge":format!("0:{}", "1a".repeat(32)), "ownerPubkey":"1"}),
-        )
-        .with_usdc(String::new(), bridge.clone());
+        );
+        let bridge = format!("{}::{}", "22".repeat(32), "1a".repeat(32));
+        client
+            .bridge
+            .set_getter(&bridge, "getOwnerPubkey", json!({}), json!({"value0":"2"}));
+        client.sender = [0; 32];
         for (sender, allowed) in [(1, false), (2, false), (3, true)] {
-            let mut key = [0; 32];
-            key[31] = sender;
-            assert_eq!(client.check_sender(key).await.is_ok(), allowed);
+            client.sender[31] = sender;
+            assert_eq!(client.check_sender().await.is_ok(), allowed);
         }
-        let shadow = json!({"usdcBridge":format!("0:{}", "00".repeat(32)), "ownerPubkey":"1"});
-        assert!(mock_submitter(shadow.clone())
-            .with_usdc(String::new(), bridge.clone())
-            .check_sender([3; 32])
-            .await
-            .is_ok());
-        assert!(mock_submitter(shadow)
-            .with_usdc(format!("{0}::{0}", "1a".repeat(32)), bridge)
-            .check_sender([3; 32])
-            .await
-            .is_err());
+        client
+            .bridge
+            .set_getter(&bridge, "getOwnerPubkey", json!({}), json!({"value0":"3"}));
+        assert!(matches!(
+            client.re_push_anchor([0; 32]).await,
+            Err(RelayerError::OwnerKey("eccBridge"))
+        ));
+        assert_eq!(client.client.transaction_count(), 0);
+        let mut shadow = mock_submitter(
+            json!({"usdcBridge":format!("0:{}", "00".repeat(32)), "ownerPubkey":"1"}),
+        );
+        assert!(shadow.check_sender().await.unwrap().is_none());
+        shadow.bridge_address = bridge;
+        assert!(shadow.check_sender().await.is_err());
     }
 
     #[tokio::test]
@@ -878,7 +900,6 @@ pub struct AnSubmitConfig {
     pub from: String,
     pub light_client: String,
     pub confirm_timeout_secs: u64,
-    pub usdc_bridge: Option<String>,
 }
 
 pub fn build_submit_params(proof: &[u8], public_inputs: &[u8]) -> serde_json::Value {
@@ -890,22 +911,50 @@ pub fn build_submit_params(proof: &[u8], public_inputs: &[u8]) -> serde_json::Va
 
 pub struct AnInterfaceSubmitter<C: IAckiNacki> {
     client: std::sync::Arc<C>,
-    usdc: Option<(String, std::sync::Arc<C>)>,
+    bridge: std::sync::Arc<C>,
+    bridge_address: String,
+    sender: [u8; 32],
     config: AnSubmitConfig,
 }
 
 impl<C: IAckiNacki> AnInterfaceSubmitter<C> {
-    pub fn new(client: std::sync::Arc<C>, config: AnSubmitConfig) -> Self {
-        Self {
-            client,
-            usdc: None,
-            config,
-        }
-    }
+    #[cfg(feature = "live-submit")]
+    pub async fn connect(
+        an: &crate::AnConfig,
+        keys: tvm_client::crypto::KeyPair,
+        connect: impl Fn(acki_nacki_interface::TvmClientConfig) -> acki_nacki_interface::Result<C>,
+    ) -> anyhow::Result<Self> {
+        use std::sync::Arc;
 
-    pub fn with_usdc(mut self, address: String, client: std::sync::Arc<C>) -> Self {
-        self.usdc = Some((address, client));
-        self
+        use acki_nacki_interface::TvmClientConfig;
+
+        use crate::abi::{bridge_abi, light_client_abi};
+        let public_key = keys
+            .decode()
+            .map_err(|_| anyhow::anyhow!("invalid AN_KEYS_PATH key pair"))?
+            .verifying_key()
+            .to_bytes();
+        let client = |abi| {
+            connect(TvmClientConfig {
+                graphql_endpoints: vec![an.graphql_url.clone()],
+                keys: keys.clone(),
+                bridge_abi: abi,
+            })
+            .map(Arc::new)
+        };
+        let submitter = Self {
+            client: client(light_client_abi())?,
+            config: an.to_submit_config(),
+            bridge: client(bridge_abi())?,
+            bridge_address: an.usdc_bridge.clone(),
+            sender: public_key,
+        };
+        if submitter.check_sender().await?.is_none() {
+            tracing::warn!(
+                "shadow light client with no usdcBridge, only the light-client owner was checked"
+            );
+        }
+        Ok(submitter)
     }
 
     fn sink_address(
@@ -933,26 +982,19 @@ impl<C: IAckiNacki> AnInterfaceSubmitter<C> {
     /// Check the signing key against both on-chain owners before starting
     /// any prover. Resolve the bridge from the light client, even when the
     /// daemon has no explicit AN_USDC_BRIDGE.
-    pub async fn check_sender(&self, public_key: [u8; 32]) -> Result<(), RelayerError> {
+    async fn check_sender(&self) -> Result<Option<ExtendedAddress>, RelayerError> {
         let config =
-            check_light_client_sender(self.client.as_ref(), &self.config.light_client, public_key)
+            check_light_client_sender(self.client.as_ref(), &self.config.light_client, self.sender)
                 .await?;
-        let (configured, bridge) = self
-            .usdc
-            .as_ref()
-            .ok_or_else(|| RelayerError::other("missing bridge client"))?;
-        if let Some(address) = self.sink_address(&config, configured)? {
-            check_bridge_sender(bridge.as_ref(), &address, public_key).await?;
-        } else if !configured.is_empty() {
+        let sink = self.sink_address(&config, &self.bridge_address)?;
+        if let Some(address) = &sink {
+            check_bridge_sender(self.bridge.as_ref(), address, self.sender).await?;
+        } else if !self.bridge_address.is_empty() {
             return Err(RelayerError::other(
                 "getConfig returned a zero usdcBridge despite AN_USDC_BRIDGE",
             ));
-        } else {
-            tracing::warn!(
-                "shadow light client with no usdcBridge, only the light-client owner was checked"
-            );
         }
-        Ok(())
+        Ok(sink)
     }
 
     async fn call(
@@ -960,6 +1002,7 @@ impl<C: IAckiNacki> AnInterfaceSubmitter<C> {
         function: &str,
         params: serde_json::Value,
     ) -> Result<SubmitOutcome, RelayerError> {
+        self.check_sender().await?;
         self.config
             .call_on(
                 self.client.as_ref(),
@@ -971,8 +1014,35 @@ impl<C: IAckiNacki> AnInterfaceSubmitter<C> {
     }
 }
 
+#[cfg(feature = "live-submit")]
+pub enum OwnerFunction {
+    ReAnchorCheckpoint,
+    SetGloasForkSlot,
+    SetCommitteeCommitment,
+    DisableOwnerAnchorsOn,
+    DisableOwnerRotation,
+}
+
 impl AnSubmitConfig {
-    pub async fn call_on<C: IAckiNacki>(
+    #[cfg(feature = "live-submit")]
+    pub async fn call_owner<C: IAckiNacki>(
+        &self,
+        client: &C,
+        to: &str,
+        operation: OwnerFunction,
+        params: serde_json::Value,
+    ) -> Result<SubmitOutcome, RelayerError> {
+        let function = match operation {
+            OwnerFunction::ReAnchorCheckpoint => "reAnchorCheckpoint",
+            OwnerFunction::SetGloasForkSlot => "setGloasForkSlot",
+            OwnerFunction::SetCommitteeCommitment => "setCommitteeCommitment",
+            OwnerFunction::DisableOwnerAnchorsOn => "disableOwnerAnchorsOn",
+            OwnerFunction::DisableOwnerRotation => "disableOwnerRotation",
+        };
+        self.call_on(client, to, function, params).await
+    }
+
+    async fn call_on<C: IAckiNacki>(
         &self,
         client: &C,
         to: &str,
@@ -993,7 +1063,13 @@ impl AnSubmitConfig {
         };
         let receipt = client
             .wait_for_confirmation(&sent, self.confirm_timeout_secs)
-            .await?;
+            .await
+            .map_err(|e| {
+                RelayerError::AckiNacki(format!(
+                    "{function} tx {} confirmation failed: {e}",
+                    hex::encode(sent)
+                ))
+            })?;
         match receipt.status {
             TransactionStatus::Confirmed | TransactionStatus::Included => {
                 Ok(SubmitOutcome::Accepted {
@@ -1003,8 +1079,10 @@ impl AnSubmitConfig {
             TransactionStatus::Reverted | TransactionStatus::Failed => {
                 Ok(SubmitOutcome::Rejected {
                     reason: format!(
-                        "{function} status={:?} exit_code={:?}",
-                        receipt.status, receipt.exit_code
+                        "{function} tx {} status={:?} exit_code={:?}",
+                        hex::encode(sent),
+                        receipt.status,
+                        receipt.exit_code
                     ),
                 })
             },
@@ -1104,9 +1182,8 @@ impl<C: IAckiNacki> AnSubmitter for AnInterfaceSubmitter<C> {
     }
 
     async fn checkpoint_at_sink(&self, hash: [u8; 32]) -> Result<Option<bool>, RelayerError> {
-        let Some((configured, client)) = &self.usdc else {
-            return Ok(None);
-        };
+        let configured = &self.bridge_address;
+        let client = &self.bridge;
         let config = self
             .client
             .run_getter(&self.config.light_client, "getConfig", json!({}))
@@ -1166,7 +1243,7 @@ impl<C: IAckiNacki> AnSubmitter for AnInterfaceSubmitter<C> {
             current_committee,
             period,
             holds_previous: prev_committee != [0; 32],
-            owner_rotation_enabled: json_bool(v.get("ownerRotationEnabled")).unwrap_or(false),
+            owner_rotation_enabled: json_bool(v.get("ownerRotationEnabled")),
         })
     }
 
@@ -1224,12 +1301,18 @@ fn check_owner(
     owner: Option<&serde_json::Value>,
     contract: &'static str,
 ) -> Result<(), RelayerError> {
-    let owner = json_uint256_le_word(owner).ok_or_else(|| {
-        RelayerError::other(format!("missing or invalid {contract} owner pubkey"))
-    })?;
-    if alloy::primitives::U256::from_be_bytes(public_key)
-        == alloy::primitives::U256::from_le_bytes(owner)
-    {
+    let owner = owner
+        .and_then(serde_json::Value::as_str)
+        .and_then(|v| v.parse::<alloy::primitives::U256>().ok())
+        .ok_or_else(|| {
+            RelayerError::other(format!("missing or invalid {contract} owner pubkey"))
+        })?;
+    if owner.is_zero() {
+        return Err(RelayerError::other(format!(
+            "{contract} owner pubkey is not initialized"
+        )));
+    }
+    if public_key == owner.to_be_bytes::<32>() {
         return Err(RelayerError::OwnerKey(contract));
     }
     Ok(())
@@ -1239,7 +1322,13 @@ fn check_owner(
 fn sender_check_handles_decimal_hex_and_missing_owners() {
     let mut sender = [0u8; 32];
     sender[31] = 42;
-    for owner in [json!("42"), json!("0x002A"), json!(null), json!("invalid")] {
+    for owner in [
+        json!("0"),
+        json!("42"),
+        json!("0x002A"),
+        json!(null),
+        json!("invalid"),
+    ] {
         assert!(check_owner(sender, Some(&owner), "bridge").is_err());
     }
     assert!(check_owner(sender, None, "bridge").is_err());

@@ -557,7 +557,7 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
         &mut self,
         from_period: u64,
         to_period: u64,
-        owner_rotation_enabled: bool,
+        owner_rotation_enabled: Option<bool>,
     ) -> Result<TickOutcome, RelayerError> {
         count_failure(Stage::Rotate);
         self.state.record_rotate_pending(to_period);
@@ -567,11 +567,13 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
         } else {
             "automatic rotation disabled".to_owned()
         };
-        let action = if owner_rotation_enabled {
-            "waiting for submitRotate. The owner can also run bridge-owner set-committee with a \
-             verified bundle"
-        } else {
-            "waiting for submitRotate. Owner rotation is disabled"
+        let action = match owner_rotation_enabled {
+            Some(true) => {
+                "waiting for submitRotate. The owner can also run bridge-owner set-committee with \
+                 a verified bundle"
+            },
+            Some(false) => "waiting for submitRotate. Owner rotation is disabled",
+            None => "waiting for submitRotate. Owner rotation status is unknown",
         };
         warn!(from_period, to_period, %reason, "committee period advanced, {action}");
         Ok(TickOutcome::RotateRequired {
@@ -3126,6 +3128,91 @@ mod tests {
         assert_eq!(r.state().last_finalized_slot, Some(2 * p + 8));
     }
 
+    #[tokio::test]
+    async fn boundary_read_cancels_the_running_rotate_when_the_committee_advances() {
+        check_running_rotate_superseded(false).await;
+    }
+
+    #[tokio::test]
+    async fn recovery_cancels_the_running_rotate_before_the_next_period_update() {
+        check_running_rotate_superseded(true).await;
+    }
+
+    async fn check_running_rotate_superseded(recovery: bool) {
+        use crate::rotate::Stage;
+        let p = SLOTS_PER_SYNC_PERIOD;
+        let dir = tempdir().unwrap();
+        let (runner, _held) = held_runner(Stage::Tree);
+        // Keep the watcher in period 1 for the recovery tick. Only the
+        // change in reAnchorsApplied can cancel the job in that case.
+        let third = if recovery {
+            update(p + 134, p + 128)
+        } else {
+            update(2 * p + 40, 2 * p + 8)
+        };
+        let mut rig = rotate_rig(
+            vec![
+                update(p + 70, p + 64),
+                update(p + 102, p + 96),
+                third,
+                update(2 * p + 72, 2 * p + 40),
+            ],
+            runner,
+            dir.path(),
+        );
+        let r = &mut rig.relayer;
+        r.source.set_period_update(2, period_update(2 * p + 100));
+        r.tick().await.unwrap();
+        r.tick().await.unwrap();
+        assert_eq!(r.rotate_running(), Some(1));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !rig.runner.runs().contains(&(1, Stage::Tree)) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let job = r
+            .rotate
+            .as_ref()
+            .unwrap()
+            .job
+            .as_ref()
+            .unwrap()
+            .handle
+            .abort_handle();
+        assert!(!job.is_finished());
+        assert!(rig.work.join("rotate-1").is_dir());
+        rig.submitter.set_committee_period(2);
+        if recovery {
+            r.state.reanchors_applied = Some(0);
+            rig.submitter.set_trust_state(crate::submitter::TrustState {
+                ethereum_period: 2,
+                committee_period: 2,
+                reanchors_applied: 1,
+                active: true,
+                checkpoint_ready: false,
+                finalized_slot: 0,
+                execution_block_hash: [0; 32],
+            });
+        }
+        r.tick().await.unwrap();
+        assert_eq!(r.rotate_running(), None);
+        assert_eq!(r.state().last_committee_period, Some(2));
+        assert!(!rig.work.join("rotate-1").exists());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !job.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        r.tick().await.unwrap();
+        assert_eq!(r.rotate_running(), Some(2));
+        assert!(rig.work.join("rotate-2").is_dir());
+        assert_eq!(rig.submitter.rotate_submits(), 0);
+    }
+
     /// A manual rotation or committee correction moved the committee while
     /// the rotate was proven. The finished proof is discarded.
     #[tokio::test]
@@ -3528,9 +3615,8 @@ mod tests {
         assert_eq!(r.queued(), 0);
     }
 
-    /// Not knowing whether a rotate landed is no reason to hop over it.
     #[tokio::test]
-    async fn a_failed_committee_read_at_the_boundary_does_not_hop() {
+    async fn a_failed_committee_read_at_the_boundary_keeps_the_previous_period() {
         let p = SLOTS_PER_SYNC_PERIOD;
         let dir = tempdir().unwrap();
         let (runner, _never) = held_runner(crate::rotate::Stage::Shard);

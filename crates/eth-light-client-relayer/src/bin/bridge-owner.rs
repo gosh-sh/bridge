@@ -5,10 +5,10 @@ use acki_nacki_interface::{ExtendedAddress, IAckiNacki, TvmAckiNacki, TvmClientC
 use alloy::primitives::U256;
 use clap::{Parser, Subcommand};
 use eth_light_client_relayer::{
-    abi::{bridge_abi, light_client_abi},
+    abi::{BRIDGE_ABI_JSON, LIGHT_CLIENT_ABI_JSON},
     le_word_to_uint256_hex,
     redact::{redact_urls, Redacting},
-    submitter::{is_zero_tvm_account, same_tvm_account},
+    submitter::{is_zero_tvm_account, same_tvm_account, OwnerFunction},
     AnSubmitConfig, RelayerError, StepProofBundle, SubmitOutcome, SLOTS_PER_SYNC_PERIOD,
 };
 use serde_json::json;
@@ -110,7 +110,11 @@ async fn run(args: Args) -> anyhow::Result<()> {
     use anyhow::Context;
     let url = args.an_graphql_url.context("missing --an-graphql-url")?;
     let key = args.an_keys_path.context("missing --an-keys-path")?;
-    let (client, public_key) = connect(&url, &key, light_client_abi())?;
+    let (client, public_key) = connect(
+        &url,
+        &key,
+        tvm_client::abi::Abi::Json(LIGHT_CLIENT_ABI_JSON.into()),
+    )?;
     let owner = Owner {
         client,
         public_key,
@@ -118,7 +122,6 @@ async fn run(args: Args) -> anyhow::Result<()> {
             from: args.an_sender.context("missing --an-sender")?,
             light_client: args.an_light_client.context("missing --an-light-client")?,
             confirm_timeout_secs: 120,
-            usdc_bridge: None,
         },
     };
     // The daemon reconciles periods and re-anchors from the chain. Never
@@ -128,14 +131,20 @@ async fn run(args: Args) -> anyhow::Result<()> {
             checkpoint,
         } => {
             owner
-                .call("reAnchorCheckpoint", checkpoint_params(&checkpoint)?)
+                .call(
+                    OwnerFunction::ReAnchorCheckpoint,
+                    checkpoint_params(&checkpoint)?,
+                )
                 .await?
         },
         Cmd::SetGloasForkSlot {
             slot,
         } => {
             owner
-                .call("setGloasForkSlot", json!({"gloasForkSlot":slot}))
+                .call(
+                    OwnerFunction::SetGloasForkSlot,
+                    json!({"gloasForkSlot":slot}),
+                )
                 .await?
         },
         Cmd::SetCommittee {
@@ -144,14 +153,11 @@ async fn run(args: Args) -> anyhow::Result<()> {
         } => {
             let bundle = StepProofBundle::from_dir(&bundle_dir)?;
             let commitment = bundle.parsed.committee_commitment;
-            if commitment == [0u8; 32] {
-                anyhow::bail!("bundle public inputs carry a zero committee commitment");
-            }
-            let period = signing_period(bundle.parsed.attested_slot, period)?;
+            let period = committee_period(&commitment, bundle.parsed.attested_slot, period)?;
             info!(period, commitment = %le_word_to_uint256_hex(&commitment), "setCommitteeCommitment");
             owner
                 .call(
-                    "setCommitteeCommitment",
+                    OwnerFunction::SetCommitteeCommitment,
                     json!({
                         "committeeCommitment":le_word_to_uint256_hex(&commitment),
                         "period":period,
@@ -164,10 +170,15 @@ async fn run(args: Args) -> anyhow::Result<()> {
             an_bridge_keys_path,
         } => {
             let path = bridge_keys(&key, an_bridge_keys_path.as_deref());
-            let (bridge, _) = connect(&url, path, bridge_abi())?;
+            let (bridge, bridge_key) = connect(
+                &url,
+                path,
+                tvm_client::abi::Abi::Json(BRIDGE_ABI_JSON.into()),
+            )?;
             Flip {
                 owner,
                 bridge,
+                bridge_key,
                 address: an_usdc_bridge,
             }
             .flip_owner()
@@ -190,6 +201,18 @@ fn bridge_keys<'a>(
     bridge: Option<&'a std::path::Path>,
 ) -> &'a std::path::Path {
     bridge.unwrap_or(light_client)
+}
+
+fn committee_period(
+    commitment: &[u8; 32],
+    attested: u64,
+    period: Option<u64>,
+) -> anyhow::Result<u64> {
+    anyhow::ensure!(
+        *commitment != [0; 32],
+        "bundle public inputs carry a zero committee commitment"
+    );
+    signing_period(attested, period)
 }
 
 // The signature can cross a period boundary in the last epoch. Only the
@@ -256,11 +279,11 @@ struct Owner<C> {
 impl<C: IAckiNacki> Owner<C> {
     async fn call(
         &self,
-        function: &str,
+        function: OwnerFunction,
         params: serde_json::Value,
     ) -> Result<SubmitOutcome, RelayerError> {
         self.config
-            .call_on(
+            .call_owner(
                 self.client.as_ref(),
                 &self.config.light_client,
                 function,
@@ -273,6 +296,7 @@ impl<C: IAckiNacki> Owner<C> {
 struct Flip<C> {
     owner: Owner<C>,
     bridge: Arc<C>,
+    bridge_key: U256,
     address: String,
 }
 
@@ -369,12 +393,22 @@ impl<C: IAckiNacki> Flip<C> {
         let anchors = if already_off {
             format!("eccBridge owner anchors already disabled on chain {chain_id}")
         } else {
+            let key = usdc_client
+                .run_getter(usdc_addr, "getOwnerPubkey", json!({}))
+                .await?;
+            if uint(&key["value0"]) != Some(self.bridge_key) {
+                return Ok(SubmitOutcome::Rejected {
+                    reason: "expected the eccBridge owner key in AN_BRIDGE_KEYS_PATH (defaults to \
+                             AN_KEYS_PATH)"
+                        .into(),
+                });
+            }
             match owner
                 .config
-                .call_on(
+                .call_owner(
                     usdc_client.as_ref(),
                     usdc_addr,
-                    "disableOwnerAnchorsOn",
+                    OwnerFunction::DisableOwnerAnchorsOn,
                     json!({ "chainId": chain_id }),
                 )
                 .await?
@@ -397,7 +431,10 @@ impl<C: IAckiNacki> Flip<C> {
                  flip-owner to finish the second step."
             ))
         };
-        match owner.call("disableOwnerRotation", json!({})).await {
+        match owner
+            .call(OwnerFunction::DisableOwnerRotation, json!({}))
+            .await
+        {
             Ok(
                 accepted @ SubmitOutcome::Accepted {
                     ..
@@ -468,6 +505,7 @@ mod tests {
     #[derive(Clone)]
     enum Reply {
         Err(String),
+        WaitError,
         Reverted(i32),
         Pending,
     }
@@ -524,7 +562,7 @@ mod tests {
             }
         }
 
-        /// The ABIs built into the daemon: a call this mock accepts but the
+        /// The ABIs built into bridge-owner: a call this mock accepts but the
         /// built-in ABI cannot encode would fail only against a live chain,
         /// which is how a missing `getConfig` reached review.
         fn in_abi(account: &str, function: &str) -> bool {
@@ -543,7 +581,7 @@ mod tests {
         fn record(&self, account: &str, function: &str) -> usize {
             assert!(
                 Self::in_abi(account, function),
-                "{function} is missing from the trimmed ABI of {account}"
+                "{function} is missing from the built-in ABI of {account}"
             );
             let entry = if account == self.serves {
                 function.to_string()
@@ -604,6 +642,7 @@ mod tests {
         ) -> acki_nacki_interface::Result<TransactionReceipt> {
             let function = self.sent.lock().unwrap()[tx_hash].clone();
             let (status, exit_code) = match self.replies.get(function.as_str()) {
+                Some(Reply::WaitError) => return Err(AckiNackiError::Timeout),
                 Some(Reply::Reverted(code)) => (TransactionStatus::Reverted, Some(*code)),
                 Some(Reply::Pending) => (TransactionStatus::Pending, None),
                 _ => (TransactionStatus::Confirmed, Some(0)),
@@ -652,7 +691,6 @@ mod tests {
                 from: extended(&"33".repeat(32)),
                 light_client: extended(&light_client),
                 confirm_timeout_secs: 1,
-                usdc_bridge: None,
             },
         };
         (
@@ -660,6 +698,7 @@ mod tests {
                 owner,
                 address: extended(&bridge()),
                 bridge: Arc::new(script.serving(bridge())),
+                bridge_key: U256::from(2),
             },
             client,
         )
@@ -685,6 +724,7 @@ mod tests {
                 Ok(json!({ "gloasForkSlot": 11_296_768u64, "isSet": true })),
             )
             .getter("getConfig", Ok(lc_config(CHAIN)))
+            .getter("getOwnerPubkey", Ok(json!({"value0":"0x02"})))
             .getter(
                 "getCommitteeState",
                 Ok(json!({"currentCommittee":"0x1234"})),
@@ -736,6 +776,7 @@ mod tests {
             call(bridge(), "getLightClient"),
             call(lc(), "getCommitteeState"),
             call(bridge(), "isOwnerAnchorsEnabled"),
+            call(bridge(), "getOwnerPubkey"),
             call(bridge(), "disableOwnerAnchorsOn"),
             call(lc(), "disableOwnerRotation"),
         ]);
@@ -743,7 +784,7 @@ mod tests {
 
     /// A client deployed for another chain afterwards moves
     /// `getAnchorConfig`, which this path must not consult: the flip follows
-    /// the chain this relayer's own client reports.
+    /// the chain the selected light client reports.
     #[tokio::test]
     async fn a_later_client_on_another_chain_does_not_block_this_one() {
         let other = "44".repeat(32);
@@ -850,7 +891,7 @@ mod tests {
             s.flip_owner().await.unwrap(),
             SubmitOutcome::Accepted { .. }
         ));
-        assert_eq!(client.calls()[4], call(bridge(), "disableOwnerAnchorsOn"));
+        assert_eq!(client.calls()[5], call(bridge(), "disableOwnerAnchorsOn"));
     }
 
     /// The error text carries addresses and message ids, so a code that
@@ -872,6 +913,7 @@ mod tests {
             call(bridge(), "getLightClient"),
             call(lc(), "getCommitteeState"),
             call(bridge(), "isOwnerAnchorsEnabled"),
+            call(bridge(), "getOwnerPubkey"),
             call(bridge(), "disableOwnerAnchorsOn"),
         ]);
     }
@@ -889,7 +931,7 @@ mod tests {
                 ),
                 "{out:?}"
             );
-            assert_eq!(client.calls().len(), 5, "{:?}", client.calls());
+            assert_eq!(client.calls().len(), 6, "{:?}", client.calls());
         }
     }
 
@@ -930,6 +972,36 @@ mod tests {
     }
 
     #[test]
+    fn zero_commitment_is_rejected_even_with_an_explicit_period() {
+        assert!(committee_period(&[0; 32], 0, Some(0)).is_err());
+        assert_eq!(committee_period(&[1; 32], 0, Some(0)).unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn wrong_bridge_key_stops_before_signing() {
+        for output in [json!({"value0":"1"}), json!({})] {
+            let (s, client) = submitter(script(&lc(), true).getter("getOwnerPubkey", Ok(output)));
+            assert!(matches!(
+                s.flip_owner().await.unwrap(),
+                SubmitOutcome::Rejected { .. }
+            ));
+            assert_eq!(
+                client.calls().last(),
+                Some(&call(bridge(), "getOwnerPubkey"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn lost_confirmation_reports_both_transaction_hashes() {
+        let (s, _) = submitter(script(&lc(), true).reply("disableOwnerRotation", Reply::WaitError));
+        let message = s.flip_owner().await.unwrap_err().to_string();
+        for hash in ["06", "07"] {
+            assert!(message.contains(&hash.repeat(32)), "{message}");
+        }
+    }
+
+    #[test]
     fn ambiguous_period_needs_the_signing_period() {
         let p = SLOTS_PER_SYNC_PERIOD;
         assert_eq!(signing_period(2 * p - 33, None).unwrap(), 1);
@@ -957,7 +1029,7 @@ mod tests {
             let message = s.flip_owner().await.unwrap_err().to_string();
             for expected in [
                 "anchors disabled",
-                &"05".repeat(32),
+                &"06".repeat(32),
                 "disableOwnerRotation",
                 "rerun bridge-owner flip-owner",
             ] {

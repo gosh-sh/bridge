@@ -57,11 +57,6 @@ impl AnConfig {
             from: self.sender.clone(),
             light_client: self.light_client.clone(),
             confirm_timeout_secs: self.confirm_timeout_secs,
-            usdc_bridge: if self.usdc_bridge.is_empty() {
-                None
-            } else {
-                Some(self.usdc_bridge.clone())
-            },
         }
     }
 

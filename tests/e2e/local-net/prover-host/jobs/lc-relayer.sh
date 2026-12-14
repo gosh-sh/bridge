@@ -3,8 +3,8 @@
 # set, one finalized checkpoint per epoch. The blocks between two checkpoints, where an Arbitrum
 # assertion's Sepolia block sits, come from arbitrum-anchors' submitAncestry, not from here.
 # No automatic rotation: the run must not cross a sync-committee period
-# (test_02 checks it). Input: any tvm keys JSON; submitUpdate and submitAncestry are
-# permissionless. Args: LC, the light client's address. Runs until the runner stops the run.
+# (test_02 checks it). Input is a TVM sender key distinct from both owners.
+# LC names the light client. The daemon runs until the runner stops it.
 . /src/tests/e2e/local-net/prover-host/jobs/common.sh
 cp /run/input "$WORK/lc-sender.keys.json"
 mkdir -p "$WORK/lc-prover" "$WORK/lc-work" /logs/lc-relayer

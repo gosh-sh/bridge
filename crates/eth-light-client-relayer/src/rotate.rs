@@ -347,7 +347,7 @@ pub struct CommitteeState {
     /// Whether the committee of `period - 1` is still held (`prevCommittee`).
     pub holds_previous: bool,
     /// Whether a manual setCommitteeCommitment is still allowed.
-    pub owner_rotation_enabled: bool,
+    pub owner_rotation_enabled: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

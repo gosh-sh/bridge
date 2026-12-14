@@ -9,10 +9,8 @@
 pub const LIGHT_CLIENT_ABI_JSON: &str =
     include_str!("../../../contracts/an/0.81.1_compiled/exchange/EthBeaconLightClient.abi.json");
 
-/// `eccBridge`: the flip (`getLightClient`, `isOwnerAnchorsEnabled`,
-/// `disableOwnerAnchorsOn`) and the anchors (`getL2Verifier`,
-/// `isAcceptedBlockHash`). The full ABI, shared with the CLI and kept in
-/// sync with the contract by `scripts/check_bridge_abi_in_sync.sh`.
+/// The CLI's compiled eccBridge ABI supplies the relayers' read-only
+/// getters and bridge-owner's flip. Each sender receives its own subset.
 pub const BRIDGE_ABI_JSON: &str = include_str!("../../ackinacki-bridge/abi/USDCBridge.abi.json");
 
 /// `ArbitrumBlockVerifier`: `proveBlock` and `getConfig`.
@@ -21,17 +19,41 @@ pub const ARBITRUM_VERIFIER_ABI_JSON: &str =
 
 #[cfg(feature = "live-submit")]
 pub fn light_client_abi() -> tvm_client::abi::Abi {
-    tvm_client::abi::Abi::Json(LIGHT_CLIENT_ABI_JSON.to_string())
+    acki_nacki_interface::bridge::sender_abi(
+        serde_json::from_str(LIGHT_CLIENT_ABI_JSON).unwrap(),
+        &[
+            "submitUpdate",
+            "submitRotate",
+            "submitAncestry",
+            "rePushAnchor",
+            "getConfig",
+            "getGloasForkSlot",
+            "getCommitteeState",
+            "getTrustState",
+            "getHead",
+            "nextRecoveryHash",
+            "isAncestryAnchor",
+            "isProvenExecutionBlockHash",
+        ],
+    )
 }
 
 #[cfg(feature = "live-submit")]
 pub fn bridge_abi() -> tvm_client::abi::Abi {
-    tvm_client::abi::Abi::Json(BRIDGE_ABI_JSON.to_string())
+    acki_nacki_interface::bridge::sender_abi(serde_json::from_str(BRIDGE_ABI_JSON).unwrap(), &[
+        "getLightClient",
+        "getOwnerPubkey",
+        "getL2Verifier",
+        "isAcceptedBlockHash",
+    ])
 }
 
 #[cfg(feature = "live-submit")]
 pub fn arbitrum_verifier_abi() -> tvm_client::abi::Abi {
-    tvm_client::abi::Abi::Json(ARBITRUM_VERIFIER_ABI_JSON.to_string())
+    acki_nacki_interface::bridge::sender_abi(
+        serde_json::from_str(ARBITRUM_VERIFIER_ABI_JSON).unwrap(),
+        &["proveBlock", "getConfig"],
+    )
 }
 
 /// The function names of one of the ABIs above.
@@ -50,6 +72,28 @@ pub fn function_names(abi_json: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "live-submit")]
+    #[test]
+    fn relayer_clients_cannot_encode_owner_calls() {
+        for abi in [light_client_abi(), bridge_abi(), arbitrum_verifier_abi()] {
+            let tvm_client::abi::Abi::Json(value) = abi else {
+                unreachable!()
+            };
+            for function in function_names(&value) {
+                assert!(!matches!(
+                    function.as_str(),
+                    "setCommitteeCommitment"
+                        | "disableOwnerRotation"
+                        | "disableOwnerAnchorsOn"
+                        | "setGloasForkSlot"
+                        | "reAnchorCheckpoint"
+                        | "setPubkey"
+                        | "updateCode"
+                ));
+            }
+        }
+    }
 
     #[test]
     fn every_function_the_relayer_calls_is_in_its_built_in_abi() {

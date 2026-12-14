@@ -39,10 +39,12 @@ and sends `submitRotate` when the bundle passes its checks against the
 contract (`docs/eth-light-client.md` §3.3). It may prepare the next committee early, but
 only the current committee and the previous one within its two-hour grace may sign.
 With `--no-rotate`, arrange a manual rotation every sync period (about 27 hours)
-unless another relayer submits the proof. At a missed hand-off, the daemon keeps its queue,
-reports `RotateRequired` and waits for the on-chain committee. It continues the normal rotate
-retry policy when rotation is enabled. If trust expires, it suspends proving until the owner
-installs a verified checkpoint. The JSON tuple, hash byte
+unless another relayer submits the proof. Submit the rotation proof before the boundary
+when possible. If only the previous committee is installed, the daemon keeps its queue
+and reports `RotateRequired`. The previous committee remains valid for the first two hours
+of the new period. During that window, submit the proof or, if owner rotation is enabled,
+use `bridge-owner set-committee`. Once trust expires, proving stops until the owner
+installs a verified checkpoint with `bridge-owner re-anchor-checkpoint`. The JSON tuple, hash byte
 order, age checks and required independent verification are in `docs/eth-light-client.md`
 §Recovery and historical block authentication. The owner must verify the tuple against
 the canonical chain before running `bridge-owner re-anchor-checkpoint`. Old blocks are filled only by ancestry from an authorized checkpoint;
@@ -75,6 +77,8 @@ the connected bridge's `getOwnerPubkey()`. A shadow client without a bridge chec
 its own owner and logs a warning. A zero bridge with `AN_USDC_BRIDGE` configured
 stops daemon startup. `arbitrum-anchors` checks its sender against the bridge owner
 and the parent light client's owner, even if the client is deployed after startup.
+Both daemons repeat the checks before sending. A zero owner public key means that
+initialization is incomplete and blocks submission.
 
 - Run `bridge-owner set-gloas-fork-slot --slot <slot>` after deployment.
 - To bootstrap, or to advance a still-active committee with owner rotation enabled, independently
@@ -86,6 +90,7 @@ and the parent light client's owner, even if the client is deployed after startu
 - Before `bridge-owner flip-owner`, read the [restrictions](../../scripts/ursus/flip_deposit_to_light_client.md).
   Pass `--an-usdc-bridge` (`AN_USDC_BRIDGE`) and, for a different bridge owner,
   `--an-bridge-keys-path` (`AN_BRIDGE_KEYS_PATH`). Otherwise both calls use `AN_KEYS_PATH`.
+  Before disabling anchors, the CLI checks the bridge signing key against `getOwnerPubkey()`.
   The two changes are separate transactions. If the first succeeds and the second is
   unconfirmed, check `getCommitteeState().ownerRotationEnabled`. If still enabled, rerun
   `flip-owner`. It skips already disabled anchors and finishes the light-client step.

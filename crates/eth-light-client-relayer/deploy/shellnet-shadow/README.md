@@ -122,12 +122,14 @@ curl -s https://ethereum-sepolia-rpc.publicnode.com -H 'content-type: applicatio
 The block must exist and be canonical (`eth_getBlockByNumber` for that number
 returns the same hash).
 
-## Period hop (every ~27 h) while rotate is off
+## Manual rotation every 27 hours
 
-The daemon reports `RotateRequired` until the command succeeds. Repeat the bootstrap
-proof in a fresh directory for the new signing period and verify the committee before using
-`bridge-owner set-committee` on the owner's machine. The running daemon observes the change.
-If trust has expired, use [checkpoint recovery](../../../../docs/eth-light-client.md#recovery-and-historical-block-authentication).
+Complete the hand-off within the first two hours of the new period, while the
+previous committee is still trusted. Generate the bootstrap proof in a fresh directory
+for the new signing period, verify the committee and run `bridge-owner set-committee`
+on the owner's machine. The running daemon observes the change. If the window closes
+without a current committee, use `bridge-owner re-anchor-checkpoint` after
+[verifying a fresh checkpoint](../../../../docs/eth-light-client.md#recovery-and-historical-block-authentication).
 
 This is the trust seam `submitRotate` removes once tvm-sdk#284 is on the
 nodes; in shadow it is acceptable and logged (`CommitteeRotated` is not

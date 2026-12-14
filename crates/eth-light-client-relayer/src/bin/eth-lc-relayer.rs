@@ -36,11 +36,6 @@ use clap::{Parser, Subcommand};
 use eth_light_client_relayer::AnInterfaceSubmitter;
 #[cfg(feature = "live-submit")]
 use eth_light_client_relayer::RelayerState;
-#[cfg(feature = "live-submit")]
-use eth_light_client_relayer::{
-    abi::{bridge_abi, light_client_abi},
-    RotateProofBundle, StepProofBundle,
-};
 use eth_light_client_relayer::{
     arbitrum, arbitrum_metrics, metrics as relayer_metrics, prepare_dir, refuse_unrecognised_state,
     rotate::pinned_rotate_vk_sha256, AnConfig, AnSubmitter, BackoffConfig, BeaconSource,
@@ -50,6 +45,8 @@ use eth_light_client_relayer::{
     SubprocessRotateRunner, ANCHORS_LOG_FILE_PREFIX, ANCHORS_STATE_FILE_NAME, LOG_FILE_PREFIX,
     STATE_FILE_NAME,
 };
+#[cfg(feature = "live-submit")]
+use eth_light_client_relayer::{RotateProofBundle, StepProofBundle};
 use tracing::{error, info, warn};
 #[cfg(feature = "live-submit")]
 use tvm_client::crypto::KeyPair;
@@ -368,7 +365,8 @@ enum Cmd {
         #[arg(long, env = "AN_GRAPHQL_URL")]
         an_graphql_url: String,
         /// tvm-cli keys JSON that signs the `proveBlock` and `submitAncestry`
-        /// messages (any key: both calls are permissionless).
+        /// messages. Use a key distinct from both the bridge and light-client
+        /// owners.
         #[arg(long, env = "AN_KEYS_PATH")]
         an_keys_path: String,
         /// Bridge contract address (`dapp_id::account_id`, SDK 3.0 form).
@@ -1079,24 +1077,7 @@ async fn live_submitter<C: acki_nacki_interface::IAckiNacki>(
     an: &AnConfig,
     connect: impl Fn(TvmClientConfig) -> acki_nacki_interface::Result<C>,
 ) -> anyhow::Result<AnInterfaceSubmitter<C>> {
-    let keys = sender_keys(&an.keys_path)?;
-    let public_key = keys
-        .decode()
-        .map_err(|_| anyhow::anyhow!("invalid AN_KEYS_PATH key pair"))?
-        .verifying_key()
-        .to_bytes();
-    let client = |abi| {
-        connect(TvmClientConfig {
-            graphql_endpoints: vec![an.graphql_url.clone()],
-            keys: keys.clone(),
-            bridge_abi: abi,
-        })
-        .map(Arc::new)
-    };
-    let submitter = AnInterfaceSubmitter::new(client(light_client_abi())?, an.to_submit_config())
-        .with_usdc(an.usdc_bridge.clone(), client(bridge_abi())?);
-    submitter.check_sender(public_key).await?;
-    Ok(submitter)
+    AnInterfaceSubmitter::connect(an, sender_keys(&an.keys_path)?, connect).await
 }
 
 #[cfg(not(feature = "live-submit"))]
@@ -1665,6 +1646,7 @@ async fn arbitrum_anchors(
         keys,
         acki_nacki_interface::ExtendedAddress::parse(&an.token_bridge)?,
         &chain,
+        TvmAckiNacki::connect,
     )
     .await?;
     let mut state = match arbitrum::AnchorState::load(state_path)? {
@@ -1712,18 +1694,25 @@ async fn arbitrum_anchors(
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
     loop {
-        match arbitrum::tick(&chain, &view, &target, &mut state, &cfg).await {
-            Ok(r) if r != arbitrum::TickReport::default() => info!(?r, "arbitrum-anchors tick"),
-            Ok(_) => {},
-            Err(e @ eth_light_client_relayer::RelayerError::OwnerKey(_)) => return Err(e.into()),
-            Err(e) => warn!(error = %e, "arbitrum-anchors tick failed; retrying"),
-        }
+        let result = arbitrum::tick(&chain, &view, &target, &mut state, &cfg).await;
         state.batch_txs = view
             .batch_txs
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        state.save(state_path)?;
+        let saved = state.save(state_path);
+        if let Err(owner @ eth_light_client_relayer::RelayerError::OwnerKey(_)) = result {
+            if let Err(e) = saved {
+                warn!(error = %e, "could not save anchor state before stopping");
+            }
+            return Err(owner.into());
+        }
+        saved?;
+        match result {
+            Ok(r) if r != arbitrum::TickReport::default() => info!(?r, "arbitrum-anchors tick"),
+            Ok(_) => {},
+            Err(e) => warn!(error = %e, "arbitrum-anchors tick failed; retrying"),
+        }
         tokio::select! {
             _ = &mut shutdown => break,
             _ = tokio::time::sleep(poll) => {},
@@ -1962,8 +1951,19 @@ mod tests {
             let result = live_submitter(&an, |config| {
                 assert_eq!(config.keys.public, keys.public);
                 let client = MockAckiNacki::new();
-                client.set_getter_response(serde_json::json!({"ownerPubkey":lc,
-                    "usdcBridge":format!("0:{}", "1a".repeat(32)), "value0":bridge}));
+                use serde_json::json;
+                client.set_getter(
+                    &an.light_client,
+                    "getConfig",
+                    json!({}),
+                    json!({"ownerPubkey":lc,"usdcBridge":format!("0:{}", "1a".repeat(32))}),
+                );
+                client.set_getter(
+                    &format!("{}::{}", "22".repeat(32), "1a".repeat(32)),
+                    "getOwnerPubkey",
+                    json!({}),
+                    json!({"value0":bridge}),
+                );
                 Ok(client)
             })
             .await;

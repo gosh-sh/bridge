@@ -117,7 +117,7 @@ test-all: ## Run every Rust crate outside crates/bridge-circuits + the Solidity 
 	for d in $(STANDALONE_CRATES); do \
 		flags=""; [ -f $$d/Cargo.lock ] && flags="--locked"; \
 		[ $$d = crates/bridge-evm-aggregator ] && flags="$$flags --release"; \
-		[ $$d = crates/eth-light-client-relayer ] && flags="$$flags --features live-submit"; \
+		if [ $$d = crates/eth-light-client-relayer ]; then run $$d cargo check $$flags; flags="$$flags --features live-submit"; fi; \
 		run $$d cargo test $$flags; \
 	done; \
 	run docker/relayer bash test-sender-checks.sh; \

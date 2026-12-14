@@ -1274,6 +1274,11 @@ impl<C: IAckiNacki> SdkWalletIo<C> {
         self
     }
 
+    /// The custodian key verified by the constructor.
+    pub fn public_key(&self) -> &str {
+        &self.keys.public
+    }
+
     /// The wallet's version, given by a caller that knows it, such as a test
     /// on a wallet it deployed itself. The daemon and `finalize-one` do not:
     /// they learn it from [`Self::check_wallet`] before anything is signed.

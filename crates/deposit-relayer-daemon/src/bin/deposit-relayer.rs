@@ -589,7 +589,7 @@ async fn finalize_one(bundle_dir: PathBuf, an_cfg: AnConfig) -> anyhow::Result<(
         )
         .await?
     } else {
-        let tvm = live_client(&an_cfg)?;
+        let (tvm, _) = live_client(&an_cfg)?;
         let submitter = AnInterfaceSubmitter::new(tvm.clone(), an_cfg.to_submit_config());
         send_one(&witness, tvm, &an_cfg, manual::External::Sender(&submitter)).await?
     };
@@ -647,19 +647,47 @@ async fn send_one<C: IAckiNacki + 'static>(
 
 /// The live client of either command, signing an external message with the
 /// keys of `--an-keys-path`.
-fn live_client(an_cfg: &AnConfig) -> anyhow::Result<Arc<TvmAckiNacki>> {
+fn live_client(an_cfg: &AnConfig) -> anyhow::Result<(Arc<TvmAckiNacki>, [u8; 32])> {
     let keys = read_keys(
         &an_cfg.keys_path,
         "the signer of the external message (--an-keys-path)",
     )?;
-    Ok(Arc::new(
-        TvmAckiNacki::connect(TvmClientConfig {
-            graphql_endpoints: vec![an_cfg.graphql_url.clone()],
-            keys,
-            bridge_abi: bridge_abi(),
-        })
-        .map_err(|e| anyhow::anyhow!("connect tvm_client: {e}"))?,
+    let public = keys
+        .decode()
+        .map_err(|_| anyhow::anyhow!("invalid key pair in {}", an_cfg.keys_path))?
+        .verifying_key()
+        .to_bytes();
+    Ok((
+        Arc::new(
+            TvmAckiNacki::connect(TvmClientConfig {
+                graphql_endpoints: vec![an_cfg.graphql_url.clone()],
+                keys,
+                bridge_abi: bridge_abi(),
+            })
+            .map_err(|e| anyhow::anyhow!("connect tvm_client: {e}"))?,
+        ),
+        public,
     ))
+}
+
+async fn check_daemon_sender<C: IAckiNacki>(
+    client: &C,
+    bridge: &str,
+    sender: [u8; 32],
+) -> anyhow::Result<[u8; 32]> {
+    let output = client
+        .run_getter(bridge, "getOwnerPubkey", serde_json::json!({}))
+        .await?;
+    let owner = output["value0"]
+        .as_str()
+        .and_then(|v| v.parse::<alloy::primitives::U256>().ok())
+        .ok_or_else(|| anyhow::anyhow!("invalid eccBridge.getOwnerPubkey response"))?
+        .to_be_bytes::<32>();
+    anyhow::ensure!(
+        owner != sender,
+        "AN_KEYS_PATH is the eccBridge owner key; use an unprivileged sender"
+    );
+    Ok(owner)
 }
 
 async fn ensure_supported_rpc_chain(
@@ -897,6 +925,7 @@ async fn live_paid_path<C: IAckiNacki + 'static>(
     client: Arc<C>,
     an_cfg: &AnConfig,
     max_sends_per_day: u32,
+    owner: [u8; 32],
 ) -> anyhow::Result<PaidPath> {
     let (reader, io) = build_paid_path(client, an_cfg)?;
     let wallet = match io {
@@ -909,6 +938,10 @@ async fn live_paid_path<C: IAckiNacki + 'static>(
             None
         },
         Some(io) => {
+            anyhow::ensure!(
+                !io.public_key().eq_ignore_ascii_case(&hex::encode(owner)),
+                "the wallet custodian is the eccBridge owner; use a separate key"
+            );
             io.check_wallet().await?;
             info!(
                 wallet = %io.wallet(),
@@ -1037,8 +1070,14 @@ async fn run_daemon(
                 "GraphQL uses HTTP on loopback or dev; use HTTPS in production",
             );
         }
-        let tvm = live_client(&an_cfg)?;
-        let paid = live_paid_path(tvm.clone(), &an_cfg, wallet_max_sends_per_day).await?;
+        let (tvm, sender) = live_client(&an_cfg)?;
+        let owner = check_daemon_sender(
+            tvm.as_ref(),
+            &an_cfg.token_bridge_address()?.to_string(),
+            sender,
+        )
+        .await?;
+        let paid = live_paid_path(tvm.clone(), &an_cfg, wallet_max_sends_per_day, owner).await?;
         let submit_cfg = an_cfg.to_submit_config();
         let submitter =
             AnInterfaceSubmitter::new(tvm, submit_cfg).with_voucher_check(bridge_abi())?;
@@ -1746,6 +1785,28 @@ mod tests {
         assert!(!err.contains(&secret), "{err}");
     }
 
+    #[tokio::test]
+    async fn daemon_rejects_bridge_owner_and_unreadable_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = live_config(&wallet_args(daemon(&[]).unwrap()));
+        cfg.keys_path = keys_file(dir.path()).display().to_string();
+        let public = &read_keys(&cfg.keys_path, "test").unwrap().public;
+        let (_, sender) = live_client(&cfg).unwrap();
+        let client = MockAckiNacki::new();
+        let bridge = cfg.token_bridge_address().unwrap().to_string();
+        assert!(check_daemon_sender(&client, &bridge, sender).await.is_err());
+        client.set_getter_response(serde_json::json!({"value0":format!("0x{public}")}));
+        let err = check_daemon_sender(&client, &bridge, sender)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("eccBridge owner"));
+        client.set_getter_response(serde_json::json!({"value0":"42"}));
+        assert_eq!(
+            check_daemon_sender(&client, &bridge, sender).await.unwrap()[31],
+            42
+        );
+    }
+
     fn keys_file(dir: &Path) -> PathBuf {
         let ctx = deposit_relayer_daemon::voucher::offline_context().unwrap();
         let keys = tvm_client::crypto::generate_random_sign_keys(ctx).unwrap();
@@ -1971,7 +2032,7 @@ mod tests {
 
         let none = wallet_args(daemon(&[]).unwrap());
         let client = Arc::new(RecordingClient::default());
-        let paid = live_paid_path(client.clone(), &live_config(&none), 20)
+        let paid = live_paid_path(client.clone(), &live_config(&none), 20, [1; 32])
             .await
             .unwrap();
         assert!(paid.wallet.is_none());
@@ -2079,7 +2140,16 @@ mod tests {
             code_hash: None,
             data: None,
         });
-        let err = live_paid_path(client, &an_cfg, 0)
+        let owner = hex::decode(&read_keys(keys.to_str().unwrap(), "test").unwrap().public)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let err = live_paid_path(client.clone(), &an_cfg, 0, owner)
+            .await
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("eccBridge owner"));
+        let err = live_paid_path(client, &an_cfg, 0, [1; 32])
             .await
             .err()
             .unwrap()

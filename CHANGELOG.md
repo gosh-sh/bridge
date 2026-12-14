@@ -23,6 +23,12 @@ assigns it when the release is tagged.
 
 ### Breaking Changes
 
+- `eth-lc-relayer` moves `set-committee`, `set-gloas-fork-slot`, `re-anchor-checkpoint` and `flip-owner` to `bridge-owner` on the owner's machine. Drop `--state-dir` from owner commands and use `--an-bridge-keys-path` for a separate bridge owner on `flip-owner`.
+- Remove `--owner-hop`, `--flip-owner` and `--no-flip-owner` from `eth-lc-relayer daemon`. Replace `keys/an-owner.keys.json` with a fresh `keys/lc-sender.keys.json` in Compose. The daemon refuses either owner's key and waits for rotation at a missed boundary.
+- For the optional Compose `cli` service, create `$BRIDGE_OPT/cli/keys/` and move CLI user keys there to keep using `/run/keys`.
+- Shellnet shadow `deploy-contract.sh` now requires `--keys` on the owner's machine.
+- `relayer daemon-live` and Docker preflight reject current and pending bridge owners. Fund distinct senders, update `RELAYER_PRIVATE_KEY`, set Compose `BUNDLE_SENDER_ADDRESS` to `RELAYER_ADDRESS` and rotate exposed owner keys ([migration](docker/README.md#moving-owner-keys-off-existing-hosts)).
+
 - `eccBridge` 1.22.0 (code hash `2715643a…`) trusts an EVM bridge address under one chain only:
   `setTrustedL1Bridge(chainId, l1Bridge, true)` exits with 228 while `l1Bridge` is trusted under
   another `chainId`. Deploy EVM bridges on different chains at different addresses, trust each

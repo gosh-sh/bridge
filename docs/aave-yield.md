@@ -65,8 +65,7 @@ fork, with a bridge it deploys there. The web form deposits on Ethereum Sepolia 
 ### Deploy inputs that cannot be changed later
 
 The anchors, the withdraw fields and `predecessor` are fixed at deploy, so deploy the bridge the
-way its relayer will need it. The owner is not: `transferOwnership` / `acceptOwnership` move it,
-but preflight checks it, so deploy from the account below. The Docker Compose kit runs
+way its relayer will need it. Ownership can change after deployment. The Docker Compose kit runs
 `relayer daemon-live` (`docker/relayer/container-entrypoint.sh`), and
 `docker/relayer/preflight.sh` refuses a bridge that does not match its `daemon-live.env`
 (template `docker/env/daemon-live.env.example`). The kit runs
@@ -78,9 +77,11 @@ anchor level 2 only, so deploy with the output of `compute_bridge_anchors --leve
 at the seed from GraphQL, so its endpoint must be gql-server 1.5.0 or later serving
 `blockchain.latestBkSet`, and the seed must be at or above L3\*
 ([relayer runbook §3.1](../crates/bridge-relayer-daemon/docs/live_relayer_bridge_runbook.md#31-pick-the-seed)).
-Set `PRIVATE_KEY` to the key of the kit's `RELAYER_ADDRESS`:
-the deploying account becomes the owner, and preflight requires the owner to be
-`RELAYER_ADDRESS`. Its `daemon-live.env` then needs:
+Set `PRIVATE_KEY` on the owner's machine to the owner's deployment key. If a separate deployer
+signs, complete `transferOwnership(newOwner)` and `acceptOwnership()` immediately.
+Check `yieldRecipient()` separately because ownership transfer leaves it unchanged.
+Use a dedicated funded EOA for `RELAYER_ADDRESS` and `RELAYER_PRIVATE_KEY`. Both
+`daemon-live` and preflight reject the bridge owner. Set these other values in `daemon-live.env`.
 
 * `BRIDGE_ADDRESS`.
 * `RPC_URL`, and `RPC_FAILOVER_URLS` if set: Arbitrum Sepolia endpoints, and

@@ -3,6 +3,7 @@
 > **Verified against `bfbd83d4` and the component documentation update in `8a88fd9c`,**
 > with bridge-audit#163 updates for committee expiry, trusted checkpoint recovery and ancestry
 > provenance. The NACKL/ERC-20 connections and voucher release from PR #189 are retained.
+> Owner operations and key checks reflect BRI-212 against `4a124d20`.
 > Changed light-client and relayer connections cite stable symbols; other references retain
 > the baseline commit's line numbers.
 
@@ -71,8 +72,10 @@ Paths are relative to the repository root.
 | `eth-lc-relayer arbitrum-anchors` | `ArbitrumBlockVerifier` | `proveBlock` | `crates/eth-light-client-relayer/src/arbitrum.rs:1576` |
 | `eth-lc-relayer arbitrum-anchors` | `EthBeaconLightClient` | `submitAncestry` | `crates/eth-light-client-relayer/src/arbitrum.rs:1612` |
 | `eth-lc-relayer arbitrum-anchors` | Block Manager | `REST /v2/account`, `/v2/messages`: `getL2Verifier`, `getConfig`, `getLightClient`, `isAcceptedBlockHash`, light-client `getHead`, `proveBlock`, `submitAncestry` | `crates/eth-light-client-relayer/src/arbitrum.rs:1445`, `:1468`, `:1527`, `:1556`, `:1589`, `:1576`, `:1612`; through `crates/acki-nacki-interface/src/tvm_client.rs:117` (`get_account`), `:141` (`process_message`) |
-| `eth-lc-relayer daemon` | `EthBeaconLightClient` | `submitUpdate`, `submitRotate`, `submitAncestry`, `rePushAnchor`; operator `re-anchor-checkpoint` calls `reAnchorCheckpoint` | `crates/eth-light-client-relayer/src/submitter.rs`: `submit_update`, `submit_rotate`, `submit_ancestry`, `re_push_anchor`, `re_anchor_checkpoint` |
-| `eth-lc-relayer daemon` | Block Manager | `REST /v2/account`, `/v2/messages`: light-client `getConfig`, `getGloasForkSlot`, `getCommitteeState`, `getTrustState`, `getHead`, `isProvenExecutionBlockHash`; bridge `getLightClient`, `isOwnerAnchorsEnabled`; and the calls above | `crates/eth-light-client-relayer/src/submitter.rs`: `get_trust_state`, `get_committee_state`, `get_head_finalized_slot`, `call_on`; transport: `crates/acki-nacki-interface/src/tvm_client.rs` |
+| `eth-lc-relayer daemon` | `EthBeaconLightClient` | `submitUpdate`, `submitRotate`, `submitAncestry`, `rePushAnchor` | `crates/eth-light-client-relayer/src/submitter.rs`: `submit_update`, `submit_rotate`, `submit_ancestry`, `re_push_anchor` |
+| `bridge-owner` on a separate machine | `EthBeaconLightClient`, `eccBridge` | `setCommitteeCommitment`, `setGloasForkSlot`, `reAnchorCheckpoint`, `disableOwnerRotation` on the light client and `disableOwnerAnchorsOn` on the bridge | `crates/eth-light-client-relayer/src/bin/bridge-owner.rs` in `run` and `Owner::flip_owner` |
+| `relayer daemon-live` | `AckiNackiBridge` | `owner()` at startup, refusing the owner as sender | `crates/bridge-relayer-daemon/src/bin/relayer.rs` in `check_bundle_sender` |
+| `eth-lc-relayer daemon` | Block Manager | `REST /v2/account`, `/v2/messages`: light-client `getConfig`, `getGloasForkSlot`, `getCommitteeState`, `getTrustState`, `getHead`, `isProvenExecutionBlockHash`; bridge `getOwnerPubkey`, `isAcceptedBlockHash`; and the calls above | `crates/eth-light-client-relayer/src/submitter.rs`: `check_sender`, `get_trust_state`, `get_committee_state`, `get_head_finalized_slot`, `call_on`; transport: `crates/acki-nacki-interface/src/tvm_client.rs` |
 | `eth-lc-relayer daemon` | `eth-light-client-prover` | process: step (`export_step_vk_blob`); the rotate in three stages, `export_shard_snark`, `export_step_snark`, `rotate_tree_n8` | `crates/eth-light-client-relayer/src/prover.rs:207`; `crates/eth-light-client-relayer/src/rotate.rs:537`, `:543`, `:550` |
 | `AckiNackiBridge` | verifiers | `verify*` | `verifyBlock`: `contracts/ethereum/src/AckiNackiBridge.sol:1324`, `:1332`, `:1344`; `applyBkSetUpdate`: `:1476`, `:1484`; `withdrawByProof`: `:1913` |
 | `AckiNackiBridge` | USDC | `approve` | `contracts/ethereum/src/AckiNackiBridge.sol:2425` (the AAVE pool), `:2207` (the successor bridge) |
@@ -125,6 +128,7 @@ container layout is in [`docker/README.md`](../docker/README.md).
   is drawn, with one exception: `eth-lc-relayer daemon` keeps a rotate in `<work-dir>/rotate-<P>/`,
   one directory per stage, until the contract has the rotate, so a restart proves only the stage
   that had not finished.
+- `bridge-owner` runs on a separate machine and uses no daemon state directory.
 - One `relayer` executable runs two processes, the `daemon-live` and `daemon-withdraw-live`
   commands, each with its own state directory. One `eth-lc-relayer` executable runs two processes,
   the `daemon` and `arbitrum-anchors` commands.

@@ -2461,6 +2461,33 @@ fn build_policy_from(backoff: &BackoffConfig) -> bridge_prover_lib::bk_set_histo
     }
 }
 
+async fn check_bundle_sender<P: Provider + Clone>(
+    bridge: &EthBridgeClient<P>,
+    sender: Address,
+) -> anyhow::Result<()> {
+    let owner = bridge
+        .contract()
+        .owner()
+        .call()
+        .await
+        .map_err(|e| anyhow::anyhow!("daemon-live: cannot read bridge owner: {e}"))?;
+    anyhow::ensure!(
+        owner != sender,
+        "daemon-live: sender {sender} is the bridge owner; use a dedicated relayer EOA"
+    );
+    let pending = bridge
+        .contract()
+        .pendingOwner()
+        .call()
+        .await
+        .map_err(|e| anyhow::anyhow!("daemon-live: cannot read pending bridge owner: {e}"))?;
+    anyhow::ensure!(
+        pending != sender,
+        "daemon-live: sender {sender} is the pending bridge owner; use a dedicated relayer EOA"
+    );
+    Ok(())
+}
+
 // Daemon wiring handler: the args mirror distinct CLI flags, so grouping them
 // into a struct would only add indirection.
 #[allow(clippy::too_many_arguments)]
@@ -2541,7 +2568,9 @@ async fn run_daemon_live(
     );
     let bridge_probe = {
         let (provider, sender) = wallet_provider(&rpc_url, &private_key).await?;
-        EthBridgeClient::new(bridge_address, provider).with_sender(sender)
+        let bridge = EthBridgeClient::new(bridge_address, provider).with_sender(sender);
+        check_bundle_sender(&bridge, sender).await?;
+        bridge
     };
     let chain_full = bridge_probe
         .read_full_state()
@@ -3507,6 +3536,37 @@ mod daemon_live_startup_tests {
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn bundles_require_a_known_owner_distinct_from_the_signer() {
+        use alloy::{providers::ProviderBuilder, transports::mock::Asserter};
+        let rpc = Asserter::new();
+        let provider = ProviderBuilder::new().connect_mocked_client(rpc.clone());
+        let bridge = EthBridgeClient::new(Address::repeat_byte(3), provider);
+        let owner = Address::repeat_byte(1);
+        let sender = Address::repeat_byte(2);
+        rpc.push_success(&owner.into_word());
+        assert!(check_bundle_sender(&bridge, owner)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("is the bridge owner"));
+        rpc.push_success(&owner.into_word());
+        rpc.push_success(&sender.into_word());
+        assert!(check_bundle_sender(&bridge, sender)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("pending bridge owner"));
+        rpc.push_success(&owner.into_word());
+        rpc.push_success(&Address::ZERO.into_word());
+        check_bundle_sender(&bridge, sender).await.unwrap();
+        rpc.push_success(&owner.into_word());
+        rpc.push_failure_msg("unavailable");
+        assert!(check_bundle_sender(&bridge, sender).await.is_err());
+        rpc.push_failure_msg("unavailable");
+        assert!(check_bundle_sender(&bridge, sender).await.is_err());
+    }
 
     #[test]
     fn daemon_live_has_no_bk_set_config_flag() {

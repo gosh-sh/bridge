@@ -256,15 +256,10 @@ curl -s "$GQL" -H 'Content-Type: application/json' \
 
 ### 3.3 Deploy
 
-```bash
-set -a; source L2_config/env; set +a          # your key (.env) and endpoints
-CONFIRM_NEW_BRIDGE_DEPLOY=DEPLOY_NEW_CONTRACTS LEVEL=2 \
-PRIVATE_KEY="$RELAYER_PRIVATE_KEY" \
-WITHDRAW_ACC_FR=<AN bridge account field element> \
-PREDECESSOR_BRIDGE=<the Sepolia bridge whose treasury this one takes over, or the zero address> \
-BRIDGE_SEED_SEQNO="$S" \
-  ./scripts/deploy_bridge_bundle.sh 2>&1 | tee "logs/deploy_L2_$(date -u +%Y%m%dT%H%M%SZ).log"
-```
+Deploy off the relayer host with the owner's `PRIVATE_KEY` following the
+[deployment instructions](../../../docs/aave-yield.md#deploy-inputs-that-cannot-be-changed-later).
+If a separate deployer signs, complete `transferOwnership` and `acceptOwnership` immediately.
+Verify that `owner()` and `pendingOwner()` both differ from the funded `daemon-live` EOA. The daemon refuses either key.
 
 - `PREDECESSOR_BRIDGE` has no default in this script. Name the Sepolia bridge
   for the same `WITHDRAW_ACC_FR` whose treasury this one should take over with

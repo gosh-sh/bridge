@@ -540,6 +540,9 @@ mod sol_bindings {
         #[sol(rpc)]
         #[allow(missing_docs)]
         contract AckiNackiBridge {
+            function owner() external view returns (address);
+            function pendingOwner() external view returns (address);
+
             function verifyBlock(
                 uint8 finType,
                 bytes calldata attestationProof,

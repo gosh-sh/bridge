@@ -201,7 +201,7 @@ Per-deploy addresses (`BRIDGE_ADDRESS`, the four aggregator verifiers,
 `prev_max_level_layer_hash`) rotate on every redeploy — read them from
 `crates/bridge-prover-libraries/L{1,2}_config/env` (rewritten by
 `scripts/deploy_bridge_bundle.sh` on each deploy), not from this doc.
-Deployer / relayer / owner wallet is a Sepolia EOA of your own, its key in
+The relayer uses its own non-owner Sepolia EOA. Store its key in
 the untracked `crates/bridge-prover-libraries/.env` as `RELAYER_PRIVATE_KEY`
 ([`shellnet.common`](../../bridge-prover-libraries/shellnet.common) carries no
 key; see how to fund a wallet and deploy in
@@ -326,18 +326,10 @@ only useful for a freshness sanity-check before triggering the script.
 
 ### Step 1 — Deploy the bridge
 
-Delegate to the automated wrapper — it derives anchors against fresh
-chain head, deploys the 6-bridge contract bundle in Ethereum, extracts `BRIDGE_ADDRESS`,
-and rewrites `L1_config/env`:
-
-```bash
-cd crates/bridge-prover-libraries
-set -a && source shellnet.common && set +a
-CONFIRM_NEW_BRIDGE_DEPLOY=DEPLOY_NEW_CONTRACTS PRIVATE_KEY=$RELAYER_PRIVATE_KEY LEVEL=1 \
-WITHDRAW_ACC_FR=<AN bridge account field element> \
-PREDECESSOR_BRIDGE=<the bridge whose treasury this one takes over, or 0x0000000000000000000000000000000000000000> \
-  ./scripts/deploy_bridge_bundle.sh
-```
+Deploy off the relayer host with the owner's `PRIVATE_KEY` following the
+[deployment instructions](../../../docs/aave-yield.md#deploy-inputs-that-cannot-be-changed-later).
+If a separate deployer signs, complete `transferOwnership` and `acceptOwnership` immediately.
+Verify that `owner()` differs from the funded `daemon-live` EOA. The daemon refuses the owner key.
 
 Then bind the new bridge on Acki Nacki: the owner of `eccBridge` calls
 `setTrustedL1Bridge(<chain id>, <new bridge>, true)` and
@@ -371,7 +363,7 @@ cast call $BRIDGE 'usdc()(address)' --rpc-url $RPC
 # expect: 0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238
 
 export USDC=0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238         # Circle canonical Sepolia USDC
-export WALLET=$(cast wallet address --private-key "$RELAYER_PRIVATE_KEY")   # relayer/deployer: your own EOA
+export WALLET=$(cast wallet address --private-key "$RELAYER_PRIVATE_KEY")   # dedicated sender EOA
 export AMOUNT=1000000                                          # 1.000000 USDC (6 decimals)
 : "${AN_RECIPIENT:?set AN_RECIPIENT to a 0x-prefixed 32-byte AN account ID you control}"
 
@@ -875,32 +867,8 @@ same proof against the warm cache.
 **Symptom.** `test_deploy_and_withdraw_only.py` fails during
 `mintAndSend` step with `exit_code=209` (or similar TVM signature error).
 
-**Root cause pattern.** Bundled `python/contracts/USDCBridge.shellnet.keys.json`
-public key ≠ on-chain `getOwnerPubkey`. 
-
-**Check + fix.**
-
-```bash
-cd crates/bridge-prover-libraries
-
-# 1. Compare local key vs on-chain
-LOCAL_PUB=$(jq -r '.public' python/contracts/USDCBridge.shellnet.keys.json)
-# On-chain (via tvm-cli or GQL — see python/helper for helpers)
-python3 -c "
-from python.helper.tonos_helper import get_owner_pubkey  # actual util path
-print(get_owner_pubkey(
-  address='0:<USDCBridge_addr>',
-  gql='https://shellnet.ackinacki.org/graphql',
-))"
-
-# 2. If they differ, overlay from acki-nacki config
-cp ../../../acki-nacki/config/USDCBridge.keys.json \
-   python/contracts/USDCBridge.shellnet.keys.json
-```
-
-If neither key matches — the shellnet operator rotated USDCBridge
-ownership. Ask Sehor for the current keypair. This is not a bridge bug;
-the USDCBridge is external state.
+Have the shellnet owner compare the signing public key with `eccBridge.getOwnerPubkey()`
+on the owner's machine and run the test mint there. Keep the owner key off relayer hosts.
 
 ---
 
@@ -1265,9 +1233,7 @@ crates/bridge-prover-libraries/
 ├── proofs/
 │   └── proof_event_<seq>.json       ← aggregated SHPLONK calldata + PI (env-gated by --prover-out-dir)
 ├── python/
-│   ├── test_deploy_and_withdraw_only.py    ← AN-side burn orchestrator (only external step)
-│   └── contracts/
-│       └── USDCBridge.shellnet.keys.json   ← USDCBridge owner keypair (must match live chain)
+│   └── test_deploy_and_withdraw_only.py    ← run owner steps on the owner's machine
 └── logs/
     └── withdraw_<label>_<ts>.log    ← `relayer withdraw-e2e` stdout+stderr
 ```
@@ -1277,8 +1243,7 @@ crates/bridge-prover-libraries/
 - `work_dir/`, `proofs/` — safe to prune between demos. Proof
   regeneration is deterministic; only cost is CPU (~3 min per proof with
   warm cache on the CI prover host).
-- `python/contracts/USDCBridge.shellnet.keys.json` — **NEVER** commit
-  changes upstream; keys are shellnet-operator state, not repo state.
+- Keep shellnet owner keys on the owner's machine and out of the checkout.
 
 
 

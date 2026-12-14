@@ -2,8 +2,7 @@
 # deposit-relayer daemon: finalizes the run's deposits. `deposit send` (cli-deposit.sh) only
 # makes them; `deposit proof` (cli-deposit-proof.sh) proves them again once this has finalized.
 # Runs from the deposit-relayer image, so its binary is the image's. Input, line 1: a tvm keys
-# JSON that signs finalizeDeposit sent as an external message (the bridge owner's, the sender
-# being the bridge account, as on the stand). With WALLET set (dapp::account), line 2 is the keys
+# JSON for an unprivileged external finalizeDeposit sender. With WALLET set (dapp::account), line 2 is the keys
 # JSON of that wallet, an UpdateCustodianMultisigWallet_v2 of one custodian: the daemon finalizes
 # from it a deposit whose receipt check an external message cannot pay for. Keys never travel as
 # a job argument. Runs until the runner stops the run.

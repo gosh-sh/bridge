@@ -83,7 +83,7 @@ RUN_SECS = 2 * 3600         # how long a run may take, for the committee-period 
 # checked again at the end of test_13, before the run spends anything on Arbitrum Sepolia.
 REST_SECS = 105 * 60
 # What eth-lc-relayer logs once Sepolia's committee period has moved on: with no rotate proof and no
-# owner hop in the e2e, its light client cannot follow, and no later Sepolia block is accepted.
+# manual committee update in the e2e, its light client cannot follow, and no later Sepolia block is accepted.
 PERIOD_ENDED = "committee period advanced"
 # The local network's GraphQL behind nginx0, on this runner's end of the tunnels fixture.
 GRAPHQL = "http://127.0.0.1:18080/graphql"
@@ -362,12 +362,14 @@ def owner_keys():
         return f.read().replace("\n", "")
 
 
-def test_30_sender_keys_funded(run, arb, deployer):
+def test_30_sender_keys_funded(run, arb, deployer, ctx):
     """daemon-live has gas of its own for verifyBlock, daemon-withdraw-live for withdrawByProof:
     two keys, so neither shares the other's nonce."""
     run.job("fund", stdin=deployer.key)
     run.finish("fund", 600)
     f = kv(run.get("fund.env"))
+    owner = arb.call(ctx["bridge"], "owner()")
+    assert len({owner, int(f["RELAYER_ADDRESS"], 16), int(f["WITHDRAW_ADDRESS"], 16)}) == 3
     for role in ("RELAYER", "WITHDRAW"):
         assert arb.eth(f[f"{role}_ADDRESS"]) > 0, f"{role.lower()} {f[f'{role}_ADDRESS']} has no ETH"
 
@@ -382,20 +384,24 @@ def test_30a_operator_wallet_deployed(an, ctx):
                wallet_balance=int(got["WALLET_BALANCE"]))
 
 
-def test_31_deposit_services_started(run, ctx, deployer):
+def test_31_deposit_services_started(run, ctx, deployer, an):
     """daemon-live, eth-lc-relayer arbitrum-anchors and deposit-relayer daemon start from their
     images and say so in their logs. arbitrum-anchors has to run before the deposit: it takes
     the slot proofs when the deposit's batch lands, a minute or two after the deposit. The
     deposit relayer finalizes the deposits, with the operator's wallet at hand: it checks the
     wallet before its first tick and exits if the check fails. Beside daemon-live,
     daemon-withdraw-live pays out every burn that names the run's bridge."""
-    run.job("relayer", stdin=deployer.key)
+    # Match fund.sh without handing the deployer's key to either daemon.
+    raw = bytes.fromhex(deployer.key.removeprefix("0x").removeprefix("0X"))
+    run.job("relayer", stdin="\n".join("0x" + keccak256(raw + role).hex() for role in (b"relayer", b"withdraw")))
+    ctx["sender_keys"] = an.cat(an("sender-keys")["SENDER_KEYS"]).replace("\n", "")
+    assert json.loads(ctx["sender_keys"])["public"] != json.loads(owner_keys())["public"]
     # The ARB_RPC secret, when set, follows the keys on the job's stdin: ci-entry logs every
     # command line, so a secret never travels as a job argument.
     anchors_rpc = os.environ.get("ANCHORS_ARB_RPC", "")
-    run.job("anchors", stdin=owner_keys() + ("\n" + anchors_rpc if anchors_rpc else ""))
-    # Two lines of input: the owner's keys for an external finalizeDeposit, then the wallet's.
-    run.job("deposit-relayer", stdin=owner_keys() + "\n" + ctx["wallet_keys"], WALLET=ctx["wallet"])
+    run.job("anchors", stdin=ctx["sender_keys"] + ("\n" + anchors_rpc if anchors_rpc else ""))
+    # Two lines of input: the sender keys for an external finalizeDeposit, then the wallet's.
+    run.job("deposit-relayer", stdin=ctx["sender_keys"] + "\n" + ctx["wallet_keys"], WALLET=ctx["wallet"])
     # The texts relayer.rs logs at startup (`startup: bridge bundleStride matches`,
     # `daemon-live starting`); its later proving output pushes them out of a log tail fast.
     wait_for("daemon-live reads the bridge's bundle stride", lambda: "bundleStride matches" in run.log("relayer"),
@@ -692,12 +698,13 @@ def test_51_light_client_proof_started(run):
 
 
 def test_52_light_client_deployed(an, ctx):
-    """The bridge deploys EthBeaconLightClient for Sepolia, owned by the bridge owner's key, with
-    no committee yet."""
+    """The bridge deploys EthBeaconLightClient for Sepolia with a separate owner and no committee yet."""
     got = an("lightclient")
     assert "::" in got.get("LC", ""), f"getLightClient({SEPOLIA_CHAIN}) names no light client: {got}"
     assert int(got["LC_L1"]) == SEPOLIA_CHAIN, got
-    assert int(got["LC_OWNER"], 16) == int(got["OWNER_PUBKEY"], 16), got
+    ctx["lc_keys"] = an.cat(got["LC_KEYS"]).replace("\n", "")
+    assert int(got["LC_OWNER"], 16) == int(json.loads(ctx["lc_keys"])["public"], 16), got
+    assert len({json.loads(keys)["public"] for keys in (ctx["lc_keys"], ctx["sender_keys"], owner_keys())}) == 3
     assert an("lc", got["LC"]).get("LC_COMMITTEE") == "0x" + "0" * 64, "the light client has a committee already"
     ctx["lc"] = got["LC"]
 
@@ -707,31 +714,34 @@ def test_53_light_client_committee_set_once(run, an, ctx):
     run.finish("lc-prove", LC_PROOF_SECS)
     proved = kv(run.get("lc.env"))
     assert int(proved["LC_COMMITMENT"], 16) != 0, proved
-    run.job("lc-bootstrap", stdin=owner_keys(), LC=ctx["lc"])
+    run.job("lc-bootstrap", stdin=ctx["lc_keys"], LC=ctx["lc"])
     run.finish("lc-bootstrap", 900)
-    got = an("lc", ctx["lc"])
-    assert int(got["LC_COMMITTEE"], 16) == int(proved["LC_COMMITMENT"], 16), (got, proved)
+    committee = Attempts(lambda: an("lc", ctx["lc"]),
+                         lambda state: state if int(state["LC_COMMITTEE"], 16) == int(proved["LC_COMMITMENT"], 16)
+                         else None)
+    got = wait_for("the light client records the proven committee", committee, 120, interval=3,
+                   log=lambda: committee.last)
     assert int(got["LC_PERIOD"]) == int(proved["LC_PERIOD"]), (got, proved)
     assert got["LC_GLOAS_SET"] == "true" and int(got["LC_GLOAS_SLOT"]) == 11296768, got
     print(f"  committee of period {got['LC_PERIOD']}: {got['LC_COMMITTEE']}")
     ctx["lc_period"] = int(got["LC_PERIOD"])
 
 
-def test_54_owner_cannot_accept_blocks_or_change_the_committee(an, ctx):
+def test_54_owner_cannot_accept_blocks_or_change_the_committee(run, an, ctx):
     """From here on no block is accepted by hand: the owner's anchors are off for Sepolia (the
-    flip in lc-bootstrap) and for Arbitrum Sepolia, and the light client's owner rotation is off."""
+    flip in lc-flip) and for Arbitrum Sepolia, and the light client's owner rotation is off."""
+    run.job("lc-flip", stdin=ctx["lc_keys"] + "\n" + owner_keys(), LC=ctx["lc"])
+    run.finish("lc-flip", 900)
     assert an("disable-owner-anchors", ARB_CHAIN).get("OWNER_ANCHORS") == "false", \
         f"isOwnerAnchorsEnabled({ARB_CHAIN}) is still true after disableOwnerAnchorsOn"
-    assert an("owner-anchors", SEPOLIA_CHAIN).get("OWNER_ANCHORS") == "false", \
-        f"isOwnerAnchorsEnabled({SEPOLIA_CHAIN}) is still true after flip-owner"
-    assert an("lc", ctx["lc"]).get("LC_OWNER_ROTATION") == "false", "the light client's owner rotation is on"
+    wait_for("Sepolia owner anchors and rotation are disabled",
+             lambda: an("owner-anchors", SEPOLIA_CHAIN).get("OWNER_ANCHORS") == "false"
+             and an("lc", ctx["lc"]).get("LC_OWNER_ROTATION") == "false", 120, interval=3)
 
 
 def test_55_light_client_relayer_started(run, an, ctx):
     """eth-lc-relayer starts, and the light client accepts its first Sepolia checkpoint."""
-    # Any key signs submitUpdate, submitAncestry and proveBlock (they are permissionless); the
-    # owner's is at hand in the config, and after test_54 it can no longer accept anything.
-    run.job("lc-relayer", stdin=owner_keys(), LC=ctx["lc"])
+    run.job("lc-relayer", stdin=ctx["sender_keys"], LC=ctx["lc"])
     wait_for("eth-lc-relayer gets its first checkpoint accepted",
              lambda: "submitUpdate accepted" in run.log("lc-relayer"), LC_PROOF_SECS, log=lambda: run.log("lc-relayer"))
     got = an("lc", ctx["lc"])

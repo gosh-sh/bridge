@@ -73,6 +73,7 @@ mod tests {
         let bridge = function_names(BRIDGE_ABI_JSON);
         for f in [
             "getLightClient",
+            "getOwnerPubkey",
             "isOwnerAnchorsEnabled",
             "disableOwnerAnchorsOn",
             "getL2Verifier",

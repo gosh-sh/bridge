@@ -319,8 +319,8 @@ than 393 168 blocks past N.
 4. Check `getL2Verifier(l2ChainId)` on the bridge, which returns the address
    and the parent chain, and `getConfig()` on the verifier.
 5. When the verifier is admitting blocks, turn the owner writer off for the
-   parent chain (`disableOwnerAnchorsOn(parentChainId)`, or the light client
-   relayer's flip), then `disableOwnerAnchorsOn(l2ChainId)` for the Arbitrum
+   parent chain (`disableOwnerAnchorsOn(parentChainId)`, or
+   `bridge-owner flip-owner`), then `disableOwnerAnchorsOn(l2ChainId)` for the Arbitrum
    chain. In the other order the second call throws
    `ERR_PARENT_OWNER_ANCHORS_ENABLED` (240). On a closed Arbitrum chain,
    `deployL2Verifier` throws 240 too for a parent chain the owner still

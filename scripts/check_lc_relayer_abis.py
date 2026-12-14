@@ -60,6 +60,7 @@ BUILT_IN = [
         REPO / "contracts/an/0.80.1_compiled/exchange/eccBridge.abi.json",
         [
             "getLightClient",
+            "getOwnerPubkey",
             "isOwnerAnchorsEnabled",
             "disableOwnerAnchorsOn",
             "getL2Verifier",

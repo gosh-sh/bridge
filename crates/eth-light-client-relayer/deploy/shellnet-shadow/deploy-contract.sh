@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Deploy a fresh EthBeaconLightClient to shellnet (self-rooted: dapp_id ==
+# Run on the owner machine. Deploy a fresh EthBeaconLightClient to shellnet (self-rooted: dapp_id ==
 # account_id) with the committee UNSET (commitment 0 / period 0).
 #
-#   deploy-contract.sh [--keys <owner.keys.json>] [--l1-chain-id 11155111] [--fund <nano>]
+#   deploy-contract.sh --keys <owner.keys.json> [--l1-chain-id 11155111] [--fund <nano>]
 #
 # Owner keys are generated when the file does not exist. The committee is set
-# afterwards from the first proven bundle (`eth-lc-relayer set-committee`),
+# afterwards from the first proven bundle (`bridge-owner set-committee`),
 # which is the weak-subjectivity anchor of this deployment.
 #
 # Prints AN_LIGHT_CLIENT / AN_SENDER for the env file.
@@ -14,7 +14,7 @@
 source "$(dirname "$0")/lib.sh"
 need python3
 
-KEYS="$CFG/eth-lc-owner.keys.json"
+KEYS=
 L1_CHAIN_ID=11155111
 FUND=10000000000000
 while [[ $# -gt 0 ]]; do
@@ -26,6 +26,8 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+[[ -n "$KEYS" ]] || die "pass --keys with the owner key path on the owner machine"
+[[ "$KEYS" == /* ]] || KEYS="$PWD/$KEYS"
 TVC="$ROOT/contracts/EthBeaconLightClient.tvc"
 ABI="$ROOT/contracts/EthBeaconLightClient.abi.json"
 [[ -f "$TVC" && -f "$ABI" ]] || die "compile first: compile-contract.sh"
@@ -84,12 +86,12 @@ tvm_json runx --abi "$ABI" --addr "$DAPP_ADDR" -m getVersion
 tvm_json runx --abi "$ABI" --addr "$DAPP_ADDR" -m getConfig
 tvm_json runx --abi "$ABI" --addr "$DAPP_ADDR" -m getCommitteeState
 log "pin the Gloas fork slot before prove-one / submit-one (256 until set)"
-echo "  eth-lc-relayer set-gloas-fork-slot --slot 11296768   # Sepolia"
+echo "  bridge-owner set-gloas-fork-slot --slot 11296768   # Sepolia"
 
 cat <<EOF
 
-# add to $ENV_FILE
+# On the daemon host generate a separate sender key and set these in $ENV_FILE
 AN_LIGHT_CLIENT=$DAPP_ADDR
 AN_SENDER=$DAPP_ADDR
-AN_KEYS_PATH=$KEYS
+# Keep AN_KEYS_PATH from env.example and generate the key on the daemon host.
 EOF

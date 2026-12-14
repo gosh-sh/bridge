@@ -63,21 +63,8 @@ pub struct RelayerConfig {
     /// background, during that committee's period, and send it with
     /// `submitRotate` ([`Relayer::with_rotate`]). Default **true**.
     /// `--no-rotate` / `enable_rotate = false`: a period jump returns
-    /// [`TickOutcome::RotateRequired`], or takes the owner hop.
+    /// [`TickOutcome::RotateRequired`].
     pub enable_rotate: bool,
-    /// After the first accepted `submitUpdate`, call `disableOwnerAnchors` +
-    /// `disableOwnerRotation` with the relayer keys (must be the owner
-    /// pubkey). Default **false**; `--flip-owner` opts in. While the light
-    /// client anchors only one checkpoint block per epoch and no L2, the flip
-    /// leaves every other deposit block without a writer.
-    pub flip_owner: bool,
-    /// On a period jump the contract did not get a rotate for, prove a step
-    /// of the new period and advance the committee with the owner key
-    /// (`setCommitteeCommitment`) instead of stopping at
-    /// [`TickOutcome::RotateRequired`]. With rotate on this is the fallback,
-    /// logged as an ERROR with the reason the rotate did not make it. The
-    /// contract refuses it after `disableOwnerRotation`. Default **false**.
-    pub owner_hop: bool,
     /// Call `submitAncestry` for the blocks between every two adjacent
     /// checkpoints, admitting every block. Default **false**. Checkpoints the
     /// daemon missed are closed with `submitAncestry` whatever this says.
@@ -101,8 +88,6 @@ impl RelayerConfig {
             state_path,
             poll_interval: Duration::from_secs(64),
             enable_rotate: true,
-            flip_owner: false,
-            owner_hop: false,
             submit_ancestry: false,
             parallel_proofs: 2,
             watch_interval: crate::watcher::WATCH_INTERVAL,
@@ -237,9 +222,6 @@ struct RotateWiring {
     /// Fetch the inputs again before the next attempt; a changed answer
     /// discards the stages proven from the old one.
     refetch: bool,
-    /// The contract refused an owner hop: the boundary waits for the rotate
-    /// instead.
-    hop_refused: bool,
 }
 
 /// A count that starts again at zero for another period.
@@ -269,10 +251,6 @@ impl PeriodCount {
         }
     }
 }
-
-/// `submitRotate` calls without a confirmation the owner hop waits for at
-/// the boundary. The proof itself is kept and sent again past them.
-const MAX_ROTATE_SENDS: u32 = 5;
 
 /// Failed rotates of one period before it is not started again.
 const MAX_ROTATE_FAILURES: u32 = 3;
@@ -367,7 +345,6 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
             failures: PeriodCount::default(),
             retry_at: None,
             refetch: false,
-            hop_refused: false,
         });
         self
     }
@@ -458,7 +435,8 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                 rotate.ready = None;
             }
             return Ok(TickOutcome::AnRejected {
-                reason: "light-client committee expired; owner re-anchor-checkpoint required"
+                reason: "light-client committee expired; bridge-owner re-anchor-checkpoint \
+                         required"
                     .into(),
             });
         }
@@ -518,7 +496,7 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                 finalized_slot: head,
             });
         };
-        // An owner hop or another relayer may have put it on chain already.
+        // An owner checkpoint or another relayer may have put it on chain already.
         if let Some(recorded) = self.state.last_finalized_slot {
             if update.finalized_slot <= recorded {
                 self.forget_step(update.finalized_slot)?;
@@ -553,7 +531,7 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                             reason: format!("getCommitteeState at the period boundary: {e}"),
                         });
                     },
-                    _ => return self.handle_period_jump(update, last_p, period).await,
+                    _ => return self.handle_period_jump(last_p, period),
                 }
             }
         }
@@ -570,92 +548,25 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
         lock(&self.taken).queue.len()
     }
 
-    async fn handle_period_jump(
+    fn handle_period_jump(
         &mut self,
-        update: FinalityUpdate,
         from_period: u64,
         to_period: u64,
     ) -> Result<TickOutcome, RelayerError> {
-        if !self.config.enable_rotate {
-            if self.config.owner_hop {
-                let mut update = update;
-                if let Err(outcome) = self.pin_gloas_fork_slot(&mut update).await {
-                    count_failure(Stage::Submit);
-                    return Ok(outcome);
-                }
-                return self.owner_hop(update, from_period, to_period).await;
-            }
-            count_failure(Stage::Rotate);
-            self.state.record_rotate_pending(to_period);
-            self.persist()?;
-            warn!(
-                from_period,
-                to_period,
-                "committee period advanced; rotate prove is off — owner setCommitteeCommitment or \
-                 prove rotate_tree_n8 on n14"
-            );
-            return Ok(TickOutcome::RotateRequired {
-                from_period,
-                to_period,
-            });
-        }
-        // A proof that went out and is not confirmed yet may still land; it
-        // gets its remaining sends before the owner hop.
-        if let Some(rotate) = self.rotate.as_ref() {
-            let sends = rotate.sends.of(from_period);
-            if self.config.owner_hop
-                && rotate
-                    .ready
-                    .as_ref()
-                    .is_some_and(|out| out.from_period == from_period)
-                && sends < MAX_ROTATE_SENDS
-            {
-                count_failure(Stage::Rotate);
-                return Ok(TickOutcome::AnPending {
-                    reason: format!(
-                        "the rotate proof from period {from_period} is unconfirmed after {sends} \
-                         of {MAX_ROTATE_SENDS} sends; the owner hop waits for the rest"
-                    ),
-                });
-            }
-        }
-        // The rotate is proven during the period it rotates from; reaching
-        // the boundary without it on chain means it did not make it in time.
-        let why = self.rotate_status(from_period);
-        let hop_refused = self.rotate.as_ref().is_some_and(|r| r.hop_refused);
-        if self.config.owner_hop && !hop_refused {
-            error!(
-                from_period,
-                to_period,
-                reason = %why,
-                "committee period advanced before a rotate was accepted; falling back to the owner \
-                 hop"
-            );
-            let mut update = update;
-            if let Err(outcome) = self.pin_gloas_fork_slot(&mut update).await {
-                count_failure(Stage::Submit);
-                return Ok(outcome);
-            }
-            let outcome = self.owner_hop(update, from_period, to_period).await?;
-            if let Some(period) = self
-                .state
-                .last_committee_period
-                .filter(|p| *p > from_period)
-            {
-                self.drop_rotate_before(period);
-            }
-            return Ok(outcome);
-        }
         count_failure(Stage::Rotate);
         self.state.record_rotate_pending(to_period);
         self.persist()?;
+        let reason = if self.config.enable_rotate {
+            self.rotate_status(from_period)
+        } else {
+            "automatic rotation disabled".to_owned()
+        };
         warn!(
             from_period,
             to_period,
-            reason = %why,
-            hop_refused,
-            "committee period advanced; waiting for the rotate proof (no --owner-hop, or the \
-             contract refused it)"
+            %reason,
+            "committee period advanced, waiting for submitRotate. With owner rotation enabled, \
+             the owner can run bridge-owner set-committee with a verified bundle"
         );
         Ok(TickOutcome::RotateRequired {
             from_period,
@@ -868,7 +779,7 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                 ))
             },
             Ok((_, false)) => Some(
-                "getGloasForkSlot is unset (exit 256); the rotate proof waits for owner \
+                "getGloasForkSlot is unset (exit 256); the rotate proof waits for bridge-owner \
                  set-gloas-fork-slot"
                     .into(),
             ),
@@ -877,19 +788,13 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
     }
 
     /// Start the rotate from the committee the contract holds once the
-    /// beacon chain is in that committee's period, unless the boundary is
-    /// already behind and the owner hop takes it.
+    /// beacon chain reaches that committee's period.
     async fn maybe_start_rotate(&mut self, update: &FinalityUpdate) -> Result<(), RelayerError> {
         let Some(period) = self.state.last_committee_period else {
             return Ok(());
         };
         let rotate = self.rotate.as_ref().expect("drive_rotate checked");
-        // Past the boundary the owner hop takes the period, unless the
-        // contract refused it; then the rotate is the only way on.
-        let hop_takes_it =
-            self.config.owner_hop && !rotate.hop_refused && update.signing_period() > period;
         if update.signing_period() < period
-            || hop_takes_it
             || rotate.refused == Some(period)
             || rotate
                 .retry_at
@@ -1017,7 +922,9 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                     }
                 },
                 Ok((_, false)) => {
-                    return Err("getGloasForkSlot is unset; owner set-gloas-fork-slot".into());
+                    return Err(
+                        "getGloasForkSlot is unset; bridge-owner set-gloas-fork-slot".into(),
+                    );
                 },
                 Err(e) => return Err(format!("getGloasForkSlot: {e}")),
             }
@@ -1201,7 +1108,6 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
 
     /// After a send without a confirmation: the proof is kept and sent again
     /// on the next tick, for as long as the contract has not moved past it.
-    /// `MAX_ROTATE_SENDS` only bounds how long the owner hop waits for it.
     fn note_unconfirmed_rotate(&mut self, from_period: u64, reason: &str) {
         let Some(rotate) = self.rotate.as_mut() else {
             return;
@@ -1209,8 +1115,8 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
         let sends = rotate.sends.of(from_period);
         warn!(from_period, sends, %reason, "submitRotate not confirmed; sending it again next tick");
         rotate.note = Some(format!(
-            "the rotate proof from period {from_period} is unconfirmed after {sends} sends (the \
-             owner hop waits for {MAX_ROTATE_SENDS}): {reason}"
+            "the rotate proof from period {from_period} is unconfirmed after {sends} sends: \
+             {reason}"
         ));
     }
 
@@ -1236,8 +1142,8 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
         };
         if !is_set {
             return Err(TickOutcome::AnRejected {
-                reason: "getGloasForkSlot is unset; owner set-gloas-fork-slot before proving \
-                         (contract exit 256)"
+                reason: "getGloasForkSlot is unset; bridge-owner set-gloas-fork-slot before \
+                         proving (contract exit 256)"
                     .into(),
             });
         }
@@ -1285,85 +1191,6 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
             return Err(e);
         }
         Ok(())
-    }
-
-    /// Shadow period hop: the step proof of the new period already carries the
-    /// commitment of the committee that signed it (public input 5), so the
-    /// owner writes that commitment for the signing period and the same
-    /// bundle is submitted as the first update of the period.
-    async fn owner_hop(
-        &mut self,
-        update: FinalityUpdate,
-        from_period: u64,
-        to_period: u64,
-    ) -> Result<TickOutcome, RelayerError> {
-        let bundle = match self.front_proof(&update).await? {
-            FrontProof::Ready(bundle) => bundle,
-            FrontProof::Running => {
-                return Ok(TickOutcome::Proving {
-                    finalized_slot: update.finalized_slot,
-                    queued: self.queued(),
-                });
-            },
-            FrontProof::Failed(reason) => {
-                self.step_failed(update.finalized_slot, Stage::Prove, &reason);
-                return Ok(TickOutcome::ProofFailed {
-                    reason,
-                });
-            },
-            FrontProof::Refused(outcome) => {
-                self.step_failed(
-                    update.finalized_slot,
-                    Stage::Submit,
-                    &format!("{outcome:?}"),
-                );
-                return Ok(outcome);
-            },
-        };
-        let period = update.signing_period();
-        let sent = self
-            .submitter
-            .set_committee_commitment(bundle.parsed.committee_commitment, period)
-            .await;
-        prom::count_an_call(prom::AnCall::SetCommitteeCommitment, &sent);
-        match sent? {
-            SubmitOutcome::Accepted {
-                tx_hash,
-            } => {
-                self.state.record_rotate(period);
-                self.persist()?;
-                info!(
-                    from_period,
-                    to_period,
-                    period,
-                    tx = ?tx_hash.map(hex::encode),
-                    "owner hop: setCommitteeCommitment accepted (shadow, no rotate proof)"
-                );
-            },
-            other => {
-                warn!(
-                    from_period,
-                    to_period,
-                    ?other,
-                    "owner hop refused; leaving period pending"
-                );
-                // The contract's refusal, `disableOwnerRotation` most likely:
-                // from here the boundary waits for the rotate instead.
-                if matches!(other, SubmitOutcome::Rejected { .. }) {
-                    if let Some(rotate) = self.rotate.as_mut() {
-                        rotate.hop_refused = true;
-                    }
-                }
-                count_failure(Stage::Rotate);
-                self.state.record_rotate_pending(to_period);
-                self.persist()?;
-                self.keep_proof(update.finalized_slot, bundle);
-                return Ok(TickOutcome::AnRejected {
-                    reason: format!("owner hop setCommitteeCommitment: {other:?}"),
-                });
-            },
-        }
-        self.submit_step_bundle(update, bundle).await
     }
 
     async fn submit_step(&mut self, update: FinalityUpdate) -> Result<TickOutcome, RelayerError> {
@@ -1506,7 +1333,6 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
             rotate.refused = None;
             rotate.sends = PeriodCount::default();
             rotate.failures = PeriodCount::default();
-            rotate.hop_refused = false;
             rotate.retry_at = None;
             rotate.note = None;
             rotate.refetch = false;
@@ -1786,7 +1612,6 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                 if let Err(error) = self.retry_checkpoint_pushes().await {
                     warn!(%error, "could not reconcile checkpoint delivery");
                 }
-                self.maybe_flip_owner().await?;
                 Ok(TickOutcome::SubmittedUpdate {
                     finalized_slot: update.finalized_slot,
                     tx_hash,
@@ -1902,43 +1727,6 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                 })
             },
         }
-    }
-
-    async fn maybe_flip_owner(&mut self) -> Result<(), RelayerError> {
-        if !self.config.flip_owner || self.state.owner_flip_done {
-            return Ok(());
-        }
-        let sent = self.submitter.flip_owner().await;
-        prom::count_an_call(prom::AnCall::FlipOwner, &sent);
-        match sent? {
-            SubmitOutcome::Accepted {
-                tx_hash,
-            } => {
-                self.state.owner_flip_done = true;
-                self.persist()?;
-                info!(tx = ?tx_hash.map(hex::encode), "owner flip accepted (disableOwnerAnchors + disableOwnerRotation)");
-            },
-            SubmitOutcome::Rejected {
-                reason,
-            } => {
-                warn!(
-                    reason,
-                    "owner flip rejected; will retry next accepted update"
-                );
-            },
-            SubmitOutcome::Pending {
-                reason,
-            } => {
-                warn!(
-                    reason,
-                    "owner flip pending; will retry next accepted update"
-                );
-            },
-            other => {
-                warn!(?other, "owner flip unexpected outcome");
-            },
-        }
-        Ok(())
     }
 
     /// Queue the span back to the checkpoint the head stood on before. State
@@ -2422,82 +2210,6 @@ mod tests {
         assert_eq!(r.state().last_finalized_slot, Some(10));
     }
 
-    #[tokio::test]
-    async fn owner_hop_advances_committee_and_submits_first_update() {
-        let dir = tempdir().unwrap();
-        let mut cfg = RelayerConfig::new(dir.path().join("state.json"));
-        cfg.poll_interval = Duration::from_millis(1);
-        cfg.enable_rotate = false;
-        cfg.owner_hop = true;
-        cfg.flip_owner = false;
-        let submitter = Arc::new(MockAnSubmitter::accepting());
-        let p = SLOTS_PER_SYNC_PERIOD;
-        let mut r = Relayer::new(
-            cfg,
-            Arc::new(InMemoryBeaconSource::new(vec![
-                update(10, 8),
-                update(p + 40, p + 8),
-                update(p + 72, p + 40),
-            ])),
-            Arc::new(MockProofGenerator::new()),
-            submitter.clone(),
-        )
-        .unwrap();
-        assert!(matches!(
-            r.tick().await.unwrap(),
-            TickOutcome::SubmittedUpdate { .. }
-        ));
-        assert_eq!(r.state().last_committee_period, Some(0));
-        // Period jump: committee advanced by the owner, then the same bundle
-        // lands.
-        let out = r.tick().await.unwrap();
-        assert!(
-            matches!(out, TickOutcome::SubmittedUpdate { finalized_slot, .. } if finalized_slot == p + 8),
-            "{out:?}"
-        );
-        assert_eq!(r.state().last_committee_period, Some(1));
-        assert_eq!(r.state().rotate_pending_period, None);
-        assert_eq!(submitter.head_slot(), Some(p + 8));
-        // Next update in the same period is a plain step.
-        assert!(matches!(
-            r.tick().await.unwrap(),
-            TickOutcome::SubmittedUpdate { .. }
-        ));
-    }
-
-    #[tokio::test]
-    async fn owner_hop_refused_after_flip_leaves_period_pending() {
-        let dir = tempdir().unwrap();
-        let mut cfg = RelayerConfig::new(dir.path().join("state.json"));
-        cfg.poll_interval = Duration::from_millis(1);
-        cfg.enable_rotate = false;
-        cfg.owner_hop = true;
-        cfg.flip_owner = true;
-        let submitter = Arc::new(MockAnSubmitter::accepting());
-        submitter.set_gloas_fork(1, true);
-        let p = SLOTS_PER_SYNC_PERIOD;
-        let mut r = Relayer::new(
-            cfg,
-            Arc::new(InMemoryBeaconSource::new(vec![
-                update(10, 8),
-                update(p + 40, p + 8),
-            ])),
-            Arc::new(MockProofGenerator::new()),
-            submitter.clone(),
-        )
-        .unwrap();
-        // First accepted update flips the owner off (disableOwnerRotation).
-        assert!(matches!(
-            r.tick().await.unwrap(),
-            TickOutcome::SubmittedUpdate { .. }
-        ));
-        assert!(!submitter.owner_rotation_enabled());
-        let out = r.tick().await.unwrap();
-        assert!(matches!(out, TickOutcome::AnRejected { .. }), "{out:?}");
-        assert_eq!(r.state().rotate_pending_period, Some(1));
-        assert_eq!(r.state().last_committee_period, Some(0));
-    }
-
     fn make_relayer(
         updates: Vec<FinalityUpdate>,
         enable_rotate: bool,
@@ -2527,88 +2239,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(r.state().last_finalized_slot, Some(96));
-        assert!(!r.state().owner_flip_done);
-    }
-
-    #[tokio::test]
-    async fn first_tick_flips_owner_on_chain_writers() {
-        let dir = Box::leak(Box::new(tempdir().unwrap()));
-        let mut cfg = RelayerConfig::new(dir.path().join("state.json"));
-        cfg.poll_interval = Duration::from_millis(1);
-        cfg.enable_rotate = false;
-        cfg.flip_owner = true;
-        let mock = Arc::new(MockAnSubmitter::accepting());
-        let mut r = Relayer::new(
-            cfg,
-            Arc::new(InMemoryBeaconSource::new(vec![update(100, 96)])),
-            Arc::new(MockProofGenerator::new()),
-            mock.clone(),
-        )
-        .unwrap();
-        r.tick().await.unwrap();
-        assert!(r.state().owner_flip_done);
-        assert!(!mock.owner_anchors_enabled());
-        assert!(!mock.owner_rotation_enabled());
-        assert_eq!(mock.re_push_count(), 1);
-    }
-
-    #[tokio::test]
-    async fn rejected_flip_keeps_the_tick_and_retries_on_the_next_update() {
-        let dir = Box::leak(Box::new(tempdir().unwrap()));
-        let mut cfg = RelayerConfig::new(dir.path().join("state.json"));
-        cfg.poll_interval = Duration::from_millis(1);
-        cfg.enable_rotate = false;
-        cfg.flip_owner = true;
-        let mock = Arc::new(MockAnSubmitter::rejecting_flip());
-        mock.set_gloas_fork(1, true);
-        let mut r = Relayer::new(
-            cfg,
-            Arc::new(InMemoryBeaconSource::new(vec![
-                update(100, 96),
-                update(132, 128),
-            ])),
-            Arc::new(MockProofGenerator::new()),
-            mock.clone(),
-        )
-        .unwrap();
-        let out = r.tick().await.unwrap();
-        assert!(
-            matches!(out, TickOutcome::SubmittedUpdate { .. }),
-            "{out:?}"
-        );
-        assert!(!r.state().owner_flip_done);
-        assert!(mock.owner_anchors_enabled());
-        assert_eq!(mock.re_push_count(), 1);
-
-        mock.accept_flip();
-        let out = r.tick().await.unwrap();
-        assert!(
-            matches!(out, TickOutcome::SubmittedUpdate { .. }),
-            "{out:?}"
-        );
-        assert!(r.state().owner_flip_done);
-        assert!(!mock.owner_anchors_enabled());
-        assert_eq!(mock.re_push_count(), 2);
-    }
-
-    #[tokio::test]
-    async fn default_config_leaves_owner_path() {
-        let dir = Box::leak(Box::new(tempdir().unwrap()));
-        let mut cfg = RelayerConfig::new(dir.path().join("state.json"));
-        cfg.poll_interval = Duration::from_millis(1);
-        cfg.enable_rotate = false;
-        let mock = Arc::new(MockAnSubmitter::accepting());
-        let mut r = Relayer::new(
-            cfg,
-            Arc::new(InMemoryBeaconSource::new(vec![update(100, 96)])),
-            Arc::new(MockProofGenerator::new()),
-            mock.clone(),
-        )
-        .unwrap();
-        r.tick().await.unwrap();
-        assert!(!r.state().owner_flip_done);
-        assert!(mock.owner_anchors_enabled());
-        assert!(mock.owner_rotation_enabled());
     }
 
     #[tokio::test]
@@ -2753,7 +2383,6 @@ mod tests {
     /// the rotate 1→2 is due. `updates` are the finality updates in order.
     fn rotate_rig(
         updates: Vec<FinalityUpdate>,
-        owner_hop: bool,
         runner: crate::rotate::MockRotateRunner,
         dir: &Path,
     ) -> RotateRig {
@@ -2762,7 +2391,6 @@ mod tests {
         let mut cfg = RelayerConfig::new(state.clone());
         cfg.poll_interval = Duration::from_millis(1);
         cfg.enable_rotate = true;
-        cfg.owner_hop = owner_hop;
         let source = InMemoryBeaconSource::new(updates);
         source.set_period_update(0, period_update(100));
         source.set_period_update(1, period_update(SLOTS_PER_SYNC_PERIOD + 100));
@@ -2814,7 +2442,6 @@ mod tests {
                 update(p + 102, p + 96),
                 update(p + 134, p + 128),
             ],
-            false,
             runner,
             dir.path(),
         );
@@ -3374,7 +3001,7 @@ mod tests {
         let updates = vec![update(p + 70, p + 64), update(p + 102, p + 96)];
         let runner = crate::rotate::MockRotateRunner::new([0xC0; 32]);
         *runner.fail_once.lock().unwrap() = Some(Stage::Tree);
-        let mut rig = rotate_rig(updates.clone(), false, runner, dir.path());
+        let mut rig = rotate_rig(updates.clone(), runner, dir.path());
         rig.relayer.tick().await.unwrap();
         rig.relayer.tick().await.unwrap();
         rig.relayer.wait_for_rotate().await;
@@ -3391,7 +3018,7 @@ mod tests {
 
         // The same state and work directories, a new process.
         let runner = crate::rotate::MockRotateRunner::new([0xC0; 32]);
-        let mut rig = rotate_rig(vec![update(p + 134, p + 128)], false, runner, dir.path());
+        let mut rig = rotate_rig(vec![update(p + 134, p + 128)], runner, dir.path());
         assert_eq!(rig.state, state);
         rig.relayer.tick().await.unwrap();
         assert_eq!(rig.relayer.rotate_running(), Some(1));
@@ -3406,49 +3033,8 @@ mod tests {
         ));
     }
 
-    /// The boundary passes with the rotate still proving. With `--owner-hop`
-    /// the owner moves the committee, and the rotate from the period left
-    /// behind is stopped and removed.
     #[tokio::test]
-    async fn at_the_boundary_without_a_rotate_the_owner_hop_takes_over() {
-        use crate::rotate::Stage;
-        let p = SLOTS_PER_SYNC_PERIOD;
-        let dir = tempdir().unwrap();
-        let (runner, _never) = held_runner(Stage::StepSnark);
-        let mut rig = rotate_rig(
-            vec![
-                update(p + 70, p + 64),
-                update(p + 102, p + 96),
-                update(2 * p + 40, 2 * p + 8),
-            ],
-            true,
-            runner,
-            dir.path(),
-        );
-        let r = &mut rig.relayer;
-        r.tick().await.unwrap();
-        r.tick().await.unwrap();
-        assert_eq!(r.rotate_running(), Some(1));
-        let out = r.tick().await.unwrap();
-        assert!(
-            matches!(out, TickOutcome::SubmittedUpdate { finalized_slot, .. } if finalized_slot == 2 * p + 8),
-            "{out:?}"
-        );
-        assert_eq!(r.state().last_committee_period, Some(2));
-        assert_eq!(rig.submitter.get_committee_period().await.unwrap(), 2);
-        assert_eq!(rig.submitter.rotate_submits(), 0);
-        assert_eq!(
-            r.rotate_running(),
-            None,
-            "the rotate from period 1 is stopped"
-        );
-        assert!(!rig.work.join("rotate-1").exists());
-    }
-
-    /// Without `--owner-hop` the daemon waits for the proof at the boundary,
-    /// and sends it when it is done: the contract still holds period 1.
-    #[tokio::test]
-    async fn at_the_boundary_without_the_owner_hop_the_rotate_is_awaited() {
+    async fn at_the_boundary_the_rotate_is_awaited() {
         use crate::rotate::Stage;
         let p = SLOTS_PER_SYNC_PERIOD;
         let dir = tempdir().unwrap();
@@ -3459,7 +3045,6 @@ mod tests {
                 update(p + 102, p + 96),
                 update(2 * p + 40, 2 * p + 8),
             ],
-            false,
             runner,
             dir.path(),
         );
@@ -3501,7 +3086,6 @@ mod tests {
                 update(p + 102, p + 96),
                 update(p + 134, p + 128),
             ],
-            false,
             runner,
             dir.path(),
         );
@@ -3531,7 +3115,6 @@ mod tests {
             let runner = crate::rotate::MockRotateRunner::new([0xC0; 32]);
             let mut rig = rotate_rig(
                 vec![update(p + 70, p + 64), update(p + 102, p + 96)],
-                false,
                 runner,
                 dir.path(),
             );
@@ -3625,7 +3208,6 @@ mod tests {
                 update(p + 102, p + 96),
                 update(2 * p + 40, 2 * p + 8),
             ],
-            false,
             runner,
             dir.path(),
         );
@@ -3672,7 +3254,6 @@ mod tests {
         let runner = crate::rotate::MockRotateRunner::new([0xC0; 32]);
         let mut rig = rotate_rig(
             vec![update(p + 70, p + 64), update(p + 102, p + 96)],
-            false,
             runner,
             dir.path(),
         );
@@ -3697,51 +3278,6 @@ mod tests {
         r.tick().await.unwrap();
         assert_eq!(r.rotate_running(), None);
         assert_eq!(rig.runner.runs().len(), 3);
-    }
-
-    /// A send whose fate stays unknown past the boundary gets
-    /// `MAX_ROTATE_SENDS` in all; the owner hop waits for them, then takes the
-    /// period.
-    #[tokio::test]
-    async fn an_unconfirmed_rotate_has_its_sends_before_the_owner_hop() {
-        let p = SLOTS_PER_SYNC_PERIOD;
-        let dir = tempdir().unwrap();
-        let runner = crate::rotate::MockRotateRunner::new([0xC0; 32]);
-        let mut rig = rotate_rig(
-            vec![
-                update(p + 70, p + 64),
-                update(p + 102, p + 96),
-                update(2 * p + 40, 2 * p + 8),
-            ],
-            true,
-            runner,
-            dir.path(),
-        );
-        rig.submitter.script_rotate(
-            (0..MAX_ROTATE_SENDS)
-                .map(|_| SubmitOutcome::NotSent {
-                    reason: "submitRotate: Error: wait message timed out".into(),
-                })
-                .collect(),
-        );
-        let r = &mut rig.relayer;
-        r.tick().await.unwrap();
-        r.tick().await.unwrap();
-        r.wait_for_rotate().await;
-        for send in 1..MAX_ROTATE_SENDS {
-            let out = r.tick().await.unwrap();
-            assert!(
-                matches!(out, TickOutcome::AnPending { .. }),
-                "send {send}: {out:?}"
-            );
-            assert_eq!(rig.submitter.rotate_submits(), send);
-            assert_eq!(r.state().last_committee_period, Some(1));
-        }
-        let out = r.tick().await.unwrap();
-        assert_eq!(rig.submitter.rotate_submits(), MAX_ROTATE_SENDS);
-        assert_eq!(r.state().last_committee_period, Some(2), "{out:?}");
-        r.tick().await.unwrap();
-        assert_eq!(rig.submitter.rotate_submits(), MAX_ROTATE_SENDS);
     }
 
     /// `--dry-run` with rotate on: the mock contract is bootstrapped by the
@@ -3790,8 +3326,7 @@ mod tests {
         assert_eq!(r.state().last_committee_period, Some(2));
     }
 
-    /// A node outage that eats more sends than the owner hop waits for does
-    /// not cost the proof: without the hop it is sent until it lands.
+    /// Keep retrying the same proof across a node outage.
     #[tokio::test]
     async fn an_unconfirmed_rotate_is_kept_past_the_send_count() {
         let p = SLOTS_PER_SYNC_PERIOD;
@@ -3799,12 +3334,11 @@ mod tests {
         let runner = crate::rotate::MockRotateRunner::new([0xC0; 32]);
         let mut rig = rotate_rig(
             vec![update(p + 70, p + 64), update(p + 102, p + 96)],
-            false,
             runner,
             dir.path(),
         );
         rig.submitter.script_rotate(
-            (0..MAX_ROTATE_SENDS + 1)
+            (0..6)
                 .map(|_| SubmitOutcome::NotSent {
                     reason: "submitRotate: error sending request: Connection refused".into(),
                 })
@@ -3814,42 +3348,14 @@ mod tests {
         r.tick().await.unwrap();
         r.tick().await.unwrap();
         r.wait_for_rotate().await;
-        for _ in 0..=MAX_ROTATE_SENDS {
+        for _ in 0..6 {
             r.tick().await.unwrap();
         }
-        assert_eq!(rig.submitter.rotate_submits(), MAX_ROTATE_SENDS + 1);
+        assert_eq!(rig.submitter.rotate_submits(), 6);
         let out = r.tick().await.unwrap();
         assert!(matches!(out, TickOutcome::Rotated { .. }), "{out:?}");
         assert_eq!(r.state().last_committee_period, Some(2));
         assert_eq!(rig.runner.runs().len(), 3);
-    }
-
-    /// Once the contract refuses the owner hop (`disableOwnerRotation`), the
-    /// boundary waits for the rotate, and the rotate is started past it.
-    #[tokio::test]
-    async fn a_refused_owner_hop_leaves_the_period_to_the_rotate() {
-        let p = SLOTS_PER_SYNC_PERIOD;
-        let dir = tempdir().unwrap();
-        let runner = crate::rotate::MockRotateRunner::new([0xC0; 32]);
-        let mut rig = rotate_rig(
-            vec![update(p + 70, p + 64), update(2 * p + 40, 2 * p + 8)],
-            true,
-            runner,
-            dir.path(),
-        );
-        rig.submitter.flip_owner().await.unwrap();
-        let r = &mut rig.relayer;
-        r.tick().await.unwrap();
-        let out = r.tick().await.unwrap();
-        assert!(matches!(out, TickOutcome::AnRejected { .. }), "{out:?}");
-        assert_eq!(r.rotate_running(), None);
-        let out = r.tick().await.unwrap();
-        assert!(matches!(out, TickOutcome::RotateRequired { .. }), "{out:?}");
-        assert_eq!(r.rotate_running(), Some(1));
-        r.wait_for_rotate().await;
-        let out = r.tick().await.unwrap();
-        assert!(matches!(out, TickOutcome::Rotated { .. }), "{out:?}");
-        assert_eq!(r.state().last_committee_period, Some(2));
     }
 
     /// A failed stage is started again after a backoff, from inputs fetched
@@ -3862,7 +3368,6 @@ mod tests {
         *runner.fail_once.lock().unwrap() = Some(crate::rotate::Stage::Shard);
         let mut rig = rotate_rig(
             vec![update(p + 70, p + 64), update(p + 102, p + 96)],
-            false,
             runner,
             dir.path(),
         );
@@ -3910,7 +3415,6 @@ mod tests {
                 with_chain(update(p + 70, p + 64), 1),
                 with_chain(update(p + 102, p + 96), 1),
             ],
-            false,
             runner,
             dir.path(),
         );
@@ -3939,7 +3443,6 @@ mod tests {
         let (runner, _never) = held_runner(crate::rotate::Stage::Shard);
         let mut rig = rotate_rig(
             vec![update(p + 70, p + 64), update(2 * p + 40, 2 * p + 8)],
-            true,
             runner,
             dir.path(),
         );
@@ -5802,7 +5305,6 @@ mod tests {
         let (runner, _held) = held_runner(Stage::Tree);
         let mut rig = rotate_rig(
             vec![update(p + 70, p + 64), update(p + 102, p + 96)],
-            false,
             runner,
             dir.path(),
         );
@@ -5831,7 +5333,6 @@ mod tests {
         let (runner, release) = held_runner(Stage::Tree);
         let mut rig = rotate_rig(
             vec![update(p + 70, p + 64), update(p + 102, p + 96)],
-            false,
             runner,
             dir.path(),
         );

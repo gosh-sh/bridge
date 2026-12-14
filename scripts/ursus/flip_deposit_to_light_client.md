@@ -16,11 +16,11 @@ the light client's L1; L2s on the allowlist keep `setAcceptedBlockHash`. The
 light client writes checkpoints and the ancestry spans between them
 (`docs/eth-light-client.md` §3.4). A block no span covers — accepted
 checkpoints are often two or more epochs apart — fails
-`finalizeDeposit` with `ERR_UNKNOWN_BLOCK` (224). The daemon therefore does
-not flip unless started with `--flip-owner`. See §3.5.
+`finalizeDeposit` with `ERR_UNKNOWN_BLOCK` (224). See §3.5.
 
-The **relayer** issues the owner calls. Relayer keys (`AN_KEYS_PATH`) must be
-the owner pubkey of both contracts. tvm-sdk#284 co-deploys with this contract.
+Run [`bridge-owner`](../../crates/eth-light-client-relayer/README.md#owner-operations) on the
+owner's machine. The daemon uses an unprivileged key. Keep the light-client owner's
+`AN_KEYS_PATH` and bridge owner's `AN_BRIDGE_KEYS_PATH` off the relayer host.
 
 1. The bridge is `eccBridge` from the zerostate. The zerostate installs the
    light-client code (`setLightClientCode`); the address of a chain's client
@@ -34,24 +34,27 @@ the owner pubkey of both contracts. tvm-sdk#284 co-deploys with this contract.
    `0:<account>`; set `AN_LIGHT_CLIENT` to `<account>::<account>`.
 3. Pin the Gloas fork slot. The constructor does not set it, and
    `submitUpdate` / `submitRotate` revert 256 until it is set:
-   `eth-lc-relayer set-gloas-fork-slot --slot 11296768` on Sepolia,
+   `bridge-owner set-gloas-fork-slot --slot 11296768` on Sepolia,
    `--slot 18446744073709551615` on mainnet while Gloas is unscheduled.
    The daemon does not call this itself. A later published date is the
    same `set-gloas-fork-slot` call, including after `disableOwnerRotation`.
    The daemon stalls with `ProofFailed` and names `setGloasForkSlot`
    rather than proving into 255. `getGloasForkSlot()` returns
    `(slot, isSet)`. Slot table: `docs/eth-light-client.md` §4.5.
-4. Set `AN_USDC_BRIDGE` + `AN_USDC_ABI_PATH` (slim ABI at
-   `crates/eth-light-client-relayer/abi/USDCBridge.abi.json`). `--flip-owner`
-   refuses to start without them. `--flip-owner` is not used in
-   production; the owner keys stay until the bridge is mature.
-5. Run `eth-lc-relayer daemon --flip-owner` (`--features live-submit`, no
-   `--dry-run` / `--mock-prove` / `--no-rotate`). After the first accepted
-   `submitUpdate` it calls, in order:
+4. For a deliberate test flip only, check that the first `submitUpdate` has landed.
+   Run the following on the owner's machine.
+
+```bash
+bridge-owner flip-owner --an-usdc-bridge "$AN_USDC_BRIDGE" \
+  --an-bridge-keys-path "$AN_BRIDGE_KEYS_PATH"
+```
+
+The command uses the built-in ABIs and makes these calls in order.
 
 ```text
 EthBeaconLightClient.getConfig()                 # l1ChainId of this client
 USDCBridge.getLightClient(l1ChainId)             # must match AN_LIGHT_CLIENT
+EthBeaconLightClient.getCommitteeState()        # nonzero committee and verified LC owner key
 USDCBridge.isOwnerAnchorsEnabled(l1ChainId)      # skipped call when already false
 USDCBridge.disableOwnerAnchorsOn(l1ChainId)
 EthBeaconLightClient.disableOwnerRotation()
@@ -59,16 +62,8 @@ EthBeaconLightClient.disableOwnerRotation()
 
 If the bridge's client for the chain the light client reports does not match
 `AN_LIGHT_CLIENT`, or `getConfig` / `getLightClient` fails, the flip sends
-nothing and the daemon retries after the next
-accepted update. The state file records `owner_flip_done` so a restart does not
-resend. One-shot without waiting for a tick:
-
-```bash
-eth-lc-relayer flip-owner \
-  --an-usdc-bridge "$AN_USDC_BRIDGE" \
-  --an-usdc-abi-path crates/eth-light-client-relayer/abi/USDCBridge.abi.json \
-  --an-light-client "$AN_LIGHT_CLIENT" …
-```
+nothing. Check both contracts before retrying. If the bridge step succeeded,
+a retry skips it when `isOwnerAnchorsEnabled` returns false.
 
 Non-checkpoint deposits: `eth-lc-relayer submit-ancestry --eth-rpc-url
 $ETH_RPC_URL --checkpoint-hash 0x<newer> --older-anchor-hash 0x<older>` fills
@@ -77,7 +72,7 @@ deposit in a block no span covers — one whose bracketing anchors are further
 apart than a span — needs the owner's `setAcceptedBlockHash`, which the flip
 turns off for that L1. L2 deposits keep the owner writer.
 
-The daemon rotates committees by default. If the installed trust has expired, stop the daemon,
+The daemon rotates committees by default. If the installed trust has expired,
 verify a fresh checkpoint and the current committee, then install them with
 [`re-anchor-checkpoint`](../../docs/eth-light-client.md#recovery-and-historical-block-authentication).
-Restart the daemon with the same state directory to resume backfill.
+The daemon resumes backfill from the on-chain checkpoint.

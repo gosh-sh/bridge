@@ -19,7 +19,7 @@ ExecStart=/mnt/data/gosh-eth-lc-relayer/bin/eth-lc-relayer daemon \
     --state-dir /mnt/data/gosh-eth-lc-relayer/state \
     --work-dir /mnt/data/gosh-eth-lc-relayer/work \
     --log-dir /mnt/data/gosh-eth-lc-relayer/logs \
-    --no-rotate --no-flip-owner --owner-hop \
+    --no-rotate \
     --poll-secs 64 --prove-timeout-secs 7200
 Restart=on-failure
 RestartSec=60

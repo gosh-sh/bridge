@@ -93,3 +93,8 @@ name = "eth-lc-relayer"
 path = "src/bin/eth-lc-relayer.rs"
 # Default binary is shadow-capable (beacon-watch / daemon --dry-run).
 # Live AN GraphQL submit needs `--features live-submit` (tvm-sdk).
+
+[[bin]]
+name = "bridge-owner"
+path = "src/bin/bridge-owner.rs"
+required-features = ["live-submit"]

@@ -7,8 +7,8 @@ Operator kit for running `eth-lc-relayer` against **Sepolia** (beacon) and a
   nothing it does reaches `USDCBridge` or `finalizeDeposit`;
 - step proofs only (`--no-rotate`): shellnet nodes run tvm-sdk `v3.0.4.an`
   without the rotate decider (tvm-sdk#284), so `submitRotate` is unsound
-  there; period hops are done with the owner key (`set-committee`);
-- no owner flip (`--no-flip-owner`).
+  there. The owner advances the committee manually with `bridge-owner set-committee`.
+- the owner leaves rotation enabled.
 
 What it proves: the whole pipeline beacon → Halo2 step proof → opcode
 `ZKHALO2VERIFYWITHVK` on shellnet → light-client head advancing with Sepolia
@@ -42,7 +42,7 @@ locations, addresses of the live instance) live in the GOSH infra runbook.
 | `bin/` | `tvm-cli`, `sold`, `eth-lc-relayer` |
 | `srs/kzg_bn254_19.srs` | Hermez SRS, mode 0444 |
 | `contracts/` | compiled `EthBeaconLightClient.{tvc,abi.json}` |
-| `config/` | `eth-lc-relayer.env`, owner keys, giver ABI/keys, `tvm-cli.conf.json` (mode 0700) |
+| `config/` | `eth-lc-relayer.env`, sender key, `tvm-cli.conf.json` (mode 0700) |
 | `state/` | daemon state file |
 | `bundles/` | `prove-one` outputs, prover logs |
 | `logs/` | build / prove logs |
@@ -69,35 +69,27 @@ Smoke-test the beacon side (prints slots, `signature_slot`, fork version and
 $ETH_LC_ROOT/bin/eth-lc-relayer beacon-watch --beacon-url https://lodestar-sepolia.chainsafe.io
 ```
 
-Deploy the contract with the committee unset and fill the env file with the
-printed `AN_LIGHT_CLIENT` / `AN_SENDER` / key and ABI paths:
+On the owner's machine, use the compiled shadow contract and run
+`$K/deploy-contract.sh --keys /path/to/owner.keys.json` with the giver and owner keys. Build
+[`bridge-owner`](../../README.md#owner-operations) there. Set the printed light-client and
+sender addresses on both machines. Set `AN_KEYS_PATH` to the owner's file only on the owner
+machine. Run `bridge-owner set-gloas-fork-slot --slot 11296768` there for Sepolia.
+
+On the service host, generate a fresh sender key for the path in the service env file.
+Prove a bootstrap bundle.
 
 ```bash
-$K/deploy-contract.sh                # genaddr -> giver funding -> deployx -> getters
+set -a; source "$ETH_LC_ROOT/config/eth-lc-relayer.env"; set +a
+(umask 077 && "$ETH_LC_ROOT/bin/tvm-cli" getkeypair -o "$AN_KEYS_PATH" >/dev/null)
+"$ETH_LC_ROOT/bin/eth-lc-relayer" prove-one --beacon-url "$BEACON_URL" \
+    --step-prover-bin "$LIGHT_CLIENT_STEP_PROVER_BIN" --srs-path "$STEP_SRS_PATH" \
+    --out-dir "$ETH_LC_ROOT/bundles/bootstrap" --work-dir "$ETH_LC_ROOT/work" --log-dir "$ETH_LC_ROOT/logs"
 ```
 
-Pin the network's Gloas fork slot (`GLOAS_FORK_EPOCH × 32`). Until it is set,
-`submitUpdate` and `submitRotate` revert 256:
-
-```bash
-set -a; source $ETH_LC_ROOT/config/eth-lc-relayer.env; set +a
-$ETH_LC_ROOT/bin/eth-lc-relayer set-gloas-fork-slot --slot 11296768   # Sepolia
-```
-
-Bootstrap the committee (weak-subjectivity anchor). The first proof exposes
-the commitment of the committee that signed the attested header; the owner
-writes it on-chain and the state file records the period:
-
-```bash
-set -a; source $ETH_LC_ROOT/config/eth-lc-relayer.env; set +a
-$ETH_LC_ROOT/bin/eth-lc-relayer prove-one --beacon-url $BEACON_URL \
-    --step-prover-bin $LIGHT_CLIENT_STEP_PROVER_BIN --srs-path $STEP_SRS_PATH \
-    --out-dir $ETH_LC_ROOT/bundles/bootstrap
-$ETH_LC_ROOT/bin/eth-lc-relayer set-committee --bundle-dir $ETH_LC_ROOT/bundles/bootstrap \
-    --state $ETH_LC_ROOT/state/eth-lc-relayer-state.json
-$ETH_LC_ROOT/bin/eth-lc-relayer submit-one --bundle-dir $ETH_LC_ROOT/bundles/bootstrap
-$K/status.sh                          # getHead must show the bundle's finalized slot
-```
+Copy the bundle to the owner machine, independently verify the signing committee and run
+`bridge-owner set-committee --bundle-dir <bundle>`. On the service host run
+`eth-lc-relayer submit-one --bundle-dir "$ETH_LC_ROOT/bundles/bootstrap"` and check
+`getHead` with `$K/status.sh`.
 
 Run the daemon:
 
@@ -132,28 +124,10 @@ returns the same hash).
 
 ## Period hop (every ~27 h) while rotate is off
 
-With `--owner-hop` (the unit passes it) the daemon handles the jump itself:
-it proves a step of the new period, writes that proof's committee
-commitment for the signing period with the owner key
-(`setCommitteeCommitment`) and submits the same bundle as the first update
-of the period. The journal shows `owner hop: setCommitteeCommitment
-accepted`; `getCommitteeState` shows the new period.
-
-Without `--owner-hop` the daemon logs `committee period advanced; rotate
-prove is off` and returns `RotateRequired` on every tick until the committee
-is advanced by hand. Prove one update of the new period and hop with the
-owner key:
-
-```bash
-systemctl stop eth-lc-relayer-shadow
-set -a; source $ETH_LC_ROOT/config/eth-lc-relayer.env; set +a
-$ETH_LC_ROOT/bin/eth-lc-relayer prove-one --beacon-url $BEACON_URL \
-    --step-prover-bin $LIGHT_CLIENT_STEP_PROVER_BIN --srs-path $STEP_SRS_PATH \
-    --out-dir $ETH_LC_ROOT/bundles/hop-$(date -u +%Y%m%dT%H%M%SZ)
-$ETH_LC_ROOT/bin/eth-lc-relayer set-committee --bundle-dir <that dir> \
-    --state $ETH_LC_ROOT/state/eth-lc-relayer-state.json
-systemctl start eth-lc-relayer-shadow
-```
+The daemon reports `RotateRequired` until the command succeeds. Repeat the bootstrap
+proof in a fresh directory for the new signing period and verify the committee before using
+`bridge-owner set-committee` on the owner's machine. The running daemon observes the change.
+If trust has expired, use [checkpoint recovery](../../../../docs/eth-light-client.md#recovery-and-historical-block-authentication).
 
 This is the trust seam `submitRotate` removes once tvm-sdk#284 is on the
 nodes; in shadow it is acceptable and logged (`CommitteeRotated` is not
@@ -162,7 +136,7 @@ emitted, `getCommitteeState` shows the new period).
 ## What is not covered by shadow
 
 - `USDCBridge` wiring (`getAnchorConfig`, `acceptBlockHashFromLightClient`,
-  `disableOwnerAnchors`): shadow does not call them; production flip-owner does.
+  `disableOwnerAnchors`): shadow does not call them; the separate owner CLI handles the flip.
 - `submitRotate` and `disableOwnerRotation`.
 - The kit compiles a private deployment of the exchange light client with the same daemon ABI.
   It uses the owner's constructor and has no deposit bridge sink. Ancestry is optional in shadow

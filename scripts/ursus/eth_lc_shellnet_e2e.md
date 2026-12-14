@@ -12,9 +12,11 @@ tvm-sdk#284 co-deploys with this contract (every node on the opcode decider).
 - Hermez SRS at `STEP_SRS_PATH` (opcode is Hermez-keyed).
 - `eth-light-client-prover` + `crates/eth-light-client-relayer` synced to this
   branch.
-- `EthBeaconLightClient` deployed from the bridge (`deployLightClient`). Set
-  `AN_USDC_BRIDGE` and `AN_USDC_ABI_PATH` only if you mean to flip (step 9).
-- Binary: `cargo build --release --features live-submit` in the relayer crate.
+- `EthBeaconLightClient` deployed from the bridge (`deployLightClient`).
+  Set `AN_USDC_BRIDGE` and use an unprivileged `AN_KEYS_PATH` on the daemon host.
+- Build with `cargo build --release --features live-submit` in the relayer crate.
+  Run [`bridge-owner`](../../crates/eth-light-client-relayer/README.md#owner-operations)
+  on the owner's machine with a separate environment.
 - Both owner keys remain trusted after the flip: upgrades and client replacement
   remain available. After a bridge upgrade, restore configuration and repeat the
   intended per-chain flips; check `isOwnerAnchorsEnabled(chainId)`.
@@ -22,7 +24,7 @@ tvm-sdk#284 co-deploys with this contract (every node on the opcode decider).
 ## Steps
 
 1. `eth-lc-relayer beacon-watch --beacon-url $BEACON_URL` — slots parse.
-2. `eth-lc-relayer set-gloas-fork-slot --slot 11296768` (Sepolia; mainnet
+2. `bridge-owner set-gloas-fork-slot --slot 11296768` (Sepolia; mainnet
    `18446744073709551615` while Gloas is unscheduled). Required after
    `deployLightClient` (and again if the published slot later changes);
    `submitUpdate` and `submitRotate` revert 256 until it runs. The daemon
@@ -30,6 +32,8 @@ tvm-sdk#284 co-deploys with this contract (every node on the opcode decider).
 3. `eth-lc-relayer prove-one --beacon-url $BEACON_URL --step-prover-bin … --srs-path … --out-dir ./bundle`
    on **n14** (~k=19, tens of GB). `COMMITTEE_JSON_PATH` is filled by the
    relayer from `light_client/updates`. Synthetic OsRng committee is a bug.
+   Verify the signing committee independently, then bootstrap on the owner's machine
+   with `bridge-owner set-committee --bundle-dir ./bundle`.
 4. `eth-lc-relayer submit-one --bundle-dir ./bundle …` — `submitUpdate` ACCEPTED,
    `getHead` matches the proven execution hash.
 5. Independent Ethereum node: that hash is canonical and ≥ 64 confirmations.
@@ -47,9 +51,8 @@ tvm-sdk#284 co-deploys with this contract (every node on the opcode decider).
    `submitRotate`; `getCommitteeState` then reports the next period. Its
    transcripts are `logs/rotate-<period>-<stage>-*.log`. A bundle proved
    elsewhere still goes through `eth-lc-relayer submit-rotate --state-dir`.
-9. Owner flip, only on purpose and not in production: `eth-lc-relayer
-   daemon --flip-owner` issues it after step 4, or run
-   `eth-lc-relayer flip-owner`. The Gloas pin is a setting, not a gate
+9. Only for a deliberate test flip, run `bridge-owner flip-owner` on the owner's machine.
+   The Gloas pin is a setting, not a gate
    (step 2). After it, deposits outside checkpoint blocks and from L2s
    have no L1 owner writer; read
    `scripts/ursus/flip_deposit_to_light_client.md` first. Confirm

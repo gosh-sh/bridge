@@ -24,7 +24,7 @@
 //! | `eth_lc_relayer_beacon_finalized_slot` | gauge | | Finalized slot of the beacon node's last `finality_update` the watcher read |
 //! | `eth_lc_relayer_beacon_polls_total` | counter | `outcome` | The watcher's reads of the beacon node's `finality_update`, one per slot: `ok` (it answered with an update of the network the state file is pinned to), `error` (it did not answer, the answer did not parse, or it is another network's) |
 //! | `eth_lc_relayer_missed_checkpoints_total` | counter | | Checkpoints the watcher never saw (the daemon or the beacon node was down); their blocks are closed with `submitAncestry` |
-//! | `eth_lc_relayer_an_calls_total` | counter | `function`, `outcome` | Messages sent to Acki Nacki: `function` is `submitUpdate`, `submitRotate`, `submitAncestry`, `rePushAnchor`, `setCommitteeCommitment` (the owner hop) or `flipOwner`; `outcome` is `accepted`, `already_on_head`, `rejected`, `pending`, `not_sent` or `error` |
+//! | `eth_lc_relayer_an_calls_total` | counter | `function`, `outcome` | Messages sent to Acki Nacki: `function` is `submitUpdate`, `submitRotate`, `submitAncestry` or `rePushAnchor`; `outcome` is `accepted`, `already_on_head`, `rejected`, `pending`, `not_sent` or `error` |
 //! | `eth_lc_relayer_step_proof_duration_seconds` | histogram | `outcome` | Wall time of one step prover run that finished: `ok` or `failed`. `_count` is the number of proofs |
 //! | `eth_lc_relayer_step_proofs_running` | gauge | | Step provers still running at the end of the last round, at most `--parallel-proofs` |
 //! | `eth_lc_relayer_rotate_proof_duration_seconds` | histogram | `outcome` | Wall time of one background rotate, all of its stages this run proved: `ok` or `failed` |
@@ -211,20 +211,14 @@ pub enum AnCall {
     SubmitRotate,
     SubmitAncestry,
     RePushAnchor,
-    /// The owner hop.
-    SetCommitteeCommitment,
-    /// `disableOwnerAnchorsOn` and `disableOwnerRotation`, with `--flip-owner`.
-    FlipOwner,
 }
 
 impl AnCall {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 4] = [
         Self::SubmitUpdate,
         Self::SubmitRotate,
         Self::SubmitAncestry,
         Self::RePushAnchor,
-        Self::SetCommitteeCommitment,
-        Self::FlipOwner,
     ];
 
     pub fn label(self) -> &'static str {
@@ -233,8 +227,6 @@ impl AnCall {
             Self::SubmitRotate => "submitRotate",
             Self::SubmitAncestry => "submitAncestry",
             Self::RePushAnchor => "rePushAnchor",
-            Self::SetCommitteeCommitment => "setCommitteeCommitment",
-            Self::FlipOwner => "flipOwner",
         }
     }
 }

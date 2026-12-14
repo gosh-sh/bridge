@@ -84,8 +84,8 @@ FROM source AS build-lc-relayer
 RUN --mount=type=cache,id=cargo-home,target=/cargo \
     --mount=type=cache,id=target-lc-relayer,target=/src/crates/eth-light-client-relayer/target \
     cd crates/eth-light-client-relayer \
-    && cargo build --release --locked --features live-submit --bin eth-lc-relayer \
-    && install -D -m 0755 -t /out target/release/eth-lc-relayer
+    && cargo build --release --locked --features live-submit --bin eth-lc-relayer --bin bridge-owner \
+    && install -D -m 0755 -t /out target/release/eth-lc-relayer target/release/bridge-owner
 
 FROM source AS build-lc-prover
 RUN --mount=type=cache,id=cargo-home,target=/cargo \

@@ -250,7 +250,7 @@ command itself:
 1. `$BRIDGE_CONFIG` points at a profile file for endpoints and state dirs.
    Set `BRIDGE_ADDRESS` for the new paired deployment;
    the shipped profile leaves it unset. Deposits require `deposit(address,uint256,bytes32)`
-   on EVM and `eccBridge` 1.20.0 or 1.21.0 on AN; a new deployment uses 1.21.0, and a bridge of 1.19.0 or
+   on EVM and `eccBridge` 1.20.0, 1.21.0 or 1.22.0 on AN; a new deployment uses 1.22.0, and a bridge of 1.19.0 or
    older is refused.
 2. The working directory is `crates/ackinacki-bridge/`, because every path
    in every shipped profile is relative to it.
@@ -1678,7 +1678,7 @@ receipt proof is fitted to; 1.19.0 and older check a receipt at another cost,
 `(maxTvl, dailyLimit, outstanding)`) in another shape, and the oldest expect a
 Halo2 proof this CLI no longer makes. `withdraw` preflight refuses an older
 bridge as well. A bridge newer than the newest this build was checked against
-(`NEWEST_KNOWN_BRIDGE_VERSION`, `1.21.0`) is refused by a released CLI too,
+(`NEWEST_KNOWN_BRIDGE_VERSION`, `1.22.0`) is refused by a released CLI too,
 since its `finalizeDeposit` may take other arguments. A source build with `--features dev-unfixed-bridge`
 turns the refusal of a newer bridge into a warning.
 

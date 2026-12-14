@@ -1,7 +1,7 @@
 # Acki Nacki contracts
 
 The TVM side of the bridge, deployed on Acki Nacki. These are the contracts in
-`exchange/` — `eccBridge` at version 1.21.0, `DepositVoucher` at 1.6.0,
+`exchange/` — `eccBridge` at version 1.22.0, `DepositVoucher` at 1.6.0,
 `EthBeaconLightClient` at 1.8.1 and `ArbitrumBlockVerifier` at 1.0.0:
 
 - `eccBridge`, which walks receipts with the `EthTrieFast` library (CI checks it against the `EthTrie` reference) — premined into the zerostate. Mints USDC on a proven
@@ -52,7 +52,13 @@ log `logIndex` of that receipt — counted within the receipt, not the block-wid
 bytes32 anAccount, uint256 timestamp, address token)`: three topics, four data
 words, nothing more (244 otherwise). Its emitter must be a trusted L1 bridge
 for `chainId` (`setTrustedL1Bridge`; the zerostate seeds one, see below; 222
-otherwise). The token and limit checks follow, and only then does the bridge
+otherwise). The log names no chain, so one address is trusted under one chain
+only: `setTrustedL1Bridge` refuses an address trusted under another chain with
+228, and the EVM bridges on different chains must sit at different addresses.
+Revoking the address there lifts the refusal, but trust an address only under
+the chain its EVM bridge is deployed on and never move it to another (see
+below). `getTrustedL1BridgeChain(l1Bridge)` returns the chain an address is
+trusted under. The token and limit checks follow, and only then does the bridge
 accept the message, so a refused deposit costs it nothing. A deposit already
 finalized is not refused before accept: it passes every check, the bridge pays
 for that transaction, and it ends at its existing voucher without a second
@@ -90,9 +96,20 @@ Three writers
 fill the anchor set: the owner, the light clients and the Arbitrum block
 verifiers. The owner admits or retracts hashes with `setAcceptedBlockHash`
 until the flip. The `Deposit` event carries no chain id, so the `chainId` a
-hash is admitted under is the only thing binding its block to a chain: an
-`AckiNackiBridge` deployed at the same address on two chains would otherwise
-let one deposit be finalized under both. `disableOwnerAnchorsOn(chainId)` turns the owner writer off
+hash is admitted under binds its block to a chain, and the emitter must be
+trusted under that same `chainId`. While an address stays trusted under one
+chain, one deposit cannot be finalized under two chains. Moving its trust to
+another chain, or trusting it again under another one after `updateCode`
+(which drops the binding, see Upgrading the bridge), gives that up: a voucher
+is keyed by chain, so a deposit finalized under the first chain is not
+protected under the second. The emitter is compared by
+address alone, though: a block of another chain admitted under `chainId` still
+finalizes a `Deposit` logged there by a contract at a trusted bridge's address,
+such as an untrusted copy the same deployer created at the same nonce. A block
+admitted under the wrong chain finalizes nothing (222) only while no contract
+sits at a trusted bridge's address on another chain. The light clients and the
+Arbitrum block verifiers admit blocks under their own chain only; the owner's
+`setAcceptedBlockHash` takes the chain from its caller. `disableOwnerAnchorsOn(chainId)` turns the owner writer off
 for one chain and needs a light client or an Arbitrum block verifier deployed
 for it (`ERR_LIGHT_CLIENT_UNSET` (226) otherwise, `ERR_NOT_LIGHT_CLIENT_CHAIN` (227)
 for chain id 0). A chain with an Arbitrum block verifier closes only after its
@@ -732,10 +749,12 @@ the new EVM bridge (`setTrustedL1Bridge`), whose deposits were never finalized
 under the old code, and never trust again an EVM bridge whose deposits were.
 Finish every deposit of the old EVM bridge before the upgrade.
 
-**1.20.0 and 1.21.0 keep the 1.6.0 voucher.** From 1.19.0, `updateCode` with an
+**1.20.0, 1.21.0 and 1.22.0 keep the 1.6.0 voucher.** From 1.19.0, `updateCode` with an
 empty `userCell` keeps the voucher code, and every past deposit keeps its
-voucher. An upgrade from 1.17.0 or 1.18.0 straight to 1.20.0 or 1.21.0 follows
-the 1.19.0 rule above.
+voucher. An upgrade from 1.17.0 or 1.18.0 straight to 1.20.0, 1.21.0 or 1.22.0
+follows the 1.19.0 rule above. 1.22.0 binds each trusted address to one chain,
+and `updateCode` drops that binding together with the allowlist: trust each EVM
+bridge again under its own chain.
 
 **An upgrade carries each chain's outstanding amount over as it is.** Before
 1.21.0 `setOutstandingByChain` took any `uint128`, and `onCodeUpgrade` copies
@@ -746,6 +765,27 @@ bridge again — read `getDepositLimits(chainId)` for every chain in use, compar
 `outstanding` with the figure *Restoring a chain's outstanding amount* derives
 from the EVM treasury, and write the right one with `setOutstandingByChain`,
 which from 1.21.0 refuses a figure above `2^127 - 1`.
+
+**What `updateCode` keeps.** The owner key, the USDC wallet, the mint counters
+and per-token totals, each chain's outstanding amount, the replay-protection
+messages, the voucher code (or the one in `userCell`), the token registry, the
+NACKL locks and the withdrawal windows. Everything else starts empty, and the
+owner restores it after the upgrade:
+
+- the trusted EVM bridges (`setTrustedL1Bridge`); deposits fail with 222 until
+  then. Trust each address again only under the chain it was trusted under
+  before: the binding that refuses a second chain starts empty too;
+- the EVM bridge that pays each chain's withdrawals (`setEvmBridge`);
+  withdrawals are refused with 239 until then;
+- the accepted block hashes: a deposit not yet finalized fails with 224 until
+  its block is admitted again;
+- the light-client code and clients (`setLightClientCode`,
+  `deployLightClient`) and the Arbitrum verifier code and verifiers
+  (`setL2VerifierCode`, `deployL2Verifier`, see Deploying a verifier);
+- the owner-anchor flips: owner anchors are on for every chain until
+  `disableOwnerAnchorsOn` is repeated, after the chain's client or verifier;
+- the pause: a paused bridge runs unpaused from the upgrade until
+  `setPaused(true)`.
 
 The voucher's code can also change by accident: rebuilding `DepositVoucher.tvc`
 with a different compiler yields a different code hash.

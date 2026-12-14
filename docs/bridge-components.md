@@ -82,7 +82,7 @@ Paths are relative to the repository root.
 | `ArbitrumBlockVerifier` | `eccBridge` | `acceptBlockHashFromL2Verifier` | `contracts/an/exchange/ArbitrumBlockVerifier.sol:136` |
 | `EthBeaconLightClient` | `eccBridge` | `acceptBlockHashFromLightClient` | `contracts/an/exchange/EthBeaconLightClient.sol`: `_notifySink` |
 | `DepositVoucher` | `eccBridge` | `confirmTokenDeposit` | `contracts/an/exchange/DepositVoucher.sol:54` |
-| `eccBridge` | `DepositVoucher` | `release` | `contracts/an/exchange/eccBridge.sol:1143`, in `confirmTokenDeposit` when `_depositRefusal` (`:805`) refuses the deposit |
+| `eccBridge` | `DepositVoucher` | `release` | `contracts/an/exchange/eccBridge.sol:1168`, in `confirmTokenDeposit` when `_depositRefusal` (`:830`) refuses the deposit |
 
 `deposit-receipt` also tells which way a deposit can go: an external message (up to 500,000 gas of receipt
 check), the operator's wallet (up to 10,000,000), or none. The CLI sends only the first; `deposit-relayer`
@@ -90,12 +90,12 @@ the first two.
 
 Both the CLI and `deposit-relayer daemon` send `finalizeDeposit` for the same deposit; the second is
 a no-op, because the `DepositVoucher` address is derived from the deposit's identity
-(`contracts/an/exchange/eccBridge.sol:1087`) and a voucher is deployed once. A resend still goes
+(`contracts/an/exchange/eccBridge.sol:1112`) and a voucher is deployed once. A resend still goes
 through `finalizeDeposit`'s own checks, which can refuse even a paid deposit: an unregistered token
 (241), a token with deposits off (243), more NACKL than is locked for the chain (236), all before
-any voucher (`contracts/an/exchange/eccBridge.sol:1071`, `:1072-1074`). If the voucher's
+any voucher (`contracts/an/exchange/eccBridge.sol:1096`, `:1097-1099`). If the voucher's
 `confirmTokenDeposit` finds the token unregistered, or the NACKL lock or the bridge's NACKL short of
-the deposit (`contracts/an/exchange/eccBridge.sol:805`), `eccBridge` calls `release`, the voucher
+the deposit (`contracts/an/exchange/eccBridge.sol:830`), `eccBridge` calls `release`, the voucher
 deletes itself (`contracts/an/exchange/DepositVoucher.sol:61`), and a later `finalizeDeposit`
 deploys it again.
 
@@ -160,8 +160,8 @@ container layout is in [`docker/README.md`](../docker/README.md).
   on its own and linked into `AckiNackiBridge`, which runs their code as itself (`DELEGATECALL`).
   The `mint` and `transferOwnership` that `NacklMint` sends to NACKL are drawn as the bridge's.
 - What `eccBridge` sends in ECC itself: a deposit's payout to its recipient (NACKL out of the lock,
-  `contracts/an/exchange/eccBridge.sol:1173`) and a refused withdrawal's currency back to its sender
-  (`contracts/an/exchange/eccBridge.sol:554`).
+  `contracts/an/exchange/eccBridge.sol:1198`) and a refused withdrawal's currency back to its sender
+  (`contracts/an/exchange/eccBridge.sol:563`).
 - Reads one contract makes of another, other than aUSDC's `balanceOf`: among them NACKL's `owner`
   and `decimals` (`contracts/ethereum/src/NacklMint.sol:22`, `:26`, `:34`) and USDC's `balanceOf`
   (`contracts/ethereum/src/AckiNackiBridge.sol:1947`).

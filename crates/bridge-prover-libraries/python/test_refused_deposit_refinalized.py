@@ -20,10 +20,11 @@ network is what the TVM tests cannot: the voucher account, the bridge's
   0. before the first owner call the test chain must be one the bridge has
      never been told about — no payout bridge, no trusted source, neither
      token registered, nothing outstanding, no light client and no L2 verifier,
-     and its anchors the owner's to write: the calls of step 1 would otherwise
-     redirect a live chain's withdrawals, or register a token for good before
-     the first anchor is refused. Choose another REFUSAL_TEST_CHAIN_ID on a
-     network that has run the test;
+     and its anchors the owner's to write — and the test bridge's address must
+     be trusted under no chain: the calls of step 1 would otherwise redirect a
+     live chain's withdrawals, or register a token for good before the first
+     anchor or the trust is refused. Choose another REFUSAL_TEST_CHAIN_ID on a
+     network that has run the test; the test bridge's address follows it;
   1. the owner registers NACKL for a test chain, trusts a test EVM bridge and
      names it as the chain's payout bridge; a multisig gets NACKL from the
      giver and locks 5 NACKL for that chain;
@@ -95,9 +96,12 @@ RACE_ATTEMPTS = int(os.environ.get("RACE_ATTEMPTS", "5"))
 
 # A chain id and addresses nothing else on the network uses: the lock counted
 # for this chain is this test's alone. `chain_in_use` checks it before the
-# first owner call.
+# first owner call. The bridge trusts an address under one chain only, so the
+# test bridge's address carries the chain id: another chain id, another address.
 CHAIN = int(os.environ.get("REFUSAL_TEST_CHAIN_ID", "153153"))
-EVM_BRIDGE = 0x1530000000000000000000000000000000000153
+if not 0 < CHAIN < 1 << 144:
+    raise SystemExit(f"REFUSAL_TEST_CHAIN_ID {CHAIN} does not fit in the test bridge's address")
+EVM_BRIDGE = 0x1530 << 144 | CHAIN
 EVM_NACKL = 0x1530000000000000000000000000000000000001
 EVM_RECIPIENT = "15" * 20
 NACKL_ID = 1
@@ -211,6 +215,15 @@ def chain_in_use() -> list:
         raise Unread(f"getTrustedL1Bridges answered {trusted!r}")
     if trusted:
         found.append(f"trusted source bridges {sorted(trusted)}")
+    # `setTrustedL1Bridge` exits with 228 while the test bridge is trusted under another chain,
+    # and by then `setBridgeToken` has registered NACKL for good. An address trusted under no
+    # chain answers `null`, so this read cannot go through `bridge_getter`.
+    bound = common.run_getter(USDC_BRIDGE_ADDRESS, USDC_BRIDGE_ABI, "getTrustedL1BridgeChain",
+                              {"l1Bridge": str(EVM_BRIDGE)})
+    if not isinstance(bound, dict) or "Error" in bound or "value0" not in bound:
+        raise Unread(f"getTrustedL1BridgeChain answered {bound!r}")
+    if bound["value0"] is not None:
+        found.append(f"test bridge {EVM_BRIDGE:#042x} trusted under chain {uint(bound['value0'])}")
     for name, token in (("NACKL", NACKL_ID), ("USDC", USDC_ID)):
         lane = bridge_getter("getTokenWithdrawalConfig", {"chainId": str(CHAIN), "tokenId": token},
                              "listed", "outstanding")

@@ -37,4 +37,5 @@ abstract contract eccBridgeErrors {
     uint16 constant ERR_NOT_DEPOSIT_LOG = 244;
     uint16 constant ERR_RECIPIENT_NOT_EVM = 246;
     uint16 constant ERR_DAILY_LIMIT = 247;
+    uint16 constant ERR_L1_BRIDGE_ON_OTHER_CHAIN = 228;
 }

@@ -23,6 +23,19 @@ assigns it when the release is tagged.
 
 ### Breaking Changes
 
+- `eccBridge` 1.22.0 (code hash `2715643a…`) trusts an EVM bridge address under one chain only:
+  `setTrustedL1Bridge(chainId, l1Bridge, true)` exits with 228 while `l1Bridge` is trusted under
+  another `chainId`. Deploy EVM bridges on different chains at different addresses, trust each
+  only under its own chain and never move it to another, and leave no contract at a trusted
+  bridge's address on another chain. The new getter
+  `getTrustedL1BridgeChain(uint256 l1Bridge)` returns the chain an address is trusted under, or null;
+  the ABI in `contracts/an/0.80.1_compiled/exchange/eccBridge.abi.json` gains it. Upgrade a 1.19.0,
+  1.20.0 or 1.21.0 bridge with `updateCode` and an empty `userCell` first, then `ackinacki-bridge` (an earlier
+  CLI refuses 1.22.0 at preflight) and `deposit-relayer`: neither build of the relayer reads the other
+  bridge version's storage, and a running one keeps the voucher code it has read, so restart it only
+  on the new build. Then restore what `updateCode` resets: trusted EVM bridges, each
+  under the chain it was trusted under before, `setEvmBridge`, anchors, light clients, Arbitrum
+  verifiers, owner-anchor flips and the pause (`contracts/an/README.md`, Upgrading the bridge).
 - `eccBridge` 1.21.0, code hash `de0ae85b…`, checks a deposit's receipt for less gas, with the
   `DepositVoucher` 1.6.0 of 1.19.0: upgrade a 1.19.0 bridge with `updateCode` and an empty `userCell`,
   which keeps every voucher address (from 1.17.0 or 1.18.0, take the 1.19.0 step of 0.10.0 first).
@@ -36,7 +49,7 @@ assigns it when the release is tagged.
   `finalize` block of `<state-dir>/<op-id>.json`; an older CLI drops them, and with them the limit on its sends:
   do not resume an operation in `Finalizing` with one.
 - `ackinacki-bridge` needs `eccBridge` 1.20.0 (the receipt check of 1.21.0, without its `setOutstandingByChain`
-  bound) or 1.21.0 (`MIN_BRIDGE_VERSION`, `NEWEST_KNOWN_BRIDGE_VERSION`):
+  bound), 1.21.0 or 1.22.0 (`MIN_BRIDGE_VERSION` 1.20.0, `NEWEST_KNOWN_BRIDGE_VERSION` 1.22.0):
   deposit and `withdraw` preflight refuse an older bridge, shellnet's 1.19.0 included, whose receipt check
   costs other gas than the CLI estimates. Upgrade the AN bridge before the CLI.
 - `deposit-relayer` upgrade: deposits the previous relayer put in `unprovable_deposit_ids` for the 500,000

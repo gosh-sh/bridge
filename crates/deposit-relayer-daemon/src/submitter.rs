@@ -534,7 +534,10 @@ pub(crate) fn describe_exit_code(code: i32) -> Option<&'static str> {
         ),
         EXIT_UNSUPPORTED_SRC_CHAIN => Some(
             "ERR_UNSUPPORTED_SRC_CHAIN — the proven (chainId, source contract) pair is not \
-             allowlisted; owner must call setTrustedL1Bridge(chainId, l1Bridge, true)",
+             allowlisted; owner must call setTrustedL1Bridge(chainId, l1Bridge, true). If that \
+             exits with 228, l1Bridge is trusted under another chain (getTrustedL1BridgeChain): \
+             when that trust is right, the deposit came from a contract at the same address on \
+             another chain; see the operator runbook",
         ),
         EXIT_UNKNOWN_BLOCK => Some(
             "ERR_UNKNOWN_BLOCK — the deposit's block is not in the canonical-chain anchor set; \

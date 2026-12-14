@@ -19,9 +19,9 @@
 //! The test runs in `crates/ackinacki-bridge`, which the profile's relative
 //! paths are written for. `E2E_AMOUNT` is in USDC and defaults to 0.01.
 //! Use a fresh paired deployment with `deposit(address,uint256,bytes32)` on EVM
-//! and AN bridge 1.20.0 or 1.21.0. The operation is kept in the profile's state
-//! directory, so a run that stops continues with the CLI's own `--resume
-//! <op-id>`.
+//! and AN bridge 1.20.0, 1.21.0 or 1.22.0. The operation is kept in the
+//! profile's state directory, so a run that stops continues with the CLI's own
+//! `--resume <op-id>`.
 //!
 //! It prints the operation id, the depositId, the voucher address and the
 //! `confirmDeposit` transaction. The voucher address is the reference value

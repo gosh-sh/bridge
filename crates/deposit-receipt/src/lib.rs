@@ -241,7 +241,9 @@ impl DepositWitness {
     /// Fitted to eccBridge 1.20.0 in tvm-debugger
     /// (`scripts/measure_finalize_gas.py`) on proofs of 3 and 7 nodes, up to
     /// 250 logs before the deposit, logs from 24 to 1,061 bytes and one of
-    /// 30 KiB. It is at least 4% above every measured shape. Of the measured
+    /// 30 KiB. eccBridge 1.22.0 measures within 500 gas of the same shapes.
+    /// The estimate is at least 4% above every shape measured on either
+    /// version. Of the measured
     /// shapes whose logs average 60 bytes or more, none that measures 5% under
     /// [`AN_GAS_CREDIT`] or less is sent through a wallet. Cheaper logs are:
     /// 190 to 230 logs of 24 bytes, measured 437,000 to 442,000 gas, 12–13%

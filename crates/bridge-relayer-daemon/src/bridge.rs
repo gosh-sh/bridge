@@ -777,6 +777,36 @@ where
         }
     }
 
+    /// Check at startup and again under the send lock. A transfer may have
+    /// nominated the signer while the relayer was proving.
+    pub async fn check_relayer_sender(&self, sender: Address) -> anyhow::Result<()> {
+        // acceptOwnership changes both fields in a single transaction.
+        let at = alloy::eips::BlockId::from(self.contract().provider().get_block_number().await?);
+        let owner = self
+            .contract()
+            .owner()
+            .block(at)
+            .call()
+            .await
+            .map_err(|e| anyhow::anyhow!("cannot read bridge owner: {e}"))?;
+        anyhow::ensure!(
+            owner != sender,
+            "sender {sender} is the bridge owner; use a dedicated relayer EOA"
+        );
+        let pending = self
+            .contract()
+            .pendingOwner()
+            .block(at)
+            .call()
+            .await
+            .map_err(|e| anyhow::anyhow!("cannot read pending bridge owner: {e}"))?;
+        anyhow::ensure!(
+            pending != sender,
+            "sender {sender} is the pending bridge owner; use a dedicated relayer EOA"
+        );
+        Ok(())
+    }
+
     /// Sends from `sender`, the address of the provider's signer, with the
     /// nonce and fees [`crate::nonce`] plans: read from the chain before
     /// every transaction, replacing our own transaction while it waits
@@ -822,6 +852,9 @@ where
         let Some(sender) = self.sender else {
             return Ok((call, None));
         };
+        self.check_relayer_sender(sender)
+            .await
+            .map_err(|e| e.to_string())?;
         let call = call.from(sender);
         let gas = call.estimate_gas().await.map_err(|e| e.to_string())?;
         let plan = crate::nonce::plan_transaction(self.contract.provider(), sender)

@@ -9,7 +9,7 @@ use tokio::{process::Command, time::timeout};
 mod test_endpoint;
 
 #[tokio::test]
-async fn every_daemon_refuses_the_current_and_pending_owner() {
+async fn signing_commands_refuse_the_current_and_pending_owner() {
     let signer = PrivateKeySigner::random();
     let sender = signer.address();
     let bridge = Address::repeat_byte(3);
@@ -39,6 +39,7 @@ async fn every_daemon_refuses_the_current_and_pending_owner() {
         }))
         .await;
         for mode in [
+            "smoke-fixture",
             "daemon",
             "daemon-bridge",
             "daemon-withdraw",
@@ -63,7 +64,7 @@ async fn every_daemon_refuses_the_current_and_pending_owner() {
                     &signer.to_bytes().to_string(),
                 ]);
             match mode {
-                "daemon" => {
+                "daemon" | "smoke-fixture" => {
                     cmd.args(["--fixtures-dir", "."]);
                 },
                 "daemon-bridge" | "daemon-withdraw" => {

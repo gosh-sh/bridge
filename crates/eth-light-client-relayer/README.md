@@ -66,6 +66,11 @@ directory or `$HOME`. The contract ABIs are built in; no `*_ABI_PATH` is read.
 
 ## Owner operations
 
+The relayer checks its sender against the selected light client and, when
+connected to a bridge, the bridge owner and its registered Ethereum mainnet,
+Sepolia and Hoodi light-client owners. A key used for ownership on any of
+these networks cannot serve as a sender on another.
+
 Keep owner keys on a separate machine. Build there from this crate with
 `cargo build --release --locked --features live-submit --bin bridge-owner`.
 The commands use `AN_GRAPHQL_URL`, `AN_LIGHT_CLIENT`, `AN_SENDER` and the light-client

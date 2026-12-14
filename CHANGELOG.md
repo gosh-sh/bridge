@@ -28,7 +28,8 @@ assigns it when the release is tagged.
 - Remove `--owner-hop`, `--flip-owner` and `--no-flip-owner` from `eth-lc-relayer daemon`. With `--no-rotate`, arrange rotation every sync period (about 27 hours). If the new committee is missing, install it within two hours of the boundary. After trust expires use `bridge-owner re-anchor-checkpoint`.
 - Use an unprivileged `AN_KEYS_PATH` for `eth-lc-relayer daemon`, `submit-one`, `submit-rotate` and `submit-ancestry`. They refuse the light-client and connected bridge owner keys. In Compose replace `keys/an-owner.keys.json` with a fresh `keys/lc-sender.keys.json`.
 - Leave `AN_USDC_BRIDGE` empty on a shadow client. The daemon refuses to start if this variable is set and `getConfig().usdcBridge` is zero.
-- `deposit-relayer daemon` and `finalize-one` reject the `eccBridge` owner and owners of its Ethereum mainnet, Sepolia, Hoodi and configured L2 parent light clients. `eth-lc-relayer arbitrum-anchors` checks the bridge and its parent-chain client. Replace any matching `keys/deposit-sender.keys.json` or `keys/deposit-wallet.keys.json`.
+- `deposit-relayer daemon`, `finalize-one` and `eth-lc-relayer arbitrum-anchors` reject the `eccBridge` owner and the parent light client's owner. Replace any matching `keys/deposit-sender.keys.json` or `keys/deposit-wallet.keys.json`.
+- AN relayers also reject owners of other Ethereum mainnet, Sepolia and Hoodi light clients on the same bridge. Check every sender against all deployed clients.
 - `deposit-relayer finalize-one` accepts only the deposit chains supported by `prove-one`. The live daemon refuses to sign deposits from a different chain than the one it checked at startup.
 - Remove queries for the `setCommitteeCommitment` and `flipOwner` values of the `function` label on `eth_lc_relayer_an_calls_total`.
 - For the optional Compose `cli` service, move CLI user keys to `$BRIDGE_OPT/cli/keys/` to keep using `/run/keys`.

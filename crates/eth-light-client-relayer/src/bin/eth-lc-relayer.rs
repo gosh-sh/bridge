@@ -365,8 +365,8 @@ enum Cmd {
         #[arg(long, env = "AN_GRAPHQL_URL")]
         an_graphql_url: String,
         /// tvm-cli keys JSON that signs the `proveBlock` and `submitAncestry`
-        /// messages. Use a key distinct from both the bridge and light-client
-        /// owners.
+        /// messages. Use a key distinct from the bridge owner and the owners
+        /// of all its light clients.
         #[arg(long, env = "AN_KEYS_PATH")]
         an_keys_path: String,
         /// Bridge contract address (`dapp_id::account_id`, SDK 3.0 form).
@@ -1943,10 +1943,11 @@ mod tests {
             ..AnConfig::default()
         };
         let public = format!("0x{}", keys.public);
-        for (lc, bridge, refused) in [
-            (&public[..], "2", "EthBeaconLightClient"),
-            ("1", &public[..], "eccBridge"),
-            ("1", "2", ""),
+        for (lc, bridge, other, refused) in [
+            (&public[..], "2", "3", "EthBeaconLightClient"),
+            ("1", &public[..], "3", "eccBridge"),
+            ("1", "2", &public[..], "EthBeaconLightClient"),
+            ("1", "2", "3", ""),
         ] {
             let result = live_submitter(&an, |config| {
                 assert_eq!(config.keys.public, keys.public);
@@ -1963,6 +1964,25 @@ mod tests {
                     "getOwnerPubkey",
                     json!({}),
                     json!({"value0":bridge}),
+                );
+                for id in ["1", "11155111", "560048"] {
+                    let address = if id == "1" {
+                        format!("0:{}", "44".repeat(32))
+                    } else {
+                        String::new()
+                    };
+                    client.set_getter(
+                        &format!("{}::{}", "22".repeat(32), "1a".repeat(32)),
+                        "getLightClient",
+                        json!({"l1ChainId":id}),
+                        json!({"value0":address}),
+                    );
+                }
+                client.set_getter(
+                    &format!("{}::{}", "22".repeat(32), "44".repeat(32)),
+                    "getConfig",
+                    json!({}),
+                    json!({"ownerPubkey":other}),
                 );
                 Ok(client)
             })

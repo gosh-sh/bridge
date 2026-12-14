@@ -207,7 +207,7 @@ These reads and the signature are separate operations. Stop the services during
 key rotation and never nominate a live sender as an owner.
 
 1. Stop all services and preserve their state directories and queues. Confirm that the
-   owner's machine can sign for each contract. Check every installed key against **both**
+   owner's machine can sign for each contract. Check every installed key against **all**
    AN owners before rotation, including `keys/deposit-sender.keys.json` (shared by
    `deposit-relayer` and `arbitrum-anchors`), the wallet custodian, CLI keys and overrides.
    See [Check the AN keys](#check-the-an-keys).
@@ -240,8 +240,8 @@ Use Bash, Python 3 and a separately installed `tvm-cli` from the repository root
 The service images omit `tvm-cli`. Use the deployment's trusted env files. The check
 reads the configured light client and the deposit bridge. Repeat it for every
 Ethereum mainnet, Sepolia and Hoodi light client on this bridge and for each L2
-parent. A deposit sender or wallet custodian matching any of these owners stops
-`deposit-relayer` even if it serves another network.
+parent. A matching sender or wallet custodian stops the corresponding AN relayer
+even if it serves another network.
 
 ```bash
 (

@@ -2,7 +2,7 @@
 //! after the daemon starts.
 use std::sync::Arc;
 
-use acki_nacki_interface::{bridge::light_client_address, ExtendedAddress, IAckiNacki};
+use acki_nacki_interface::{bridge::registered_light_clients, ExtendedAddress, IAckiNacki};
 use alloy::primitives::U256;
 use serde_json::{json, Value};
 use tvm_client::abi::Abi;
@@ -119,36 +119,23 @@ impl SenderCheck {
             .run_getter(&self.bridge.to_string(), "getOwnerPubkey", json!({}))
             .await?;
         self.reject_owner(&output["value0"], "eccBridge")?;
-        // The receipt does not authenticate the witness's chain ID. Check
-        // every L1 known to EthBeaconLightClient._beaconGenesisTime, even
-        // when the witness points at a different supported network.
-        let parent = self.parent_chain().await?;
-        self.check_light_client(parent).await?;
-        for chain in [1, deposit_chain_ids::CHAIN_ID_SEPOLIA, 560_048] {
-            if chain != parent {
-                self.check_light_client(chain).await?;
-            }
+        // The receipt does not authenticate the witness's chain ID.
+        let parent = self.configured_parent().await?;
+        for (_, address) in
+            registered_light_clients(self.client.as_ref(), &self.bridge, parent).await?
+        {
+            let config = self
+                .client
+                .run_getter(&address.to_string(), "getConfig", json!({}))
+                .await?;
+            self.reject_owner(&config["ownerPubkey"], "EthBeaconLightClient")?;
         }
         Ok(())
     }
 
-    async fn check_light_client(&self, parent: u64) -> Result<(), RelayerError> {
-        let Some(address) =
-            light_client_address(self.client.as_ref(), &self.bridge, parent).await?
-        else {
-            return Ok(());
-        };
-        let config = self
-            .client
-            .run_getter(&address.to_string(), "getConfig", json!({}))
-            .await?;
-        self.reject_owner(&config["ownerPubkey"], "EthBeaconLightClient")
-    }
-
-    async fn parent_chain(&self) -> Result<u64, RelayerError> {
-        use deposit_chain_ids::{CHAIN_ID_ARBITRUM_SEPOLIA, CHAIN_ID_SEPOLIA};
-        if self.chain_id == CHAIN_ID_SEPOLIA {
-            return Ok(self.chain_id);
+    async fn configured_parent(&self) -> Result<Option<u64>, RelayerError> {
+        if self.chain_id == deposit_chain_ids::CHAIN_ID_SEPOLIA {
+            return Ok(None);
         }
         let output = self
             .client
@@ -164,15 +151,10 @@ impl SenderCheck {
             .and_then(|n| u64::try_from(n).ok());
         match (output["verifier"].as_str(), parent) {
             // Deployments can install the parent client before the verifier.
-            // All supported production L2s settle on Ethereum mainnet.
-            (Some(""), Some(0)) => Ok(if self.chain_id == CHAIN_ID_ARBITRUM_SEPOLIA {
-                CHAIN_ID_SEPOLIA
-            } else {
-                1
-            }),
+            (Some(""), Some(0)) => Ok(None),
             (Some(verifier), Some(id)) if id != 0 && verifier.starts_with("0:") => {
                 ExtendedAddress::from_legacy(verifier, None)?;
-                Ok(id)
+                Ok(Some(id))
             },
             _ => Err(RelayerError::other(
                 "invalid eccBridge.getL2Verifier response",

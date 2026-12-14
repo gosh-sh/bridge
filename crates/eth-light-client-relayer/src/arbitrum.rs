@@ -1551,16 +1551,21 @@ async fn discover_light_client<C: IAckiNacki>(
     light_client: &C,
     sender: [u8; 32],
 ) -> Result<Option<ExtendedAddress>, RelayerError> {
-    let Some(address) =
-        acki_nacki_interface::bridge::light_client_address(bridge, bridge_address, parent_chain_id)
-            .await?
-    else {
-        return Ok(None);
-    };
-    // The parent light client may be deployed after startup. Check its
-    // owner before signing for either contract.
-    crate::submitter::check_light_client_sender(light_client, &address.to_string(), sender).await?;
-    Ok(Some(address))
+    let mut parent = None;
+    for (chain, address) in acki_nacki_interface::bridge::registered_light_clients(
+        bridge,
+        bridge_address,
+        Some(parent_chain_id),
+    )
+    .await?
+    {
+        crate::submitter::check_light_client_sender(light_client, &address.to_string(), sender)
+            .await?;
+        if chain == parent_chain_id {
+            parent = Some(address);
+        }
+    }
+    Ok(parent)
 }
 
 #[cfg(feature = "live-submit")]
@@ -2039,6 +2044,14 @@ mod tests {
                 output,
             )
         };
+        for id in ["1", "560048"] {
+            client.set_getter(
+                &bridge,
+                "getLightClient",
+                json!({"l1ChainId":id}),
+                json!({"value0":""}),
+            );
+        }
         set_lc(json!({"value0":format!("0:{}", "00".repeat(32))}));
         assert!(start().await.is_ok());
         set_lc(json!({"value0":""}));
@@ -2052,6 +2065,33 @@ mod tests {
             block_number: 1,
             storage_proof: vec![],
         };
+        let other = "44".repeat(32);
+        client.set_getter(
+            &bridge,
+            "getLightClient",
+            json!({"l1ChainId":"1"}),
+            json!({"value0":format!("0:{other}")}),
+        );
+        client.set_getter(
+            &format!("{dapp}::{other}"),
+            "getConfig",
+            json!({}),
+            json!({"ownerPubkey":owner}),
+        );
+        assert!(matches!(
+            start().await,
+            Err(RelayerError::OwnerKey("EthBeaconLightClient"))
+        ));
+        assert!(matches!(
+            target.prove_block(&call).await,
+            Err(RelayerError::OwnerKey("EthBeaconLightClient"))
+        ));
+        client.set_getter(
+            &format!("{dapp}::{other}"),
+            "getConfig",
+            json!({}),
+            json!({"ownerPubkey":"4"}),
+        );
         for bad in [
             json!({}),
             json!({"value0":false}),

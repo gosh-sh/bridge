@@ -680,10 +680,35 @@ mod set_committee_tests {
             .bridge
             .set_getter(&bridge, "getOwnerPubkey", json!({}), json!({"value0":"2"}));
         client.sender = [0; 32];
+        for id in ["1", "11155111", "560048"] {
+            client.bridge.set_getter(
+                &bridge,
+                "getLightClient",
+                json!({"l1ChainId":id}),
+                json!({"value0":""}),
+            );
+        }
         for (sender, allowed) in [(1, false), (2, false), (3, true)] {
             client.sender[31] = sender;
             assert_eq!(client.check_sender().await.is_ok(), allowed);
         }
+        let other = "44".repeat(32);
+        client.bridge.set_getter(
+            &bridge,
+            "getLightClient",
+            json!({"l1ChainId":"560048"}),
+            json!({"value0":format!("0:{other}")}),
+        );
+        client.client.set_getter(
+            &format!("{}::{other}", "22".repeat(32)),
+            "getConfig",
+            json!({}),
+            json!({"ownerPubkey":"3"}),
+        );
+        assert!(matches!(
+            client.re_push_anchor([0; 32]).await,
+            Err(RelayerError::OwnerKey("EthBeaconLightClient"))
+        ));
         client
             .bridge
             .set_getter(&bridge, "getOwnerPubkey", json!({}), json!({"value0":"3"}));
@@ -1008,6 +1033,18 @@ impl<C: IAckiNacki> AnInterfaceSubmitter<C> {
         let sink = self.sink_address(&config, &self.bridge_address)?;
         if let Some(address) = &sink {
             check_bridge_sender(self.bridge.as_ref(), address, self.sender).await?;
+            for (_, other) in acki_nacki_interface::bridge::registered_light_clients(
+                self.bridge.as_ref(),
+                address,
+                None,
+            )
+            .await?
+            {
+                let other = other.to_string();
+                if other != self.config.light_client {
+                    check_light_client_sender(self.client.as_ref(), &other, self.sender).await?;
+                }
+            }
         } else if !self.bridge_address.is_empty() {
             return Err(RelayerError::other(
                 "getConfig returned a zero usdcBridge despite AN_USDC_BRIDGE",

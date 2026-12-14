@@ -3,6 +3,27 @@ use serde_json::json;
 
 use crate::{AckiNackiError, ExtendedAddress, IAckiNacki, Result};
 
+/// Resolve every network in EthBeaconLightClient._beaconGenesisTime and
+/// any additional parent named by the L2 verifier. A service key must be
+/// unprivileged across the bridge, even when it follows only one network.
+pub async fn registered_light_clients(
+    client: &dyn IAckiNacki,
+    bridge: &ExtendedAddress,
+    parent: Option<u64>,
+) -> Result<Vec<(u64, ExtendedAddress)>> {
+    let mut clients = Vec::new();
+    let chains = [1, 11_155_111, 560_048];
+    for chain in chains
+        .into_iter()
+        .chain(parent.filter(|id| !chains.contains(id)))
+    {
+        if let Some(address) = light_client_address(client, bridge, chain).await? {
+            clients.push((chain, address));
+        }
+    }
+    Ok(clients)
+}
+
 /// The SDK renders addr_none as an empty string. A malformed reply must
 /// never let a sender skip the light client's owner check.
 pub async fn light_client_address(

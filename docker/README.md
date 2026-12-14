@@ -202,64 +202,129 @@ Stop it before that command and restart it afterwards.
 
 ## Moving owner keys off existing hosts
 
-1. Stop the services. Keep the state directories and queues. Confirm you have working
-   owner credentials on the owner's machine before removing any copies.
-   Check `keys/deposit-sender.keys.json` too. Both `deposit-relayer` and `arbitrum-anchors`
-   use that file and older installations may have put the bridge owner key there.
-   Check the optional wallet custodian and any CLI keys. Use the commands below before rotating.
-2. Rotate owner credentials that were on the host. On Acki Nacki each contract has its own
-   `setPubkey`. Verify `EthBeaconLightClient.getConfig().ownerPubkey` and
-   `eccBridge.getOwnerPubkey()`. On EVM use `transferOwnership` and `acceptOwnership` above.
-   Check `yieldRecipient()` after acceptance. It moves to the new owner if it matched
-   the previous owner. For any other destination, verify it and use `setYieldRecipient` if needed.
-   Remove `keys/an-owner.keys.json` and old copies from the hosts, including overrides and backups.
-   If using the optional `cli` service, create `$BRIDGE_OPT/cli/keys/` and move only CLI user
-   key files there. Their paths inside the container stay under `/run/keys`.
-3. Install fresh TVM key pairs as `keys/lc-sender.keys.json` and `keys/deposit-sender.keys.json`
-   (0600, owned by the service). If the wallet custodian was the bridge owner, verify that
-   the configured wallet now has a separate custodian before restarting the wallet service.
-   Remove `--owner-hop`, `--flip-owner` and `--no-flip-owner` from overrides and units.
-   Set `RELAYER_ADDRESS` and `RELAYER_PRIVATE_KEY` in `env/daemon-live.env` to a funded,
-   dedicated EOA. Copy its public address to `BUNDLE_SENDER_ADDRESS` in `.env`.
-4. Update the images and Compose file together, repeat all checks in step 4 above and recreate the
-   services. The live light-client daemon checks both owner pubkeys before proving.
-   A missed rotation leaves the queue pending. Check the rotate logs and follow the
-   [owner recovery procedure](../crates/eth-light-client-relayer/README.md#owner-operations)
-   if needed. The service image excludes `bridge-owner`.
+The relayers check ownership at startup and again when preparing a transaction.
+These reads and the signature are separate operations. Stop the services during
+key rotation and never nominate a live sender as an owner.
 
-### Check and generate AN sender keys
+1. Stop all services and preserve their state directories and queues. Confirm that the
+   owner's machine can sign for each contract. Check every installed key against **both**
+   AN owners before rotation, including `keys/deposit-sender.keys.json` (shared by
+   `deposit-relayer` and `arbitrum-anchors`), the wallet custodian, CLI keys and overrides.
+   See [Check the AN keys](#check-the-an-keys).
+2. The old bundle preflight required `RELAYER_ADDRESS` to own the EVM bridge. **Before
+   replacing that key**, have the current owner call `transferOwnership(newOwner)`
+   from the owner's machine and the new owner call `acceptOwnership()`. Check that
+   `owner()` is the new owner and `pendingOwner()` is zero. Verify `yieldRecipient()`.
+   It follows the owner on acceptance only if it matched the previous owner. Use
+   `setYieldRecipient` if another destination needs to change.
+3. [Rotate exposed AN owner keys](#rotate-an-owner-keys) on the owner's machine.
+   Remove `keys/an-owner.keys.json` and all old owner copies from service hosts,
+   overrides and backups. Treat the tracked `python/contracts/USDCBridge*.keys.json`
+   test fixtures as public. Rotate any owner that still uses one.
+4. [Install fresh sender keys](#generate-an-sender-keys). If the wallet custodian
+   held either owner key, check that the deployed wallet now has a separate custodian.
+   Keep only CLI user keys in `$BRIDGE_OPT/cli/keys/`. Their container paths stay under
+   `/run/keys`. Repeat the AN key check. Remove `--owner-hop`, `--flip-owner` and
+   `--no-flip-owner` from overrides and units.
+5. Assign a funded, dedicated EOA to `RELAYER_ADDRESS` and `RELAYER_PRIVATE_KEY` in
+   `env/daemon-live.env`. Set `BUNDLE_SENDER_ADDRESS` in `.env` to that public address.
+   Use a different funded EOA for `WITHDRAW_ADDRESS` and `WITHDRAW_PRIVATE_KEY`.
+6. Update the images and Compose file together. Run both preflights in
+   [Install](#install), step 4, then recreate the services. If the current committee
+   is missing, complete rotation within two hours of the period boundary or follow
+   [checkpoint recovery](../crates/eth-light-client-relayer/README.md#owner-operations).
 
-Use a machine with `tvm-cli` installed separately. The service images omit it.
-From the repository root, set `BRIDGE_OPT` to the service root and use the
-`AN_GRAPHQL_URL` and `AN_TOKEN_BRIDGE` values from `deposit-relayer.env`. Read the public owner key and compare it with the public part of
-each installed key file. The example uses Bash and Python 3. It prints no secrets.
+### Check the AN keys
+
+Use Bash, Python 3 and a separately installed `tvm-cli` from the repository root.
+The service images omit `tvm-cli`. Use the deployment's trusted env files. The check
+reads the configured light client and the deposit bridge. Repeat it for each light
+client serving your chains, including the parent of each L2.
 
 ```bash
-set -eo pipefail
-owner=$(tvm-cli -j -u "$AN_GRAPHQL_URL" runx --abi crates/ackinacki-bridge/abi/USDCBridge.abi.json \
-  --addr "$AN_TOKEN_BRIDGE" -m getOwnerPubkey | python3 -c 'import json,sys; print(int(json.load(sys.stdin)["value0"], 0))')
-python3 - "$owner" "${BRIDGE_OPT:?}" <<'PYTHON'
+(
+  set -euo pipefail
+  source docker/.env
+  source "$BRIDGE_OPT/env/deposit-relayer.env"
+  bridge=$(tvm-cli -j -u "$AN_GRAPHQL_URL" runx --abi crates/ackinacki-bridge/abi/USDCBridge.abi.json \
+    --addr "$AN_TOKEN_BRIDGE" -m getOwnerPubkey)
+  source "$BRIDGE_OPT/env/eth-lc-relayer.env"
+  lc=$(tvm-cli -j -u "$AN_GRAPHQL_URL" runx \
+    --abi contracts/an/0.81.1_compiled/exchange/EthBeaconLightClient.abi.json \
+    --addr "$AN_LIGHT_CLIENT" -m getConfig)
+  python3 - "$BRIDGE_OPT" "$bridge" "$lc" <<'PYTHON'
 import json, pathlib, sys
-root = pathlib.Path(sys.argv[2])
+root = pathlib.Path(sys.argv[1])
+owners = {
+    "eccBridge": int(json.loads(sys.argv[2])["value0"], 0),
+    "EthBeaconLightClient": int(json.loads(sys.argv[3])["ownerPubkey"], 0),
+}
+if not (root / "keys").is_dir():
+    sys.exit("Missing service key directory")
+found = False
 for directory in (root / "keys", root / "cli/keys"):
-    if directory == root / "keys" and not directory.is_dir():
-        sys.exit(f"Missing directory {directory}")
     for file in directory.glob("*.keys.json"):
         public = int(json.loads(file.read_text())["public"], 16)
-        print(file.name, "eccBridge OWNER" if public == int(sys.argv[1]) else "different public key")
+        matches = [name for name, owner in owners.items() if public == owner]
+        if matches:
+            found = True
+            print(file, "OWNER", ", ".join(matches))
+        else:
+            print(file, "matches neither owner")
+sys.exit(int(found))
 PYTHON
+)
 ```
 
-Generate senders in a new private directory. The redirected output contains the seed phrase.
-Install the two files from that directory under `$BRIDGE_OPT/keys/` with the permissions above.
-Keep the wallet's custodian key paired with its deployed wallet.
+A nonzero exit means an owner key was found or the check failed. Check files with
+other names and locations separately. Never install a former owner key as a sender.
+
+### Rotate AN owner keys
+
+Run only on the owner's machine. Prepare and back up fresh, verified TVM key pairs
+outside the checkout. Set `AN_GRAPHQL_URL`, `AN_TOKEN_BRIDGE` and `AN_LIGHT_CLIENT`
+to the verified endpoint and contract addresses. Set `OLD_BRIDGE_KEYS`, `NEW_BRIDGE_KEYS`,
+`OLD_LC_KEYS` and `NEW_LC_KEYS` to the corresponding key file paths. The old keys may
+share a path. Run only the calls for the owners being rotated. These transactions
+are independent. After each call confirm the new public key with the getter before
+continuing or retrying.
 
 ```bash
-umask 077
-senders=$(mktemp -d)
-for name in lc-sender deposit-sender; do
-  tvm-cli -j genphrase --dump "$senders/$name.keys.json" >/dev/null
-done
+(
+  set -euo pipefail
+  rotate_owner() {
+    local abi=$1 address=$2 old=$3 new=$4 getter=$5 field=$6 public result
+    public=$(jq -er '.public | select(test("^[0-9a-fA-F]{64}$"))' "$new")
+    tvm-cli -j -u "$AN_GRAPHQL_URL" callx --abi "$abi" --addr "$address" \
+      --keys "$old" -m setPubkey "{\"pubkey\":\"0x$public\"}"
+    result=$(tvm-cli -j -u "$AN_GRAPHQL_URL" runx --abi "$abi" --addr "$address" -m "$getter")
+    python3 -c 'import json, sys
+if int(json.loads(sys.argv[1])[sys.argv[2]], 0) != int(sys.argv[3], 16):
+    sys.exit("Owner change unconfirmed. Recheck the getter before retrying.")' "$result" "$field" "$public"
+  }
+  rotate_owner crates/ackinacki-bridge/abi/USDCBridge.abi.json "$AN_TOKEN_BRIDGE" \
+    "$OLD_BRIDGE_KEYS" "$NEW_BRIDGE_KEYS" getOwnerPubkey value0
+  rotate_owner contracts/an/0.81.1_compiled/exchange/EthBeaconLightClient.abi.json "$AN_LIGHT_CLIENT" \
+    "$OLD_LC_KEYS" "$NEW_LC_KEYS" getConfig ownerPubkey
+)
+```
+
+### Generate AN sender keys
+
+Generate senders in a new private directory. The redirected output contains the seed phrase.
+Install the files from the printed directory under `$BRIDGE_OPT/keys/` with mode 0600,
+owned by the service user. Keep the wallet's custodian key paired with its deployed wallet.
+
+```bash
+(
+  set -eu
+  umask 077
+  senders=$(mktemp -d)
+  for name in lc-sender deposit-sender; do
+    tvm-cli -j genphrase --dump "$senders/$name.keys.json" >/dev/null
+  done
+  printf '%s\n' "$senders"
+)
 ```
 
 ## The operator's wallet for the deposit relayer

@@ -26,13 +26,13 @@ owner's machine. The daemon uses an unprivileged key. Keep the light-client owne
 1. The bridge is `eccBridge` from the zerostate. The zerostate installs the
    light-client code (`setLightClientCode`); the address of a chain's client
    follows from that code salted with the chain id and exists only after
-   `deployLightClient` (`getLightClient(l1ChainId)`, 0 until then).
+   `deployLightClient` (`getLightClient(l1ChainId)`, `addr_none` until then).
 2. With the owner key, call `deployLightClient(pubkey, l1ChainId, 0, 0)` on the
    bridge. The light client's constructor accepts only the bridge as sender, so
    a copy deployed with `sold` or `tvm-cli deploy` — including the standalone
    `contracts/an/EthBeaconLightClient.sol` — is not the one the bridge listens
    to, and the flip refuses it. `getLightClient(l1ChainId)` returns
-   `0:<account>`; set `AN_LIGHT_CLIENT` to `<account>::<account>`.
+   `0:<account>`; set `AN_LIGHT_CLIENT` to `<bridge_dapp_id>::<account>`.
 3. Pin the Gloas fork slot. The constructor does not set it, and
    `submitUpdate` / `submitRotate` revert 256 until it is set:
    `bridge-owner set-gloas-fork-slot --slot 11296768` on Sepolia,
@@ -52,11 +52,12 @@ bridge-owner flip-owner --an-usdc-bridge "$AN_USDC_BRIDGE"
 The command uses the built-in ABIs and makes these calls in order.
 
 ```text
-EthBeaconLightClient.getConfig()                 # l1ChainId of this client
-USDCBridge.getLightClient(l1ChainId)             # must match AN_LIGHT_CLIENT
-EthBeaconLightClient.getCommitteeState()        # nonzero committee and verified LC owner key
-USDCBridge.isOwnerAnchorsEnabled(l1ChainId)      # skipped call when already false
-USDCBridge.disableOwnerAnchorsOn(l1ChainId)
+EthBeaconLightClient.getConfig()                 # l1ChainId and light-client owner pubkey
+eccBridge.getLightClient(l1ChainId)              # must match AN_LIGHT_CLIENT
+EthBeaconLightClient.getCommitteeState()         # currentCommittee must be nonzero
+eccBridge.isOwnerAnchorsEnabled(l1ChainId)        # false skips the next two calls
+eccBridge.getOwnerPubkey()                       # must match the bridge signing key
+eccBridge.disableOwnerAnchorsOn(l1ChainId)
 EthBeaconLightClient.disableOwnerRotation()
 ```
 

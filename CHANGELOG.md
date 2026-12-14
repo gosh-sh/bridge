@@ -25,13 +25,16 @@ assigns it when the release is tagged.
 
 - Build `bridge-owner` on the owner's machine in `crates/eth-light-client-relayer` with `cargo build --release --locked --features live-submit --bin bridge-owner`. Releases and service images omit it.
 - Run `set-committee`, `set-gloas-fork-slot`, `re-anchor-checkpoint` and `flip-owner` with `bridge-owner` instead of `eth-lc-relayer`. Drop `--state-dir` and set `AN_BRIDGE_KEYS_PATH` for a separate bridge owner on `flip-owner`.
-- Remove `--owner-hop`, `--flip-owner` and `--no-flip-owner` from `eth-lc-relayer daemon`. With `--no-rotate`, arrange rotation every sync period (about 27 hours) or the queue waits.
+- Remove `--owner-hop`, `--flip-owner` and `--no-flip-owner` from `eth-lc-relayer daemon`. With `--no-rotate`, arrange rotation every sync period (about 27 hours). If the new committee is missing, install it within two hours of the boundary. After trust expires use `bridge-owner re-anchor-checkpoint`.
 - Use an unprivileged `AN_KEYS_PATH` for `eth-lc-relayer daemon`, `submit-one`, `submit-rotate` and `submit-ancestry`. They refuse the light-client and connected bridge owner keys. In Compose replace `keys/an-owner.keys.json` with a fresh `keys/lc-sender.keys.json`.
-- `deposit-relayer daemon` and `eth-lc-relayer arbitrum-anchors` refuse the `eccBridge` owner. The latter also refuses the parent light-client owner. Check `keys/deposit-sender.keys.json` and the optional wallet custodian in `keys/deposit-wallet.keys.json`.
+- Leave `AN_USDC_BRIDGE` empty on a shadow client. The daemon refuses to start if this variable is set and `getConfig().usdcBridge` is zero.
+- `deposit-relayer daemon`, `deposit-relayer finalize-one` and `eth-lc-relayer arbitrum-anchors` reject both the `eccBridge` owner and the relevant light-client owner. Check `keys/deposit-sender.keys.json` and the optional wallet custodian in `keys/deposit-wallet.keys.json`.
 - Remove queries for the `setCommitteeCommitment` and `flipOwner` values of the `function` label on `eth_lc_relayer_an_calls_total`.
 - For the optional Compose `cli` service, move CLI user keys to `$BRIDGE_OPT/cli/keys/` to keep using `/run/keys`.
 - Shellnet shadow `deploy-contract.sh` now requires `--keys` on the owner's machine.
-- All EVM `relayer` daemons and `preflight.sh` reject current and pending bridge owners. Fund distinct senders, update `RELAYER_ADDRESS` and `RELAYER_PRIVATE_KEY`, and [rotate exposed owner keys](docker/README.md#moving-owner-keys-off-existing-hosts).
+- The previous preflight required `daemon-live` to own the EVM bridge. [Transfer and accept ownership](docker/README.md#moving-owner-keys-off-existing-hosts) before replacing `RELAYER_ADDRESS` and `RELAYER_PRIVATE_KEY` with a dedicated funded EOA.
+- All signing commands of the EVM `relayer` and both `preflight.sh` roles reject `owner()` and `pendingOwner()`. Use distinct bundle and withdrawal senders.
+- Relayers recheck ownership when preparing submissions. AN relayers wait for initialized owner keys. Stop the services during key rotation.
 - Set `BUNDLE_SENDER_ADDRESS` to `RELAYER_ADDRESS` for both preflight roles in Compose and on hosts. Install `sender-checks.sh` alongside `preflight.sh` on hosts.
 
 - `eccBridge` 1.22.0 (code hash `2715643a…`) trusts an EVM bridge address under one chain only:

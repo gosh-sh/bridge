@@ -424,6 +424,7 @@ Both contracts retain their owner keys and upgrade authority. Only the owner run
 `bridge-owner flip-owner`, off the relayer host. It checks that the bridge's
 `getLightClient(l1ChainId)` matches `AN_LIGHT_CLIENT` for the chain the client reports.
 It checks the light-client owner key and that a committee exists before either transaction.
+If owner anchors are still enabled, it checks the bridge signing key against `getOwnerPubkey()`.
 It disables the bridge's owner anchors for that L1, then disables owner rotation on the
 light client. Use `AN_KEYS_PATH` for the light-client owner and `AN_BRIDGE_KEYS_PATH`
 for a separate bridge owner. The flip remains outside the production deployment procedure.
@@ -591,7 +592,7 @@ Production (`scripts/ursus/eth_lc_shellnet_e2e.md`, `scripts/ursus/flip_deposit_
    the code alone. Keep the bridge owner key off the relayer host.
 3. With the bridge owner key, pass the desired light-client owner pubkey to `deployLightClient(pubkey, l1ChainId, 0, 0)` on the bridge. The owners may differ. The light client's constructor accepts only the
    bridge as sender, so a copy deployed with `sold` or `tvm-cli deploy` is not the one the bridge
-   listens to. The getter returns `0:<account>`; set `AN_LIGHT_CLIENT` to `<account>::<account>`
+   listens to. The getter returns `0:<account>`; set `AN_LIGHT_CLIENT` to `<bridge_dapp_id>::<account>`
    (§4.4). `deployLightClient` sends it 10 vmshell; keep it funded (§5).
 4. Build the relayer with `--features live-submit`; install the SRS; fill the env file.
 5. Pin the Gloas fork slot **before** any proof.

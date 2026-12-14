@@ -1162,32 +1162,9 @@ written into the record and is resumed by a re-run with
 text is then the procedure to follow.
 
 For situation 1: `sendTransaction` broadcast but the CLI could not
-observe the resulting message on GQL within its budget. Typical root cause:
-local `USDCBridge.shellnet.keys.json` public key ≠ on-chain
-`getOwnerPubkey`, so the USDCBridge internally rejected the
-`initiateWithdrawal` call (TVM exit_code=209 signature error).
-
-**Diagnostic:**
-
-```bash
-cd ../bridge-prover-libraries
-LOCAL_PUB=$(jq -r '.public' python/contracts/USDCBridge.shellnet.keys.json)
-python3 -c "
-from python.helper.tonos_helper import get_owner_pubkey
-print(get_owner_pubkey(
-  address='0:<USDCBridge_acc_id>',
-  gql='$BRIDGE_GQL_ENDPOINT',
-))"
-# Compare with $LOCAL_PUB
-```
-
-**Remediation:** Overlay the current keypair (from Sehor or the
-acki-nacki config repo):
-
-```bash
-cp ../../../acki-nacki/config/USDCBridge.keys.json \
-   python/contracts/USDCBridge.shellnet.keys.json
-```
+observe the resulting message on GQL within its budget. Check the multisig's outgoing
+messages and the execution of `initiateWithdrawal`. The burn uses the wallet
+custodian's signature. Keep the bridge owner's credentials off this machine.
 
 **Do not delete the state file.** Exit 10 means the burn reached the
 wire, and that record is the only local trace of it — deleting it is how

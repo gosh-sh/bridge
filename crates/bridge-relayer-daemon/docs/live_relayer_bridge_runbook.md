@@ -82,8 +82,7 @@ cargo build --release --locked -p bridge-relayer-daemon --bin relayer
 ( cd ../bridge-evm-aggregator && cargo build --release --locked --bin aggregate-proof )
 ```
 
-`scripts/deploy_bridge_bundle.sh` builds and runs `compute_bridge_anchors`
-itself.
+Build `compute_bridge_anchors` with `cargo build --release --locked -p bridge-prover-lib --bin compute_bridge_anchors`.
 
 ### SRS
 
@@ -261,9 +260,9 @@ Deploy off the relayer host with the owner's `PRIVATE_KEY` following the
 If a separate deployer signs, complete `transferOwnership` and `acceptOwnership` immediately.
 Verify that `owner()` and `pendingOwner()` both differ from the funded `daemon-live` EOA. The daemon refuses either key.
 
-- `PREDECESSOR_BRIDGE` has no default in this script. Name the Sepolia bridge
-  for the same `WITHDRAW_ACC_FR` whose treasury this one should take over with
-  `migrateTreasury`, or the zero address. It need not be paused and does not
+- `DeployShellnetE2EBridge` defaults `PREDECESSOR_BRIDGE` to the zero address.
+  To use `migrateTreasury`, name the previous bridge on the same chain
+  with the same `WITHDRAW_ACC_FR`. It need not be paused and does not
   protect against replay: each withdrawal proof names the one EVM bridge that
   may pay it, the one `eccBridge.getEvmBridge(11155111)` returned when it
   was burnt. The cutover is in `docs/aave-yield.md`, "Replacing a bridge on

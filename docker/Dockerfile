@@ -9,8 +9,8 @@
 #   docker build -f docker/Dockerfile --target bridge-cli             -t bridge-cli .
 #   docker build -f docker/Dockerfile --target tools --output type=local,dest=out .
 #
-# `tools` is every binary the images carry, as plain files: the local-network
-# e2e builds it once and runs the one-shot jobs from it. The builder stages
+# The local-network e2e builds `tools` once for its one-shot jobs. It includes
+# bridge-owner, which is absent from the service images. The builder stages
 # share one cargo home (registry, git checkouts and cargo's own lock file, so
 # the stages that build at the same time do not race on a checkout) and one
 # target directory per workspace through BuildKit cache mounts, so a rebuild

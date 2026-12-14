@@ -868,7 +868,9 @@ same proof against the warm cache.
 `mintAndSend` step with `exit_code=209` (or similar TVM signature error).
 
 Have the shellnet owner compare the signing public key with `eccBridge.getOwnerPubkey()`
-on the owner's machine and run the test mint there. Keep the owner key off relayer hosts.
+on the owner's machine and run the test mint there with `USDC_BRIDGE_KEY_PATH` set
+to a private file outside the checkout. The repository tracks `python/contracts/USDCBridge*.keys.json`
+as test fixtures. Treat those keys as public and rotate any owner that still uses one.
 
 ---
 

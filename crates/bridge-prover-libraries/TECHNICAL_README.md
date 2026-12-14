@@ -471,7 +471,7 @@ BRIDGE_GQL_ENDPOINT="https://shellnet.ackinacki.org/graphql" \
     python3 python/generate_withdrawals_with_live_event_proving.py
 ```
 
-`MODE=shellnet` defaults: `NETWORK=shellnet.ackinacki.org`, `GRAPHQL_URL=https://shellnet.ackinacki.org/graphql`, `WORK_DIR=<repo>/work-shellnet`, bridge-owner key from `python/contracts/USDCBridge.shellnet.keys.json`, custom GQL User-Agent (the shellnet reverse proxy rejects default `urllib`), longer timeouts. Override any of `NETWORK` / `GRAPHQL_URL` / `WORK_DIR` / `CLI_NAME` / `PROVER_DIR` to deviate.
+`MODE=shellnet` defaults: `NETWORK=shellnet.ackinacki.org`, `GRAPHQL_URL=https://shellnet.ackinacki.org/graphql`, `WORK_DIR=<repo>/work-shellnet`, test fixture key from `python/contracts/USDCBridge.shellnet.keys.json` unless `USDC_BRIDGE_KEY_PATH` is set, custom GQL User-Agent (the shellnet reverse proxy rejects default `urllib`), longer timeouts. Override any of `NETWORK` / `GRAPHQL_URL` / `WORK_DIR` / `CLI_NAME` / `PROVER_DIR` to deviate.
 
 Wall-clock on a fresh start against shellnet: **~10 min** end-to-end (daemon bootstrap + first bundle ~5 min, event capture + verifier catch-up to next bundle ~4 min, Circuit 4 prove ~3 min). The orchestrator deploys a fresh multisig funded by `GiverV3` (canonical 10 NACKL + 100T ECC[2]), mints ECC[3] (USDC) via `USDCBridge.mintAndSend` signed by the bundled bridge-owner key, fires `TokenBridge.initiateWithdrawal`, and chains the three event binaries once the verifier has crossed the event's anchor. `mintAndSend` does not add bridged inventory: finalize a deposit that covers `WITHDRAWAL_AMOUNT` first (`getTotalBridged(3)` minted − burned), or the driver refuses before the burn. It sends with bounce, so a 233 revert returns the ECC.
 
@@ -486,35 +486,15 @@ Phases printed are identical to Step 5 of the local-devnet runbook; exit code 0 
 
 ### Shellnet key-refresh checklist (run this after every shellnet redeploy)
 
-Unlike local devnet — where `python/generate_withdrawals_with_live_event_proving.py` auto-materialises everything from the sibling `acki-nacki/config/` — shellnet has **no** auto-refresh path. The shellnet cluster is a shared partner-run environment; when it is redeployed, the on-chain contract owner pubkeys change, the bundled key snapshot in this repo goes stale, and every `USDCBridge.mintAndSend` from this repo silently bounces (`exit_code=209`, "auth check failed").
+The repository tracks `python/contracts/USDCBridge.keys.json` and
+`python/contracts/USDCBridge.shellnet.keys.json` as public test fixtures.
+If either public key matches `eccBridge.getOwnerPubkey()` on a shared deployment,
+[rotate that owner key](../../docker/README.md#moving-owner-keys-off-existing-hosts).
 
-**Symptom of stale bundled key:** `USDCBridge.mintAndSend` returns `exit_code=209` with no ECC[3] credit — the mint transaction reaches the contract but the compute phase rejects the pubkey check `msg.pubkey() == m_ownerPubkey`.
-
-**Detection — one-liner:**
-
-```bash
-# Compare bundled shellnet key vs live on-chain owner pubkey
-LOCAL=$(jq -r .public python/contracts/USDCBridge.shellnet.keys.json)
-CHAIN=$(./tvm-cli -j runx --abi python/contracts/USDCBridge.abi.json \
-        --addr 0000000000000000000000000000000000000000000000000000000000000000::1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a \
-        -m getOwnerPubkey | jq -r .value0 | sed 's/^0x//')
-[ "$LOCAL" = "$CHAIN" ] && echo "OK — shellnet key current" || echo "STALE — refresh required"
-```
-
-**Where the truth lives.** The partner posts the fresh `config/` directory alongside every shellnet redeploy (e.g. `HALO2_TVM_EXPERIMENTS/config-2/` on 2026-07-08 for shellnet deployed from `acki-nacki@7ffec27` on branch `poseidon_dex`). Only one file matters for us:
-
-```bash
-cp <config-N>/USDCBridge.keys.json python/contracts/USDCBridge.shellnet.keys.json
-```
-
-**What else in `config-*/` do we consume?** Nothing. Explicit inventory:
-
-| File in partner `config-*/` | Consumed by shellnet path? | Why / Why not |
-|---|---|---|
-| `USDCBridge.keys.json` | **YES** — the only file that must be refreshed | Owner pubkey pinned in the deployed contract; must match to sign `mintAndSend`. |
-| `USDCToken.keys.json` | **NO** | `USDC_TOKEN_ID = 3` is a bare ECC currency ID; USDCBridge mints ECC[3] directly, no `USDCToken` contract call in this pipeline. Ignore this file. |
-| `keys_config.json`, `block_keeperN_bls.keys.json`, `zs_bk_set` | **NO** | The daemons build the BK set from GraphQL ([Shellnet BK set](#shellnet-bk-set)). The `block_keeperN_bls.keys.json` files carry secret keys: never copy them around. |
-| Everything else (Exchange, DappRoot, AiSuperRoot, PMPRoot, EccRoot, LicenseRoot, block_manager*, MobileVerifiers*, ip_config, blockchain.conf, zerostate) | **NO** | Unrelated to the bridge orchestrator. |
+Run the owner-signed test mint on the owner's machine. Set `USDC_BRIDGE_KEY_PATH`
+to a private file outside the checkout before running `test_deploy_and_withdraw_only.py`.
+A rejected `mintAndSend` with exit code 209 can mean that this key no longer
+matches `getOwnerPubkey()` after redeployment. Verify both public keys there.
 
 **Giver key.** Bundled `python/contracts/GiverV3.keys.json` is the well-known local pubkey; matches shellnet giver's on-chain data BOC (`128a5586045a9a3c…`). Only needs refresh if the partner rotates the shellnet giver too — usually not.
 

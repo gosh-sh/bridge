@@ -737,12 +737,9 @@ side-effect-free.
 ### Burn broadcast, outcome unknown (exit 10)
 
 `sendTransaction` broadcast but the CLI could not observe the resulting
-message on GQL within its budget. Typical root cause on the pinned
-shellnet deploy: the bundled `USDCBridge.shellnet.keys.json` in
-`bridge-prover-libraries/python/contracts/` has drifted from the
-current on-chain owner pubkey — the deploy script would have refused
-in this case, so if you see this you likely bypassed the deploy step.
-Fix the key and re-run the SAME withdrawal command.
+message on GQL within its budget. Check the multisig transaction
+and its outgoing messages before retrying. The burn uses the user's wallet.
+No bridge owner key is needed.
 
 **Whether that resumes depends on the record.** If it carries an
 `an_tx_hash`, a re-run **with `--allow-retry`** skips the burn and picks
@@ -775,9 +772,7 @@ procedure: advanced runbook,
 fresh multisig, which is a different `--from`, which is a different dedup
 identity — the record for the burn already on the wire is orphaned, and
 nothing will ever resume it. That script is for standing up a new test
-withdrawal, not for recovering one. If the bundled
-`USDCBridge.shellnet.keys.json` has drifted from the current on-chain
-owner pubkey, correct the key file itself.
+withdrawal, not for recovering one.
 
 ### Capture timeout (exit 11)
 

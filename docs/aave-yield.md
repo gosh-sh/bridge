@@ -81,7 +81,9 @@ Set `PRIVATE_KEY` on the owner's machine to the owner's deployment key. If a sep
 signs, complete `transferOwnership(newOwner)` and `acceptOwnership()` immediately.
 Check `yieldRecipient()` after the new owner accepts. A separately configured recipient can remain in place.
 Use a dedicated funded EOA for `RELAYER_ADDRESS` and `RELAYER_PRIVATE_KEY`. Both
-`daemon-live` and preflight reject the bridge owner. Set these other values in `daemon-live.env`.
+`daemon-live` and preflight reject `owner()` and `pendingOwner()`. Set `BUNDLE_SENDER_ADDRESS`
+in the Compose `.env` to `RELAYER_ADDRESS` or export it for both host preflights.
+The withdrawal payer must have a different address. Set these other values in `daemon-live.env`.
 
 * `BRIDGE_ADDRESS`.
 * `RPC_URL`, and `RPC_FAILOVER_URLS` if set: Arbitrum Sepolia endpoints, and

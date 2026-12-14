@@ -1279,7 +1279,7 @@ async fn run_daemon(
     backoff: BackoffConfig,
     anchor_level: Option<u8>,
 ) -> anyhow::Result<()> {
-    let (provider, sender) = wallet_provider(&rpc_url, &private_key).await?;
+    let (provider, sender) = daemon_provider(&rpc_url, &private_key, bridge_address).await?;
 
     let bridge = Arc::new(EthBridgeClient::new(bridge_address, provider).with_sender(sender));
     let source = Arc::new(FixturesBlockSource::open(
@@ -2004,7 +2004,7 @@ async fn run_withdraw_daemon(
     backoff: BackoffConfig,
     dry_run: bool,
 ) -> anyhow::Result<()> {
-    let (provider, sender) = wallet_provider(&rpc_url, &private_key).await?;
+    let (provider, sender) = daemon_provider(&rpc_url, &private_key, bridge_address).await?;
     let bridge = EthBridgeClient::new(bridge_address, provider)
         .with_sender(sender)
         .with_withdraw_receipt_timeout(WITHDRAW_RECEIPT_TIMEOUT);
@@ -2089,7 +2089,7 @@ async fn run_bridge_daemon(
     dry_run: bool,
     anchor_level: Option<u8>,
 ) -> anyhow::Result<()> {
-    let (provider, sender) = wallet_provider(&rpc_url, &private_key).await?;
+    let (provider, sender) = daemon_provider(&rpc_url, &private_key, bridge_address).await?;
 
     // Prover leg: cursor-driven `Relayer` over the partner proof bundles.
     let source = Arc::new(ProverProofsBlockSource::new(&proofs_dir));
@@ -2461,29 +2461,49 @@ fn build_policy_from(backoff: &BackoffConfig) -> bridge_prover_lib::bk_set_histo
     }
 }
 
-async fn check_bundle_sender<P: Provider + Clone>(
+/// All long-running modes check the actual signer before opening their work
+/// queue.
+async fn daemon_provider(
+    rpc_url: &str,
+    private_key: &str,
+    bridge_address: Address,
+) -> anyhow::Result<(impl Provider + Clone + 'static, Address)> {
+    let (provider, sender) = wallet_provider(rpc_url, private_key).await?;
+    check_daemon_sender(
+        &EthBridgeClient::new(bridge_address, provider.clone()),
+        sender,
+    )
+    .await?;
+    Ok((provider, sender))
+}
+
+async fn check_daemon_sender<P: Provider + Clone>(
     bridge: &EthBridgeClient<P>,
     sender: Address,
 ) -> anyhow::Result<()> {
+    // acceptOwnership changes both fields in a single transaction.
+    let at = alloy::eips::BlockId::from(bridge.contract().provider().get_block_number().await?);
     let owner = bridge
         .contract()
         .owner()
+        .block(at)
         .call()
         .await
-        .map_err(|e| anyhow::anyhow!("daemon-live: cannot read bridge owner: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("cannot read bridge owner: {e}"))?;
     anyhow::ensure!(
         owner != sender,
-        "daemon-live: sender {sender} is the bridge owner; use a dedicated relayer EOA"
+        "sender {sender} is the bridge owner; use a dedicated relayer EOA"
     );
     let pending = bridge
         .contract()
         .pendingOwner()
+        .block(at)
         .call()
         .await
-        .map_err(|e| anyhow::anyhow!("daemon-live: cannot read pending bridge owner: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("cannot read pending bridge owner: {e}"))?;
     anyhow::ensure!(
         pending != sender,
-        "daemon-live: sender {sender} is the pending bridge owner; use a dedicated relayer EOA"
+        "sender {sender} is the pending bridge owner; use a dedicated relayer EOA"
     );
     Ok(())
 }
@@ -2567,10 +2587,8 @@ async fn run_daemon_live(
         "daemon-live: Ethereum RPC",
     );
     let bridge_probe = {
-        let (provider, sender) = wallet_provider(&rpc_url, &private_key).await?;
-        let bridge = EthBridgeClient::new(bridge_address, provider).with_sender(sender);
-        check_bundle_sender(&bridge, sender).await?;
-        bridge
+        let (provider, sender) = daemon_provider(&rpc_url, &private_key, bridge_address).await?;
+        EthBridgeClient::new(bridge_address, provider).with_sender(sender)
     };
     let chain_full = bridge_probe
         .read_full_state()
@@ -2841,7 +2859,7 @@ async fn run_daemon_withdraw_live(
     // `withdrawByProof` waits for its receipt at most this long, so that one
     // lost transaction does not stop the claimer.
     let bridge = {
-        let (provider, sender) = wallet_provider(&rpc_url, &private_key).await?;
+        let (provider, sender) = daemon_provider(&rpc_url, &private_key, bridge_address).await?;
         EthBridgeClient::new(bridge_address, provider)
             .with_sender(sender)
             .with_withdraw_receipt_timeout(WITHDRAW_RECEIPT_TIMEOUT)
@@ -3538,34 +3556,38 @@ mod daemon_live_startup_tests {
     use super::*;
 
     #[tokio::test]
-    async fn bundles_require_a_known_owner_distinct_from_the_signer() {
+    async fn daemon_requires_a_known_owner_distinct_from_the_signer() {
         use alloy::{providers::ProviderBuilder, transports::mock::Asserter};
         let rpc = Asserter::new();
         let provider = ProviderBuilder::new().connect_mocked_client(rpc.clone());
         let bridge = EthBridgeClient::new(Address::repeat_byte(3), provider);
         let owner = Address::repeat_byte(1);
         let sender = Address::repeat_byte(2);
+        rpc.push_success(&"0xabc");
         rpc.push_success(&owner.into_word());
-        assert!(check_bundle_sender(&bridge, owner)
+        assert!(check_daemon_sender(&bridge, owner)
             .await
             .unwrap_err()
             .to_string()
             .contains("is the bridge owner"));
+        rpc.push_success(&"0xabc");
         rpc.push_success(&owner.into_word());
         rpc.push_success(&sender.into_word());
-        assert!(check_bundle_sender(&bridge, sender)
+        assert!(check_daemon_sender(&bridge, sender)
             .await
             .unwrap_err()
             .to_string()
             .contains("pending bridge owner"));
+        rpc.push_success(&"0xabc");
         rpc.push_success(&owner.into_word());
         rpc.push_success(&Address::ZERO.into_word());
-        check_bundle_sender(&bridge, sender).await.unwrap();
+        check_daemon_sender(&bridge, sender).await.unwrap();
+        rpc.push_success(&"0xabc");
         rpc.push_success(&owner.into_word());
         rpc.push_failure_msg("unavailable");
-        assert!(check_bundle_sender(&bridge, sender).await.is_err());
+        assert!(check_daemon_sender(&bridge, sender).await.is_err());
         rpc.push_failure_msg("unavailable");
-        assert!(check_bundle_sender(&bridge, sender).await.is_err());
+        assert!(check_daemon_sender(&bridge, sender).await.is_err());
     }
 
     #[test]

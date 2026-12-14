@@ -162,7 +162,7 @@ COPY contracts/ethereum/verifiers/PrimaryAggregatorVerifier.bin \
      contracts/ethereum/verifiers/BridgeWithdrawalAggregatorVerifier.sol \
      /opt/bridge/verifiers/
 COPY docker/relayer/container-entrypoint.sh docker/relayer/container-paths.sh \
-     docker/relayer/preflight.sh docker/relayer/verify-params.sh /opt/bridge/bin/
+     docker/relayer/preflight.sh docker/relayer/sender-checks.sh docker/relayer/verify-params.sh /opt/bridge/bin/
 RUN chmod 0555 /opt/bridge/bin/* && chmod 0444 /opt/bridge/verifiers/* \
     && cd /opt/bridge \
     && sha256sum bin/* verifiers/* >IMAGE-SHA256SUMS \

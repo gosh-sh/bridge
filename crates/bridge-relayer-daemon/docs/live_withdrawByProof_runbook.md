@@ -329,7 +329,7 @@ only useful for a freshness sanity-check before triggering the script.
 Deploy off the relayer host with the owner's `PRIVATE_KEY` following the
 [deployment instructions](../../../docs/aave-yield.md#deploy-inputs-that-cannot-be-changed-later).
 If a separate deployer signs, complete `transferOwnership` and `acceptOwnership` immediately.
-Verify that `owner()` differs from the funded `daemon-live` EOA. The daemon refuses the owner key.
+Verify that both `owner()` and `pendingOwner()` differ from every daemon EOA. The daemons refuse either key.
 
 Then bind the new bridge on Acki Nacki: the owner of `eccBridge` calls
 `setTrustedL1Bridge(<chain id>, <new bridge>, true)` and

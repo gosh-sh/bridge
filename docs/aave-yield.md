@@ -79,7 +79,7 @@ at the seed from GraphQL, so its endpoint must be gql-server 1.5.0 or later serv
 ([relayer runbook §3.1](../crates/bridge-relayer-daemon/docs/live_relayer_bridge_runbook.md#31-pick-the-seed)).
 Set `PRIVATE_KEY` on the owner's machine to the owner's deployment key. If a separate deployer
 signs, complete `transferOwnership(newOwner)` and `acceptOwnership()` immediately.
-Check `yieldRecipient()` separately because ownership transfer leaves it unchanged.
+Check `yieldRecipient()` after the new owner accepts. A separately configured recipient can remain in place.
 Use a dedicated funded EOA for `RELAYER_ADDRESS` and `RELAYER_PRIVATE_KEY`. Both
 `daemon-live` and preflight reject the bridge owner. Set these other values in `daemon-live.env`.
 
@@ -233,12 +233,11 @@ guard doing its job, and it may be telling you there is a shortfall. Check `tota
 
 ## Check the recipient before the first collection
 
-The constructor sets `owner = yieldRecipient = msg.sender`, and `transferOwnership`
-moves **only** `owner`. The constructor takes no recipient argument, so on any deploy where
-ownership was handed to a multisig afterwards, yield still goes to the deploying key until someone
-calls `setYieldRecipient`.
-
-Separating the two roles is intentional and fine. The hazard is that they separate *silently*.
+The constructor sets `owner = yieldRecipient = msg.sender`. `transferOwnership` nominates
+the next owner. When that address calls `acceptOwnership()`, the recipient follows the
+owner if it still equals the previous owner. Any other recipient stays in place. Verify
+the destination after every transfer. If it is wrong, the new owner must call
+`setYieldRecipient` before collecting yield.
 
 ```bash
 cast call $BRIDGE 'owner()(address)'          --rpc-url $RPC

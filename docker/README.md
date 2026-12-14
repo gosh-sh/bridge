@@ -179,6 +179,8 @@ next to it.
 4. Set `BUNDLE_SENDER_ADDRESS` in `.env` to the public `RELAYER_ADDRESS` from `daemon-live.env`.
    Both services check this address on startup. The bundle signer must match it and the
    withdrawal payer must differ. Recreate both services when changing this address.
+   Outside Compose, install `sender-checks.sh` next to `preflight.sh` and export the same
+   `BUNDLE_SENDER_ADDRESS` for both roles before running preflight.
    `docker compose --profile ops run --rm preflight` checks `daemon-live`, and
    `docker compose run --rm withdraw-live preflight` checks `withdraw-live`: no transaction, no
    daemon. Both checks also run on every start of their container.
@@ -202,13 +204,20 @@ Stop it before that command and restart it afterwards.
 
 1. Stop the services. Keep the state directories and queues. Confirm you have working
    owner credentials on the owner's machine before removing any copies.
+   Check `keys/deposit-sender.keys.json` too. Both `deposit-relayer` and `arbitrum-anchors`
+   use that file and older installations may have put the bridge owner key there.
+   Check the optional wallet custodian and any CLI keys. Use the commands below before rotating.
 2. Rotate owner credentials that were on the host. On Acki Nacki each contract has its own
    `setPubkey`. Verify `EthBeaconLightClient.getConfig().ownerPubkey` and
    `eccBridge.getOwnerPubkey()`. On EVM use `transferOwnership` and `acceptOwnership` above.
+   Check `yieldRecipient()` after acceptance. It moves to the new owner if it matched
+   the previous owner. For any other destination, verify it and use `setYieldRecipient` if needed.
    Remove `keys/an-owner.keys.json` and old copies from the hosts, including overrides and backups.
    If using the optional `cli` service, create `$BRIDGE_OPT/cli/keys/` and move only CLI user
    key files there. Their paths inside the container stay under `/run/keys`.
-3. Install a fresh TVM key pair as `keys/lc-sender.keys.json` (0600, owned by the service).
+3. Install fresh TVM key pairs as `keys/lc-sender.keys.json` and `keys/deposit-sender.keys.json`
+   (0600, owned by the service). If the wallet custodian was the bridge owner, verify that
+   the configured wallet now has a separate custodian before restarting the wallet service.
    Remove `--owner-hop`, `--flip-owner` and `--no-flip-owner` from overrides and units.
    Set `RELAYER_ADDRESS` and `RELAYER_PRIVATE_KEY` in `env/daemon-live.env` to a funded,
    dedicated EOA. Copy its public address to `BUNDLE_SENDER_ADDRESS` in `.env`.
@@ -217,6 +226,41 @@ Stop it before that command and restart it afterwards.
    A missed rotation leaves the queue pending. Check the rotate logs and follow the
    [owner recovery procedure](../crates/eth-light-client-relayer/README.md#owner-operations)
    if needed. The service image excludes `bridge-owner`.
+
+### Check and generate AN sender keys
+
+Use a machine with `tvm-cli` installed separately. The service images omit it.
+From the repository root, set `BRIDGE_OPT` to the service root and use the
+`AN_GRAPHQL_URL` and `AN_TOKEN_BRIDGE` values from `deposit-relayer.env`. Read the public owner key and compare it with the public part of
+each installed key file. The example uses Bash and Python 3. It prints no secrets.
+
+```bash
+set -eo pipefail
+owner=$(tvm-cli -j -u "$AN_GRAPHQL_URL" runx --abi crates/ackinacki-bridge/abi/USDCBridge.abi.json \
+  --addr "$AN_TOKEN_BRIDGE" -m getOwnerPubkey | python3 -c 'import json,sys; print(int(json.load(sys.stdin)["value0"], 0))')
+python3 - "$owner" "${BRIDGE_OPT:?}" <<'PYTHON'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[2])
+for directory in (root / "keys", root / "cli/keys"):
+    if directory == root / "keys" and not directory.is_dir():
+        sys.exit(f"Missing directory {directory}")
+    for file in directory.glob("*.keys.json"):
+        public = int(json.loads(file.read_text())["public"], 16)
+        print(file.name, "eccBridge OWNER" if public == int(sys.argv[1]) else "different public key")
+PYTHON
+```
+
+Generate senders in a new private directory. The redirected output contains the seed phrase.
+Install the two files from that directory under `$BRIDGE_OPT/keys/` with the permissions above.
+Keep the wallet's custodian key paired with its deployed wallet.
+
+```bash
+umask 077
+senders=$(mktemp -d)
+for name in lc-sender deposit-sender; do
+  tvm-cli -j genphrase --dump "$senders/$name.keys.json" >/dev/null
+done
+```
 
 ## The operator's wallet for the deposit relayer
 

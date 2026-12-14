@@ -6,8 +6,8 @@ talk). Operations are in the runbooks linked below; proof-system internals are i
 
 **Checked against:** branch `github/eth-light-client-prover-m6` at `675cbd5` (bridge PR #36) with
 PR #42 (`feature/node-3917-sepolia-lite-client-shadow`) on top. `file:line` citations refer to
-that tree. The owner CLI and key separation refer to BRI-212 on top of `4a124d20`
-(`crates/eth-light-client-relayer/src/bin/bridge-owner.rs` and `AnInterfaceSubmitter::check_sender`). When code and this text disagree, the code wins.
+that tree. For current owner operations and sender checks see
+`crates/eth-light-client-relayer/src/bin/bridge-owner.rs` and `AnInterfaceSubmitter::check_sender`. When code and this text disagree, the code wins.
 
 **Related:** [`eth_light_client_trustless_deposit_plan.md`](eth_light_client_trustless_deposit_plan.md)
 (why: the trust model this replaces),

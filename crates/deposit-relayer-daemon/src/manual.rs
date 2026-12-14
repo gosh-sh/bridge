@@ -349,8 +349,7 @@ pub async fn finalize_one(
                 return Err(RelayerError::other(format!(
                     "{}: an external message carries this deposit, and finalize-one was given no \
                      signer for one. Run it again with --an-keys-path <keys.json> --an-sender \
-                     <dapp_id::account_id>: any key pair signs it, since the bridge takes the \
-                     message from anyone and pays for its check. Nothing was sent",
+                     <dapp_id::account_id> using an unprivileged sender key. Nothing was sent",
                     deposit.name()
                 )));
             };

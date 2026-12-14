@@ -238,8 +238,10 @@ key rotation and never nominate a live sender as an owner.
 
 Use Bash, Python 3 and a separately installed `tvm-cli` from the repository root.
 The service images omit `tvm-cli`. Use the deployment's trusted env files. The check
-reads the configured light client and the deposit bridge. Repeat it for each light
-client serving your chains, including the parent of each L2.
+reads the configured light client and the deposit bridge. Repeat it for every
+Ethereum mainnet, Sepolia and Hoodi light client on this bridge and for each L2
+parent. A deposit sender or wallet custodian matching any of these owners stops
+`deposit-relayer` even if it serves another network.
 
 ```bash
 (

@@ -1810,6 +1810,14 @@ mod tests {
             json!({"l2ChainId":"421614"}),
             json!({"verifier":format!("0:{}", "ab".repeat(32)), "parentChainId":"0xaa36a7"}),
         );
+        for l1 in ["1", "560048"] {
+            client.set_getter(
+                &bridge,
+                "getLightClient",
+                json!({"l1ChainId":l1}),
+                json!({"value0":""}),
+            );
+        }
         let lc = "34".repeat(32);
         client.set_getter(
             &bridge,
@@ -2166,6 +2174,37 @@ mod tests {
             "still open"
         );
         assert!(!submitter.calls().contains(&"submit"));
+    }
+
+    #[tokio::test]
+    async fn changing_the_witness_chain_cannot_hide_a_light_client_owner() {
+        let cfg = finalize_one_parse(&SIGNER).unwrap();
+        let mut witness = witness_after(0);
+        witness.chain_id = 42161;
+        let external = Recorded::default();
+        let client = Arc::new(MockAckiNacki::new());
+        let sender = [7; 32];
+        mock_owners(&client, &cfg, "1", &format!("0x{}", hex::encode(sender)));
+        client.set_getter(
+            &cfg.token_bridge_address().unwrap().to_string(),
+            "getL2Verifier",
+            serde_json::json!({"l2ChainId":"42161"}),
+            serde_json::json!({"verifier":"","parentChainId":"0"}),
+        );
+        let result = send_one(
+            &witness,
+            client,
+            &cfg,
+            Some(sender),
+            manual::External::Sender(&external),
+        )
+        .await;
+        assert!(result
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("EthBeaconLightClient owner"));
+        assert!(external.0.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

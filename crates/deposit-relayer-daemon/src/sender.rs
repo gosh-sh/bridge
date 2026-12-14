@@ -119,7 +119,20 @@ impl SenderCheck {
             .run_getter(&self.bridge.to_string(), "getOwnerPubkey", json!({}))
             .await?;
         self.reject_owner(&output["value0"], "eccBridge")?;
+        // The receipt does not authenticate the witness's chain ID. Check
+        // every L1 known to EthBeaconLightClient._beaconGenesisTime, even
+        // when the witness points at a different supported network.
         let parent = self.parent_chain().await?;
+        self.check_light_client(parent).await?;
+        for chain in [1, deposit_chain_ids::CHAIN_ID_SEPOLIA, 560_048] {
+            if chain != parent {
+                self.check_light_client(chain).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn check_light_client(&self, parent: u64) -> Result<(), RelayerError> {
         let Some(address) =
             light_client_address(self.client.as_ref(), &self.bridge, parent).await?
         else {
@@ -207,6 +220,14 @@ mod tests {
         let client = Arc::new(MockAckiNacki::new());
         let addr = bridge.to_string();
         client.set_getter(&addr, "getOwnerPubkey", json!({}), json!({"value0":"1"}));
+        for l1 in ["1", "11155111", "560048"] {
+            client.set_getter(
+                &addr,
+                "getLightClient",
+                json!({"l1ChainId":l1}),
+                json!({"value0":""}),
+            );
+        }
         for (l2, parent) in [(421614u64, "11155111"), (42161, "1")] {
             let params = json!({"l2ChainId":l2.to_string()});
             client.set_getter(

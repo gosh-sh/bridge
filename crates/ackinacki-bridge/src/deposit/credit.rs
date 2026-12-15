@@ -179,7 +179,8 @@ pub async fn bridge_tx_verdict(
         .position(|(_, v)| id.matches(&v));
     // Current vouchers relay the payout. Follow the funded pay call before
     // looking for the recipient transfer; an event or voucher credit alone
-    // never proves delivery. Keep the direct path for historical deposits.
+    // never proves delivery. Direct transfers still require this build's event
+    // ABI; this does not add support for earlier DepositFinalized layouts.
     let mut voucher_txs = Vec::new();
     let mut funding_hashes = std::collections::HashSet::new();
     for funding in &tx.out {

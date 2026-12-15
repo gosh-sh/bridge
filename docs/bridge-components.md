@@ -81,10 +81,10 @@ Paths are relative to the repository root.
 | `AckiNackiBridge` | aUSDC (AAVE V3) | `balanceOf` | `contracts/ethereum/src/AckiNackiBridge.sol:2484` |
 | `ArbitrumBlockVerifier` | `eccBridge` | `acceptBlockHashFromL2Verifier` | `contracts/an/exchange/ArbitrumBlockVerifier.sol:136` |
 | `EthBeaconLightClient` | `eccBridge` | `acceptBlockHashFromLightClient` | `contracts/an/exchange/EthBeaconLightClient.sol`: `_notifySink` |
-| `DepositVoucher` | `eccBridge` | `confirmTokenDeposit` | `contracts/an/exchange/DepositVoucher.sol:54` |
+| `DepositVoucher` | `eccBridge` | `confirmTokenDeposit` | `contracts/an/exchange/DepositVoucher.sol:62` |
 | `eccBridge` | `DepositVoucher` | `pay(tokenId)` with ECC | `contracts/an/exchange/eccBridge.sol`, `_confirmTokenDeposit` |
 | `DepositVoucher` | recipient | Plain non-bouncing ECC payout | `contracts/an/exchange/DepositVoucher.sol`, `pay` |
-| `eccBridge` | `DepositVoucher` | `release` | `contracts/an/exchange/eccBridge.sol:1168`, in `confirmTokenDeposit` when `_depositRefusal` (`:830`) refuses the deposit |
+| `eccBridge` | `DepositVoucher` | `release` | `contracts/an/exchange/eccBridge.sol:1169`, in `confirmTokenDeposit` when `_depositRefusal` (`:830`) refuses the deposit |
 
 `deposit-receipt` also tells which way a deposit can go: an external message (up to 500,000 gas of receipt
 check), the operator's wallet (up to 10,000,000), or none. The CLI sends only the first; `deposit-relayer`
@@ -98,7 +98,7 @@ through `finalizeDeposit`'s own checks, which can refuse even a paid deposit: an
 any voucher (`contracts/an/exchange/eccBridge.sol:1096`, `:1097-1099`). If the voucher's
 `confirmTokenDeposit` finds the token unregistered, or the NACKL lock or the bridge's NACKL short of
 the deposit (`contracts/an/exchange/eccBridge.sol:830`), `eccBridge` calls `release`, the voucher
-deletes itself (`contracts/an/exchange/DepositVoucher.sol:61`), and a later `finalizeDeposit`
+deletes itself (`contracts/an/exchange/DepositVoucher.sol:90`), and a later `finalizeDeposit`
 deploys it again.
 
 ## Executables and state files

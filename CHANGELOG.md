@@ -39,9 +39,10 @@ assigns it when the release is tagged.
   For the first mainnet release install the reviewed voucher together with the bridge, then
   `ackinacki-bridge` and `deposit-relayer`: neither build of the relayer reads the other
   bridge version's storage, and a running one keeps the voucher code it has read, so restart it only
-  on the new build. Then restore what `updateCode` resets: trusted EVM bridges, each
-  under the chain it was trusted under before, `setEvmBridge`, anchors, light clients, Arbitrum
-  verifiers, owner-anchor flips and the pause (`contracts/an/README.md`, Upgrading the bridge).
+  on the new build. Configure the approved new EVM sources and their anchors; after voucher-code
+  rotation never re-admit an old emitter whose deposits were finalized. Restore `setEvmBridge`,
+  light clients, Arbitrum verifiers, owner-anchor flips and the intended pause only under the
+  source-cutover procedure (`contracts/an/README.md`, Upgrading the bridge).
 - `eccBridge` checks a deposit's receipt for less gas, with the
   voucher code from the same release candidate. An empty `userCell` preserves an installed
   voucher and does not install the new `pay` path; use the release procedure in
@@ -55,10 +56,15 @@ assigns it when the release is tagged.
 - `ackinacki-bridge deposit` adds `refused_txs`, `settled_sends`, `accepted_txs` and `accepted_untraced` to the
   `finalize` block of `<state-dir>/<op-id>.json`; an older CLI drops them, and with them the limit on its sends:
   do not resume an operation in `Finalizing` with one.
-- `ackinacki-bridge` needs `eccBridge` 1.20.0 (the receipt check of 1.21.0, without its `setOutstandingByChain`
-  bound), 1.21.0 or 1.22.0 (`MIN_BRIDGE_VERSION` 1.20.0, `NEWEST_KNOWN_BRIDGE_VERSION` 1.22.0):
-  deposit and `withdraw` preflight refuse an older bridge, shellnet's 1.19.0 included, whose receipt check
-  costs other gas than the CLI estimates. Upgrade the AN bridge before the CLI.
+- `ackinacki-bridge deposit` requires the matching `pay`-capable voucher code
+  (`5ccc3356af371c0e4185236b2f3c1cc70a76cdbb1950d4c32847622203882489`) and the
+  seven-field `DepositFinalized` ABI. Version checks alone are not sufficient: earlier
+  1.20.0-1.22.0 artifacts with voucher code `ebae00d2...` are not compatible with this deposit
+  CLI. Use the bridge, voucher and CLI from the same approved release. Historical deposit
+  events with the six-field ABI require the CLI that supports that deployment.
+- `ackinacki-bridge` retains the version floor `MIN_BRIDGE_VERSION` 1.20.0 and the known
+  upper version `NEWEST_KNOWN_BRIDGE_VERSION` 1.22.0. These version checks do not replace
+  the deposit voucher-code check above. Upgrade the AN bridge before the matching CLI.
 - `deposit-relayer` upgrade: deposits the previous relayer put in `unprovable_deposit_ids` for the 500,000
   gas credit alone are not revisited; finish them with `prove-one` and `finalize-one` (with `--an-wallet`
   when the witness needs a wallet).

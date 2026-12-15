@@ -44,9 +44,10 @@ assigns it when the release is tagged.
   light clients, Arbitrum verifiers, owner-anchor flips and the intended pause only under the
   source-cutover procedure (`contracts/an/README.md`, Upgrading the bridge).
 - `eccBridge` checks a deposit's receipt for less gas, with the
-  voucher code from the same release candidate. An empty `userCell` preserves an installed
-  voucher and does not install the new `pay` path; use the release procedure in
-  `contracts/an/README.md`.
+  voucher code from the same release candidate. An empty `userCell` retains only the stored
+  voucher code cell; a changed initial-data layout can still change every voucher address.
+  It neither preserves voucher identity by itself nor installs the new `pay` path. Follow
+  the code-and-layout checks in `contracts/an/README.md`.
   acki-nacki places the new `contracts/an/exchange/EthTrieFast.sol` (`contracts/an/place.json`). Upgrade
   `ackinacki-bridge` and `deposit-relayer` with the bridge.
 - `eccBridge` 1.21.0: `setOutstandingByChain` refuses an amount above `2^127 - 1` with 214. An upgrade carries

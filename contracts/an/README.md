@@ -491,21 +491,23 @@ is a trusted source anyone can finalize it there and get it paid. That is the
 case after the first cause above, and after any later change of the voucher
 code. So, before paying the deposit by hand, in this order:
 
-1. Close the deposit's source. If `getDepositVoucherCodeHash()` is no longer
-   the code the aborted voucher was deployed with, the deposit's EVM bridge
-   must not be a trusted source of its chain: `isTrustedL1Bridge(chainId,
-   l1Bridge)` has to answer `false` (`setTrustedL1Bridge(chainId, l1Bridge,
-   false)` otherwise), and it stays untrusted from now on — the rule *Upgrading
-   the bridge* gives for every EVM bridge whose deposits were finalized under
-   the old code, which a deposit paid by hand now is. While the voucher code is
-   unchanged, the spent voucher itself keeps the deposit from being finalized
-   again, and the source may stay trusted: go on with step 3.
+1. Establish whether both the voucher code and its initial-data layout are
+   unchanged from the release that deployed the aborted voucher. The code hash
+   from `getDepositVoucherCodeHash()` alone does not establish this: compare the
+   release's voucher ABI fields and the bridge's `encodeStateInit` layout too.
+   If either changed, or unchanged layout cannot be established, the deposit's
+   EVM bridge must not remain a trusted source: `isTrustedL1Bridge(chainId,
+   l1Bridge)` must answer `false` (`setTrustedL1Bridge(chainId, l1Bridge, false)`
+   otherwise), and it stays untrusted. This is the source-cutover rule in
+   *Upgrading the bridge*. Only when both code and initial-data layout are
+   unchanged does the spent voucher retain the same address and block another
+   finalization; in that case the source may stay trusted: go on with step 3.
 2. Then let every finalization the bridge accepted before that run to its end.
    `finalizeDeposit` checks the source when it accepts the call; the voucher's
    confirmation that follows does not check it again. A call accepted just
    before the source was closed therefore still pays, and can do so after the
    events were looked at. List the bridge's transactions from the first change
-   of the voucher code after the aborted voucher was deployed up to the
+   of voucher code or initial-data layout after the aborted voucher was deployed up to the
    transaction that closed the source: the `setTrustedL1Bridge` of step 1, or
    the earlier call that left it untrusted (an `updateCode` empties the list
    of trusted sources). For each `finalizeDeposit` among
@@ -788,15 +790,19 @@ The first release procedure is:
    release. The existing Exchange exposes `updateCode(newcode, cell)`: pass
    the reviewed eleven-field initialization cell from step 2, including the
    release voucher code. This is different from the bridge's later
-   `updateCode(newcode, userCell)` interface. Its empty `userCell` preserves an
-   installed voucher and is not the first Exchange migration procedure.
+   `updateCode(newcode, userCell)` interface. Its empty `userCell` retains only
+   the stored voucher code cell: it does not preserve the initial-data layout
+   compiled into the new bridge or guarantee unchanged voucher addresses.
+   It is not the first Exchange migration procedure.
 4. Before admitting the first EVM source, read `getDepositVoucherCodeHash()`
    and verify it against the release artifact. Check the bridge/CLI artifacts,
    retained exchange state, registry and configuration. Configure and enable
    the new EVM deposit source only after those checks pass.
 
-Exchange migration interface: [Exchange 1.0.4 source](https://github.com/gosh-sh/acki-nacki/blob/acb67c3575ac790fed45c7da951bb992ae72e40b/contracts/exchange/Exchange.sol),
-`updateCode`/`onCodeUpgrade`.
+Exchange migration interface (private source reference, not a public URL):
+repository `gosh-sh/acki-nacki`, commit
+`acb67c3575ac790fed45c7da951bb992ae72e40b`, file
+`contracts/exchange/Exchange.sol`, functions `updateCode`/`onCodeUpgrade`.
 
 Source checked at `0e85aedc`: `contracts/an/exchange/DepositVoucher.sol`,
 `constructor`/`pay`; `eccBridge.sol`, `updateCode`/`onCodeUpgrade`; and
@@ -843,8 +849,9 @@ NACKL locks and the withdrawal windows. Everything else starts empty, and the
 owner restores it after the upgrade:
 
 - the trusted EVM bridges (`setTrustedL1Bridge`); deposits fail with 222 until
-  then. Trust each address again only under the chain it was trusted under
-  before: the binding that refuses a second chain starts empty too;
+  then. Re-admit a previously finalized source only if both voucher code and
+  initial-data layout are unchanged; otherwise apply the new-source cutover
+  above. Each admitted address must retain its original chain binding;
 - the EVM bridge that pays each chain's withdrawals (`setEvmBridge`);
   withdrawals are refused with 239 until then;
 - the accepted block hashes: a deposit not yet finalized fails with 224 until
@@ -859,8 +866,10 @@ owner restores it after the upgrade:
 
 The voucher's code can also change by accident: rebuilding `DepositVoucher.tvc`
 with a different compiler yields a different code hash.
-`getDepositVoucherCodeHash()` reports what the bridge currently holds — compare
-it against the tracked artefact before and after an upgrade.
+`getDepositVoucherCodeHash()` reports the stored code cell — compare it against
+its release artifact before and after an upgrade. It does not identify the
+initial-data layout compiled into the bridge; compare that layout separately
+before concluding that an existing deposit keeps the same voucher address.
 
 ## The zerostate module
 

@@ -135,14 +135,14 @@ pub fn voucher_code_from_bridge_data(
 mod tests {
     use super::*;
 
-    /// Shellnet, 2026-10-12: the voucher `finalizeDeposit` tx `4b722bbe…`
-    /// deployed. Code is the voucher account's own (hash `bd44b82a…`); the
-    /// identity is decoded from its constructor message `9aa9755e…`.
-    const SHELLNET_VOUCHER_CODE: &str = include_str!("../tests/fixtures/deposit_voucher_code.b64");
-    const SHELLNET_VOUCHER: &str =
-        "ffd5c4e7770b73e67ad8a44c828c0d2ee2e642cbbff53096ffd0c68ed0f9a80e";
+    /// Current production voucher code; expected address is derived
+    /// independently by the Solidity `testVoucher` hook in
+    /// `scripts/test_an_bridge_limits.py`.
+    const PAYOUT_VOUCHER_CODE: &str =
+        include_str!("../tests/fixtures/deposit_voucher_payout_code.b64");
+    const PAYOUT_VOUCHER: &str = "aec6c94fdfb10681083f6f52ba9cece82ecd775d0b69bd4de1a32cfae53c7e63";
 
-    fn shellnet_identity() -> DepositIdentity {
+    fn payout_identity() -> DepositIdentity {
         DepositIdentity {
             deposit_id: U256::from(DEPOSIT_ID),
             contract_addr: U256::from_str_radix(CONTRACT_ADDR, 16).unwrap(),
@@ -155,20 +155,34 @@ mod tests {
     const CHAIN_ID: u64 = 11_155_111; // Sepolia
 
     #[test]
-    fn reproduces_a_shellnet_voucher_address() {
+    fn reproduces_the_solidity_payout_voucher_address() {
         let ctx = offline_context().unwrap();
-        let got =
-            voucher_account_id(&ctx, SHELLNET_VOUCHER_CODE.trim(), &shellnet_identity()).unwrap();
-        assert_eq!(got, SHELLNET_VOUCHER);
+        let got = voucher_account_id(&ctx, PAYOUT_VOUCHER_CODE.trim(), &payout_identity()).unwrap();
+        assert_eq!(got, PAYOUT_VOUCHER);
+    }
+
+    #[test]
+    fn payout_fixture_matches_the_bundled_production_code() {
+        use tvm_block::{Deserializable, StateInit};
+
+        let state = StateInit::construct_from_bytes(include_bytes!(
+            "../../../contracts/an/0.81.0_compiled/exchange/DepositVoucher.tvc"
+        ))
+        .unwrap();
+        let fixture = tvm_types::read_single_root_boc(
+            tvm_types::base64_decode(PAYOUT_VOUCHER_CODE.trim()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fixture.repr_hash(), state.code.unwrap().repr_hash());
     }
 
     #[test]
     fn identity_changes_the_address() {
         let ctx = offline_context().unwrap();
-        let mut other = shellnet_identity();
+        let mut other = payout_identity();
         other.chain_id += U256::from(1u8);
-        let a = voucher_account_id(&ctx, SHELLNET_VOUCHER_CODE.trim(), &shellnet_identity());
-        let b = voucher_account_id(&ctx, SHELLNET_VOUCHER_CODE.trim(), &other);
+        let a = voucher_account_id(&ctx, PAYOUT_VOUCHER_CODE.trim(), &payout_identity());
+        let b = voucher_account_id(&ctx, PAYOUT_VOUCHER_CODE.trim(), &other);
         assert_ne!(a.unwrap(), b.unwrap());
     }
 }

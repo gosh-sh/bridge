@@ -181,6 +181,7 @@ pub async fn bridge_tx_verdict(
     // looking for the recipient transfer; an event or voucher credit alone
     // never proves delivery. Keep the direct path for historical deposits.
     let mut voucher_txs = Vec::new();
+    let mut funding_hashes = std::collections::HashSet::new();
     for funding in &tx.out {
         if funding.bounce != Some(false)
             || !funding
@@ -209,6 +210,7 @@ pub async fn bridge_tx_verdict(
         if voucher_tx.aborted {
             return Ok(Credit::NotYet);
         }
+        funding_hashes.insert(funding.hash.as_str());
         voucher_txs.push(voucher_tx);
     }
     let transfers: Vec<_> = tx
@@ -216,7 +218,8 @@ pub async fn bridge_tx_verdict(
         .iter()
         .chain(voucher_txs.iter().flat_map(|t| t.out.iter()))
         .filter(|m| {
-            is_recipient(&m.dst, &id.account)
+            !funding_hashes.contains(m.hash.as_str())
+                && is_recipient(&m.dst, &id.account)
                 && m.ecc
                     .iter()
                     .any(|(c, v)| *c == id.token_id && *v == id.amount)
@@ -994,74 +997,85 @@ mod tests {
 
     #[tokio::test]
     async fn voucher_funding_is_not_credit_until_its_recipient_transfer_arrives() {
-        let an = FakeAn::default();
-        let identity = id(0);
-        chain(&an, &identity, false, false);
-        let voucher = format!("0:{}", hex::encode(VOUCHER));
-        let mut payout = an.messages.lock().unwrap()["xfer"].clone();
-        payout.src = voucher.clone();
-        let mut funding = payout.clone();
-        funding.hash = "fund-voucher".into();
-        funding.src = format!("0:{}", hex::encode(BRIDGE));
-        funding.dst = voucher.clone();
-        funding.body = Some("B-pay".into());
-        funding.dst_tx = None;
-        an.bodies
-            .lock()
-            .unwrap()
-            .insert("B-pay".into(), ("pay".into(), json!({"tokenId": "3"})));
-        an.transactions.lock().unwrap().get_mut("btx").unwrap().out[0] = funding.clone();
-        an.messages
-            .lock()
-            .unwrap()
-            .insert(funding.hash.clone(), funding.clone());
-        assert_eq!(
-            by_voucher(&an, VOUCHER, BRIDGE, &identity).await.unwrap(),
-            Credit::NotYet
-        );
-        funding.dst_tx = Some(TxRef {
-            hash: "vpay".into(),
-            aborted: false,
-            account: voucher.clone(),
-            now: 4,
-        });
-        an.messages
-            .lock()
-            .unwrap()
-            .insert(funding.hash.clone(), funding);
-        an.transactions
-            .lock()
-            .unwrap()
-            .insert("vpay".into(), TxView {
+        for recipient in [ACC, VOUCHER] {
+            let an = FakeAn::default();
+            let mut identity = id(0);
+            identity.account = recipient;
+            chain(&an, &identity, false, false);
+            let voucher = format!("0:{}", hex::encode(VOUCHER));
+            let mut payout = an.messages.lock().unwrap()["xfer"].clone();
+            payout.src = voucher.clone();
+            payout.dst = format!("0:{}", hex::encode(recipient));
+            an.transactions
+                .lock()
+                .unwrap()
+                .get_mut("rtx")
+                .unwrap()
+                .account = payout.dst.clone();
+            let mut funding = payout.clone();
+            funding.hash = "fund-voucher".into();
+            funding.src = format!("0:{}", hex::encode(BRIDGE));
+            funding.dst = voucher.clone();
+            funding.body = Some("B-pay".into());
+            funding.dst_tx = None;
+            an.bodies
+                .lock()
+                .unwrap()
+                .insert("B-pay".into(), ("pay".into(), json!({"tokenId": "3"})));
+            an.transactions.lock().unwrap().get_mut("btx").unwrap().out[0] = funding.clone();
+            an.messages
+                .lock()
+                .unwrap()
+                .insert(funding.hash.clone(), funding.clone());
+            assert_eq!(
+                by_voucher(&an, VOUCHER, BRIDGE, &identity).await.unwrap(),
+                Credit::NotYet
+            );
+            funding.dst_tx = Some(TxRef {
                 hash: "vpay".into(),
                 aborted: false,
-                exit_code: Some(0),
-                account: voucher,
+                account: voucher.clone(),
                 now: 4,
-                out: vec![payout.clone()],
-                ecc_delta: vec![],
             });
-        an.messages.lock().unwrap().remove("xfer");
-        assert_eq!(
-            by_voucher(&an, VOUCHER, BRIDGE, &identity).await.unwrap(),
-            Credit::NotYet
-        );
-        an.messages.lock().unwrap().insert("xfer".into(), payout);
-        let Credit::Confirmed(credit) = by_voucher(&an, VOUCHER, BRIDGE, &identity).await.unwrap()
-        else {
-            panic!("the voucher payout was delivered");
-        };
-        assert_eq!(credit.delivery_tx, "rtx");
-        an.transactions
-            .lock()
-            .unwrap()
-            .get_mut("vpay")
-            .unwrap()
-            .aborted = true;
-        assert_eq!(
-            by_voucher(&an, VOUCHER, BRIDGE, &identity).await.unwrap(),
-            Credit::NotYet
-        );
+            an.messages
+                .lock()
+                .unwrap()
+                .insert(funding.hash.clone(), funding);
+            an.transactions
+                .lock()
+                .unwrap()
+                .insert("vpay".into(), TxView {
+                    hash: "vpay".into(),
+                    aborted: false,
+                    exit_code: Some(0),
+                    account: voucher,
+                    now: 4,
+                    out: vec![payout.clone()],
+                    ecc_delta: vec![],
+                });
+            an.messages.lock().unwrap().remove("xfer");
+            assert_eq!(
+                by_voucher(&an, VOUCHER, BRIDGE, &identity).await.unwrap(),
+                Credit::NotYet
+            );
+            an.messages.lock().unwrap().insert("xfer".into(), payout);
+            let Credit::Confirmed(credit) =
+                by_voucher(&an, VOUCHER, BRIDGE, &identity).await.unwrap()
+            else {
+                panic!("the voucher payout was delivered");
+            };
+            assert_eq!(credit.delivery_tx, "rtx");
+            an.transactions
+                .lock()
+                .unwrap()
+                .get_mut("vpay")
+                .unwrap()
+                .aborted = true;
+            assert_eq!(
+                by_voucher(&an, VOUCHER, BRIDGE, &identity).await.unwrap(),
+                Credit::NotYet
+            );
+        }
     }
 
     #[tokio::test]

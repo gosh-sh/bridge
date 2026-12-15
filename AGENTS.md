@@ -172,7 +172,7 @@ Pinned in the `Cargo.toml` files; clone them next to this repository when you ne
 | Repository | Role |
 |---|---|
 | `gosh-sh/acki-nacki-to-eth-bridge-halo2-circuits` | The AN→ETH circuits (1A/1B, 2, 4). Vendored under `crates/bridge-circuits/` — nothing in this repository fetches it any more; a clone of the upstream repo is only useful if you want its issue tracker or its pre-vendor history |
-| `tvmlabs/tvm-sdk` | TVM SDK (`v3.1.0.an` for the root workspace, `deposit-relayer` and `eth-lc-relayer`; `v3.0.6.an` for the prover workspace), including `tvm-debugger`, which `scripts/test_an_bridge_limits.py` runs the bridge on, and the `ZKHALO2VERIFYWITHVK` opcode the Ethereum light client's step proofs are verified with |
+| `tvmlabs/tvm-sdk` | TVM SDK (`v3.1.2.an` for the root workspace, `deposit-relayer`, `eth-lc-relayer` and `bridge-owner`; `v3.0.6.an` for the prover workspace), including `tvm-debugger`, which `scripts/test_an_bridge_limits.py` runs the bridge on, and the `ZKHALO2VERIFYWITHVK` opcode the Ethereum light client's step proofs are verified with |
 | `acki-nacki` | The node. Pins a commit of this repository and places the files `contracts/an/place.json` lists |
 | `gosh-sh/halo2-lib-zkevm-sha256-and-bls12-381`, `gosh-sh/halo2-axiom`, `gosh-sh/gosh-halo2-crypto-lib`, `gosh-sh/axiom-eth`, `gosh-sh/snark-verifier` | The gosh halo2 forks and chips the circuits and provers build on |
 

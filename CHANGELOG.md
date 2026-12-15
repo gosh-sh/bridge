@@ -81,6 +81,7 @@ assigns it when the release is tagged.
 
 ### New / Improvements
 
+- `bridge-owner`, `eth-lc-relayer` and `deposit-relayer` use `tvm-sdk` `v3.1.2.an`. On nodes that return typed errors, account reads now distinguish a missing account from unavailable state. Update log filters that match the old error messages.
 - `eccBridge.finalizeDeposit` takes an external message for a receipt proof estimated at up to 500,000
   gas: 149 ERC-20 transfers of 157 bytes before the `Deposit`, 126 when it sits at the end of a large
   block (the size of the other logs decides, not only their number). A larger one needs a message from

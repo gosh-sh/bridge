@@ -161,9 +161,9 @@ container layout is in [`docker/README.md`](../docker/README.md).
 - The libraries `NacklMint` and `WithdrawalWindow`: their functions are `public`, so each is deployed
   on its own and linked into `AckiNackiBridge`, which runs their code as itself (`DELEGATECALL`).
   The `mint` and `transferOwnership` that `NacklMint` sends to NACKL are drawn as the bridge's.
-- What `eccBridge` sends in ECC itself: a deposit's payout to its recipient (NACKL out of the lock,
-  `contracts/an/exchange/eccBridge.sol:1198`) and a refused withdrawal's currency back to its sender
-  (`contracts/an/exchange/eccBridge.sol:563`).
+- ECC amounts on the deposit path: `eccBridge._confirmTokenDeposit` funds the authenticated
+  voucher, and `DepositVoucher.pay` sends to the stored recipient. The bridge also returns a
+  refused withdrawal's currency to its sender through `_refundWithdrawal`.
 - Reads one contract makes of another, other than aUSDC's `balanceOf`: among them NACKL's `owner`
   and `decimals` (`contracts/ethereum/src/NacklMint.sol:22`, `:26`, `:34`) and USDC's `balanceOf`
   (`contracts/ethereum/src/AckiNackiBridge.sol:1947`).

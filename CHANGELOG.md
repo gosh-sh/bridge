@@ -26,24 +26,26 @@ assigns it when the release is tagged.
 - AN deposits now pay through `DepositVoucher.pay(uint32 tokenId)` in four internal messages:
   bridge -> voucher -> bridge -> voucher -> recipient. `DepositFinalized` adds `address voucher`;
   update event consumers and the CLI together. Install the rebuilt bridge and voucher code as a
-  pair before enabling deposits. Voucher addresses change: finish old-source deposits first,
-  then admit only a new EVM bridge as described in `contracts/an/README.md`.
-- `eccBridge` 1.22.0 (code hash `2715643a…`) trusts an EVM bridge address under one chain only:
+  pair at the first mainnet bridge release, before enabling deposits. Mainnet currently has
+  Exchange only: no production voucher update is needed before release. Follow the initialization
+  and code-hash checks in `contracts/an/README.md`, Mainnet first-release boundary.
+- `eccBridge` (candidate code hash `bbcd8581…`) trusts an EVM bridge address under one chain only:
   `setTrustedL1Bridge(chainId, l1Bridge, true)` exits with 228 while `l1Bridge` is trusted under
   another `chainId`. Deploy EVM bridges on different chains at different addresses, trust each
   only under its own chain and never move it to another, and leave no contract at a trusted
   bridge's address on another chain. The new getter
   `getTrustedL1BridgeChain(uint256 l1Bridge)` returns the chain an address is trusted under, or null;
-  the ABI in `contracts/an/0.80.1_compiled/exchange/eccBridge.abi.json` gains it. Upgrade a 1.19.0,
-  1.20.0 or 1.21.0 bridge with `updateCode` and an empty `userCell` first, then `ackinacki-bridge` (an earlier
-  CLI refuses 1.22.0 at preflight) and `deposit-relayer`: neither build of the relayer reads the other
+  the ABI in `contracts/an/0.80.1_compiled/exchange/eccBridge.abi.json` gains it.
+  For the first mainnet release install the reviewed voucher together with the bridge, then
+  `ackinacki-bridge` and `deposit-relayer`: neither build of the relayer reads the other
   bridge version's storage, and a running one keeps the voucher code it has read, so restart it only
   on the new build. Then restore what `updateCode` resets: trusted EVM bridges, each
   under the chain it was trusted under before, `setEvmBridge`, anchors, light clients, Arbitrum
   verifiers, owner-anchor flips and the pause (`contracts/an/README.md`, Upgrading the bridge).
-- `eccBridge` 1.21.0, code hash `de0ae85b…`, checks a deposit's receipt for less gas, with the
-  `DepositVoucher` 1.6.0 of 1.19.0: upgrade a 1.19.0 bridge with `updateCode` and an empty `userCell`,
-  which keeps every voucher address (from 1.17.0 or 1.18.0, take the 1.19.0 step of 0.10.0 first).
+- `eccBridge` checks a deposit's receipt for less gas, with the
+  voucher code from the same release candidate. An empty `userCell` preserves an installed
+  voucher and does not install the new `pay` path; use the release procedure in
+  `contracts/an/README.md`.
   acki-nacki places the new `contracts/an/exchange/EthTrieFast.sol` (`contracts/an/place.json`). Upgrade
   `ackinacki-bridge` and `deposit-relayer` with the bridge.
 - `eccBridge` 1.21.0: `setOutstandingByChain` refuses an amount above `2^127 - 1` with 214. An upgrade carries

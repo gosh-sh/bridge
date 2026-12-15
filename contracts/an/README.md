@@ -254,7 +254,8 @@ For an upgrade from 1.15.0, build `userCell` with
 `BridgeZerostateData.getTokenUpgradeData(newVoucherCode)` and pass it to the old `updateCode`.
 Register USDC for every source chain afterward and restore trusted bridge, EVM bridge (`setEvmBridge`) and
 anchor configuration before opening deposits and withdrawals. Newer `updateCode` calls preserve the token registry and outstanding balances.
-Voucher-code rotation still requires the historical deposit cutoff described below.
+Voucher-code rotation still requires the source cutover described under *Upgrading the bridge*;
+there is no automatic block-number cutoff.
 
 ## Arbitrum blocks
 
@@ -756,32 +757,74 @@ flip **both** owner switches. There is no single stop switch (QC-AN-J5).
 
 ## Upgrading the bridge
 
-The voucher's code can be changed. But replay protection rests on the voucher's
-address, and that address is derived from its code: the moment the code
-changes, every deposit finalized so far gets a new, unoccupied address. Anyone
-can finalize them again — the deposit event is still in its Ethereum block, and
-its receipt proof can be built afresh at any time.
+### Mainnet first-release boundary
 
-**So an upgrade that changes the voucher's code also makes past deposits stop
-going through.** The restriction ships in the upgraded code itself: a block
-cutoff, where deposits from blocks older than the upgrade are refused. What is
-rejected is the deposit, not the shape of its receipt.
+**Deployment scope confirmed by the owner on 2026-12-15:** mainnet runs
+`Exchange` 1.0.4 in TIP-3 exchange mode. The EVM bridge and the voucher-based
+mainnet deposit path have not been deployed. Consequently, there are no old
+mainnet EVM deposit vouchers to update, drain or migrate for this release.
+This is the owner's deployment statement, not an inventory of other networks.
 
-**1.19.0 changes the voucher's code** (`DepositVoucher` 1.6.0 adds `release`),
-and a 1.5.0 voucher cannot be released: a deposit the bridge refuses would stay
-spent. An upgrade from 1.17.0 or 1.18.0 therefore passes the 1.6.0 voucher code in
-`userCell`, and every past deposit gets a new address. The restriction here is
-the source allowlist, which `updateCode` empties: after the upgrade trust only
-the new EVM bridge (`setTrustedL1Bridge`), whose deposits were never finalized
-under the old code, and never trust again an EVM bridge whose deposits were.
-Finish every deposit of the old EVM bridge before the upgrade.
+**Do not update a mainnet voucher before the mainnet bridge release.** There is
+no such voucher deployment in the existing Exchange. Prepare and review the
+bridge, voucher and CLI artifacts off-chain now; install the approved pair as
+part of the first mainnet bridge release, before enabling EVM deposits.
+Version numbers are assigned at release. The current source version strings
+must not be used to distinguish the old voucher from the new payout code.
 
-**1.20.0, 1.21.0 and 1.22.0 keep the 1.6.0 voucher.** From 1.19.0, `updateCode` with an
-empty `userCell` keeps the voucher code, and every past deposit keeps its
-voucher. An upgrade from 1.17.0 or 1.18.0 straight to 1.20.0, 1.21.0 or 1.22.0
-follows the 1.19.0 rule above. 1.22.0 binds each trusted address to one chain,
-and `updateCode` drops that binding together with the allowlist: trust each EVM
-bridge again under its own chain.
+The first release procedure is:
+
+1. Pin the reviewed bridge TVC and voucher TVC from the same commit, together
+   with their ABIs and the matching CLI. The voucher must implement `pay`.
+   Compare the actual voucher code-cell hash with `EXPECTED_VOUCHER_CODE_HASH`
+   in `crates/ackinacki-bridge/src/deposit/identity.rs`.
+2. Prepare the Exchange-to-bridge initialization data for the approved release.
+   Preserve the Exchange owner, USDC wallet, mint totals and nonces. The old
+   Exchange's five-field initialization cell is not the bridge's eleven-field
+   cell; an empty `userCell` is not an Exchange migration recipe. Verify the
+   release payload against `BridgeZerostateData.getBridgeData` and
+   `eccBridge.onCodeUpgrade` before submitting it.
+3. Install the approved bridge and its new voucher code during the mainnet
+   release. The existing Exchange exposes `updateCode(newcode, cell)`: pass
+   the reviewed eleven-field initialization cell from step 2, including the
+   release voucher code. This is different from the bridge's later
+   `updateCode(newcode, userCell)` interface. Its empty `userCell` preserves an
+   installed voucher and is not the first Exchange migration procedure.
+4. Before admitting the first EVM source, read `getDepositVoucherCodeHash()`
+   and verify it against the release artifact. Check the bridge/CLI artifacts,
+   retained exchange state, registry and configuration. Configure and enable
+   the new EVM deposit source only after those checks pass.
+
+Exchange migration interface: [Exchange 1.0.4 source](https://github.com/gosh-sh/acki-nacki/blob/acb67c3575ac790fed45c7da951bb992ae72e40b/contracts/exchange/Exchange.sol),
+`updateCode`/`onCodeUpgrade`.
+
+Source checked at `0e85aedc`: `contracts/an/exchange/DepositVoucher.sol`,
+`constructor`/`pay`; `eccBridge.sol`, `updateCode`/`onCodeUpgrade`; and
+`contracts/an/zerostate/BridgeZerostateData.sol`, `getBridgeData`/
+`getTokenUpgradeData`. That helper creates an empty pre-registry token map; it
+is not a registry-preserving migration for an already active bridge. This document does not claim that migration of the live
+Exchange has been executed or qualified by this PR.
+
+### Later upgrades and networks with existing EVM deposits
+
+The mainnet first-release statement must not be applied to a network that
+already has finalized EVM deposits. Voucher addresses depend on their code and
+initial-data layout. Keeping both preserves the existing replay markers;
+changing either does not. This bridge has no on-chain block-number cutoff and
+no global registry of finalized deposit identities.
+
+For a later voucher-code rotation, stop deposits at each old EVM source and
+finish all accepted deposits before upgrading. After rotation, trust only new
+EVM source contracts whose deposits were never finalized under the old voucher
+code. Never re-admit an old emitter whose deposits were finalized. Follow the
+same rule for accepted-block anchors and relayer state. If that source cutover
+cannot be completed, do not rotate the voucher code under this procedure.
+This is an operator procedure, not an automatically enforced block cutoff.
+
+Older pre-payout 1.20.0/1.21.0/1.22.0 artifacts preserved the release-only 1.6.0
+voucher when `userCell` was empty. That historical recipe does not install this
+branch's `pay`-capable voucher, even though its release version is not yet
+assigned. Do not mix artifacts selected only by those version strings.
 
 **An upgrade carries each chain's outstanding amount over as it is.** Before
 1.21.0 `setOutstandingByChain` took any `uint128`, and `onCodeUpgrade` copies

@@ -1600,8 +1600,13 @@ impl AnRead for FakeAn {
         Ok(self.transactions.lock().unwrap().get(h).cloned())
     }
 
-    fn decode(&self, _: &str, body: &str, _: bool) -> Option<(String, serde_json::Value)> {
-        self.bodies.lock().unwrap().get(body).cloned()
+    fn decode(&self, _: &str, body: &str, internal: bool) -> Option<(String, serde_json::Value)> {
+        let decoded = self.bodies.lock().unwrap().get(body).cloned()?;
+        // Match the real SDK's treatment of the voucher's internal pay body.
+        if decoded.0 == "pay" && !internal {
+            return None;
+        }
+        Some(decoded)
     }
 }
 

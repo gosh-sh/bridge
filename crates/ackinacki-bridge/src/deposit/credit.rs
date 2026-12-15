@@ -191,7 +191,7 @@ pub async fn bridge_tx_verdict(
             || !funding
                 .body
                 .as_deref()
-                .and_then(|b| an.decode(VOUCHER_ABI, b, false))
+                .and_then(|b| an.decode(VOUCHER_ABI, b, true))
                 .is_some_and(|(name, values)| {
                     name == "pay" && u256(&values["tokenId"]) == Some(U256::from(id.token_id))
                 })
@@ -1836,6 +1836,38 @@ mod tests {
             ..i.clone()
         };
         assert!(!other.matches(&v));
+    }
+
+    #[tokio::test]
+    async fn voucher_pay_body_requires_internal_sdk_decoding() {
+        use tvm_client::abi::{
+            encode_message_body, Abi, CallSet, ParamsOfEncodeMessageBody, Signer,
+        };
+        let body = encode_message_body(
+            crate::deposit::identity::offline_context(),
+            ParamsOfEncodeMessageBody {
+                abi: Abi::Json(VOUCHER_ABI.into()),
+                call_set: CallSet {
+                    function_name: "pay".into(),
+                    header: None,
+                    input: Some(json!({"tokenId": 3})),
+                },
+                is_internal: true,
+                signer: Signer::None,
+                processing_try_index: None,
+                address: None,
+                signature_id: None,
+            },
+        )
+        .await
+        .unwrap()
+        .body;
+        // Both calls decode locally; the endpoint is never contacted.
+        let an = LiveAn::connect("https://shellnet.ackinacki.org/graphql").unwrap();
+        assert!(an.decode(VOUCHER_ABI, &body, false).is_none());
+        let (name, value) = an.decode(VOUCHER_ABI, &body, true).unwrap();
+        assert_eq!(name, "pay");
+        assert_eq!(u256(&value["tokenId"]), Some(U256::from(3u32)));
     }
 
     /// The newest `DepositFinalized` of the shellnet bridge, confirmed by

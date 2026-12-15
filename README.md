@@ -15,6 +15,11 @@ accepted.
 
 ## The current deployment
 
+The deployment examples below are shellnet/testnet. For the planned first
+mainnet bridge release, follow [Mainnet first-release boundary](contracts/an/README.md#mainnet-first-release-boundary):
+mainnet currently has Exchange only, so no production voucher is updated before
+release. The reviewed bridge/voucher/CLI set is installed together at release.
+
 Arbitrum Sepolia ↔ shellnet, deployed from tag `v0.10.0`.
 The CLI, relayers and web form take their addresses from configuration.
 

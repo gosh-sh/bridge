@@ -268,8 +268,13 @@ deposit, so parking will not help; fix the setting, and parked deposits then fin
 | `DepositRefused` | voucher confirmation | the bridge could not pay the deposit when its voucher confirmed it (236 or 241) and released the voucher | pending; `finalizeDeposit` is sent again on a later attempt |
 | aborted | voucher confirmation | the bridge transaction that ran the confirmation aborted: the voucher is spent and nothing was paid. A bridge in working order pays or refuses, so the bridge or the network is misconfigured | rejected; fix the cause and settle the deposit as `contracts/an/README.md`, *An aborted confirmation*, describes |
 
-Settings 222 and 224 do not survive an AN bridge code upgrade. After every deploy or
-upgrade they must be set again before the first deposit can finalize.
+Settings 222 and 224 do not survive an AN bridge code upgrade. Configure trusted
+sources and anchors before admitting deposits, but do not blindly restore an
+old source after voucher-code rotation. Follow the [mainnet first-release and
+later source-cutover procedures](../../../contracts/an/README.md#upgrading-the-bridge).
+Mainnet currently runs Exchange only: no mainnet voucher update is performed
+before release; install the reviewed bridge/voucher/CLI set at first release.
+An empty `userCell` keeps old voucher code and cannot install the new `pay` path.
 
 ## 6. `state.json` across redeploys (QC-OFF-08)
 

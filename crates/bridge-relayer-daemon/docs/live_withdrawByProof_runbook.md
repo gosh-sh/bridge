@@ -280,7 +280,15 @@ and layers on `BRIDGE_ADDRESS`, `BRIDGE_BOOTSTRAP_SEQNO`,
 `BRIDGE_ANCHOR_LEVEL`, `BRIDGE_CONFIG_DIR`. `RELAYER_PRIVATE_KEY` and the RPC
 API keys come from the untracked `.env` that `shellnet.common` sources. The withdraw scripts
 under `scripts/launch_withdraw_e2e*.sh` source the same per-mode env
-file before invoking the binary.
+file before invoking the binary. Run the combined launchers only on the owner's
+machine with `USDC_BRIDGE_KEY_PATH` set to the private bridge key. To keep the
+key off the relayer host, run steps 4 and 5 separately.
+
+The launchers check the key before starting `withdraw-e2e`. Exit 78 means the
+Python driver failed during preparation and the launcher stopped the waiting
+relayer. If the driver fails after the burn may have been sent, the launcher
+prints the PID and leaves the relayer running. Check the withdrawal event
+and the relayer log before sending another burn.
 
 The withdraw command reads `RPC_URL`, `BRIDGE_ADDRESS`, `RELAYER_PRIVATE_KEY`
 via clap `env` attrs; `BRIDGE_GQL_ENDPOINT` must be aliased to
@@ -453,7 +461,9 @@ proceed.
 
 ```bash
 cd crates/bridge-prover-libraries
-MODE=shellnet python3 python/test_deploy_and_withdraw_only.py
+# On the owner's machine
+USDC_BRIDGE_KEY_PATH=/private/path/to/bridge-owner.keys.json \
+  MODE=shellnet python3 python/test_deploy_and_withdraw_only.py
 ```
 
 The script deploys a fresh Multisig (two-shot GiverV3.sendCurrencyWithFlag
@@ -661,7 +671,9 @@ before proceeding to Step 4.
 
 ```bash
 cd crates/bridge-prover-libraries
-MODE=shellnet python3 python/test_deploy_and_withdraw_only.py
+# On the owner's machine
+USDC_BRIDGE_KEY_PATH=/private/path/to/bridge-owner.keys.json \
+  MODE=shellnet python3 python/test_deploy_and_withdraw_only.py
 ```
 
 Same script as Case 1 — burn side is level-agnostic. Note the printed
@@ -742,7 +754,9 @@ cast call $BRIDGE 'treasuryBalance()(uint256)' --rpc-url $RPC
   --prover-seq-no $(date +%s)
 
 # 4. Fire fresh burn in another shell
-MODE=shellnet python3 python/test_deploy_and_withdraw_only.py
+# On the owner's machine
+USDC_BRIDGE_KEY_PATH=/private/path/to/bridge-owner.keys.json \
+  MODE=shellnet python3 python/test_deploy_and_withdraw_only.py
 
 # 5. Wait for the Step 3 shell to complete dry-run OK (~50–101 min).
 

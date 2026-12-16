@@ -68,10 +68,8 @@ BRIDGE_GQL_ENDPOINT=https://shellnet.ackinacki.org/graphql
 # check below is what tells them apart.
 USDC_BRIDGE_ACCOUNT_ID=1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a
 
-# Partner-provided bridge-owner key for `USDCBridge.mintAndSend`. Used
-# only by `scripts/deploy_msig_and_mint.py` to seed a fresh multisig
-# with 1 USDC on ECC[3]. The Rust CLI does not read this.
-USDC_BRIDGE_KEY_PATH=../bridge-prover-libraries/python/contracts/USDCBridge.shellnet.keys.json
+# On the owner's machine, set USDC_BRIDGE_KEY_PATH in the environment
+# for scripts/deploy_msig_and_mint.sh. The Rust CLI does not need it.
 
 # --- L2 anchor selection ------------------------------------------------------
 # Defaults for an L2-anchored deployment (anchor_level=2). Confirm these

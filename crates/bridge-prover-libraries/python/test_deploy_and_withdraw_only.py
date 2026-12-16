@@ -146,7 +146,7 @@ def wait_for_withdrawal_event(baseline_ids: set, timeout_s: int) -> dict | None:
 
 # ── Driver ──────────────────────────────────────────────────────────────────
 
-def main():
+def prepare_withdrawal():
     global tracer, gql
     tracer = be.Tracer()
     gql = be.GqlClient(GRAPHQL_URL, **GQL_KWARGS)
@@ -199,6 +199,20 @@ def main():
         is_shellnet=IS_SHELLNET, verbose_faucet=True,
         mint_bridged=not IS_SHELLNET,
     )
+
+    return msig_address, msig_abi, baseline_ids
+
+
+def main():
+    try:
+        msig_address, msig_abi, baseline_ids = prepare_withdrawal()
+    except (Exception, SystemExit) as error:
+        if not IS_SHELLNET:
+            raise
+        # The coordinated shellnet launchers may stop the waiting relayer
+        # only when we know we have not tried to burn.
+        print(f"Withdrawal preparation failed: {error}", file=sys.stderr)
+        raise SystemExit(78) from error
 
     tracer.log_phase("Dispatching initiateWithdrawal")
     tracer.log(f"  dstChainId={DST_CHAIN_ID}, recipient=0x{RECIPIENT_HEX}, "

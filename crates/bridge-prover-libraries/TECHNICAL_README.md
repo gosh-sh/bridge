@@ -524,7 +524,9 @@ tail -f logs/prover_selfverify.log     # expect Circuit 1a/2 self-verify OK per 
 **Post-refresh smoke test.** Run the isolated contract-only test (adds ~90 s) before spending 15 min on the full E2E:
 
 ```bash
-MODE=shellnet python3 python/test_deploy_and_withdraw_only.py
+# On the owner's machine
+USDC_BRIDGE_KEY_PATH=/private/path/to/bridge-owner.keys.json \
+  MODE=shellnet python3 python/test_deploy_and_withdraw_only.py
 ```
 
 Only if that PASSes, proceed to the full runbook above.

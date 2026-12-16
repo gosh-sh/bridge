@@ -3,6 +3,7 @@ import os
 import platform
 import re
 import shutil
+import shlex
 import socket
 import subprocess
 import sys
@@ -452,16 +453,16 @@ def call_contract(address: str, abi: str, keys: str|None, method: str, params=No
     if isinstance(params, dict) or params is None:
         params = format_params(params)
 
-    arg_keys = f"--keys {keys}" if keys is not None else ""
+    arg_keys = f"--keys {shlex.quote(str(keys))}" if keys is not None else ""
     return execute_cli_cmd(
-        f"callx --abi {abi} --addr {address} {arg_keys} -m {method} {params}",
+        f"callx --abi {shlex.quote(str(abi))} --addr {shlex.quote(address)} {arg_keys} -m {method} {params}",
         print_output
     )
 
 
 def run_getter(address: str, abi: str, method: str, params: dict = None) -> dict:
     return execute_cli_cmd(
-        f"runx --abi {abi} --addr {address} -m {method} {format_params(params)}"
+        f"runx --abi {shlex.quote(str(abi))} --addr {shlex.quote(address)} -m {method} {format_params(params)}"
     )
 
 

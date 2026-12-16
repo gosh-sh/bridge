@@ -460,13 +460,15 @@ machine before spending a deploy on finding out:
 
 ```bash
 scripts/check_fixture_prereqs.sh
-# OK: tvm-cli = /usr/local/bin/tvm-cli (tvm-cli 3.0.5)
+# OK: tvm-cli = /usr/local/bin/tvm-cli (tvm-cli 3.1.2)
 ```
 
-If it fails, install `tvm-cli` or export `CLI_NAME=/path/to/tvm-cli`.
+Use `tvm-cli` from `v3.1.2.an`. Set `CLI_NAME=/path/to/tvm-cli` to select the binary.
+Run the shellnet mint on the owner's machine with a private key outside the checkout.
 
 ```bash
-eval "$(scripts/deploy_msig_and_mint.sh)"
+exports=$(USDC_BRIDGE_KEY_PATH=/private/path/to/bridge-owner.keys.json \
+  scripts/deploy_msig_and_mint.sh) && eval "$exports"
 # → sets WITHDRAW_FROM      (e.g. 2bd287b8ddb28adec2a17863ffc2d6e1c4fc48fbd1c833c6564f7f843588aad0::2bd287b8ddb28adec2a17863ffc2d6e1c4fc48fbd1c833c6564f7f843588aad0)
 #     format: <64-hex dapp_id>::<64-hex account_id> — single-custodian, both halves match
 # → sets WITHDRAW_FROM_KEYS (e.g. ./work_dir/msig_withdraw_cli.keys.json — the script emits an absolute path)
@@ -1092,7 +1094,7 @@ Located under `scripts/`:
 | Script                     | Purpose |
 |----------------------------|---------|
 | `deploy_msig_and_mint.sh`  | Deploy a fresh single-custodian AN multisig + mint 1 USDC on ECC[3]. Emits eval-able `export WITHDRAW_FROM=…` / `WITHDRAW_FROM_KEYS=…` lines on stdout. See Step 2. |
-| `deploy_msig_and_mint.py`  | Python driver behind the `.sh`. Consumes the same `$BRIDGE_CONFIG` profile as the Rust CLI — `NETWORK`, `BRIDGE_GQL_ENDPOINT`, `USDC_BRIDGE_KEY_PATH` all come from there. `BRIDGE_WORK_DIR` optional override. |
+| `deploy_msig_and_mint.py`  | Python driver behind the `.sh`. Reads `NETWORK` and `BRIDGE_GQL_ENDPOINT` from `$BRIDGE_CONFIG`. On shellnet, supply `USDC_BRIDGE_KEY_PATH` in the environment. `BRIDGE_WORK_DIR` optional override. |
 | `local_smoke.sh`           | `--dry-run` wrapper — same command as Step 4; reads all plumbing from `$BRIDGE_CONFIG` (default: `config/bridge_config`). |
 | `live_smoke.sh`            | Real-submit wrapper — same command as Step 5. Same profile handshake. |
 

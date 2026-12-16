@@ -5,6 +5,7 @@ proving E2E orchestrators.
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -49,6 +50,20 @@ def bridge_key_path(is_shellnet, override):
             "On shellnet set USDC_BRIDGE_KEY_PATH to a private key file on the owner's machine. "
             "The tracked bridge keys are public local-network fixtures."
         )
+    try:
+        with open(override) as key_file:
+            key = json.load(key_file)
+        if not isinstance(key, dict) or not all(
+            isinstance(key.get(field), str) and re.fullmatch(r"[a-fA-F0-9]{64}", key[field])
+            for field in ("public", "secret")
+        ):
+            raise ValueError("expected a TVM key pair")
+        for path in fixtures:
+            with open(path) as fixture:
+                if json.load(fixture)["public"].lower() == key["public"].lower():
+                    raise SystemExit("USDC_BRIDGE_KEY_PATH contains a public local-network fixture")
+    except (OSError, ValueError, KeyError) as error:
+        raise SystemExit(f"Cannot use USDC_BRIDGE_KEY_PATH: {error}") from None
     return override
 
 
@@ -162,7 +177,10 @@ class GqlClient:
         }} }}'''
         data = self._gql(q)
         info = (data.get("data") or {}).get("blockchain", {}).get("account", {}).get("info") or {}
-        return info.get("dapp_id") or ""
+        resolved = info.get("dapp_id") or ""
+        if not isinstance(resolved, str) or (resolved and not re.fullmatch(r"[a-fA-F0-9]{64}", resolved)):
+            raise RuntimeError("GraphQL returned an invalid account dapp_id")
+        return resolved
 
     def find_block_by_hash(self, block_hash: str):
         """Resolve a block via direct `block(hash:)` lookup.

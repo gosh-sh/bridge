@@ -130,7 +130,7 @@ contract does not query it. [§3.2](#32-check-graphql) checks a server.
 
 ### Environment
 
-`L2_config/env` is written by the deploy script and sources `shellnet.common`
+Edit `L2_config/env` as in §3.3. It sources `shellnet.common`
 (RPC and GraphQL endpoints, paths, and the keys in `.env`). Every launch also needs:
 
 | Variable | Value | Why |
@@ -321,8 +321,8 @@ c 'expectedPrevAnchor(uint8)(uint256)' 2        # = GENESIS_PREV_MAX_LEVEL_LAYER
 c 'bundleStride()(uint64)'                      # = 16384
 ```
 
-The `GENESIS_*` values are printed at the top of the deploy log. Any mismatch:
-do not start the daemon.
+Compare with the `GENESIS_*` values from `compute_bridge_anchors` in §3.3.
+Start the daemon only if every value matches.
 
 ### 3.5 Start the daemon
 
@@ -332,10 +332,8 @@ set -a; source "$BRIDGE_CONFIG_DIR/env"; set +a
 export BRIDGE_STATE_DIR="$BRIDGE_CONFIG_DIR/state" \
        BRIDGE_PK_CACHE_DIR=./params/pk_cache \
        BRIDGE_DUMP_SUBMISSIONS_DIR=./submissions
-# run the environment check from §2, then make sure nothing from an
-# earlier bridge is left behind (the deploy script already archived state/*.json):
-[ -e "$BRIDGE_STATE_DIR/relayer-state.json" ] && \
-  mv "$BRIDGE_STATE_DIR/relayer-state.json" "$BRIDGE_STATE_DIR/relayer-state.pre_$(date +%s).json"
+# Run the environment check from §2. For a fresh deployment, first
+# archive the previous bridge's state outside this directory as in §3.3.
 mkdir -p "$BRIDGE_STATE_DIR" work logs submissions
 # the cursor (relayer-state.json) lives in $BRIDGE_STATE_DIR beside the prover state;
 # --work-dir holds the proof scratch files, --log-dir the daily log and prover transcripts
@@ -358,9 +356,9 @@ INFO bridge_prover_lib::live_driver: live_driver: bootstrap seed applied — seq
 - `C` is `GENESIS_LAST_BK_SET_UPDATE_SEQNO`, and `prover_state` must be
   `./L2_config/state`.
 - `K` is the commitment `GENESIS_BK_SET_COMMITMENT` names, but printed as
-  its 32 bytes in little-endian order without `0x`, while the deploy log
+  its 32 bytes in little-endian order without `0x`, while `compute_bridge_anchors`
   prints `GENESIS_BK_SET_COMMITMENT` big-endian with `0x`: the two strings
-  differ. To compare, reverse the bytes of the deploy log's value:
+  differ. To compare, reverse the bytes of the value from §3.3:
   `echo "${GENESIS_BK_SET_COMMITMENT#0x}" | fold -w2 | tac | tr -d '\n'`.
 - A contract deployed with another BK set stops here, with exit status 1:
   `the BK set built from GraphQL at height … has commitment …, but the
@@ -609,7 +607,7 @@ on `BRIDGE_ADDRESS`.
 crates/bridge-prover-libraries/
 ├── shellnet.common              shared development env (RPC, GraphQL, paths; keys from .env)
 ├── L2_config/
-│   ├── env                      written by the deploy script
+│   ├── env                      local deployment settings from §3.3
 │   └── state/                   BRIDGE_STATE_DIR: the one state directory
 │       ├── relayer-state.json   relayer cursors, attempt counters, last on-chain snapshot
 │       ├── prover_state.json    prover snapshot — the resume point

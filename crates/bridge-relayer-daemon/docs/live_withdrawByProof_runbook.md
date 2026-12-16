@@ -194,7 +194,7 @@ lookahead **is** the daemon's starting lag. Two rules:
 
 ---
 
-## Reference values (chain-invariant on shellnet)
+## Reference values (dedicated Bridge release)
 
 Per-deploy addresses (`BRIDGE_ADDRESS`, the four aggregator verifiers,
 `MockBlockHeaderOracle`, `BRIDGE_BOOTSTRAP_SEQNO`, genesis
@@ -207,30 +207,33 @@ the untracked `crates/bridge-prover-libraries/.env` as `RELAYER_PRIVATE_KEY`
 key; see how to fund a wallet and deploy in
 [`live_relayer_bridge_runbook.md`](./live_relayer_bridge_runbook.md#2-prerequisites)).
 
-Two values are chain-invariant on shellnet and worth naming here:
+The withdrawal identity below applies to the dedicated Bridge release at
+`0:1c…1c`, in system dapp `0`. Exchange `0:1a…1a` is not a withdrawal
+source. Existing pre-split deployments need their matching legacy release;
+these values do not update a deployed EVM contract. The genesis commitment
+is the historical shellnet reference; read the actual genesis for a new network.
 
 | Item | Value |
 |---|---|
 | Genesis `bk_set_commitment` | `0x08eb0a1892e4f75a8b5c8cff69322f95bf0437c371903998c9365fbe293ca71c` |
-| `WITHDRAW_ACC_FR` (USDCBridge account_id as Fr) | `0x1a1a…1a1a` (canonical, palindromic — see below) |
+| `WITHDRAW_ACC_FR` (USDCBridge account_id as Fr) | `0x1c1c…1c1c` (canonical, palindromic — see below) |
 
-**`WITHDRAW_ACC_FR` derivation** (verify once per deploy — should never
-change on shellnet):
+**`WITHDRAW_ACC_FR` derivation** (verify against each deployment):
 
 ```bash
-# Shellnet USDCBridge account_id is deterministically [0x1a; 32]
+# Dedicated Bridge account_id is deterministically [0x1c; 32]
 python3 -c "
-b = bytes([0x1a]*32)
+b = bytes([0x1c]*32)
 r = 21888242871839275222246405745257275088548364400416034343698204186575808495617
 # LE and BE coincide for palindromic bytes → both < r → no reduction needed
 print(int.from_bytes(b, 'little') == int.from_bytes(b, 'big'),
       int.from_bytes(b, 'little') < r)
-print(int.from_bytes(b, 'little'))   # 11806252235961651298089590628336806290921645495320214372650577192963691649562
+print(int.from_bytes(b, 'little'))   # 12714425484881778321019559138208868313300233610344846247469852361653206391836
 "
 
 # Verify on-chain equality
 cast call $BRIDGE 'expectedWithdrawAcc()(uint256)' --rpc-url $RPC
-# should print: 11806252235961651298089590628336806290921645495320214372650577192963691649562
+# should print: 12714425484881778321019559138208868313300233610344846247469852361653206391836
 ```
 
 If `expectedWithdrawAcc()` returns anything other than the palindromic
@@ -440,8 +443,8 @@ TS=$(date +%Y%m%d_%H%M%S)
   --gql-endpoint $BRIDGE_GQL_ENDPOINT \
   --prover-state-path "$BRIDGE_CONFIG_DIR/state/prover_state.json" \
   --window-size 128 \
-  --bridge-account-id 1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a \
-  --bridge-dapp-id    1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a \
+  --bridge-account-id 1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c \
+  --bridge-dapp-id    0000000000000000000000000000000000000000000000000000000000000000 \
   --anchor-layer auto \
   --event-wait-s 900 \
   --work-dir "$BRIDGE_CONFIG_DIR/work_dir" \
@@ -649,8 +652,8 @@ TS=$(date +%Y%m%d_%H%M%S)
   --gql-endpoint $BRIDGE_GQL_ENDPOINT \
   --prover-state-path "$BRIDGE_CONFIG_DIR/state/prover_state.json" \
   --window-size 128 \
-  --bridge-account-id 1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a \
-  --bridge-dapp-id    1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a \
+  --bridge-account-id 1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c \
+  --bridge-dapp-id    0000000000000000000000000000000000000000000000000000000000000000 \
   --anchor-layer 2 \
   --i-know-the-wait \
   --event-wait-s 900 \
@@ -870,37 +873,20 @@ same proof against the warm cache.
 
 ---
 
-### Case 3c — USDCBridge key drift (burn side)
+### Case 3c — Exchange funding key drift (before the burn)
 
-**Symptom.** `test_deploy_and_withdraw_only.py` fails during
-`mintAndSend` step with `exit_code=209` (or similar TVM signature error).
+If `test_deploy_and_withdraw_only.py` fails during ordinary `mintAndSend`,
+check Exchange 1.0.4 at `0:1a…1a`, system dapp `0`. The dedicated Bridge
+`0:1c…1c` has no such method. Use `Exchange.abi.json` and compare the
+owner pubkey with `EXCHANGE_KEY_PATH` (or `Exchange.shellnet.keys.json`),
+as described in the [funding key checklist](../../bridge-prover-libraries/TECHNICAL_README.md#shellnet-key-refresh-checklist-run-this-after-every-shellnet-redeploy).
+Obtain the matching Exchange owner key from the deployment operator;
+changing a dedicated Bridge key cannot fix Exchange funding.
 
-**Root cause pattern.** Bundled `python/contracts/USDCBridge.shellnet.keys.json`
-public key ≠ on-chain `getOwnerPubkey`. 
-
-**Check + fix.**
-
-```bash
-cd crates/bridge-prover-libraries
-
-# 1. Compare local key vs on-chain
-LOCAL_PUB=$(jq -r '.public' python/contracts/USDCBridge.shellnet.keys.json)
-# On-chain (via tvm-cli or GQL — see python/helper for helpers)
-python3 -c "
-from python.helper.tonos_helper import get_owner_pubkey  # actual util path
-print(get_owner_pubkey(
-  address='0:<USDCBridge_addr>',
-  gql='https://shellnet.ackinacki.org/graphql',
-))"
-
-# 2. If they differ, overlay from acki-nacki config
-cp ../../../acki-nacki/config/USDCBridge.keys.json \
-   python/contracts/USDCBridge.shellnet.keys.json
-```
-
-If neither key matches — the shellnet operator rotated USDCBridge
-ownership. Ask Sehor for the current keypair. This is not a bridge bug;
-the USDCBridge is external state.
+This differs from a user's burn: the user's multisig signs its outgoing
+transaction with the multisig owner key. No Bridge admin key is needed
+for `initiateWithdrawal`. Reconcile the multisig transaction and its
+outgoing Bridge message separately before retrying a burn.
 
 ---
 

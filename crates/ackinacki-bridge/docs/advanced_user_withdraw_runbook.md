@@ -152,13 +152,14 @@ mechanics are identical.
 
 ## One chain-invariant sanity check
 
-Regardless of L1 vs L2, run once and confirm:
+For the dedicated Bridge release (`0:1c…1c`, system dapp `0`),
+regardless of L1 vs L2, run once and confirm:
 
 ```bash
 cast call $BRIDGE_ADDRESS 'expectedWithdrawAcc()(uint256)' --rpc-url $RPC_URL
-# Must print: 11806252235961651298089590628336806290921645495320214372650577192963691649562
+# Must print: 12714425484881778321019559138208868313300233610344846247469852361653206391836
 #   `cast` renders a uint256 in decimal; that value is
-#   1a1a…1a1a as 64 hex, i.e. USDC_BRIDGE_ACCOUNT_ID in the profile.
+#   1c1c…1c1c as 64 hex, i.e. USDC_BRIDGE_ACCOUNT_ID in the profile.
 #   To compare against the profile line directly:
 #     printf '%064x\n' "$(cast call $BRIDGE_ADDRESS 'expectedWithdrawAcc()(uint256)' --rpc-url $RPC_URL)"
 ```
@@ -1161,33 +1162,18 @@ written into the record and is resumed by a re-run with
 `--allow-retry`; if none landed, the next run refuses with exit 3, whose
 text is then the procedure to follow.
 
-For situation 1: `sendTransaction` broadcast but the CLI could not
-observe the resulting message on GQL within its budget. Typical root cause:
-local `USDCBridge.shellnet.keys.json` public key ≠ on-chain
-`getOwnerPubkey`, so the USDCBridge internally rejected the
-`initiateWithdrawal` call (TVM exit_code=209 signature error).
+For situation 1, reconcile the multisig transaction, its outgoing message
+and the destination Bridge transaction in GQL. A broadcast alone does not
+prove that `initiateWithdrawal` succeeded. The destination for this release
+is the dedicated Bridge `0:1c…1c`, system dapp `0`.
 
-**Diagnostic:**
-
-```bash
-cd ../bridge-prover-libraries
-LOCAL_PUB=$(jq -r '.public' python/contracts/USDCBridge.shellnet.keys.json)
-python3 -c "
-from python.helper.tonos_helper import get_owner_pubkey
-print(get_owner_pubkey(
-  address='0:<USDCBridge_acc_id>',
-  gql='$BRIDGE_GQL_ENDPOINT',
-))"
-# Compare with $LOCAL_PUB
-```
-
-**Remediation:** Overlay the current keypair (from Sehor or the
-acki-nacki config repo):
-
-```bash
-cp ../../../acki-nacki/config/USDCBridge.keys.json \
-   python/contracts/USDCBridge.shellnet.keys.json
-```
+The signature for `sendTransaction` belongs to the user's multisig:
+`WITHDRAW_FROM_KEYS` / `--from-keys` must match a custodian returned by
+the multisig's `getCustodians`. `initiateWithdrawal` accepts the internal message from the
+funded wallet; it does not require the Bridge admin key. Replacing
+`USDCBridge.shellnet.keys.json` cannot repair a user's withdrawal.
+Inspect the actual compute/action result and bounce before deciding what
+failed, and keep the original withdrawal record for reconciliation.
 
 **Do not delete the state file.** Exit 10 means the burn reached the
 wire, and that record is the only local trace of it — deleting it is how

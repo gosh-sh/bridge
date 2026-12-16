@@ -119,6 +119,30 @@ def source(path: pathlib.Path) -> str:
     return re.sub(r"//[^\n]*|/\*.*?\*/", "", path.read_text(), flags=re.S)
 
 
+# Every sender function must be a plain getter or one of these public writes.
+# Review any new write independently of how the contract spells its owner gate.
+PUBLIC_WRITES = {
+    "EthBeaconLightClient": {"submitUpdate", "submitRotate", "submitAncestry", "rePushAnchor"},
+    "eccBridge": {"finalizeDeposit"},
+    "ArbitrumBlockVerifier": {"proveBlock"},
+}
+
+
+def check_sender_function(contract: str, function: str) -> list[str]:
+    text = source(EXCHANGE / f"{contract}.sol")
+    matches = re.findall(
+        rf"\bfunction\s+{function}\s*\([^()]*\)\s*([^{{;}}]*)\{{(.*?)^    \}}",
+        text, re.S | re.M,
+    )
+    if len(matches) != 1:
+        return [f"{contract}: cannot identify a unique definition of {function}"]
+    modifiers, body = matches[0]
+    expected = "public" if function in PUBLIC_WRITES[contract] else r"external\s+view\s+returns\s*\([^()]*\)"
+    if not re.fullmatch(expected, modifiers.strip()) or re.search(r"\bmsg\s*\.\s*pubkey\b", body):
+        return [f"{contract}.{function}: unexpected sender modifiers or inline signer check"]
+    return []
+
+
 def check_sender_abis() -> list[str]:
     """Derive privileged entry points from both contracts, including multiline declarations."""
     errors = []
@@ -131,11 +155,11 @@ def check_sender_abis() -> list[str]:
             errors.append(f"{contract}: cannot identify every onlyOwnerPubkey function")
         privileged.update(names)
 
-    for path, name in [
-        (ABI_RS, "light_client_abi"),
-        (ABI_RS, "bridge_abi"),
-        (ABI_RS, "arbitrum_verifier_abi"),
-        (DEPOSIT_RS, "deposit_client_abi"),
+    for path, name, contract in [
+        (ABI_RS, "light_client_abi", "EthBeaconLightClient"),
+        (ABI_RS, "bridge_abi", "eccBridge"),
+        (ABI_RS, "arbitrum_verifier_abi", "ArbitrumBlockVerifier"),
+        (DEPOSIT_RS, "deposit_client_abi", "eccBridge"),
     ]:
         body = re.search(rf"\bfn {name}\(\).*?\n\}}", source(path), re.S)
         allowed = body and re.search(
@@ -145,8 +169,13 @@ def check_sender_abis() -> list[str]:
         if not allowed:
             errors.append(f"{rel(path)}: cannot read the sender_abi allowlist in {name}")
             continue
-        for forbidden in sorted(privileged.intersection(re.findall(r'"(\w+)"', allowed[1]))):
-            errors.append(f"{name} permits owner call {forbidden}")
+        for function in re.findall(r'"(\w+)"', allowed[1]):
+            if function in privileged:
+                errors.append(f"{name} permits owner call {function}")
+                continue
+            # The deposit client adds the light client's getConfig to the bridge ABI.
+            origin = "EthBeaconLightClient" if path == DEPOSIT_RS and function == "getConfig" else contract
+            errors.extend(check_sender_function(origin, function))
     return errors
 
 

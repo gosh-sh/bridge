@@ -770,12 +770,25 @@ def test_60_light_client_accepts_spans(run):
 
 
 def test_61_deposit_block_anchored(run, an, arb, ctx):
-    """The deposit's Arbitrum block reaches the anchor set through ArbitrumBlockVerifier, from an
-    assertion in a Sepolia block the light client accepted."""
-    block = arb.receipt(ctx["deposit_tx"])["blockHash"]
-    wait_for("the deposit block is accepted on Acki Nacki",
-             lambda: an("accepted", ARB_CHAIN, block).get("ACCEPTED") == "true", ANCHOR_SECS,
-             log=lambda: run.log("anchors"))
+    """Wait for both deposit blocks before starting the credit timeout in test_62.
+    The NACKL deposit follows the burns and can fall in a later Arbitrum assertion."""
+    def deposit_block(tx):
+        # Another backend of the public RPC may not have the receipt yet.
+        receipt = Attempts(lambda: arb.receipt(tx), lambda r: (r or {}).get("blockHash"))
+        block = wait_for(f"the block hash of {tx}", receipt, 300, interval=5, log=lambda: receipt.last)
+        assert re.fullmatch(r"0x[0-9a-fA-F]{64}", block), f"invalid block hash for {tx}"
+        return block
+
+    usdc = deposit_block(ctx["deposit_tx"])
+    nackl = deposit_block(ctx["nackl_deposit_tx"])
+
+    def both_anchored():
+        return all(an("accepted", ARB_CHAIN, block).get("ACCEPTED") == "true"
+                   for block in (usdc, nackl))
+
+    anchors = Attempts(both_anchored, bool)
+    wait_for(f"the USDC ({usdc}) and NACKL ({nackl}) blocks are accepted on Acki Nacki",
+             anchors, ANCHOR_SECS, log=lambda: run.log("anchors") + "\n" + anchors.last)
     # arbitrum-anchors logs the acceptance on its next tick, up to a tick after Acki Nacki has it.
     wait_for("arbitrum-anchors sees the block accepted",
              lambda: "the bridge accepts the deposit block" in run.log("anchors"), 120,

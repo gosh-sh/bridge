@@ -248,7 +248,7 @@ class Attempts:
     def __call__(self):
         try:
             answer = self.fetch()
-        except (OSError, ValueError, AssertionError, http.client.HTTPException) as e:
+        except (OSError, ValueError, AssertionError, http.client.HTTPException, subprocess.TimeoutExpired) as e:
             self.last = f"{type(e).__name__}: {e}"
             return False
         self.last = repr(answer)

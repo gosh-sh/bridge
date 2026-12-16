@@ -613,7 +613,11 @@ def prepare_exchange_key(tracer, *, is_shellnet: bool):
             os.path.join(_PY_DIR, "..", "..", "..", "..", "acki-nacki")))
         source = os.path.join(root, "config", "Exchange.keys.json")
         if os.path.realpath(source) != os.path.realpath(path):
-            shutil.copyfile(source, path)
+            with open(source, "rb") as src:
+                descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(descriptor, "wb") as dst:
+                    os.fchmod(dst.fileno(), 0o600)
+                    shutil.copyfileobj(src, dst)
     with open(path) as stream:
         local = int(json.load(stream)["public"], 16)
     owner = common.run_getter(EXCHANGE_ADDRESS, EXCHANGE_ABI, "getOwnerPubkey")

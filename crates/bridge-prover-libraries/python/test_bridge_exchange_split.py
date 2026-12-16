@@ -52,3 +52,25 @@ class ExchangeSplit(unittest.TestCase):
         for abi, expected in [(bridge.EXCHANGE_ABI, True), (bridge.USDC_BRIDGE_ABI, False)]:
             names={f['name'] for f in json.loads(Path(abi).read_text())['functions']}
             self.assertEqual('mintAndSend' in names, expected)
+
+    def test_exchange_key_copy_is_private_with_permissive_umask(self):
+        import stat
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "config").mkdir()
+            source = root / "config/Exchange.keys.json"
+            source.write_text(json.dumps({"public": "42"}))
+            target = root / "copied.keys.json"
+            old_mask = os.umask(0o022)
+            try:
+                with patch.dict(os.environ, {"ACKI_NACKI_ROOT": str(root)}, clear=True), \
+                     patch.object(bridge, "EXCHANGE_KEYS", str(target)), \
+                     patch.object(bridge.common, "run_getter", return_value={"value0": "0x42"}):
+                    bridge.prepare_exchange_key(Mock(), is_shellnet=False)
+                    self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+                    self.assertEqual(target.read_bytes(), source.read_bytes())
+                    target.chmod(0o644)
+                    bridge.prepare_exchange_key(Mock(), is_shellnet=False)
+                    self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+            finally:
+                os.umask(old_mask)

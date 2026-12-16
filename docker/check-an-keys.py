@@ -61,6 +61,17 @@ def read_owners(url, bridge, configured):
     return owners
 
 
+def key_files(directory, *, optional=False):
+    # Path.glob suppresses scan errors, including permission denied.
+    try:
+        directory.lstat()
+    except FileNotFoundError:
+        if optional:
+            return []
+        raise
+    return sorted(path for path in directory.iterdir() if path.name.endswith(".keys.json"))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
@@ -69,10 +80,13 @@ def main():
     parser.add_argument("light_client")
     args = parser.parse_args()
     owners = read_owners(args.url, args.bridge, args.light_client)
-    files = sorted((args.root / "keys").glob("*.keys.json"))
-    if not files:
-        sys.exit("No service key files found")
-    files.extend(sorted((args.root / "cli/keys").glob("*.keys.json")))
+    try:
+        files = key_files(args.root / "keys")
+        if not files:
+            sys.exit("No service key files found")
+        files.extend(key_files(args.root / "cli/keys", optional=True))
+    except OSError as error:
+        sys.exit(f"Cannot list key files: {error}")
     found = False
     for path in files:
         public = json.loads(path.read_text())["public"]

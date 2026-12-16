@@ -256,7 +256,8 @@ bridge with an endpoint serving that bridge and its clients.
 ```
 
 A nonzero exit means an owner key was found or the check failed. The script compares
-the `public` fields of `*.keys.json` under `keys/` and `cli/keys/`. Check files with
+the `public` fields of `*.keys.json` under `keys/` and `cli/keys/`. The latter directory
+is optional. If present, it must be readable by the operator. Check files with
 other names and locations separately. Never install a former owner key as a sender.
 A matching sender or custodian stops the corresponding daemon even if it serves
 another network.

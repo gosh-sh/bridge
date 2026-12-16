@@ -7,7 +7,7 @@ Both `test_deploy_and_withdraw_only.py` and
   2. fund it (mode-dependent: shellnet two-shot vs local single-shot)
   3. deployx it
   4. top up ECC[2] if the deploy consumed it
-  5. mint ECC[3] USDC into it via USDCBridge.mintAndSend
+  5. mint ECC[3] USDC into it via the original Exchange.mintAndSend
 
 This module owns all of that. `bridge_e2e.py` keeps the E2E scaffolding
 (Tracer, GqlClient, pipeline stages) and USDCBridge owner-key concerns.
@@ -20,6 +20,7 @@ import time
 from helper import common
 from helper.bridge_e2e import (
     DST_CHAIN_ID, ECC_ID_FOR_BURN,
+    EXCHANGE_ABI, EXCHANGE_ACCOUNT_ID, EXCHANGE_DAPP_ID, prepare_exchange_key,
     GIVER_ABI, GIVER_ADDRESS, GIVER_KEY_PATH,
     MSIG_ABI, MSIG_TVC_STEM,
     USDC_BRIDGE_ABI, USDC_BRIDGE_ACCOUNT_ID, USDC_BRIDGE_DAPP_ID,
@@ -146,15 +147,16 @@ def deploy_multisig(tracer, gql, *, work_dir: str, msig_key_path: str,
         time.sleep(5)
 
     if mint:
+        exchange_key_path = None if mint_bridged else prepare_exchange_key(tracer, is_shellnet=is_shellnet)
         mint_usdc(tracer, gql, msig_address_legacy, WITHDRAWAL_AMOUNT,
-                  bridged=mint_bridged,
+                  bridged=mint_bridged, exchange_key_path=exchange_key_path,
                   usdc_bridge_key_path=usdc_bridge_key_path)
     return msig_address, msig_abi_copy
 
 
 def mint_usdc(tracer, gql, msig_address_legacy: str, amount: int, *,
-              usdc_bridge_key_path: str, bridged: bool = False):
-    """Fund ECC[3] USDC into the multisig via USDCBridge.mintAndSend, or via
+              usdc_bridge_key_path: str, bridged: bool = False, exchange_key_path: str | None = None):
+    """Fund ECC[3] USDC into the multisig via the original Exchange.mintAndSend, or via
     `mintAndSendBridged` when `bridged` is set.
 
     `mintAndSend` adds no bridged inventory, so on a fresh network (local
@@ -172,12 +174,18 @@ def mint_usdc(tracer, gql, msig_address_legacy: str, amount: int, *,
     the credit lands on the multisig (fast on local, ~tens of seconds
     on shellnet).
     """
-    real_dapp = gql.fetch_account_dapp_id(USDC_BRIDGE_ACCOUNT_ID, USDC_BRIDGE_DAPP_ID)
+    if not bridged and not exchange_key_path:
+        raise ValueError("ordinary funding requires a distinct Exchange owner key")
+    account_id = USDC_BRIDGE_ACCOUNT_ID if bridged else EXCHANGE_ACCOUNT_ID
+    dapp_id = USDC_BRIDGE_DAPP_ID if bridged else EXCHANGE_DAPP_ID
+    abi = USDC_BRIDGE_ABI if bridged else EXCHANGE_ABI
+    key_path = usdc_bridge_key_path if bridged else exchange_key_path
+    real_dapp = gql.fetch_account_dapp_id(account_id, dapp_id)
     if not real_dapp:
-        raise RuntimeError(f"could not resolve USDCBridge dapp_id (acc={USDC_BRIDGE_ACCOUNT_ID})")
-    bridge_addr = f"{real_dapp}::{USDC_BRIDGE_ACCOUNT_ID}"
+        raise RuntimeError(f"could not resolve funding contract dapp_id (acc={account_id})")
+    bridge_addr = f"{real_dapp}::{account_id}"
 
-    nonces = common.run_getter(bridge_addr, USDC_BRIDGE_ABI, "getNonces")
+    nonces = common.run_getter(bridge_addr, abi, "getNonces")
     mint_nonce = int(nonces["mintNonce"])
     method = "mintAndSendBridged" if bridged else "mintAndSend"
     params = {"recipient": msig_address_legacy,
@@ -188,7 +196,7 @@ def mint_usdc(tracer, gql, msig_address_legacy: str, amount: int, *,
     tracer.log(f"  USDCBridge.{method} → ECC[{USDC_TOKEN_ID}]={amount}, nonce={mint_nonce + 1}"
                + (f", chainId={DST_CHAIN_ID}" if bridged else ""))
     common.call_contract(
-        bridge_addr, USDC_BRIDGE_ABI, usdc_bridge_key_path,
+        bridge_addr, abi, key_path,
         method,
         params,
         True,

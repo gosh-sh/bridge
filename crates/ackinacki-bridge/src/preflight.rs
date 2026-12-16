@@ -449,22 +449,22 @@ pub async fn run_for_token(
                     .to_string()
             } else if amount.0 > daily_limit {
                 format!(
-                    "is {daily_limit} base units per rolling 24 hours, so this amount can \
-                     never fit; withdraw at most {daily_limit} at a time"
+                    "is {daily_limit} base units per rolling 24 hours, so this amount can never \
+                     fit; withdraw at most {daily_limit} at a time"
                 )
             } else {
                 format!(
-                    "is {daily_limit} base units and {used} were withdrawn in the current \
-                     hour and the 24 before it (getWithdrawalWindow); {} fits now. The window \
-                     frees as each hour's withdrawals age out, at most 25 hours after they \
-                     were made; re-run then",
+                    "is {daily_limit} base units and {used} were withdrawn in the current hour \
+                     and the 24 before it (getWithdrawalWindow); {} fits now. The window frees as \
+                     each hour's withdrawals age out, at most 25 hours after they were made; \
+                     re-run then",
                     daily_limit.saturating_sub(used)
                 )
             };
             CliError::Preflight {
                 reason: format!(
-                    "the Acki Nacki bridge's daily withdrawal limit for ECC[{token_id}] to \
-                     chain {} {detail}. initiateWithdrawal of {} would be refunded with 247 \
+                    "the Acki Nacki bridge's daily withdrawal limit for ECC[{token_id}] to chain \
+                     {} {detail}. initiateWithdrawal of {} would be refunded with 247 \
                      (ERR_DAILY_LIMIT, AN daily withdrawal limit). Nothing was sent.",
                     to.chain_id, amount.0
                 ),

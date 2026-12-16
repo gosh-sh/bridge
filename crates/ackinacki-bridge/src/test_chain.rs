@@ -1518,7 +1518,11 @@ mod tests {
                         )
                         .unwrap()
                         .into_iter()
-                        .filter(|t| !matches!(t.name.as_str(), "_timestamp" | "_messages"))
+                        // Legacy updateCode commits request replay bookkeeping before
+                        // installing code. A rejected layout preserves business state,
+                        // while the accepted owner's request remains recorded.
+                        .filter(|t| !matches!(t.name.as_str(),
+                            "_timestamp" | "_messages" | "_messageHash" | "_messageExpire"))
                         .map(|t| format!("{:?}", t))
                         .collect::<Vec<_>>()
                 };
@@ -1526,6 +1530,23 @@ mod tests {
                     decode(&retained),
                     decode(&old),
                     "legacy business state must survive rejection"
+                );
+                let request_hash = |account: &Account| {
+                    legacy
+                        .decode_storage_fields(
+                            tvm_types::SliceData::load_cell(account.get_data().unwrap()).unwrap(),
+                            false,
+                        )
+                        .unwrap()
+                        .into_iter()
+                        .find(|field| field.name == "_messageHash")
+                        .map(|field| format!("{:?}", field.value))
+                        .unwrap()
+                };
+                assert_ne!(
+                    request_hash(&retained),
+                    request_hash(&old),
+                    "legacy commit records the rejected upgrade request"
                 );
             },
             Err(error) => {

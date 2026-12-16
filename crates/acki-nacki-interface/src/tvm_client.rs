@@ -629,6 +629,12 @@ pub fn parse_exit_code_from_message(msg: &str) -> Option<i32> {
     None
 }
 
+fn replay_or_expiry(exit: i64) -> bool {
+    use tvm_client::tvm::StdContractError;
+    exit == StdContractError::ReplayProtection as i64
+        || exit == StdContractError::ExtMessageExpired as i64
+}
+
 /// A broadcast and its confirmation must refer to the same signed bytes.
 /// Only the send phase can establish that the message never left the client.
 async fn send_and_wait(
@@ -639,14 +645,41 @@ async fn send_and_wait(
     let message = params.message.clone();
     let abi = params.abi.clone();
     let sent = send(params).await.map_err(|error| {
-        if error.code() == tvm_client::processing::ErrorCode::MessageAlreadyExpired as u32 {
+        use tvm_client::processing::ErrorCode;
+
+        let code = error.code();
+        let node_code = error
+            .data()
+            .pointer("/node_error/extensions/code")
+            .and_then(Value::as_str);
+        // Even a queue overflow or duplicate can carry an exit_code. Only
+        // a TVM error establishes a refusal. A replay or expiry on a routing
+        // retry says nothing about the first delivery.
+        let refused = node_code == Some("TVM_ERROR")
+            && crate::node_error::node_exit_code(error.data())
+                .is_some_and(|exit| exit != 0 && !replay_or_expiry(exit));
+        if code == ErrorCode::MessageAlreadyExpired as u32 {
             AckiNackiError::ExpiredBeforeSend
-        } else {
+        } else if refused
+            || code == ErrorCode::MessageHasNotDestinationAddress as u32
+            || code == ErrorCode::InvalidMessageBoc as u32
+            || code == ErrorCode::InvalidThread as u32
+            || code == ErrorCode::DappIdRequired as u32
+        {
             format_tvm_client_error(error)
+        } else {
+            // The node may have accepted the message before its reply was lost.
+            AckiNackiError::TransactionNotFound(format!(
+                "broadcast unconfirmed (SDK {code}, outcome unknown)"
+            ))
         }
     })?;
     let Some(tx_hash) = sent.tx_hash.filter(|hash| !hash.is_empty()) else {
-        if sent.aborted == Some(true) || sent.exit_code.is_some_and(|code| code != 0) {
+        if (sent.aborted == Some(true) || sent.exit_code.is_some_and(|code| code != 0))
+            && !sent
+                .exit_code
+                .is_some_and(|code| replay_or_expiry(i64::from(code)))
+        {
             return Err(AckiNackiError::TransactionFailed(format!(
                 "contract call aborted (exit_code={:?})",
                 sent.exit_code
@@ -657,7 +690,7 @@ async fn send_and_wait(
             sent.message_hash.as_deref().unwrap_or("unknown")
         )));
     };
-    wait(ParamsOfWaitForTransaction {
+    let confirmed = wait(ParamsOfWaitForTransaction {
         message,
         abi,
         send_events: false,
@@ -672,7 +705,14 @@ async fn send_and_wait(
         // A failed poll is not a failed transaction. Preserve actual execution
         // failures from the SDK, but never parse an exit code from transport text.
         let code = error.code();
-        if code == ErrorCode::TransactionAborted as u32
+        if error.data()["exit_code"]
+            .as_i64()
+            .is_some_and(replay_or_expiry)
+        {
+            AckiNackiError::TransactionNotFound(format!(
+                "replay or expiry for transaction {tx_hash} (first delivery unknown)"
+            ))
+        } else if code == ErrorCode::TransactionAborted as u32
             || code == ErrorCode::ActionPhaseFailed as u32
             || code == ErrorCode::ContractExecutionError as u32
             || code == tvm_client::processing::ErrorCode::MessageExpired as u32
@@ -684,7 +724,16 @@ async fn send_and_wait(
                 "confirmation unavailable for transaction {tx_hash} (SDK {code}, outcome unknown)"
             ))
         }
-    })
+    })?;
+    if classify_tx_json(&confirmed.transaction)
+        .1
+        .is_some_and(|exit| replay_or_expiry(i64::from(exit)))
+    {
+        return Err(AckiNackiError::TransactionNotFound(format!(
+            "replay or expiry for transaction {tx_hash} (first delivery unknown)"
+        )));
+    }
+    Ok(confirmed)
 }
 
 fn format_tvm_client_error(e: tvm_client::error::ClientError) -> AckiNackiError {
@@ -791,6 +840,78 @@ mod tests {
         )
         .await;
         assert!(matches!(result, Err(AckiNackiError::ExpiredBeforeSend)));
+    }
+
+    #[tokio::test]
+    async fn a_lost_send_reply_is_distinct_from_a_node_refusal() {
+        let node = |kind, exit| {
+            json!({"node_error":{"extensions":{
+                "code":kind, "details":{"exit_code":exit}
+            }}})
+        };
+        for (code, data, refused) in [
+            (11, json!({}), false),
+            (623, json!({"exit_code": 224}), false),
+            (505, node("QUEUE_OVERFLOW", 0), false),
+            (621, node("DUPLICATE_MESSAGE", 0), false),
+            (621, node("INTERNAL_ERROR", 2), false),
+            (621, node("TVM_ERROR", 0), false),
+            (621, node("TVM_ERROR", 52), false),
+            (621, node("TVM_ERROR", 57), false),
+            (621, node("TVM_ERROR", 224), true),
+        ] {
+            let error = send_and_wait(
+                ParamsOfSendMessage::default(),
+                |_| async move {
+                    Err(tvm_client::error::ClientError::new(
+                        code,
+                        "send failed",
+                        data,
+                    ))
+                },
+                |_| async { panic!("no transaction hash to poll") },
+            )
+            .await
+            .unwrap_err();
+            if refused {
+                assert!(matches!(error, AckiNackiError::TransactionFailed(_)));
+                assert!(error.to_string().contains("exit_code=224"));
+            } else {
+                assert!(matches!(error, AckiNackiError::TransactionNotFound(_)));
+                assert!(!error.to_string().contains("exit_code"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replay_does_not_establish_the_first_delivery_failed() {
+        for exit in [52, 57] {
+            for hash in [None, Some("abc".to_string())] {
+                let result = send_and_wait(
+                    ParamsOfSendMessage::default(),
+                    |_| async move {
+                        Ok(ResultOfSendMessage {
+                            aborted: Some(true),
+                            exit_code: Some(exit),
+                            tx_hash: hash,
+                            ..Default::default()
+                        })
+                    },
+                    |_| async {
+                        Err(tvm_client::error::ClientError::new(
+                            414,
+                            "failed",
+                            json!({"exit_code": exit}),
+                        ))
+                    },
+                )
+                .await;
+                assert!(matches!(
+                    result,
+                    Err(AckiNackiError::TransactionNotFound(_))
+                ));
+            }
+        }
     }
 
     #[tokio::test]

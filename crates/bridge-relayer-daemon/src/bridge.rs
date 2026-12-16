@@ -779,31 +779,41 @@ where
 
     /// Check at startup and again under the send lock. A transfer may have
     /// nominated the signer while the relayer was proving.
-    pub async fn check_relayer_sender(&self, sender: Address) -> anyhow::Result<()> {
+    pub async fn check_relayer_sender(&self, sender: Address) -> Result<(), RelayerError> {
         // acceptOwnership changes both fields in a single transaction.
-        let at = alloy::eips::BlockId::from(self.contract().provider().get_block_number().await?);
+        let at = alloy::eips::BlockId::from(
+            self.contract()
+                .provider()
+                .get_block_number()
+                .await
+                .map_err(|e| RelayerError::other(e.to_string()))?,
+        );
         let owner = self
             .contract()
             .owner()
             .block(at)
             .call()
             .await
-            .map_err(|e| anyhow::anyhow!("cannot read bridge owner: {e}"))?;
-        anyhow::ensure!(
-            owner != sender,
-            "sender {sender} is the bridge owner; use a dedicated relayer EOA"
-        );
+            .map_err(|e| RelayerError::other(format!("cannot read bridge owner: {e}")))?;
+        if owner == sender {
+            return Err(RelayerError::OwnerKey {
+                sender,
+                role: "bridge owner",
+            });
+        }
         let pending = self
             .contract()
             .pendingOwner()
             .block(at)
             .call()
             .await
-            .map_err(|e| anyhow::anyhow!("cannot read pending bridge owner: {e}"))?;
-        anyhow::ensure!(
-            pending != sender,
-            "sender {sender} is the pending bridge owner; use a dedicated relayer EOA"
-        );
+            .map_err(|e| RelayerError::other(format!("cannot read pending bridge owner: {e}")))?;
+        if pending == sender {
+            return Err(RelayerError::OwnerKey {
+                sender,
+                role: "pending bridge owner",
+            });
+        }
         Ok(())
     }
 
@@ -843,23 +853,24 @@ where
     /// [`crate::nonce`] plans, remembered before the send. With the gas and
     /// fees set, `send()` estimates nothing more and only broadcasts.
     /// Without a sender `call` comes back as it is, for the provider's
-    /// fillers, and no nonce. `Err` is the text of the failed estimate or
-    /// plan, the same a failed `send()` reports.
+    /// fillers, and no nonce. RPC errors follow the usual send failure
+    /// path. An owner key stops the daemon before it can sign.
     async fn prepare_send<'a, C: SolCall>(
         &'a self,
         call: alloy::contract::SolCallBuilder<&'a P, C, N>,
-    ) -> Result<(alloy::contract::SolCallBuilder<&'a P, C, N>, Option<u64>), String> {
+    ) -> Result<(alloy::contract::SolCallBuilder<&'a P, C, N>, Option<u64>), RelayerError> {
         let Some(sender) = self.sender else {
             return Ok((call, None));
         };
-        self.check_relayer_sender(sender)
-            .await
-            .map_err(|e| e.to_string())?;
+        self.check_relayer_sender(sender).await?;
         let call = call.from(sender);
-        let gas = call.estimate_gas().await.map_err(|e| e.to_string())?;
+        let gas = call
+            .estimate_gas()
+            .await
+            .map_err(|e| RelayerError::other(e.to_string()))?;
         let plan = crate::nonce::plan_transaction(self.contract.provider(), sender)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| RelayerError::other(e.to_string()))?;
         crate::nonce::remember(sender, &plan);
         let call = call
             .gas(gas)
@@ -1077,6 +1088,11 @@ where
         let _sending = self.send_lock.lock().await;
         let (call, nonce) = match self.prepare_send(call).await {
             Ok(prepared) => prepared,
+            Err(
+                e @ RelayerError::OwnerKey {
+                    ..
+                },
+            ) => return Err(e),
             Err(e) => return Ok(send_failed(&e)),
         };
         match call.send().await {
@@ -1190,6 +1206,11 @@ where
         let _sending = self.send_lock.lock().await;
         let (call, nonce) = match self.prepare_send(call).await {
             Ok(prepared) => prepared,
+            Err(
+                e @ RelayerError::OwnerKey {
+                    ..
+                },
+            ) => return Err(e),
             Err(e) => {
                 return Ok(BkSetUpdateSubmitOutcome::Reverted {
                     reason: format!("applyBkSetUpdate send failed: {e}"),
@@ -1984,6 +2005,11 @@ where
         let _sending = self.send_lock.lock().await;
         let (call, nonce) = match self.prepare_send(call).await {
             Ok(prepared) => prepared,
+            Err(
+                e @ RelayerError::OwnerKey {
+                    ..
+                },
+            ) => return Err(e),
             Err(e) => {
                 return Ok(SubmitOutcome::Reverted {
                     reason: format!("verifyBlock send failed: {e}"),

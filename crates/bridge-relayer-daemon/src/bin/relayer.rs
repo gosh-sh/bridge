@@ -2155,6 +2155,11 @@ async fn run_bridge_daemon(
                 warn!(seq_no, %reason, "daemon-bridge: applyBkSetUpdate reverted; backing off");
                 had_transient = true;
             },
+            Err(
+                e @ RelayerError::OwnerKey {
+                    ..
+                },
+            ) => return Err(e.into()),
             Err(e) => {
                 // `RelayerError::Stuck` means the same seqNo has been
                 // rejected past the abort threshold — retrying is what
@@ -2180,6 +2185,7 @@ async fn run_bridge_daemon(
         // ── Leg 2: pay out ready withdrawal proofs (withdrawByProof). ──
         match withdraw_scan_once(&wd_bridge, &proofs_dir, dry_run, &mut wd_state).await {
             Ok(transient) => had_transient |= transient,
+            Err(e) if RelayerError::is_owner_key(&e) => return Err(e),
             Err(e) => {
                 warn!(?e, "daemon-bridge: withdraw scan hard error; backing off");
                 had_transient = true;
@@ -2867,7 +2873,7 @@ async fn run_daemon_withdraw_live(
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
     tokio::select! {
-        () = claimer.run() => Err(anyhow::anyhow!("the withdrawal claimer returned")),
+        result = claimer.run() => result,
         () = &mut shutdown => {
             info!("daemon-withdraw-live: stopping");
             Ok(())

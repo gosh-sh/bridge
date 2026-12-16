@@ -542,7 +542,15 @@ mod end_to_end {
         let signer: PrivateKeySigner = format!("0x{}", hex::encode([0x49; 32])).parse().unwrap();
         bridge.check_relayer_sender(signer.address()).await.unwrap();
         chain.lock().unwrap().pending_owner = signer.address();
-        assert!(submit(&bridge).await.contains("pending bridge owner"));
+        let error = bridge
+            .submit_withdraw(&Bytes::from(vec![0u8; 4]), &inputs())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, crate::RelayerError::OwnerKey { sender, .. } if sender == signer.address())
+        );
+        let wrapped = anyhow::Error::new(error).context("withdrawByProof");
+        assert!(crate::RelayerError::is_owner_key(&wrapped));
         assert!(chain.lock().unwrap().sent.is_empty());
     }
 

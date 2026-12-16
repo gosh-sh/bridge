@@ -2,7 +2,10 @@
 //! after the daemon starts.
 use std::sync::Arc;
 
-use acki_nacki_interface::{bridge::registered_light_clients, ExtendedAddress, IAckiNacki};
+use acki_nacki_interface::{
+    bridge::{light_client_owner, owner_pubkey, registered_light_clients},
+    ExtendedAddress, IAckiNacki,
+};
 use alloy::primitives::U256;
 use serde_json::{json, Value};
 use tvm_client::abi::Abi;
@@ -92,13 +95,7 @@ impl SenderCheck {
         Ok(())
     }
 
-    fn reject_owner(&self, value: &Value, contract: &'static str) -> Result<(), RelayerError> {
-        let owner = value
-            .as_str()
-            .and_then(|s| s.parse::<U256>().ok())
-            .filter(|n| !n.is_zero())
-            .ok_or_else(|| RelayerError::other(format!("invalid {contract} owner pubkey")))?
-            .to_be_bytes::<32>();
+    fn reject_owner(&self, owner: [u8; 32], label: String) -> Result<(), RelayerError> {
         for (role, key) in [
             ("AN_KEYS_PATH", self.sender),
             ("wallet custodian", self.wallet),
@@ -106,7 +103,7 @@ impl SenderCheck {
             if Some(owner) == key {
                 return Err(RelayerError::OwnerKey {
                     role,
-                    contract,
+                    owner: label,
                 });
             }
         }
@@ -118,17 +115,21 @@ impl SenderCheck {
             .client
             .run_getter(&self.bridge.to_string(), "getOwnerPubkey", json!({}))
             .await?;
-        self.reject_owner(&output["value0"], "eccBridge")?;
+        self.reject_owner(
+            owner_pubkey(&output["value0"], "eccBridge")?,
+            format!("eccBridge owner key at {}", self.bridge),
+        )?;
         // The receipt does not authenticate the witness's chain ID.
         let parent = self.configured_parent().await?;
-        for (_, address) in
+        for (chain, address) in
             registered_light_clients(self.client.as_ref(), &self.bridge, parent).await?
         {
-            let config = self
-                .client
-                .run_getter(&address.to_string(), "getConfig", json!({}))
-                .await?;
-            self.reject_owner(&config["ownerPubkey"], "EthBeaconLightClient")?;
+            let owner =
+                light_client_owner(self.client.as_ref(), &address.to_string(), Some(chain)).await?;
+            self.reject_owner(
+                owner.key,
+                format!("EthBeaconLightClient owner key {}", owner.location),
+            )?;
         }
         Ok(())
     }
@@ -232,7 +233,10 @@ mod tests {
             );
             let start =
                 || SenderCheck::start(client.clone(), bridge.clone(), l2, Some([0xab; 32]), None);
-            assert!(matches!(start().await, Err(RelayerError::OwnerKey { .. })));
+            let location = format!("chain {parent} ({}::{})", bridge.dapp_id(), "22".repeat(32));
+            assert!(
+                matches!(start().await, Err(RelayerError::OwnerKey { owner, .. }) if owner.contains(&location))
+            );
             client.set_getter(&addr, "getL2Verifier", params, json!({"parentChainId":"0"}));
             assert!(matches!(start().await, Err(RelayerError::Other(_))));
         }

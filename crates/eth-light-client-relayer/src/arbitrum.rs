@@ -993,7 +993,7 @@ async fn cover_parent_block<V: ArbitrumView + ?Sized, T: AnchorTarget + ?Sized>(
                 return Ok(());
             }
         },
-        Err(e) if e.failed_sender_check() => return Err(e),
+        Err(e) if e.not_broadcast() => return Err(e),
         Err(e)
             if matches!(
                 crate::submitter::parsed_exit_code(&e.to_string()),
@@ -1559,8 +1559,13 @@ async fn discover_light_client<C: IAckiNacki>(
     )
     .await?
     {
-        crate::submitter::check_light_client_sender(light_client, &address.to_string(), sender)
-            .await?;
+        crate::submitter::check_light_client_sender(
+            light_client,
+            &address.to_string(),
+            Some(chain),
+            sender,
+        )
+        .await?;
         if chain == parent_chain_id {
             parent = Some(address);
         }
@@ -2020,7 +2025,7 @@ mod tests {
         );
         assert!(matches!(
             start().await,
-            Err(RelayerError::OwnerKey("eccBridge"))
+            Err(RelayerError::OwnerKey(name)) if name.starts_with("eccBridge owner")
         ));
         client.set_getter(&bridge, "getOwnerPubkey", json!({}), json!({"value0":"1"}));
         let verifier = "34".repeat(32);
@@ -2080,11 +2085,11 @@ mod tests {
         );
         assert!(matches!(
             start().await,
-            Err(RelayerError::OwnerKey("EthBeaconLightClient"))
+            Err(RelayerError::OwnerKey(name)) if name.starts_with("EthBeaconLightClient owner")
         ));
         assert!(matches!(
             target.prove_block(&call).await,
-            Err(RelayerError::OwnerKey("EthBeaconLightClient"))
+            Err(RelayerError::OwnerKey(name)) if name.starts_with("EthBeaconLightClient owner")
         ));
         client.set_getter(
             &format!("{dapp}::{other}"),
@@ -2121,7 +2126,7 @@ mod tests {
         );
         assert!(matches!(
             target.prove_block(&call).await,
-            Err(RelayerError::OwnerKey("EthBeaconLightClient"))
+            Err(RelayerError::OwnerKey(name)) if name.starts_with("EthBeaconLightClient owner")
         ));
         assert_eq!(client.transaction_count(), 0);
         client.set_getter(
@@ -2137,7 +2142,10 @@ mod tests {
             json!({}),
             json!({"ownerPubkey":"0"}),
         );
-        assert!(target.prove_block(&call).await.is_err());
+        let error = target.prove_block(&call).await.unwrap_err();
+        assert!(error.to_string().contains(&format!(
+            "chain 11155111 ({dapp}::{lc}) has a zero owner key"
+        )));
         client.set_getter(
             &format!("{dapp}::{lc}"),
             "getConfig",
@@ -2146,7 +2154,7 @@ mod tests {
         );
         assert!(matches!(
             target.submit_ancestry(&[]).await,
-            Err(RelayerError::OwnerKey("EthBeaconLightClient"))
+            Err(RelayerError::OwnerKey(name)) if name.starts_with("EthBeaconLightClient owner")
         ));
         client.set_getter(
             &bridge,
@@ -2156,7 +2164,7 @@ mod tests {
         );
         assert!(matches!(
             target.prove_block(&call).await,
-            Err(RelayerError::OwnerKey("eccBridge"))
+            Err(RelayerError::OwnerKey(name)) if name.starts_with("eccBridge owner")
         ));
     }
 
@@ -2414,6 +2422,7 @@ mod tests {
         /// How many submitAncestry calls fail before one is sent.
         failing_spans: Mutex<u32>,
         sender_check_fails: bool,
+        expire_ancestry: bool,
         /// Block hashes `is_accepted` fails for, once each.
         failing_accepted: Mutex<Vec<B256>>,
     }
@@ -2434,7 +2443,9 @@ mod tests {
         }
         async fn prove_block(&self, call: &ProveBlock) -> Result<(), RelayerError> {
             if self.owner_key {
-                return Err(RelayerError::OwnerKey("EthBeaconLightClient"));
+                return Err(RelayerError::OwnerKey(
+                    "EthBeaconLightClient owner key".into(),
+                ));
             }
             let mut failing = self.failing_sends.lock().unwrap();
             if *failing > 0 {
@@ -2446,7 +2457,9 @@ mod tests {
         }
         async fn retry_proven_parent_delivery(&self, _: B256) -> Result<bool, RelayerError> {
             if self.owner_key {
-                return Err(RelayerError::OwnerKey("EthBeaconLightClient"));
+                return Err(RelayerError::OwnerKey(
+                    "EthBeaconLightClient owner key".into(),
+                ));
             }
             Ok(false)
         }
@@ -2456,6 +2469,9 @@ mod tests {
         async fn submit_ancestry(&self, headers: &[Bytes]) -> Result<(), RelayerError> {
             if self.sender_check_fails {
                 return Err(RelayerError::SenderCheck("getConfig unavailable".into()));
+            }
+            if self.expire_ancestry {
+                return Err(acki_nacki_interface::AckiNackiError::ExpiredBeforeSend.into());
             }
             let mut failing = self.failing_spans.lock().unwrap();
             if *failing > 0 {
@@ -3350,7 +3366,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sender_check_failures_preserve_the_parent_span_budget() {
+    async fn unbroadcast_messages_preserve_the_parent_span_budget() {
         let (chain, _) = deposit_with_parent_chain(&[]);
         let parent = chain.lock().unwrap().parent.clone();
         let mut an = FakeBridge {
@@ -3366,6 +3382,12 @@ mod tests {
             assert_eq!(state.ready[0].spans_sent, 0);
         }
         an.sender_check_fails = false;
+        an.expire_ancestry = true;
+        for _ in 0..=MAX_SPAN_SENDS {
+            run_now(&chain, &an, &mut state).await;
+            assert_eq!(state.ready[0].spans_sent, 0);
+        }
+        an.expire_ancestry = false;
         assert_eq!(run_now(&chain, &an, &mut state).await.spans_sent, 1);
     }
 

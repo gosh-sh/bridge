@@ -379,7 +379,7 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
         match self.watcher.poll().await {
             Ok(_) => self.work().await,
             Err(e) => {
-                self.cover_front_span().await;
+                self.cover_front_span().await?;
                 Err(e)
             },
         }
@@ -426,9 +426,7 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
         };
         let trust = self.submitter.get_trust_state().await?;
         if trust.as_ref().is_some_and(|state| !state.active) {
-            if let Err(error) = self.retry_checkpoint_pushes().await {
-                warn!(%error, "could not reconcile checkpoint delivery");
-            }
+            self.retry_checkpoint_pushes().await?;
             self.proofs.clear();
             if let Some(rotate) = self.rotate.as_mut() {
                 rotate.job = None;
@@ -458,9 +456,7 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                 }
             }
         }
-        if let Err(error) = self.retry_checkpoint_pushes().await {
-            warn!(%error, "could not reconcile checkpoint delivery");
-        }
+        self.retry_checkpoint_pushes().await?;
         // The network the watcher pinned goes into the state file.
         if let Some(network) = pinned {
             self.state.genesis_validators_root = Some(network);
@@ -475,7 +471,7 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
             );
         }
         if trust.as_ref().is_none_or(|state| state.checkpoint_ready) {
-            self.cover_front_span().await;
+            self.cover_front_span().await?;
         }
 
         if let Some(latest) = &latest {
@@ -748,7 +744,7 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                 // that timed out.
                 let outcome = match sent {
                     Ok(outcome) => outcome,
-                    Err(e) if e.failed_sender_check() => return Err(e),
+                    Err(e) if e.not_broadcast() => return Err(e),
                     Err(e) => SubmitOutcome::NotSent {
                         reason: format!("submitRotate: {e}"),
                     },
@@ -1371,6 +1367,15 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
     }
 
     async fn retry_checkpoint_pushes(&mut self) -> Result<(), RelayerError> {
+        match self.deliver_checkpoints().await {
+            Err(e @ RelayerError::OwnerKey(_)) => return Err(e),
+            Err(error) => warn!(%error, "could not reconcile checkpoint delivery"),
+            Ok(()) => {},
+        }
+        Ok(())
+    }
+
+    async fn deliver_checkpoints(&mut self) -> Result<(), RelayerError> {
         let before = self.state.clone();
         let mut cursor = self.state.recovery_delivery_cursor;
         let mut hashes = Vec::new();
@@ -1409,14 +1414,14 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
         }
         let batch = self.state.pending_checkpoint_pushes.len().min(16);
         for _ in 0..batch {
-            let hash = self.state.pending_checkpoint_pushes.remove(0);
+            let hash = self.state.pending_checkpoint_pushes[0];
             let finished = match self.submitter.checkpoint_at_sink(hash).await {
                 Ok(Some(true)) => true,
                 Ok(Some(false)) => {
                     match self.submitter.is_proven_execution_block_hash(hash).await {
                         Ok(false) => true,
                         Ok(true) => {
-                            self.re_push_checkpoint(hash).await;
+                            self.re_push_checkpoint(hash).await?;
                             false
                         },
                         Err(error) => {
@@ -1425,16 +1430,13 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                         },
                     }
                 },
-                Ok(None) => {
-                    let sent = self.submitter.re_push_anchor(hash).await;
-                    prom::count_an_call(prom::AnCall::RePushAnchor, &sent);
-                    matches!(sent, Ok(SubmitOutcome::Accepted { .. }))
-                },
+                Ok(None) => self.re_push_checkpoint(hash).await?,
                 Err(error) => {
                     warn!(%error, "could not confirm recovered checkpoint at bridge");
                     false
                 },
             };
+            self.state.pending_checkpoint_pushes.remove(0);
             if !finished {
                 self.state.pending_checkpoint_pushes.push(hash);
             }
@@ -1573,7 +1575,14 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
         let slot = update.finalized_slot;
         let sent = self.submitter.submit_update(&bundle).await;
         prom::count_an_call(prom::AnCall::SubmitUpdate, &sent);
-        let outcome = match sent? {
+        let sent = match sent {
+            Err(e) if e.not_broadcast() => {
+                self.keep_proof(slot, bundle);
+                return Err(e);
+            },
+            other => other?,
+        };
+        let outcome = match sent {
             outcome @ (SubmitOutcome::Accepted {
                 ..
             }
@@ -1618,9 +1627,7 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                 }
                 self.forget_step(slot)?;
                 info!(slot, queued = self.queued(), "submitUpdate accepted");
-                if let Err(error) = self.retry_checkpoint_pushes().await {
-                    warn!(%error, "could not reconcile checkpoint delivery");
-                }
+                self.retry_checkpoint_pushes().await?;
                 Ok(TickOutcome::SubmittedUpdate {
                     finalized_slot: update.finalized_slot,
                     tx_hash,
@@ -1650,9 +1657,7 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                     prom::count_ancestry_span(true);
                 }
                 self.forget_step(slot)?;
-                if let Err(error) = self.retry_checkpoint_pushes().await {
-                    warn!(%error, "could not reconcile checkpoint delivery");
-                }
+                self.retry_checkpoint_pushes().await?;
                 Ok(TickOutcome::AlreadyOnHead {
                     finalized_slot: update.finalized_slot,
                 })
@@ -1814,7 +1819,7 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
     /// because the light client was not yet the sink writer. Nothing here
     /// touches the state file, so losing this call costs nothing a later
     /// `rePushAnchor` cannot redo.
-    async fn re_push_checkpoint(&mut self, checkpoint: [u8; 32]) {
+    async fn re_push_checkpoint(&mut self, checkpoint: [u8; 32]) -> Result<bool, RelayerError> {
         let sent = self.submitter.re_push_anchor(checkpoint).await;
         prom::count_an_call(prom::AnCall::RePushAnchor, &sent);
         match sent {
@@ -1825,14 +1830,17 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                     hash = %hex::encode(checkpoint),
                     "rePushAnchor accepted"
                 );
+                return Ok(true);
             },
             Ok(other) => {
                 warn!(?other, "rePushAnchor did not accept");
             },
+            Err(e @ RelayerError::OwnerKey(_)) => return Err(e),
             Err(e) => {
                 warn!(error = %e, "rePushAnchor failed");
             },
         }
+        Ok(false)
     }
 
     /// Work the span at the front of the queue, if any: `submitAncestry` back
@@ -1840,23 +1848,24 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
     /// the older end is reached. A call carries at most 32 blocks behind a
     /// proven one, so a span across missed checkpoints takes several, up to
     /// [`MAX_SPAN_CALLS_PER_TICK`] in one tick.
-    async fn cover_front_span(&mut self) {
+    async fn cover_front_span(&mut self) -> Result<(), RelayerError> {
         let delivery_head = match self.submitter.get_trust_state().await {
-            Ok(Some(state)) if !state.active || !state.checkpoint_ready => return,
+            Ok(Some(state)) if !state.active || !state.checkpoint_ready => return Ok(()),
             Err(e) => {
                 warn!(error = %e, "trust state unavailable; retaining ancestry work");
-                return;
+                return Ok(());
             },
             Ok(state) => state.map(|state| state.finalized_slot),
         };
         for _ in 0..MAX_SPAN_CALLS_PER_TICK {
             let Some(front) = self.state.owed_spans.first().cloned() else {
-                return;
+                return Ok(());
             };
-            if !self.cover_span_call(front, delivery_head).await {
-                return;
+            if !self.cover_span_call(front, delivery_head).await? {
+                return Ok(());
             }
         }
+        Ok(())
     }
 
     /// One `submitAncestry` for the front span. `true` when it went through
@@ -1865,12 +1874,12 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
         &mut self,
         front: crate::state::OwedSpan,
         delivery_head: Option<u64>,
-    ) -> bool {
+    ) -> Result<bool, RelayerError> {
         let Some(rpc) = self.execution.clone() else {
             // Nothing will ever fetch the headers, so holding the queue would
             // only repeat this for ever.
             self.settle_front("no execution source configured", true);
-            return false;
+            return Ok(false);
         };
         // There is at most one block per slot, so a walk longer than the
         // slots between the anchors has passed the older one without meeting
@@ -1897,7 +1906,7 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
             },
             Err(e) => {
                 self.retry_front_fetch(e.to_string());
-                return false;
+                return Ok(false);
             },
         };
         let reached = crate::header_rlp::keccak256(&headers[0]) == front.older;
@@ -1913,7 +1922,7 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                 self.queue_checkpoint_delivery(front.older);
             }
             self.settle_front("nothing between the two checkpoints", false);
-            return true;
+            return Ok(true);
         }
         let admitted = headers.len() as u64 - 1;
         // Not submitted: the source has no parent left to give, or the older
@@ -1926,11 +1935,11 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                 ),
                 true,
             );
-            return false;
+            return Ok(false);
         }
         if let Err(e) = crate::header_rlp::link_headers(&headers) {
             self.settle_front(&format!("local link_headers refused the span: {e}"), true);
-            return false;
+            return Ok(false);
         }
         let before_delivery = if let Some(head) = delivery_head {
             let before = self.state.clone();
@@ -1951,7 +1960,7 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
             if let Err(error) = self.persist() {
                 self.state = before;
                 warn!(%error, "could not record ancestry batch before submission");
-                return false;
+                return Ok(false);
             }
             Some(before)
         } else {
@@ -1959,7 +1968,7 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
         };
         let sent = self.submitter.submit_ancestry(&headers).await;
         prom::count_an_call(prom::AnCall::SubmitAncestry, &sent);
-        match sent {
+        Ok(match sent {
             Ok(SubmitOutcome::Accepted {
                 ..
             }) => {
@@ -1983,7 +1992,7 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                 if let Err(error) = self.persist() {
                     self.state = before;
                     warn!(%error, "could not persist ancestry progress and delivery work");
-                    return false;
+                    return Ok(false);
                 }
                 if reached {
                     prom::count_ancestry_span(false);
@@ -1991,14 +2000,17 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                 info!(admitted, reached_older = reached, "submitAncestry accepted");
                 true
             },
-            Err(e) if e.failed_sender_check() => {
+            Err(e) if e.not_broadcast() => {
                 if let Some(before) = before_delivery {
                     self.state = before;
                     if let Err(error) = self.persist() {
                         warn!(%error, "could not clear delivery checks for unsent ancestry");
                     }
                 }
-                warn!(error = %e, "submitAncestry skipped before signing, retaining the span");
+                if matches!(e, RelayerError::OwnerKey(_)) {
+                    return Err(e);
+                }
+                warn!(error = %e, "submitAncestry skipped before broadcast, retaining the span");
                 false
             },
             // Everything else costs an attempt, including the outcomes that
@@ -2043,7 +2055,7 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                 self.retry_front_paid(format!("call failed, outcome unknown: {e}"));
                 false
             },
-        }
+        })
     }
 
     /// Take the front span off the queue. `uncovered` marks the blocks as
@@ -4023,15 +4035,15 @@ mod tests {
         assert_eq!(mock.ancestry_count(), 0);
     }
 
-    /// Two checkpoints one span apart, with the span's headers on the
-    /// execution source. `submit_ancestry` decides whether the span is sent.
-    fn span_relayer(
-        submit_ancestry: bool,
-    ) -> (
+    type SpanRig = (
         Relayer<InMemoryBeaconSource, MockProofGenerator, MockAnSubmitter>,
         Arc<MockAnSubmitter>,
         Vec<Vec<u8>>,
-    ) {
+    );
+
+    /// Two checkpoints one span apart, with the span's headers on the
+    /// execution source. `submit_ancestry` decides whether the span is sent.
+    fn span_relayer(submit_ancestry: bool) -> SpanRig {
         let chain = crate::header_rlp::dummy_linked_chain(4);
         let older = crate::header_rlp::keccak256(&chain[0]);
         let newer = crate::header_rlp::keccak256(&chain[3]);
@@ -4059,11 +4071,7 @@ mod tests {
     }
 
     /// Three checkpoints one span apart, each span on the execution source.
-    fn three_checkpoint_relayer() -> (
-        Relayer<InMemoryBeaconSource, MockProofGenerator, MockAnSubmitter>,
-        Arc<MockAnSubmitter>,
-        Vec<Vec<u8>>,
-    ) {
+    fn three_checkpoint_relayer() -> SpanRig {
         let chain = crate::header_rlp::dummy_linked_chain(7);
         let k = |i: usize| crate::header_rlp::keccak256(&chain[i]);
         let dir = Box::leak(Box::new(tempdir().unwrap()));
@@ -4118,19 +4126,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sender_check_failures_preserve_the_span_and_its_paid_budget() {
+    async fn unbroadcast_messages_preserve_the_span_and_its_paid_budget() {
         let (mut r, mock, _) = span_relayer(true);
         r.tick().await.unwrap();
         r.tick().await.unwrap();
         mock.fail_sender_check(true);
         for _ in 0..=MAX_SPAN_ATTEMPTS {
             let front = r.state.owed_spans[0].clone();
-            assert!(!r.cover_span_call(front, Some(128)).await);
+            assert!(!r.cover_span_call(front, Some(128)).await.unwrap());
             assert_eq!(r.state.owed_spans[0].paid_attempts, 0);
             assert!(r.state.ancestry_delivery_checks.is_empty());
         }
         assert_eq!(mock.ancestry_attempts(), 0);
         mock.fail_sender_check(false);
+        mock.expire_ancestry(true);
+        for _ in 0..=MAX_SPAN_ATTEMPTS {
+            let front = r.state.owed_spans[0].clone();
+            assert!(!r.cover_span_call(front, Some(128)).await.unwrap());
+            assert_eq!(r.state.owed_spans[0].paid_attempts, 0);
+            assert!(r.state.ancestry_delivery_checks.is_empty());
+        }
+        mock.expire_ancestry(false);
         r.tick().await.unwrap();
         assert_eq!(mock.ancestry_count(), 1);
         assert!(r.state.owed_spans.is_empty());
@@ -4442,7 +4458,7 @@ mod tests {
             fetch_since: Some(crate::state::now_secs() - super::SPAN_FETCH_GRACE_S - 1),
             ..Default::default()
         });
-        r.cover_front_span().await;
+        r.cover_front_span().await.unwrap();
         assert!(
             r.state.owed_spans.is_empty(),
             "the span must be given up once the grace is spent"
@@ -4467,7 +4483,7 @@ mod tests {
             fetch_since: None,
             ..Default::default()
         });
-        r.cover_front_span().await;
+        r.cover_front_span().await.unwrap();
         assert_eq!(r.state.owed_spans.len(), 1, "still inside the grace");
         assert_eq!(
             r.state.owed_spans[0].paid_attempts, 0,
@@ -4699,6 +4715,70 @@ mod tests {
         let mock = Arc::new(MockAnSubmitter::accepting());
         let r = Relayer::new(cfg, source.clone(), prover, mock.clone()).unwrap();
         (r, source, mock)
+    }
+
+    #[tokio::test]
+    async fn sender_check_retry_reuses_the_completed_step() {
+        let dir = tempdir().unwrap();
+        let prover = GatedProver::open();
+        let (mut r, _, mock) = gated_relayer(
+            vec![update(100, 96)],
+            prover.clone(),
+            dir.path().join("state.json"),
+        );
+        mock.fail_sender_check(true);
+        assert!(matches!(r.tick().await, Err(RelayerError::SenderCheck(_))));
+        assert_eq!(mock.update_submits(), 0);
+        assert_eq!(prover.started(), 1);
+        mock.fail_sender_check(false);
+        assert!(matches!(
+            r.tick().await.unwrap(),
+            TickOutcome::SubmittedUpdate {
+                finalized_slot: 96,
+                ..
+            }
+        ));
+        assert_eq!(mock.update_submits(), 1);
+        assert_eq!(prover.started(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_daemon_exits_when_the_sender_becomes_an_owner() {
+        let dir = tempdir().unwrap();
+        let (mut r, _, mock) = gated_relayer(
+            vec![update(100, 96)],
+            GatedProver::open(),
+            dir.path().join("state.json"),
+        );
+        mock.set_owner_key();
+        r.watcher().poll().await.unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            r.run_until_shutdown(
+                crate::daemon::BackoffConfig::default(),
+                crate::daemon::RelayerMetrics::new(),
+                std::future::pending(),
+            ),
+        )
+        .await
+        .expect("owner key must stop the daemon without backoff");
+        assert!(matches!(result, Err(RelayerError::OwnerKey(_))));
+        assert_eq!(mock.update_submits(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_owner_key_stops_ancestry_and_redelivery_without_losing_work() {
+        let (mut r, mock, _) = span_relayer(true);
+        r.tick().await.unwrap();
+        r.tick().await.unwrap();
+        mock.set_owner_key();
+        assert!(matches!(r.work().await, Err(RelayerError::OwnerKey(_))));
+        assert_eq!(r.state.owed_spans[0].paid_attempts, 0);
+        assert_eq!(mock.ancestry_attempts(), 0);
+        r.queue_checkpoint_delivery([7; 32]);
+        r.state.owed_spans.clear();
+        assert!(matches!(r.work().await, Err(RelayerError::OwnerKey(_))));
+        assert!(r.state.pending_checkpoint_pushes.contains(&[7; 32]));
     }
 
     /// Her rule: no checkpoint may be skipped. While the oldest one is still

@@ -219,10 +219,11 @@ key rotation and never nominate a live sender as an owner.
    `setYieldRecipient` if another destination needs to change.
 3. [Rotate exposed AN owner keys](#rotate-an-owner-keys) on the owner's machine.
    Remove `keys/an-owner.keys.json` and all old owner copies from service hosts,
-   overrides and backups. Treat the tracked `python/contracts/USDCBridge*.keys.json`
+   overrides and backups. Treat the tracked
+   `crates/bridge-prover-libraries/python/contracts/USDCBridge*.keys.json`
    test fixtures as public. Rotate any owner that still uses one.
 4. [Install fresh sender keys](#generate-an-sender-keys). If the wallet custodian
-   held either owner key, check that the deployed wallet now has a separate custodian.
+   held an owner key, check that the deployed wallet now has a separate custodian.
    Keep only CLI user keys in `$BRIDGE_OPT/cli/keys/`. Their container paths stay under
    `/run/keys`. Repeat the AN key check. Remove `--owner-hop`, `--flip-owner` and
    `--no-flip-owner` from overrides and units.
@@ -238,48 +239,43 @@ key rotation and never nominate a live sender as an owner.
 
 Use Bash, Python 3 and a separately installed `tvm-cli` from the repository root.
 The service images omit `tvm-cli`. Use the deployment's trusted env files. The check
-reads the configured light client and the deposit bridge. Repeat it for every
-Ethereum mainnet, Sepolia and Hoodi light client on this bridge and for each L2
-parent. A matching sender or wallet custodian stops the corresponding AN relayer
-even if it serves another network.
+reads the bridge owner, the configured light client and every client returned by
+`getLightClient` for Ethereum mainnet (1), Sepolia (11155111), Hoodi (560048) and
+the parent chains reported by `getL2Verifier` for supported L2s. Run it once per
+bridge with an endpoint serving that bridge and its clients.
 
 ```bash
 (
   set -euo pipefail
   source docker/.env
   source "$BRIDGE_OPT/env/deposit-relayer.env"
-  bridge=$(tvm-cli -j -u "$AN_GRAPHQL_URL" runx --abi crates/ackinacki-bridge/abi/USDCBridge.abi.json \
-    --addr "$AN_TOKEN_BRIDGE" -m getOwnerPubkey)
+  bridge=$AN_TOKEN_BRIDGE
   source "$BRIDGE_OPT/env/eth-lc-relayer.env"
-  lc=$(tvm-cli -j -u "$AN_GRAPHQL_URL" runx \
-    --abi contracts/an/0.81.1_compiled/exchange/EthBeaconLightClient.abi.json \
-    --addr "$AN_LIGHT_CLIENT" -m getConfig)
-  python3 - "$BRIDGE_OPT" "$bridge" "$lc" <<'PYTHON'
-import json, pathlib, sys
-root = pathlib.Path(sys.argv[1])
-owners = {
-    "eccBridge": int(json.loads(sys.argv[2])["value0"], 0),
-    "EthBeaconLightClient": int(json.loads(sys.argv[3])["ownerPubkey"], 0),
-}
-if not (root / "keys").is_dir():
-    sys.exit("Missing service key directory")
-found = False
-for directory in (root / "keys", root / "cli/keys"):
-    for file in directory.glob("*.keys.json"):
-        public = int(json.loads(file.read_text())["public"], 16)
-        matches = [name for name, owner in owners.items() if public == owner]
-        if matches:
-            found = True
-            print(file, "OWNER", ", ".join(matches))
-        else:
-            print(file, "matches neither owner")
-sys.exit(int(found))
-PYTHON
+  python3 docker/check-an-keys.py "$BRIDGE_OPT" "$AN_GRAPHQL_URL" "$bridge" "$AN_LIGHT_CLIENT"
 )
 ```
 
-A nonzero exit means an owner key was found or the check failed. Check files with
+A nonzero exit means an owner key was found or the check failed. The script compares
+the `public` fields of `*.keys.json` under `keys/` and `cli/keys/`. Check files with
 other names and locations separately. Never install a former owner key as a sender.
+A matching sender or custodian stops the corresponding daemon even if it serves
+another network.
+
+### Recover an incomplete light client deployment
+
+An unreadable light client or a zero owner key blocks AN submissions across the
+bridge. Use the chain and address in the error to check `getLightClient` and
+`getConfig`. Allow time for deployment messages to arrive and confirm the state
+on a second, up-to-date node. A single missing-account response can mean node lag.
+
+If deployment failed and the account is absent or uninitialized, fix the cause
+and have the bridge owner repeat `deployLightClient` on the owner's machine.
+Use the same installed client code and `l1ChainId` to derive the same address.
+Supply the intended nonzero `pubkey` and independently verified
+`bootstrapCommittee` and `bootstrapPeriod`. This retries initialization. It cannot
+reset an initialized client. Verify the address, chain, owner and committee with
+`getLightClient`, `getConfig` and `getCommitteeState`. Repeat the key check and
+restart any stopped services.
 
 ### Rotate AN owner keys
 

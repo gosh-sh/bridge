@@ -25,9 +25,8 @@ pub enum SubmitOutcome {
     Pending {
         reason: String,
     },
-    /// The call never reached the chain — the endpoint was unreachable, the
-    /// request timed out. Nothing was sent and nothing was paid for, so a
-    /// caller that budgets paid attempts must not count this.
+    /// Transport failure. The call may already have reached the chain,
+    /// so ancestry submissions count it against the paid budget.
     NotSent {
         reason: String,
     },
@@ -148,6 +147,8 @@ struct MockInner {
     not_send_ancestry: bool,
     error_ancestry: bool,
     sender_check_fails: bool,
+    expire_ancestry: bool,
+    owner_key: bool,
     ancestry_attempts: u32,
     re_push_count: u32,
     ancestry_count: u32,
@@ -180,6 +181,18 @@ struct MockInner {
     follow_steps: bool,
 }
 
+impl MockInner {
+    fn check_sender(&self) -> Result<(), RelayerError> {
+        if self.owner_key {
+            return Err(RelayerError::OwnerKey("eccBridge owner key".into()));
+        }
+        if self.sender_check_fails {
+            return Err(RelayerError::SenderCheck("getConfig unavailable".into()));
+        }
+        Ok(())
+    }
+}
+
 impl MockAnSubmitter {
     pub fn set_trust_state(&self, state: TrustState) {
         self.inner.lock().expect("poisoned").trust_state = Some(state);
@@ -199,6 +212,8 @@ impl MockAnSubmitter {
                 not_send_ancestry: false,
                 error_ancestry: false,
                 sender_check_fails: false,
+                expire_ancestry: false,
+                owner_key: false,
                 ancestry_attempts: 0,
                 re_push_count: 0,
                 ancestry_count: 0,
@@ -339,6 +354,16 @@ impl MockAnSubmitter {
         self.inner.lock().expect("poisoned").sender_check_fails = fail;
     }
 
+    #[cfg(test)]
+    pub(crate) fn expire_ancestry(&self, expire: bool) {
+        self.inner.lock().expect("poisoned").expire_ancestry = expire;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_owner_key(&self) {
+        self.inner.lock().expect("poisoned").owner_key = true;
+    }
+
     /// Fail the `submitAncestry` call itself, the way a transport error does
     /// after the message has already gone out.
     pub fn error_ancestry(&self) {
@@ -431,6 +456,7 @@ impl AnSubmitter for MockAnSubmitter {
 
     async fn submit_update(&self, bundle: &StepProofBundle) -> Result<SubmitOutcome, RelayerError> {
         let mut inner = self.inner.lock().expect("poisoned");
+        inner.check_sender()?;
         inner.update_submits += 1;
         if inner.gateway_error {
             return Ok(SubmitOutcome::Rejected {
@@ -499,9 +525,7 @@ impl AnSubmitter for MockAnSubmitter {
         bundle: &RotateProofBundle,
     ) -> Result<SubmitOutcome, RelayerError> {
         let mut inner = self.inner.lock().expect("poisoned");
-        if inner.sender_check_fails {
-            return Err(RelayerError::SenderCheck("getConfig unavailable".into()));
-        }
+        inner.check_sender()?;
         inner.rotate_submits += 1;
         if let Some(scripted) = inner.rotate_script.pop_front() {
             return Ok(scripted);
@@ -534,8 +558,9 @@ impl AnSubmitter for MockAnSubmitter {
     ) -> Result<SubmitOutcome, RelayerError> {
         let (_, newer) = crate::header_rlp::link_headers(header_rlps)?;
         let mut inner = self.inner.lock().expect("poisoned");
-        if inner.sender_check_fails {
-            return Err(RelayerError::SenderCheck("getConfig unavailable".into()));
+        inner.check_sender()?;
+        if inner.expire_ancestry {
+            return Err(acki_nacki_interface::AckiNackiError::ExpiredBeforeSend.into());
         }
         inner.ancestry_attempts += 1;
         if inner.error_ancestry {
@@ -572,6 +597,7 @@ impl AnSubmitter for MockAnSubmitter {
 
     async fn re_push_anchor(&self, block_hash: [u8; 32]) -> Result<SubmitOutcome, RelayerError> {
         let mut inner = self.inner.lock().expect("poisoned");
+        inner.check_sender()?;
         if let Some(path) = inner.watch_state.clone() {
             inner.state_at_re_push = std::fs::read_to_string(&path).ok();
         }
@@ -707,14 +733,14 @@ mod set_committee_tests {
         );
         assert!(matches!(
             client.re_push_anchor([0; 32]).await,
-            Err(RelayerError::OwnerKey("EthBeaconLightClient"))
+            Err(RelayerError::OwnerKey(name)) if name.contains(&format!("chain 560048 ({}::{other})", "22".repeat(32)))
         ));
         client
             .bridge
             .set_getter(&bridge, "getOwnerPubkey", json!({}), json!({"value0":"3"}));
         assert!(matches!(
             client.re_push_anchor([0; 32]).await,
-            Err(RelayerError::OwnerKey("eccBridge"))
+            Err(RelayerError::OwnerKey(name)) if name.starts_with("eccBridge owner")
         ));
         assert_eq!(client.client.transaction_count(), 0);
         let mut shadow = mock_submitter(
@@ -1027,13 +1053,17 @@ impl<C: IAckiNacki> AnInterfaceSubmitter<C> {
     /// any prover. Resolve the bridge from the light client, even when the
     /// daemon has no explicit AN_USDC_BRIDGE.
     async fn check_sender(&self) -> Result<Option<ExtendedAddress>, RelayerError> {
-        let config =
-            check_light_client_sender(self.client.as_ref(), &self.config.light_client, self.sender)
-                .await?;
+        let config = check_light_client_sender(
+            self.client.as_ref(),
+            &self.config.light_client,
+            None,
+            self.sender,
+        )
+        .await?;
         let sink = self.sink_address(&config, &self.bridge_address)?;
         if let Some(address) = &sink {
             check_bridge_sender(self.bridge.as_ref(), address, self.sender).await?;
-            for (_, other) in acki_nacki_interface::bridge::registered_light_clients(
+            for (chain, other) in acki_nacki_interface::bridge::registered_light_clients(
                 self.bridge.as_ref(),
                 address,
                 None,
@@ -1042,7 +1072,13 @@ impl<C: IAckiNacki> AnInterfaceSubmitter<C> {
             {
                 let other = other.to_string();
                 if other != self.config.light_client {
-                    check_light_client_sender(self.client.as_ref(), &other, self.sender).await?;
+                    check_light_client_sender(
+                        self.client.as_ref(),
+                        &other,
+                        Some(chain),
+                        self.sender,
+                    )
+                    .await?;
                 }
             }
         } else if !self.bridge_address.is_empty() {
@@ -1117,6 +1153,9 @@ impl AnSubmitConfig {
         };
         let sent = match client.call_contract(call).await {
             Ok(hash) => hash,
+            Err(e @ acki_nacki_interface::AckiNackiError::ExpiredBeforeSend) => {
+                return Err(e.into())
+            },
             Err(e) => return Ok(classify_call_error(function, &e.to_string())),
         };
         let receipt = client
@@ -1336,11 +1375,17 @@ impl<C: IAckiNacki> AnSubmitter for AnInterfaceSubmitter<C> {
 pub(crate) async fn check_light_client_sender<C: IAckiNacki>(
     client: &C,
     address: &str,
+    chain: Option<u64>,
     sender: [u8; 32],
 ) -> Result<serde_json::Value, RelayerError> {
-    let config = client.run_getter(address, "getConfig", json!({})).await?;
-    check_owner(sender, config.get("ownerPubkey"), "EthBeaconLightClient")?;
-    Ok(config)
+    let owner = acki_nacki_interface::bridge::light_client_owner(client, address, chain).await?;
+    if sender == owner.key {
+        return Err(RelayerError::OwnerKey(format!(
+            "EthBeaconLightClient owner key {}",
+            owner.location
+        )));
+    }
+    Ok(owner.config)
 }
 
 pub(crate) async fn check_bridge_sender<C: IAckiNacki>(
@@ -1351,46 +1396,12 @@ pub(crate) async fn check_bridge_sender<C: IAckiNacki>(
     let output = bridge
         .run_getter(&address.to_string(), "getOwnerPubkey", json!({}))
         .await?;
-    check_owner(sender, output.get("value0"), "eccBridge")
-}
-
-fn check_owner(
-    public_key: [u8; 32],
-    owner: Option<&serde_json::Value>,
-    contract: &'static str,
-) -> Result<(), RelayerError> {
-    let owner = owner
-        .and_then(serde_json::Value::as_str)
-        .and_then(|v| v.parse::<alloy::primitives::U256>().ok())
-        .ok_or_else(|| {
-            RelayerError::other(format!("missing or invalid {contract} owner pubkey"))
-        })?;
-    if owner.is_zero() {
-        return Err(RelayerError::other(format!(
-            "{contract} owner pubkey is not initialized"
+    if sender == acki_nacki_interface::bridge::owner_pubkey(&output["value0"], "eccBridge")? {
+        return Err(RelayerError::OwnerKey(format!(
+            "eccBridge owner key at {address}"
         )));
     }
-    if public_key == owner.to_be_bytes::<32>() {
-        return Err(RelayerError::OwnerKey(contract));
-    }
     Ok(())
-}
-
-#[test]
-fn sender_check_handles_decimal_hex_and_missing_owners() {
-    let mut sender = [0u8; 32];
-    sender[31] = 42;
-    for owner in [
-        json!("0"),
-        json!("42"),
-        json!("0x002A"),
-        json!(null),
-        json!("invalid"),
-    ] {
-        assert!(check_owner(sender, Some(&owner), "bridge").is_err());
-    }
-    assert!(check_owner(sender, None, "bridge").is_err());
-    assert!(check_owner(sender, Some(&json!("0x2b")), "bridge").is_ok());
 }
 
 fn json_u64(v: Option<&serde_json::Value>) -> Option<u64> {
@@ -1497,10 +1508,9 @@ fn classify_call_error(function: &str, msg: &str) -> SubmitOutcome {
             reason: format!("{function} failed: {msg}; exit_code=244"),
         };
     }
-    // No exit code: the chain did not execute the call. Transport failures and
-    // an expired message are free retries — a caller budgeting paid attempts
-    // must not spend one here. Matched on words rather than on bare status
-    // numbers, for the same reason as above.
+    // Transport failures can arrive after broadcast. Keep step and rotate
+    // proofs for retry, but charge ancestry attempts unless the SDK explicitly
+    // refused to send. Match on words to avoid numbers inside addresses.
     let not_sent = [
         "Connection",
         "connect",

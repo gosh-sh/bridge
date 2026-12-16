@@ -66,24 +66,28 @@ directory or `$HOME`. The contract ABIs are built in; no `*_ABI_PATH` is read.
 
 ## Owner operations
 
-The relayer checks its sender against the selected light client and, when
-connected to a bridge, the bridge owner and its registered Ethereum mainnet,
-Sepolia and Hoodi light-client owners. A key used for ownership on any of
-these networks cannot serve as a sender on another.
-
 Keep owner keys on a separate machine. Build there from this crate with
 `cargo build --release --locked --features live-submit --bin bridge-owner`.
 The commands use `AN_GRAPHQL_URL`, `AN_LIGHT_CLIENT`, `AN_SENDER` and the light-client
 owner's `AN_KEYS_PATH`. The equivalent flags are `--an-graphql-url`, `--an-light-client`,
 `--an-sender` and `--an-keys-path`. Set these in the owner's environment only.
-Use a fresh non-owner sender key for the relayer. The live daemon, `submit-one`,
-`submit-rotate` and `submit-ancestry` check it against `getConfig().ownerPubkey` and
-the connected bridge's `getOwnerPubkey()`. A shadow client without a bridge checks only
-its own owner and logs a warning. A zero bridge with `AN_USDC_BRIDGE` configured
-stops daemon startup. `arbitrum-anchors` checks its sender against the bridge owner
-and the parent light client's owner, even if the client is deployed after startup.
-Both daemons repeat the checks before sending. A zero owner public key means that
-initialization is incomplete and blocks submission.
+Use a fresh sender key. The daemon, `submit-one`, `submit-rotate` and
+`submit-ancestry` check the selected light client's `getConfig().ownerPubkey`.
+With a connected bridge they also check `getOwnerPubkey()` and every client
+returned by `getLightClient` for Ethereum mainnet (1), Sepolia (11155111) and
+Hoodi (560048). `arbitrum-anchors` checks the same bridge and registered clients
+plus the L2 parent. A shadow client without a bridge checks only its own owner
+and logs a warning. A zero bridge with `AN_USDC_BRIDGE` set stops daemon startup.
+
+Both daemons check at startup and again before sending, including clients
+deployed since startup. A matching owner key stops the daemon. A failed read
+or zero owner key blocks submission. During operation the daemon retries the
+check and keeps the completed step proof in memory for the next tick.
+If the SDK rejects an already expired message before sending (501), both
+daemons retry after checking the sender again. This costs no ancestry attempt.
+A timeout waiting for the transaction (including 507) can follow an executed
+call and counts against the paid ancestry budget.
+For a failed deployment see [light client recovery](../../docker/README.md#recover-an-incomplete-light-client-deployment).
 
 - Run `bridge-owner set-gloas-fork-slot --slot <slot>` after deployment.
 - To bootstrap, or to advance a still-active committee with owner rotation enabled, independently

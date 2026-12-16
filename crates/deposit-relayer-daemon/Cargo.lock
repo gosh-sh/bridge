@@ -6,6 +6,7 @@ version = 4
 name = "acki-nacki-interface"
 version = "0.2.0"
 dependencies = [
+ "alloy-primitives",
  "async-trait",
  "hex",
  "serde",

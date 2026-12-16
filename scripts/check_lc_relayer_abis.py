@@ -29,6 +29,9 @@ import sys
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 ABI_RS = REPO / "crates/eth-light-client-relayer/src/abi.rs"
+DEPOSIT_RS = REPO / "crates/deposit-relayer-daemon/src/sender.rs"
+BRIDGE_RS = REPO / "crates/acki-nacki-interface/src/bridge.rs"
+EXCHANGE = REPO / "contracts/an/exchange"
 
 # (built-in ABI, the compiled ABI it must agree with or None when it is the
 # compiled file itself, functions `eth-lc-relayer` calls through it — see
@@ -53,6 +56,7 @@ BUILT_IN = [
             "isProvenExecutionBlockHash",
             "reAnchorCheckpoint",
             "getConfig",
+            "getHead",
         ],
     ),
     (
@@ -111,8 +115,69 @@ def check(abi_path: pathlib.Path, compiled_path: pathlib.Path | None, called: li
     return errors
 
 
+def source(path: pathlib.Path) -> str:
+    return re.sub(r"//[^\n]*|/\*.*?\*/", "", path.read_text(), flags=re.S)
+
+
+def check_sender_abis() -> list[str]:
+    """Derive privileged entry points from both contracts, including multiline declarations."""
+    errors = []
+    privileged = set()
+    for contract in ["eccBridge", "EthBeaconLightClient"]:
+        text = source(EXCHANGE / f"{contract}.sol")
+        names = re.findall(r"\bfunction\s+(\w+)\s*\([^;{}]*?\bonlyOwnerPubkey\b", text)
+        uses = re.sub(r"\bmodifier\s+onlyOwnerPubkey\b", "", text)
+        if not names or len(names) != len(re.findall(r"\bonlyOwnerPubkey\b", uses)):
+            errors.append(f"{contract}: cannot identify every onlyOwnerPubkey function")
+        privileged.update(names)
+
+    for path, name in [
+        (ABI_RS, "light_client_abi"),
+        (ABI_RS, "bridge_abi"),
+        (ABI_RS, "arbitrum_verifier_abi"),
+        (DEPOSIT_RS, "deposit_client_abi"),
+    ]:
+        body = re.search(rf"\bfn {name}\(\).*?\n\}}", source(path), re.S)
+        allowed = body and re.search(
+            r'\bsender_abi\([^;]*?&\[((?:\s*"\w+"\s*,?)+)\s*\]\s*,?\s*\)\s*\}$',
+            body.group(), re.S,
+        )
+        if not allowed:
+            errors.append(f"{rel(path)}: cannot read the sender_abi allowlist in {name}")
+            continue
+        for forbidden in sorted(privileged.intersection(re.findall(r'"(\w+)"', allowed[1]))):
+            errors.append(f"{name} permits owner call {forbidden}")
+    return errors
+
+
+def check_beacon_chains() -> list[str]:
+    contract = source(EXCHANGE / "EthBeaconLightClient.sol")
+    genesis = re.search(r"\bfunction _beaconGenesisTime\(.*?\n    \}", contract, re.S)
+    deploy = re.search(r"\bfunction deployLightClient\(.*?\n    \}", source(EXCHANGE / "eccBridge.sol"), re.S)
+    guard = deploy and re.search(
+        r"require\(\s*((?:l1ChainId\s*==\s*[\d_]+\s*(?:\|\|\s*)?)+),\s*ERR_NOT_LIGHT_CLIENT_CHAIN\s*\)",
+        deploy.group(),
+    )
+    chains = re.search(r"\bBEACON_CHAIN_IDS: [^=]+=\s*\[([\d_,\s]+)\]", source(BRIDGE_RS))
+    host = re.search(r"\bBEACON_CHAINS\s*=\s*\{([\d_,\s]+)\}", source(REPO / "docker/check-an-keys.py"))
+    if not all((genesis, guard, chains, host)):
+        return ["cannot compare beacon chains across the contracts and sender checks"]
+    expected = sorted(map(int, re.findall(r"\bchainId\s*==\s*([\d_]+)", genesis.group())))
+    for name, ids in [
+        ("deployLightClient", re.findall(r"==\s*([\d_]+)", guard[1])),
+        ("BEACON_CHAIN_IDS", re.findall(r"[\d_]+", chains[1])),
+        ("BEACON_CHAINS", re.findall(r"[\d_]+", host[1])),
+    ]:
+        actual = sorted(map(int, ids))
+        if not expected or actual != expected:
+            return [f"{name} {actual} must match _beaconGenesisTime {expected}"]
+    return []
+
+
 def main() -> int:
     errors = [e for abi, compiled, called in BUILT_IN for e in check(abi, compiled, called)]
+    errors.extend(check_sender_abis())
+    errors.extend(check_beacon_chains())
     included = included_files()
     expected = {abi.resolve() for abi, _, _ in BUILT_IN}
     for missing in sorted(expected - included):
@@ -124,6 +189,7 @@ def main() -> int:
     if errors:
         return 1
     print(f"{len(BUILT_IN)} built-in relayer ABIs hold every function the relayer calls")
+    print("All four sender ABIs exclude owner calls and the beacon chain IDs agree")
     return 0
 
 

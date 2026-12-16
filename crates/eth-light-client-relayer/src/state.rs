@@ -207,6 +207,14 @@ impl StateLock {
     }
 }
 
+/// Wall-clock seconds, for bounds that must not move with the poll interval.
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use tempfile::tempdir;
@@ -276,12 +284,4 @@ mod tests {
         assert_eq!(loaded.last_finalized_slot, Some(100));
         assert_eq!(loaded.updates_applied, 1);
     }
-}
-
-/// Wall-clock seconds, for bounds that must not move with the poll interval.
-pub fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }

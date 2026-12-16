@@ -1473,7 +1473,7 @@ mod tests {
     #[ignore = "reads shellnet; run by hand"]
     async fn live_shellnet_bridge_answers_its_getters() {
         let an = LiveAn::connect("https://shellnet.ackinacki.org/graphql").unwrap();
-        let bridge = [0x1a; 32];
+        let bridge = [0x1c; 32];
         an.rest_probe(bridge).await.unwrap();
         let v = an
             .run_getter(
@@ -1493,7 +1493,7 @@ mod tests {
     #[ignore = "reads shellnet; run by hand"]
     async fn live_shellnet_answers_every_read() {
         let an = LiveAn::connect("https://shellnet.ackinacki.org/graphql").unwrap();
-        let bridge = [0x1a; 32];
+        let bridge = [0x1c; 32];
         let info = an
             .account(bridge)
             .await

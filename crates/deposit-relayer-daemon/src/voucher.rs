@@ -140,7 +140,7 @@ mod tests {
     /// `scripts/test_an_bridge_limits.py`.
     const PAYOUT_VOUCHER_CODE: &str =
         include_str!("../tests/fixtures/deposit_voucher_payout_code.b64");
-    const PAYOUT_VOUCHER: &str = "aec6c94fdfb10681083f6f52ba9cece82ecd775d0b69bd4de1a32cfae53c7e63";
+    const PAYOUT_VOUCHER: &str = "4b29cd10d70e244399a50da9e4e64a9c1c30a96fdc45c122d689d01c4677e642";
 
     fn payout_identity() -> DepositIdentity {
         DepositIdentity {

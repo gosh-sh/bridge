@@ -669,7 +669,7 @@ and the mint is the last of them.
 **Only the bridge owner can pay, and only USDC by a mint.** The recovery mint is for a confirmed failed
 callback of a spent voucher, and for USDC only: `mintAndSendBridged(recipient, value, nonce, chainId)` with
 the callback's recipient and value, the deposit's `chainId`, and a nonce one above the bridge's current mint
-nonce. It credits `getTotalBridged` the way `confirmDeposit` would have; ordinary `mintAndSend` does not. Check
+nonce. It credits `getTotalBridged` the way `confirmDeposit` would have; the dedicated bridge has no ordinary `mintAndSend` API. Check
 on chain that the callback failed before minting: the message is built from it, but the decision is the
 owner's. A NACKL deposit has no recovery mint, and the text says so: NACKL is unlocked on Acki Nacki from what
 the bridge holds locked for the chain, never minted, `mintAndSendTokenBridged` refuses NACKL, and this version

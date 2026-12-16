@@ -347,7 +347,7 @@ fn ctx() -> Arc<ClientContext> {
     Arc::new(ClientContext::new(ClientConfig::default()).unwrap())
 }
 
-const BRIDGE: &str = "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a";
+const BRIDGE: &str = "1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c";
 const BRIDGE_DAPP: &str = "2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b";
 const WALLET_DAPP: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 
@@ -366,7 +366,7 @@ fn reader(client: &Arc<FakeClient>) -> SdkWalletRead<FakeClient> {
 /// Current payout voucher code and Solidity-derived address for
 /// `payout_identity`.
 const VOUCHER_CODE: &str = include_str!("../../tests/fixtures/deposit_voucher_payout_code.b64");
-const VOUCHER: &str = "aec6c94fdfb10681083f6f52ba9cece82ecd775d0b69bd4de1a32cfae53c7e63";
+const VOUCHER: &str = "4b29cd10d70e244399a50da9e4e64a9c1c30a96fdc45c122d689d01c4677e642";
 
 fn payout_identity() -> DepositIdentity {
     DepositIdentity {
@@ -824,7 +824,7 @@ async fn the_signed_wallet_message_is_longer_than_the_external_one() {
         })
         .unwrap(),
     );
-    let dapp = "1a".repeat(32);
+    let dapp = "1c".repeat(32);
     let submitter = AnInterfaceSubmitter::new(live, AnSubmitConfig {
         from: format!("{dapp}::{}", "ff".repeat(32)),
         token_bridge: format!("{dapp}::{dapp}"),
@@ -2205,7 +2205,6 @@ async fn an_account_that_is_not_a_v2_wallet_is_reported_at_start() {
     // the bridge.
     let input = json!({
         "pubkey": format!("0x{}", keys.public),
-        "usdcWallet": format!("0:{}", "00".repeat(32)),
     });
     let (account, boc) = deployed(BRIDGE_TVC, bridge_abi(), input, &keys, 1_000_000_000).await;
     active(&client, &account, true);

@@ -115,7 +115,7 @@ impl Measured {
             bridge_abi: crate::an_config::bridge_abi(),
         })
         .unwrap();
-        let dapp = "1a".repeat(32);
+        let dapp = "1c".repeat(32);
         Self {
             live: Some(AnInterfaceSubmitter::new(
                 Arc::new(client),

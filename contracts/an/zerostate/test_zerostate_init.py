@@ -68,9 +68,8 @@ def context(run, encoder_tvc_path):
         "account_tvc": "/tmp/stub.tvc",
         "update_zero_abi": "./contracts/0.79.3_compiled/updatezerocontract/UpdateZeroContract.abi.json",
         "root_keys": "./config/BlockKeeperContractRoot.keys.json",
-        "address": "0:" + "1a" * 32,
+        "address": "0:" + "1c" * 32,
         "keys": "./config/USDCBridge.keys.json",
-        "usdc_wallet": "0:" + "ab" * 32,
         "balance": 1_000_000_000_000,
         "dapp_id": "0x" + "00" * 32,
         "abi_header": "'{\"expire\":1}'",
@@ -175,10 +174,10 @@ class InitializeTest(unittest.TestCase):
         zerostate_init.initialize(ctx)
         params = params_argument(run.commands[0])
         self.assertEqual(params["pubkey"], "0x" + ctx["read_public_key"](ctx["keys"]))
-        self.assertEqual(params["usdcWallet"], ctx["usdc_wallet"])
-        self.assertEqual(params["totalMinted"], "0")
         self.assertEqual(params["mintNonce"], "0")
-        self.assertEqual(params["mintAccumulatorNonce"], "0")
+        self.assertNotIn("usdcWallet", params)
+        self.assertNotIn("totalMinted", params)
+        self.assertNotIn("mintAccumulatorNonce", params)
         self.assertEqual(params["mintedKeys"], [])
         self.assertEqual(params["mintedValues"], [])
         self.assertEqual(params["burnedKeys"], [])
@@ -226,7 +225,7 @@ class InitializeTest(unittest.TestCase):
 
     def test_account_is_added_with_balance_and_dapp_id(self):
         add = self.run_initialize()[6]
-        self.assertIn("/tmp/stub.tvc 1000000000000 0:" + "1a" * 32, add)
+        self.assertIn("/tmp/stub.tvc 1000000000000 0:" + "1c" * 32, add)
         self.assertIn("0x" + "00" * 32, add)
 
     def test_chain_defaults_to_sepolia_and_address_is_explicit(self):
@@ -261,10 +260,10 @@ class InitializeTest(unittest.TestCase):
 
     def test_missing_context_key_is_named(self):
         ctx = self.context(FakeRun())
-        del ctx["usdc_wallet"]
+        del ctx["address"]
         with self.assertRaises(SystemExit) as err:
             zerostate_init.initialize(ctx)
-        self.assertIn("usdc_wallet", str(err.exception))
+        self.assertIn("address", str(err.exception))
 
     def test_a_failed_debugger_call_stops_the_run(self):
         class Failing(FakeRun):

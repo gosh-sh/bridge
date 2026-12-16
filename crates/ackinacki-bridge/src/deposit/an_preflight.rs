@@ -563,7 +563,7 @@ mod tests {
     use super::*;
     use crate::deposit::{an::*, args::AnTarget, testkit::*, ui::RecordingUi};
 
-    const BRIDGE: [u8; 32] = [0x1a; 32];
+    const BRIDGE: [u8; 32] = [0x1c; 32];
     const ACC: [u8; 32] = [0xa3; 32];
 
     fn healthy() -> FakeAn {

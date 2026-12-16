@@ -20,7 +20,7 @@ import re
 import shutil
 import tempfile
 
-CONTEXT_VERSION = 1
+CONTEXT_VERSION = 2
 
 # The Ethereum bridge a fresh chain trusts, and the chain it lives on; the
 # chain defaults to Sepolia; the paired L1 address must be supplied explicitly.
@@ -38,7 +38,7 @@ ENCODER_ABI = "contracts/an/zerostate/BridgeZerostateData.abi.json"
 # The encoder is never deployed; the debugger runs it at an arbitrary address.
 ENCODER_ADDRESS = "0:" + "22" * 32
 
-# The 18-key contract the caller (acki-nacki's zerostate generator) hands in.
+# The caller context the caller (acki-nacki's zerostate generator) hands in.
 # Two of these carry an invariant the caller must honour — getting either
 # wrong does not raise, it silently corrupts the zerostate:
 #
@@ -60,7 +60,6 @@ ENCODER_ADDRESS = "0:" + "22" * 32
 # root_keys          -- keys `updateCode` is signed with (the chain's root/BlockKeeper keys)
 # address            -- the bridge account's address in the zerostate
 # keys               -- the bridge owner's keys; sign the two setter calls after the upgrade
-# usdc_wallet        -- USDC wallet address baked into the encoded data cell
 # balance            -- nanotoken balance zerostate_helper gives the account
 # dapp_id            -- dapp id zerostate_helper assigns to the account
 # abi_header         -- see the shell-quoting invariant above
@@ -73,7 +72,7 @@ ENCODER_ADDRESS = "0:" + "22" * 32
 #                        repo root); not necessarily absolute
 REQUIRED_KEYS = (
     "version", "tvm_debugger", "zerostate_helper", "zerostate_path", "account_tvc",
-    "update_zero_abi", "root_keys", "address", "keys", "usdc_wallet", "balance",
+    "update_zero_abi", "root_keys", "address", "keys", "balance",
     "dapp_id", "abi_header", "run", "format_params", "get_code", "read_public_key",
     "artefact",
 )
@@ -131,10 +130,7 @@ def _data_cell(ctx: dict, voucher_code: str) -> str:
             method="getBridgeData",
             params={
                 "pubkey": f"0x{ctx['read_public_key'](ctx['keys'])}",
-                "usdcWallet": ctx["usdc_wallet"],
-                "totalMinted": "0",
                 "mintNonce": "0",
-                "mintAccumulatorNonce": "0",
                 "mintedKeys": [],
                 "mintedValues": [],
                 "burnedKeys": [],

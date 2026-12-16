@@ -320,7 +320,7 @@ def test_21_evm_contracts_deployed(run, arb, ctx, deployer):
     g = ctx["genesis"]
     assert arb.call(bridge, "usdc()") == int(ARB_USDC, 16), "the bridge does not take Circle's USDC"
     assert arb.call(bridge, "bundleStride()") == int(g["BUNDLE_STRIDE"])
-    assert arb.call(bridge, "bridgeWithdrawalAccFr()") == int("1a" * 32, 16)
+    assert arb.call(bridge, "bridgeWithdrawalAccFr()") == int("1c" * 32, 16)
     nackl = evm["NACKL_ADDRESS"]
     assert arb.code(nackl) not in ("0x", ""), f"no code at the NACKL token {nackl}"
     assert arb.call(nackl, "owner()") == int(bridge, 16), "the bridge is not the NACKL token's minter"

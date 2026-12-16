@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Controller-side zerostate generation for the bridge local-net e2e: place this
 # bridge commit's contracts/an/* into the pinned acki-nacki checkout, compile the
-# giver/test contracts, bake the zerostate (bridge account 0:1a1a…, its owner key,
+# giver/test contracts, bake the zerostate (bridge account 0:1c1c…, its owner key,
 # keeper keys, docker/.env). Run by .woodpecker/local-net-e2e.yaml inside the CI
 # image, and usable by hand with the same variables.
 #

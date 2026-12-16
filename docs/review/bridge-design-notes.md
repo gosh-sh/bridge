@@ -31,9 +31,10 @@ Concretely:
 existing body-cell parse, and no shard-account proof is required.
 
 Related open flag on the same decoder path: the sender-cell prefix bits (`std_addr$10` tag /
-`anycast` / `workchain`) are **not** currently constrained. Acceptable for a bridge where the
-sender is always a TIP-3 contract on workchain 0. **Revisit if a multi-workchain bridge is
-ever needed.**
+`anycast` / `workchain`) are **not** currently constrained. The old assumption that the sender is always a TIP-3 contract is historical
+and does not describe the dedicated EVM bridge: withdrawals carry ECC from
+user accounts. The prefix-constraint observation requires independent circuit
+review; the exchanger split does not establish that it is safe.
 
 
 ## 2. Anchor sweep on W=128 — open mitigation menu

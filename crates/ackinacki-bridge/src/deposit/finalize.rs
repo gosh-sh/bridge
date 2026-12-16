@@ -801,7 +801,7 @@ mod tests {
                 to: "x".into(),
                 amount_units: 1,
                 token: alloy_primitives::Address::repeat_byte(0x7c),
-                an_bridge: "1a".repeat(32),
+                an_bridge: "1c".repeat(32),
                 an_network: "https://shellnet.ackinacki.org:443".into(),
             },
             hex::encode(H),
@@ -821,10 +821,10 @@ mod tests {
         });
         store.write(&mut rec).unwrap();
         let an = FakeAn::default();
-        an.getter([0x1a; 32], "getDepositVoucherCodeHash", vec![
+        an.getter([0x1c; 32], "getDepositVoucherCodeHash", vec![
             serde_json::json!({"value0": format!("0x{}", hex::encode(H))}),
         ]);
-        an.getter([0x1a; 32], "isPaused", vec![
+        an.getter([0x1c; 32], "isPaused", vec![
             serde_json::json!({"value0": false}),
         ]);
         an.sends.lock().unwrap().extend([
@@ -839,7 +839,7 @@ mod tests {
             },
         ]);
         let cx = FinCtx {
-            bridge: [0x1a; 32],
+            bridge: [0x1c; 32],
             bridge_dapp: [0; 32],
             voucher: [0xee; 32],
             stored_code_hash: H,
@@ -884,10 +884,10 @@ mod tests {
         let store = crate::deposit::store::Store::open(d.path()).unwrap();
         let mut rec = proved(&store);
         let an = FakeAn::default();
-        an.getter([0x1a; 32], "getDepositVoucherCodeHash", vec![
+        an.getter([0x1c; 32], "getDepositVoucherCodeHash", vec![
             serde_json::json!({"value0": format!("0x{}", "11".repeat(32))}),
         ]);
-        an.getter([0x1a; 32], "isPaused", vec![
+        an.getter([0x1c; 32], "isPaused", vec![
             serde_json::json!({"value0": false}),
         ]);
         an.sends.lock().unwrap().push_back(FinalizeSend::Unknown {
@@ -899,11 +899,11 @@ mod tests {
             "chainId": i.chain_id.to_string(), "amount": i.amount.to_string(), "anAccount": format!("0x{}", hex::encode(i.account)),
         })));
         an.on_send_ext_out.lock().unwrap().push((
-            [0x1a; 32],
+            [0x1c; 32],
             msg(
                 "ev",
                 "ExtOut",
-                &format!("0:{}", hex::encode([0x1a; 32])),
+                &format!("0:{}", hex::encode([0x1c; 32])),
                 DEPOSIT_FINALIZED_DST,
                 Some("B-ev"),
             ),
@@ -913,7 +913,7 @@ mod tests {
             .unwrap()
             .insert("isPaused".into(), 1);
         let cx = FinCtx {
-            bridge: [0x1a; 32],
+            bridge: [0x1c; 32],
             bridge_dapp: [0; 32],
             voucher: [0xee; 32],
             stored_code_hash: H,
@@ -951,7 +951,7 @@ mod tests {
                 to: "x".into(),
                 amount_units: 1,
                 token: alloy_primitives::Address::repeat_byte(0x7c),
-                an_bridge: "1a".repeat(32),
+                an_bridge: "1c".repeat(32),
                 an_network: "https://shellnet.ackinacki.org:443".into(),
             },
             hex::encode(H),
@@ -980,14 +980,14 @@ mod tests {
         let store = Store::open(d.path()).unwrap();
         let mut rec = proved(&store);
         let an = FakeAn::default();
-        an.getter([0x1a; 32], "getDepositVoucherCodeHash", vec![
+        an.getter([0x1c; 32], "getDepositVoucherCodeHash", vec![
             serde_json::json!({"value0": format!("0x{}", hex::encode(H))}),
         ]);
-        an.getter([0x1a; 32], "isPaused", vec![
+        an.getter([0x1c; 32], "isPaused", vec![
             serde_json::json!({"value0": true}),
         ]);
         let cx = FinCtx {
-            bridge: [0x1a; 32],
+            bridge: [0x1c; 32],
             bridge_dapp: [0; 32],
             voucher: [0xee; 32],
             stored_code_hash: H,
@@ -1020,10 +1020,10 @@ mod tests {
         let store = Store::open(d.path()).unwrap();
         let mut rec = proved(&store);
         let an = FakeAn::default();
-        an.getter([0x1a; 32], "getDepositVoucherCodeHash", vec![
+        an.getter([0x1c; 32], "getDepositVoucherCodeHash", vec![
             serde_json::json!({"value0": format!("0x{}", hex::encode(H))}),
         ]);
-        an.getter([0x1a; 32], "isPaused", vec![
+        an.getter([0x1c; 32], "isPaused", vec![
             serde_json::json!({"value0": false}),
         ]);
         an.sends.lock().unwrap().push_back(FinalizeSend::Executed {
@@ -1032,7 +1032,7 @@ mod tests {
             exit_code: Some(0),
         });
         let cx = FinCtx {
-            bridge: [0x1a; 32],
+            bridge: [0x1c; 32],
             bridge_dapp: [0; 32],
             voucher: [0xee; 32],
             stored_code_hash: H,
@@ -1063,10 +1063,10 @@ mod tests {
         let store = Store::open(d.path()).unwrap();
         let mut rec = proved(&store);
         let an = FakeAn::default();
-        an.getter([0x1a; 32], "getDepositVoucherCodeHash", vec![
+        an.getter([0x1c; 32], "getDepositVoucherCodeHash", vec![
             serde_json::json!({"value0": format!("0x{}", hex::encode(H))}),
         ]);
-        an.getter([0x1a; 32], "isPaused", vec![
+        an.getter([0x1c; 32], "isPaused", vec![
             serde_json::json!({"value0": false}),
         ]);
         an.sends.lock().unwrap().push_back(FinalizeSend::Executed {
@@ -1076,7 +1076,7 @@ mod tests {
         });
         *an.send_delay.lock().unwrap() = std::time::Duration::from_secs(10);
         let cx = FinCtx {
-            bridge: [0x1a; 32],
+            bridge: [0x1c; 32],
             bridge_dapp: [0; 32],
             voucher: [0xee; 32],
             stored_code_hash: H,
@@ -1117,15 +1117,15 @@ mod tests {
         deadline_s: u64,
     ) -> (crate::deposit::testkit::FakeAn, FinCtx) {
         let an = crate::deposit::testkit::FakeAn::default();
-        an.getter([0x1a; 32], "getDepositVoucherCodeHash", vec![
+        an.getter([0x1c; 32], "getDepositVoucherCodeHash", vec![
             serde_json::json!({"value0": format!("0x{}", hex::encode(H))}),
         ]);
-        an.getter([0x1a; 32], "isPaused", vec![
+        an.getter([0x1c; 32], "isPaused", vec![
             serde_json::json!({"value0": false}),
         ]);
         an.sends.lock().unwrap().extend(sends);
         let cx = FinCtx {
-            bridge: [0x1a; 32],
+            bridge: [0x1c; 32],
             bridge_dapp: [0; 32],
             voucher: [0xee; 32],
             stored_code_hash: H,
@@ -1456,7 +1456,7 @@ mod tests {
             }],
             120,
         );
-        an.getter([0x1a; 32], "getDepositVoucherCodeHash", vec![
+        an.getter([0x1c; 32], "getDepositVoucherCodeHash", vec![
             serde_json::json!({"value0": format!("0x{}", "11".repeat(32))}),
         ]);
         an.fail_ext_messages
@@ -1491,7 +1491,7 @@ mod tests {
             }],
             600,
         );
-        an.getter([0x1a; 32], "getDepositVoucherCodeHash", vec![
+        an.getter([0x1c; 32], "getDepositVoucherCodeHash", vec![
             serde_json::json!({"value0": "0xbd"}),
             serde_json::json!({"value0": format!("0x{}", hex::encode(H))}),
         ]);
@@ -1670,7 +1670,7 @@ mod tests {
         let store = Store::open(d.path()).unwrap();
         let mut rec = finalizing(&store);
         let (an, cx) = plain([], 10);
-        an.getter([0x1a; 32], "isPaused", vec![
+        an.getter([0x1c; 32], "isPaused", vec![
             serde_json::json!({"value0": true}),
         ]);
         let ui = crate::deposit::ui::RecordingUi::new(true);
@@ -1746,7 +1746,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let store = crate::deposit::store::Store::open(d.path()).unwrap();
         let (mut rec, an, cx) = at_the_limit(&store);
-        an.getter([0x1a; 32], "isPaused", vec![
+        an.getter([0x1c; 32], "isPaused", vec![
             serde_json::json!({"value0": true}),
         ]);
         let ui = crate::deposit::ui::RecordingUi::new(true);
@@ -1848,7 +1848,7 @@ mod tests {
             }],
             60,
         );
-        an.getter([0x1a; 32], "isPaused", vec![
+        an.getter([0x1c; 32], "isPaused", vec![
             serde_json::json!({"value0": false}),
             serde_json::json!({"value0": true}),
         ]);
@@ -2116,12 +2116,12 @@ mod tests {
         an.ext_out
             .lock()
             .unwrap()
-            .entry([0x1a; 32])
+            .entry([0x1c; 32])
             .or_default()
             .push(msg(
                 "ev",
                 "ExtOut",
-                &format!("0:{}", hex::encode([0x1a; 32])),
+                &format!("0:{}", hex::encode([0x1c; 32])),
                 DEPOSIT_FINALIZED_DST,
                 Some("B-ev"),
             ));

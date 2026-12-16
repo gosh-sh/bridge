@@ -208,8 +208,8 @@ pub(crate) async fn deployed_usdc_bridge_with(
     (account_id, boc)
 }
 
-/// Deploy the specified bridge artifact using its unchanged constructor
-/// interface.
+/// Deploy a bridge artifact with its own constructor schema, including legacy
+/// fixtures.
 pub(crate) async fn deployed_bridge_artifact(
     tvc: &[u8],
     abi_json: &str,
@@ -235,10 +235,25 @@ pub(crate) async fn deployed_bridge_artifact(
         }),
         call_set: Some(CallSet {
             function_name: "constructor".to_string(),
-            input: Some(json!({
-                "pubkey": format!("0x{PAIR_PUBLIC}"),
-                "usdcWallet": format!("0:{}", "00".repeat(32)),
-            })),
+            input: Some({
+                let mut input = json!({"pubkey": format!("0x{PAIR_PUBLIC}")});
+                let schema: serde_json::Value = serde_json::from_str(abi_json).unwrap();
+                let constructor = schema["functions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|f| f["name"] == "constructor")
+                    .unwrap();
+                if constructor["inputs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|field| field["name"] == "usdcWallet")
+                {
+                    input["usdcWallet"] = json!(format!("0:{}", "00".repeat(32)));
+                }
+                input
+            }),
             ..Default::default()
         }),
         signer: owner(),
@@ -1315,15 +1330,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn production_1_15_upgrade_preserves_usdc_and_registers_only_usdc() {
-        use tvm_client::{
-            abi::{encode_boc, AbiParam, ParamsOfAbiEncodeBoc},
-            boc::{get_code_from_tvc, ParamsOfGetCodeFromTvc},
-        };
+    async fn dedicated_bridge_upgrade_preserves_usdc_nonce_registry_and_replay() {
+        use tvm_client::boc::{get_code_from_tvc, ParamsOfGetCodeFromTvc};
         let ctx = Arc::new(ClientContext::new(ClientConfig::default()).unwrap());
         let (_, deployed) = deployed_bridge_artifact(
-            include_bytes!("../tests/fixtures/upgrade/eccUSDCBridge-1.15.0.tvc"),
-            include_str!("../tests/fixtures/upgrade/eccUSDCBridge-1.15.0.abi.json"),
+            USDC_BRIDGE_TVC,
+            crate::burn::USDC_BRIDGE_ABI_JSON,
             false,
             0,
             0,
@@ -1341,7 +1353,7 @@ mod tests {
         };
         assert_eq!(
             getter(boc.clone(), "getVersion", json!({})).await["value0"],
-            "1.15.0"
+            "1.22.0"
         );
         boc = owner_call_for_upgrade(&ctx, &address, &boc, "mintAndSendBridged", json!({
             "recipient": format!("0:{}", "ab".repeat(32)), "value": "1000000", "nonce": "1", "chainId": "11155111"
@@ -1353,24 +1365,11 @@ mod tests {
             .unwrap()
             .code
         };
-        let abi: serde_json::Value =
-            serde_json::from_str(crate::burn::USDC_BRIDGE_ABI_JSON).unwrap();
-        let field = |name: &str| -> AbiParam {
-            serde_json::from_value(
-                abi["fields"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|p| p["name"] == name)
-                    .unwrap()
-                    .clone(),
-            )
-            .unwrap()
-        };
-        let payload = encode_boc(ctx.clone(), ParamsOfAbiEncodeBoc {
-            params: vec![AbiParam { name: "voucherCode".into(), param_type: "cell".into(), ..Default::default() }, field("_bridgeTokens"), field("_bridgeTokenIds")],
-            data: json!({"voucherCode": code(include_bytes!("../../../contracts/an/0.81.0_compiled/exchange/DepositVoucher.tvc")), "_bridgeTokens": {}, "_bridgeTokenIds": {}}), boc_cache: None,
-        }).unwrap().boc;
+        let before_inventory = getter(boc.clone(), "getTotalBridged", json!({"tokenId": 3})).await;
+        let before_nonce = getter(boc.clone(), "getNonces", json!({})).await;
+        let before_registry = getter(boc.clone(), "getTokenDepositConfig", json!({"chainId": "11155111", "evmToken": "28656894849625547415758526131691823914822206725"})).await;
+        let payload =
+            tvm_types::base64_encode(tvm_types::write_boc(&tvm_types::Cell::default()).unwrap());
         boc = owner_call_for_upgrade(
             &ctx,
             &address,
@@ -1394,6 +1393,15 @@ mod tests {
             .await["outstanding"],
             "1000000"
         );
+        assert_eq!(
+            getter(boc.clone(), "getTotalBridged", json!({"tokenId": 3})).await,
+            before_inventory
+        );
+        assert_eq!(
+            getter(boc.clone(), "getNonces", json!({})).await,
+            before_nonce
+        );
+        assert_eq!(getter(boc.clone(), "getTokenDepositConfig", json!({"chainId": "11155111", "evmToken": "28656894849625547415758526131691823914822206725"})).await, before_registry);
         let refused = owner_call_for_upgrade(&ctx, &address, &boc, "setBridgeToken", json!({"chainId": "11155111", "evmToken": "85", "tokenId": 4,
             "maxTvl": "10000000000000000000", "dailyLimit": "1000000000000000000", "depositsEnabled": true}))
         .await
@@ -1450,6 +1458,88 @@ mod tests {
             .await["outstanding"],
             "2000000"
         );
+    }
+
+    #[tokio::test]
+    async fn legacy_1_15_upgrade_to_dedicated_layout_is_rejected() {
+        use tvm_client::boc::{get_code_from_tvc, ParamsOfGetCodeFromTvc};
+        let ctx = Arc::new(ClientContext::new(ClientConfig::default()).unwrap());
+        let (_, deployed) = deployed_bridge_artifact(
+            include_bytes!("../tests/fixtures/upgrade/eccUSDCBridge-1.15.0.tvc"),
+            include_str!("../tests/fixtures/upgrade/eccUSDCBridge-1.15.0.abi.json"),
+            false,
+            0,
+            0,
+        )
+        .await;
+        let (address, boc) = at_special_address(&deployed);
+        let code = get_code_from_tvc(ctx.clone(), ParamsOfGetCodeFromTvc {
+            tvc: tvm_types::base64_encode(USDC_BRIDGE_TVC),
+        })
+        .unwrap()
+        .code;
+        let empty =
+            tvm_types::base64_encode(tvm_types::write_boc(&tvm_types::Cell::default()).unwrap());
+        let result = owner_call_for_upgrade(
+            &ctx,
+            &address,
+            &boc,
+            "updateCode",
+            json!({"newcode": code, "userCell": empty}),
+        )
+        .await;
+        match result {
+            Ok(result) => {
+                let exit = result.transaction["compute"]["exit_code"]
+                    .as_i64()
+                    .expect("executor must report the compute outcome");
+                assert_ne!(
+                    exit, 0,
+                    "legacy layout must not upgrade successfully: {}",
+                    result.transaction
+                );
+                let old = Account::construct_from_base64(&boc).unwrap();
+                let retained = Account::construct_from_base64(&result.account).unwrap();
+                assert_eq!(
+                    retained.get_code(),
+                    old.get_code(),
+                    "committed legacy rollback must retain old code"
+                );
+                let legacy = tvm_abi::Contract::load(
+                    include_str!("../tests/fixtures/upgrade/eccUSDCBridge-1.15.0.abi.json")
+                        .as_bytes(),
+                )
+                .unwrap();
+                let decode = |account: &Account| {
+                    legacy
+                        .decode_storage_fields(
+                            tvm_types::SliceData::load_cell(account.get_data().unwrap()).unwrap(),
+                            false,
+                        )
+                        .unwrap()
+                        .into_iter()
+                        .filter(|t| !matches!(t.name.as_str(), "_timestamp" | "_messages"))
+                        .map(|t| format!("{:?}", t))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(
+                    decode(&retained),
+                    decode(&old),
+                    "legacy business state must survive rejection"
+                );
+            },
+            Err(error) => {
+                let exit = error
+                    .data()
+                    .get("exit_code")
+                    .and_then(|v| v.as_i64())
+                    .expect(
+                        "failure must be a genuine TVM compute error, not encoding/transport \
+                         failure",
+                    );
+                assert_ne!(exit, 0, "{error}");
+            },
+        }
     }
 
     #[tokio::test]
@@ -1514,7 +1604,7 @@ mod tests {
         // sold 0.80.1 build with voucher-mediated deposit payouts.
         assert_eq!(
             &hash[..8],
-            "bbcd8581",
+            "e908c6a3",
             "full code hash {hash} — put the first eight hex digits in CHANGELOG"
         );
     }

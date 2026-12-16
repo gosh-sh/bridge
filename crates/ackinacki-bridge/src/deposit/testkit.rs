@@ -1885,7 +1885,7 @@ pub const W_BRIDGE: Address =
 /// The token the bridge of [`World`] takes.
 pub const W_USDC: Address = alloy_primitives::address!("1c7d4b196cb0c7b01d743fbc6116a902379c7238");
 /// The Acki Nacki bridge account of [`World`].
-pub const W_BRIDGE_ACC: [u8; 32] = [0x1a; 32];
+pub const W_BRIDGE_ACC: [u8; 32] = [0x1c; 32];
 /// The light client the Acki Nacki bridge of [`World`] names.
 pub const W_LC: [u8; 32] = [0x20; 32];
 /// The recipient account of [`World`].

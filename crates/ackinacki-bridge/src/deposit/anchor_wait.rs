@@ -601,7 +601,7 @@ mod tests {
             block_hash: b.hash,
             block_number: 100,
             chain_id: 11_155_111,
-            bridge: [0x1a; 32],
+            bridge: [0x1c; 32],
             finalized: finalized_check(),
             light_client: None,
             plan: AnchorPlan::Owner {
@@ -640,7 +640,7 @@ mod tests {
         evm.finalized.set([Some(header(150, 8))]);
         let an = FakeAn::default();
         an.accepted.lock().unwrap().insert(old.hash, 0);
-        an.getter([0x1a; 32], "isPaused", vec![
+        an.getter([0x1c; 32], "isPaused", vec![
             serde_json::json!({"value0": false}),
         ]);
         let cx = WaitCtx {
@@ -648,7 +648,7 @@ mod tests {
             block_hash: old.hash,
             block_number: 100,
             chain_id: 11_155_111,
-            bridge: [0x1a; 32],
+            bridge: [0x1c; 32],
             finalized: finalized_check(),
             light_client: None,
             plan: AnchorPlan::Owner {
@@ -691,7 +691,7 @@ mod tests {
             block_hash: b.hash,
             block_number: 100,
             chain_id: 11_155_111,
-            bridge: [0x1a; 32],
+            bridge: [0x1c; 32],
             finalized: finalized_check(),
             light_client: Some([0x1c; 32]),
             plan: AnchorPlan::LightClient,
@@ -747,7 +747,7 @@ mod tests {
             block_hash: b.hash,
             block_number: 100,
             chain_id: 11_155_111,
-            bridge: [0x1a; 32],
+            bridge: [0x1c; 32],
             finalized: finalized_check(),
             light_client: None,
             plan: AnchorPlan::Owner {
@@ -777,7 +777,7 @@ mod tests {
     };
 
     const TX: B256 = B256::repeat_byte(7);
-    const BRIDGE: [u8; 32] = [0x1a; 32];
+    const BRIDGE: [u8; 32] = [0x1c; 32];
     const VOUCHER: [u8; 32] = [0xee; 32];
     const LC: [u8; 32] = [0x1c; 32];
 

@@ -460,7 +460,7 @@ pass:
 
 The same 5-step Quick Start applies: wallet + config, deploy msig +
 mint (`scripts/deploy_msig_and_mint.sh` works against your own
-deploy too — no changes needed; `mintAndSend` ECC does not add
+deploy too — no changes needed; ECC from the separate legacy Exchange does not add
 bridged inventory, so `initiateWithdrawal` still needs
 `getTotalBridged` headroom from a prior deposit or it is refused
 with 233), treasury check (should be covered from Step L2), dry-run,

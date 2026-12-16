@@ -29,7 +29,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "scripts/deposit-receipt"))
 import vectors  # noqa: E402
 
-BRIDGE = "0:" + "1a" * 32
+BRIDGE = "0:" + "1c" * 32
 SENDER = "0:" + "ab" * 32
 TRANSFER = 50_000_000
 TVL = 10_000_000_000
@@ -97,8 +97,7 @@ class BridgeLimits(unittest.TestCase):
     function testLegacyUpgrade() public {
         tvm.accept();
         TvmCell userCell;
-        TvmCell data = abi.encode(_ownerPubkey, _usdcWallet, _totalMinted, _mintNonce,
-            _mintAccumulatorNonce, _totalMintedBridgeByToken, _totalBurnedBridgeByToken,
+        TvmCell data = abi.encode(_ownerPubkey, _mintNonce, _totalMintedBridgeByToken, _totalBurnedBridgeByToken,
             _depositVoucherCode, userCell, _outstandingByChain, _messages);
         onCodeUpgrade(data);
     }
@@ -116,8 +115,7 @@ class BridgeLimits(unittest.TestCase):
         TvmCell registry = withLocks
             ? abi.encode(_depositVoucherCode, legacy, _bridgeTokenIds, abi.encode(_nacklLockedTo))
             : abi.encode(_depositVoucherCode, legacy, _bridgeTokenIds);
-        TvmCell data = abi.encode(_ownerPubkey, _usdcWallet, _totalMinted, _mintNonce,
-            _mintAccumulatorNonce, _totalMintedBridgeByToken, _totalBurnedBridgeByToken,
+        TvmCell data = abi.encode(_ownerPubkey, _mintNonce, _totalMintedBridgeByToken, _totalBurnedBridgeByToken,
             _depositVoucherCode, registry, _outstandingByChain, _messages);
         onCodeUpgrade(data);
     }
@@ -248,8 +246,7 @@ class BridgeLimits(unittest.TestCase):
     def setUp(self):
         self.tvc = self.root / "case.tvc"
         shutil.copyfile(self.root / "eccBridge.tvc", self.tvc)
-        self.call("constructor", {"pubkey": "0x" + self.keys["public"],
-                                  "usdcWallet": "0:" + "00" * 32})
+        self.call("constructor", {"pubkey": "0x" + self.keys["public"]})
         self.seed(TVL - TRANSFER)
         self.bind(1)
         self.bind(2)
@@ -1206,6 +1203,29 @@ class BridgeLimits(unittest.TestCase):
         valid = self.voucher_call(state, address, "pay", {"tokenId": 3}, ecc={"3": str(TRANSFER)})
         self.assertEqual(valid["exit_code"], 0)
         self.assertEqual(len(valid["messages"]), 1)
+
+    def test_original_exchange_cannot_initialize_the_bridge_voucher(self):
+        deploy = self.finalize()["messages"][0]
+        state = self.root / "wrong-bridge-voucher.tvc"
+        state.write_bytes(base64.b64decode(deploy["state_init"]))
+        args = {"depositId": "0", "contractAddr": "42", "dappId": "0", "chainId": "1",
+                "amount": str(TRANSFER), "anAccount": "43", "evmToken": str(USDC_TOKEN)}
+        result = json.loads(command([
+            DEBUGGER, "run", "-i", str(state), "-a", str(self.voucher_abi), "--json",
+            "--address", deploy["destination"], "--internal",
+            "--message-source", "0:" + "1a" * 32, "--message-value", "2000000000",
+            "-m", "constructor", "-p", json.dumps(args)]))
+        self.assertEqual(result["exit_code"], 207)
+        self.assertEqual(result["messages"], [])
+
+    def test_dedicated_bridge_has_no_exchanger_abi_or_wallet_state(self):
+        abi = json.loads(self.abi.read_text())
+        names = {f["name"] for f in abi["functions"]}
+        self.assertTrue({"finalizeDeposit", "confirmTokenDeposit", "initiateWithdrawal"} <= names)
+        self.assertFalse(names & {"onTransferReceived", "mintAndSend", "mintAndSendAccumulator",
+                                  "triggerTransaction", "getUsdcWallet", "getTotalMinted"})
+        fields = {f["name"] for f in abi["fields"]}
+        self.assertFalse(fields & {"_usdcWallet", "_totalMinted", "_mintAccumulatorNonce"})
 
     def test_voucher_constructor_replay_cannot_send_a_second_confirmation(self):
         deploy = self.finalize()["messages"][0]

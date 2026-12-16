@@ -4,10 +4,22 @@
 > with bridge-audit#163 updates for committee expiry, trusted checkpoint recovery and ancestry
 > provenance. The NACKL/ERC-20 connections and voucher release from PR #189 are retained.
 > Changed light-client and relayer connections cite stable symbols; other references retain
-> the baseline commit's line numbers.
+> the baseline commit's line numbers. BRI-217 AN connections below were rechecked
+> against base `7d3a9958` plus the current split changes; they cite stable functions.
 
-A UML component diagram of the whole bridge as deployed on Arbitrum Sepolia: the contracts on the
+A UML component diagram of the bridge topology for Arbitrum Sepolia: the contracts on the
 three chains, the relayers and the end-user CLI between them, and the interfaces that connect them.
+
+The current candidate uses the dedicated `eccBridge` account `0:1c…1c`
+(32 `1c` bytes), in dapp 0. This is a first deployment boundary, not a claim
+that an existing Arbitrum deployment has been rebound. The original Exchange
+1.0.4 at `0:1a…1a` and its TIP-3 wallet remain unchanged and outside this
+EVM flow. Current defaults are in
+`crates/ackinacki-bridge/config/bridge_config.local` and
+`crates/bridge-relayer-daemon/src/bin/relayer.rs` (`DEFAULT_AN_TOKEN_BRIDGE`);
+the contract binding is `contracts/an/exchange/modifiers/modifiers.sol`
+(`USDC_BRIDGE_ADDRESS`). Existing EVM contracts keep their immutable withdrawal
+identity and require a matching deployment for `1c` proofs.
 
 ![UML component diagram of the bridge](bridge-components.svg)
 
@@ -79,12 +91,12 @@ Paths are relative to the repository root.
 | `AckiNackiBridge` | NACKL (ERC-20) | `burnFrom`, `mint`, `transferOwnership` | `burnFrom`: `contracts/ethereum/src/AckiNackiBridge.sol:1007`, in `deposit`. `mint`: `contracts/ethereum/src/NacklMint.sol:36`, in the library `NacklMint`, from `withdrawByProof` (`AckiNackiBridge.sol:1921`). `transferOwnership`: `NacklMint.sol:47`, from `migrateToken` (`AckiNackiBridge.sol:2247`) |
 | `AckiNackiBridge` | Pool (AAVE V3) | `supply`, `withdraw` | `supply`: `contracts/ethereum/src/AckiNackiBridge.sol:2427`, from `deposit` at `:1017`. `withdraw`: `:2442`, `:2465`, from `withdrawByProof` through `_payFromTreasury` at `:1965`; and from the owner's `withdrawFromAave` (`:2061` → `:2465`), `harvestYield` (`:2128`) and `emergencyWithdrawAll` (`:2073`) |
 | `AckiNackiBridge` | aUSDC (AAVE V3) | `balanceOf` | `contracts/ethereum/src/AckiNackiBridge.sol:2484` |
-| `ArbitrumBlockVerifier` | `eccBridge` | `acceptBlockHashFromL2Verifier` | `contracts/an/exchange/ArbitrumBlockVerifier.sol:136` |
+| `ArbitrumBlockVerifier` | `eccBridge` | `acceptBlockHashFromL2Verifier` | `contracts/an/exchange/ArbitrumBlockVerifier.sol`, `proveBlock` |
 | `EthBeaconLightClient` | `eccBridge` | `acceptBlockHashFromLightClient` | `contracts/an/exchange/EthBeaconLightClient.sol`: `_notifySink` |
-| `DepositVoucher` | `eccBridge` | `confirmTokenDeposit` | `contracts/an/exchange/DepositVoucher.sol:62` |
+| `DepositVoucher` | `eccBridge` | `confirmTokenDeposit` | `contracts/an/exchange/DepositVoucher.sol`, `constructor` |
 | `eccBridge` | `DepositVoucher` | `pay(tokenId)` with ECC | `contracts/an/exchange/eccBridge.sol`, `_confirmTokenDeposit` |
 | `DepositVoucher` | recipient | Plain non-bouncing ECC payout | `contracts/an/exchange/DepositVoucher.sol`, `pay` |
-| `eccBridge` | `DepositVoucher` | `release` | `contracts/an/exchange/eccBridge.sol:1169`, in `confirmTokenDeposit` when `_depositRefusal` (`:830`) refuses the deposit |
+| `eccBridge` | `DepositVoucher` | `release` | `contracts/an/exchange/eccBridge.sol`, `_confirmTokenDeposit` refusal branch after `_depositRefusal` |
 
 `deposit-receipt` also tells which way a deposit can go: an external message (up to 500,000 gas of receipt
 check), the operator's wallet (up to 10,000,000), or none. The CLI sends only the first; `deposit-relayer`
@@ -174,4 +186,5 @@ container layout is in [`docker/README.md`](../docker/README.md).
 
 The unreleased deposit path is `eccBridge -> DepositVoucher -> eccBridge -> DepositVoucher -> recipient`.
 `DepositFinalized` carries the voucher address; the CLI follows its payout before confirming delivery.
-The executable deployment topology is unchanged.
+The executable process topology is unchanged; current account configuration targets
+the dedicated bridge at `1c`, while historical deployments retain their original bindings.

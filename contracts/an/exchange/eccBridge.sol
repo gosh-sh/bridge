@@ -9,53 +9,14 @@ import "./EthBeaconLightClient.sol";
 import "./ArbitrumBlockVerifierDeploy.sol";
 import "./EthTrie.sol";
 import "./EthTrieFast.sol";
-import "../token/interface/ISubscriber.sol";
-
-interface IShellAccumulator {
-    function buyShellFor(address buyer) external;
-}
 
 /// @title eccBridge
-/// @notice The name covers three distinct flows that share storage / owner key
-///         but are otherwise independent:
-///
-///         1. TIP-3 USDC → ECC[3] stripe-mint gateway
-///            `onTransferReceived` (ISubscriber callback) — fires when the
-///            bridge's TIP-3 USDC TokenWallet receives a transfer. Mints
-///            equivalent ECC[3] USDC and forwards to the original depositor.
-///            One-way: TIP-3 → ECC. Counter: `_totalMinted`.
-///
-///         2. Owner-mint admin path
-///            `mintAndSend` / `mintAndSendAccumulator` / `mintAndSendBridged`
-///            — owner-key (pubkey) mints ECC[3] USDC and dispatches to
-///            recipient / Accumulator buyShellFor. Nonce-protected
-///            (`_mintNonce`, `_mintAccumulatorNonce`) against off-chain
-///            replay of signed mint requests. `mintAndSend` and
-///            `mintAndSendAccumulator` increment `_totalMinted` only.
-///            `mintAndSendBridged` matches `confirmDeposit`: it increments
-///            `_totalMintedBridgeByToken[USDC_ECC_ID]`. No deposit ends at it
-///            while the bridge and the network are set up as documented: it
-///            settles a deposit whose confirmation aborted because they were
-///            not (CLI exit 37). Do not use it for ordinary owner mint.
-///
-///         3. Cross-chain bridge — registered ERC-20 / ECC currency pairs
-///            `initiateWithdrawal` (burn ECC + emit `WithdrawalInitiated`) and
-///            `finalizeDeposit` / `confirmDeposit` (prove the deposit receipt
-///            under an accepted block, deploy deterministic `DepositVoucher`
-///            for anti-replay, mint ECC).
-///            The destination chain of a withdrawal is opaque; the SOURCE of a
-///            deposit is the chain whose accepted block holds the receipt and
-///            the contract that emitted the log, gated by the owner-managed
-///            `_trustedL1Bridge` allowlist.
-///            Counters: per-tokenId `_totalMintedBridgeByToken` /
-///            `_totalBurnedBridgeByToken`. `initiateWithdrawal` refuses a
-///            burn that would take burned above minted for that token
-///            (`ERR_BURN_EXCEEDS_BRIDGED`). Owner-mint (`mintAndSend`,
-///            `mintAndSendAccumulator`) and TIP-3 mint do not increment
-///            the bridged counters; `mintAndSendBridged` does.
-///
-///         Deployed at fixed address in zerostate.
-contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
+/// @notice Dedicated EVM bridge at the system address 0:1c...1c.
+///         Proves inbound deposits and pays them through one-shot vouchers;
+///         burns outbound ECC and emits the proof-bound withdrawal event.
+///         TIP-3 conversion and ordinary owner minting belong to the separate
+///         unchanged Exchange at 0:1a...1a. This contract owns no TIP-3 wallet.
+contract eccBridge is eccBridgeModifiers, BridgeReplayProtection {
     string constant version = "1.22.0";
 
     uint32 constant WITHDRAWAL_WINDOW_HOURS = 25;
@@ -75,7 +36,6 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
         uint128 amount;
     }
 
-    event UsdcMigrated(address from, uint128 value);
     event UsdcMinted(address recipient, uint128 value);
     event WithdrawalInitiated(
         uint256 dstChainId,
@@ -139,18 +99,10 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
 
     uint256 _ownerPubkey;
 
-    // TokenWallet address for TIP-3 USDC bridge (one-way: TIP-3 -> ECC[3])
-    address _usdcWallet;
-
-    // Total ECC[3] USDC minted by the stripe (TIP-3) bridge
-    uint128 _totalMinted;
-
-    // Nonces for double-spend protection
+    // Nonce for bridge-specific recovery settlement requests.
     uint64 _mintNonce;
-    uint64 _mintAccumulatorNonce;
 
-    // Cross-chain bridge accounting per tokenId (independent of stripe
-    // `_totalMinted`). `initiateWithdrawal` keeps burned <= minted for that
+    // Cross-chain bridge accounting per tokenId. `initiateWithdrawal` keeps burned <= minted for that
     // token. ECC[3] is fungible, so this is an inventory cap, not a
     // provenance fence: owner/TIP-3 ECC can still consume deposit headroom.
     mapping(uint32 => uint128) _totalMintedBridgeByToken;
@@ -259,82 +211,17 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
     ///       so the only way to populate / rotate `_depositVoucherCode` is a
     ///       full `updateCode` upgrade of eccBridge.
     /// @param pubkey — owner public key for admin operations
-    /// @param usdcWallet — address of the Exchange's TIP-3 USDC TokenWallet (subscriber target)
     constructor(
-        uint256 pubkey,
-        address usdcWallet
+        uint256 pubkey
     ) accept {
         require(pubkey != 0, ERR_ZERO_PUBKEY);
         _ownerPubkey = pubkey;
-        _usdcWallet = usdcWallet;
     }
 
     /// @notice Ensures contract balance stays above MIN_BALANCE by minting vmshell if needed.
     function ensureBalance() private pure {
         if (address(this).balance >= MIN_BALANCE) { return; }
         gosh.mintshellq(MIN_BALANCE);
-    }
-
-    // ========================================================
-    // TIP-3 USDC -> ECC[3] bridge (ISubscriber callback)
-    // ========================================================
-
-    /// @notice ISubscriber callback invoked by the bridge's TIP-3 USDC TokenWallet
-    ///         when it receives a TIP-3 transfer. Mints equivalent ECC[3] USDC and sends
-    ///         it to the original depositor. Only callable by _usdcWallet.
-    /// @param from — address of the original depositor (wallet owner who sent TIP-3 USDC)
-    /// @param value — amount of TIP-3 USDC received (in micro-USDC, 6 decimals)
-    function onTransferReceived(
-        address from,
-        address /*to*/,
-        uint128 value,
-        uint128 /*balance*/
-    ) external override {
-        require(msg.sender == _usdcWallet, ERR_INVALID_SENDER);
-        tvm.accept();
-        ensureBalance();
-
-        // TIP-3 USDC deposited -> mint ECC[3] and send to depositor
-        require(value <= uint128(type(uint64).max), ERR_OVERFLOW);
-        gosh.mintecc(uint64(value), USDC_ECC_ID);
-        _totalMinted += value;
-
-        mapping(uint32 => varuint32) ecc;
-        ecc[USDC_ECC_ID] = varuint32(value);
-        from.transfer({value: 1 vmshell, bounce: false, flag: 1, currencies: ecc});
-
-        address addrExtern = address.makeAddrExtern(UsdcMigratedEmit, bitCntAddress);
-        emit UsdcMigrated{dest: addrExtern}(from, value);
-    }
-
-    // ========================================================
-    // Mint ECC[3] USDC and send to recipient (owner only)
-    // ========================================================
-
-    /// @notice Mints ECC[3] USDC and sends it to the specified recipient address.
-    ///         Only callable by the owner (by public key). Increments
-    ///         `_totalMinted` only — not bridged inventory. To settle a
-    ///         deposit whose confirmation aborted (CLI exit 37) use
-    ///         `mintAndSendBridged` instead, or the USDC already in the
-    ///         Ethereum treasury never becomes withdrawable headroom.
-    /// @param recipient — address to receive the minted ECC[3] USDC
-    /// @param value — amount of ECC[3] USDC to mint and send (in micro-USDC)
-    function mintAndSend(address recipient, uint128 value, uint64 nonce) public onlyOwnerPubkey(_ownerPubkey) accept saveMsg {
-        ensureBalance();
-        require(nonce == _mintNonce + 1, ERR_INVALID_NONCE);
-        require(value > 0, ERR_ZERO_AMOUNT);
-        require(value <= uint128(type(uint64).max), ERR_OVERFLOW);
-        _mintNonce = nonce;
-
-        gosh.mintecc(uint64(value), USDC_ECC_ID);
-        _totalMinted += value;
-
-        mapping(uint32 => varuint32) ecc;
-        ecc[USDC_ECC_ID] = varuint32(value);
-        recipient.transfer({value: 1 vmshell, bounce: false, flag: 1, currencies: ecc});
-
-        address addrExtern = address.makeAddrExtern(UsdcMintedEmit, bitCntAddress);
-        emit UsdcMinted{dest: addrExtern}(recipient, value);
     }
 
     // ========================================================
@@ -349,10 +236,10 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
     ///         network is misconfigured (`contracts/an/README.md`, *An aborted
     ///         confirmation*, CLI exit 37). Then the deposit voucher is spent so
     ///         `finalizeDeposit` cannot mint again, Ethereum already holds
-    ///         the USDC, and ordinary `mintAndSend` would leave
+    ///         the USDC, and ordinary Exchange minting would leave
     ///         `getTotalBridged` short — last withdrawers then hit 233.
     ///         Once the cause is fixed, this call settles that deposit.
-    ///         Shares `_mintNonce` with `mintAndSend`. The call is not bound
+    ///         Shares `_mintNonce` with token recovery settlement. The call is not bound
     ///         to a deposit id: paying twice, or typing the wrong `value`,
     ///         still credits bridged inventory the Ethereum treasury does
     ///         not hold, and last withdrawers then lose the difference.
@@ -360,7 +247,7 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
     ///         Do not use it for ordinary owner mint.
     /// @param recipient — address to receive the minted ECC[3] USDC
     /// @param value — amount of ECC[3] USDC to mint and send (in micro-USDC)
-    /// @param nonce — next `_mintNonce` (shared with `mintAndSend`)
+    /// @param nonce — next bridge recovery `_mintNonce`
     /// @param chainId — EIP-155 source chain whose aborted deposit is being paid
     function mintAndSendBridged(address recipient, uint128 value, uint64 nonce, uint256 chainId) public onlyOwnerPubkey(_ownerPubkey) accept saveMsg {
         ensureBalance();
@@ -402,35 +289,6 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
         recipient.transfer({value: 1 vmshell, bounce: false, flag: 1, currencies: ecc});
     }
 
-    // ========================================================
-    // Mint USDC and send to Accumulator for a buyer
-    // ========================================================
-
-    /// @notice Mints ECC[3] USDC and sends it to the Accumulator's buyShellFor,
-    ///         which will process the purchase and send ECC[2] Shell to the buyer.
-    /// @param buyer — address to receive Shell from the Accumulator
-    /// @param value — amount of ECC[3] USDC to mint (in micro-USDC)
-    function mintAndSendAccumulator(address buyer, uint128 value, uint64 nonce) public onlyOwnerPubkey(_ownerPubkey) accept saveMsg {
-        ensureBalance();
-        require(nonce == _mintAccumulatorNonce + 1, ERR_INVALID_NONCE);
-        require(value > 0, ERR_ZERO_AMOUNT);
-        require(value % USDC_DECIMALS_FACTOR == 0, ERR_NOT_WHOLE_USDC);
-        require(value <= uint128(type(uint64).max), ERR_OVERFLOW);
-        _mintAccumulatorNonce = nonce;
-
-        gosh.mintecc(uint64(value), USDC_ECC_ID);
-        _totalMinted += value;
-
-        mapping(uint32 => varuint32) ecc;
-        ecc[USDC_ECC_ID] = varuint32(value);
-        IShellAccumulator(ACCUMULATOR_ADDRESS).buyShellFor{value: 1 vmshell, bounce: false, flag: 1, currencies: ecc}(buyer);
-
-        address addrExtern = address.makeAddrExtern(UsdcMintedEmit, bitCntAddress);
-        emit UsdcMinted{dest: addrExtern}(buyer, value);
-    }
-
-    // ========================================================
-    // Cross-chain bridge — outbound (AN -> EVM): burn ECC, emit proof-source event
     // ========================================================
 
     /// @notice Burns the ECC currency attached to this message (NACKL is locked instead) and emits an event
@@ -910,7 +768,7 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
     ///         own: the withdrawal is refused with `ERR_BURN_EXCEEDS_BRIDGED`
     ///         instead. It recovers a deployment that carried its inventory
     ///         across an upgrade but not its per-chain counter. It is no new
-    ///         authority: `mintAndSend` has no ceiling at all, and a call that
+    ///         authority: bridge recovery minting has no ceiling at all, and a call that
     ///         writes a counter without minting is weaker than one that mints.
     ///         See `contracts/an/README.md`, *Restoring a chain's outstanding
     ///         amount*.
@@ -1222,15 +1080,6 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
         _ownerPubkey = pubkey;
     }
 
-    /// @notice Sends a plain transfer to the given address from the bridge.
-    ///         Used to trigger Transaction contracts deployed by the bridge's USDC wallet
-    ///         (e.g. SET_SUBSCRIBER_TYPE). Only callable by the owner.
-    /// @param txAddr — address of the Transaction contract to trigger
-    function triggerTransaction(address txAddr) public onlyOwnerPubkey(_ownerPubkey) accept saveMsg {
-        ensureBalance();
-        txAddr.transfer({value: 1 vmshell, bounce: true, flag: 1});
-    }
-
     // ========================================================
     // On-chain code upgrade (owner only)
     // ========================================================
@@ -1249,7 +1098,7 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
             _bridgeTokens, _bridgeTokenIds,
             abi.encode(_nacklLockedTo, REGISTRY_FORMAT, _withdrawalWindow));
         TvmCell migrationCell = abi.encode(
-            _ownerPubkey, _usdcWallet, _totalMinted, _mintNonce, _mintAccumulatorNonce,
+            _ownerPubkey, _mintNonce,
             _totalMintedBridgeByToken, _totalBurnedBridgeByToken, _depositVoucherCode,
             registryState, _outstandingByChain, _messages
         );
@@ -1263,10 +1112,7 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
     ///         from the provided cell. Called by UpdateZeroContract (zerostate) and updateCode().
     /// @param cell — ABI-encoded tuple:
     ///                 (uint256 pubkey,
-    ///                  address usdcWallet,
-    ///                  uint128 totalMinted,
     ///                  uint64  mintNonce,
-    ///                  uint64  mintAccumulatorNonce,
     ///                  mapping(uint32 => uint128) totalMintedBridgeByToken,
     ///                  mapping(uint32 => uint128) totalBurnedBridgeByToken,
     ///                  TvmCell depositVoucherCode,
@@ -1289,32 +1135,26 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
     ///         `_trustedL1Bridge` is deliberately absent from the tuple. After
     ///         an upgrade the allowlist starts empty (deposits fail closed)
     ///         until the owner re-seeds it via `setTrustedL1Bridge`.
-    ///         This format requires a fresh 1.13.0 deployment; it does not
-    ///         decode the previous nine-field upgrade tuple.
+    ///         This dedicated-bridge format requires first deployment at 1c.
+    ///         It does not decode Exchange or combined-bridge upgrade tuples.
     function onCodeUpgrade(TvmCell cell) private {
         tvm.accept();
         tvm.resetStorage();
         (uint256 pubkey,
-         address usdcWallet,
-         uint128 totalMinted,
          uint64  mintNonce,
-         uint64  mintAccumulatorNonce,
          mapping(uint32 => uint128) totalMintedBridgeByToken,
          mapping(uint32 => uint128) totalBurnedBridgeByToken,
          TvmCell depositVoucherCode,
          TvmCell userCell,
          mapping(uint256 => uint128) outstandingByChain,
          mapping(uint32 => mapping(uint256 => bool)) messages)
-            = abi.decode(cell, (uint256, address, uint128, uint64, uint64,
+            = abi.decode(cell, (uint256, uint64,
                                 mapping(uint32 => uint128), mapping(uint32 => uint128),
                                 TvmCell, TvmCell, mapping(uint256 => uint128),
                                 mapping(uint32 => mapping(uint256 => bool))));
         require(pubkey != 0, ERR_ZERO_PUBKEY);
         _ownerPubkey = pubkey;
-        _usdcWallet = usdcWallet;
-        _totalMinted = totalMinted;
         _mintNonce = mintNonce;
-        _mintAccumulatorNonce = mintAccumulatorNonce;
         _totalBurnedBridgeByToken = totalBurnedBridgeByToken;
         _totalMintedBridgeByToken = totalMintedBridgeByToken;
         _outstandingByChain = outstandingByChain;
@@ -1364,22 +1204,9 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
     // Getters
     // ========================================================
 
-    /// @notice Returns the TIP-3 USDC TokenWallet address used for the bridge.
-    function getUsdcWallet() external view returns (address) {
-        return _usdcWallet;
-    }
-
     /// @notice Returns the owner public key.
     function getOwnerPubkey() external view returns (uint256) {
         return _ownerPubkey;
-    }
-
-    /// @notice Returns ECC[3] counted by `mintAndSend`, `mintAndSendAccumulator`,
-    ///         and the migration path. `confirmDeposit` and `mintAndSendBridged`
-    ///         mint ECC[3] without incrementing this; bridged inventory is
-    ///         `getTotalBridged`.
-    function getTotalMinted() external view returns (uint128) {
-        return _totalMinted;
     }
 
     /// @notice Returns total ECC minted/burned via the cross-chain bridge path
@@ -1407,8 +1234,8 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
     }
 
     /// @notice Returns current nonces for double-spend protection.
-    function getNonces() external view returns (uint64 mintNonce, uint64 mintAccumulatorNonce) {
-        return (_mintNonce, _mintAccumulatorNonce);
+    function getNonces() external view returns (uint64 mintNonce) {
+        return _mintNonce;
     }
 
     /// @notice Returns contract version and name.

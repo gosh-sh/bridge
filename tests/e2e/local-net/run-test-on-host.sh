@@ -98,7 +98,7 @@ PY_DIR=$DIR/crates/bridge-prover-libraries/python
 # nothing for any account. When that node is node0 the test would fail at its first query,
 # so wait here, printing the node containers' state along the way; the other nodes' APIs are
 # not an alternative (they want the token nginx0 adds).
-BRIDGE_ACC=0000000000000000000000000000000000000000000000000000000000000000::1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a
+BRIDGE_ACC=0000000000000000000000000000000000000000000000000000000000000000::1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c
 API_WAIT_SECS=${API_WAIT_SECS:-600}
 deadline=$(( $(date +%s) + API_WAIT_SECS )); waited=0
 until timeout 20 tvm-cli -j -u "$ENDPOINT" account "$BRIDGE_ACC" 2>/dev/null | grep -q '"acc_type": "Active"'; do

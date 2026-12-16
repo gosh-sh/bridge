@@ -23,6 +23,8 @@ assigns it when the release is tagged.
 
 ### Breaking Changes
 
+- Deploy the dedicated AN EVM bridge at `0:1c…1c` with constructor `(pubkey)` and new settlement-only ABI/upgrade layout; update client and EVM proof bindings. Keep Exchange 1.0.4 at `0:1a…1a` and its TIP-3 wallet unchanged. Regenerate voucher identity pins for the new release pair.
+
 - AN deposits now pay through `DepositVoucher.pay(uint32 tokenId)` in four internal messages:
   bridge -> voucher -> bridge -> voucher -> recipient. `DepositFinalized` adds `address voucher`;
   update event consumers and the CLI together. Install the rebuilt bridge and voucher code as a

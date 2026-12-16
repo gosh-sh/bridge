@@ -843,7 +843,7 @@ mod tests {
     use super::*;
     use crate::deposit::{an::*, testkit::*};
 
-    const BRIDGE: [u8; 32] = [0x1a; 32];
+    const BRIDGE: [u8; 32] = [0x1c; 32];
     const VOUCHER: [u8; 32] = [0xee; 32];
     const ACC: [u8; 32] = [0xa3; 32];
 
@@ -1878,7 +1878,7 @@ mod tests {
     #[ignore = "reads shellnet; run by hand"]
     async fn live_shellnet_confirms_its_newest_finalized_deposit() {
         let an = LiveAn::connect("https://shellnet.ackinacki.org/graphql").unwrap();
-        let bridge = [0x1a; 32];
+        let bridge = [0x1c; 32];
         let mut before = None;
         let (event, v) = 'found: loop {
             let page = an.ext_messages(bridge, ExtDir::Out, before).await.unwrap();

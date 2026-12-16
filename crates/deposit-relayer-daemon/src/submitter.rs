@@ -1306,7 +1306,7 @@ mod tests {
             inner: acki_nacki_interface::MockAckiNacki::new(),
             encoded: Mutex::new(Vec::new()),
         });
-        let dapp = "1a".repeat(32);
+        let dapp = "1c".repeat(32);
         let sub = AnInterfaceSubmitter::new(client.clone(), AnSubmitConfig {
             from: format!("{dapp}::{}", "ff".repeat(32)),
             token_bridge: format!("{dapp}::{dapp}"),
@@ -1341,7 +1341,7 @@ mod tests {
             })
             .unwrap(),
         );
-        let dapp = "1a".repeat(32);
+        let dapp = "1c".repeat(32);
         let sub = AnInterfaceSubmitter::new(client.clone(), AnSubmitConfig {
             from: format!("{dapp}::{}", "ff".repeat(32)),
             token_bridge: format!("{dapp}::{dapp}"),
@@ -1401,7 +1401,7 @@ mod tests {
     /// with `voucher` and, when that succeeds, whose `confirmDeposit` ends
     /// with `confirm` (`None` = not executed yet).
     const VOUCHER: &str = "0:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    const BRIDGE_AT: &str = "0:1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a";
+    const BRIDGE_AT: &str = "0:1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c";
     const RECIPIENT: &str = "0:4343434343434343434343434343434343434343434343434343434343434343";
     const EARLIER_DEPLOY: TxHash = [0x33; 32];
     const EARLIER_CONFIRM: TxHash = [0x44; 32];
@@ -1556,7 +1556,7 @@ mod tests {
             )]);
             mock.set_children(VOUCHER_TX, vec![child(BRIDGE_AT, Some((CONFIRM_TX, 0)))]);
             callback_emits(&mock, CONFIRM_TX, &events);
-            let dapp = "1a".repeat(32);
+            let dapp = "1c".repeat(32);
             let sub = AnInterfaceSubmitter::new(Arc::new(NoEventsClient(mock)), AnSubmitConfig {
                 from: format!("{dapp}::{}", "ff".repeat(32)),
                 token_bridge: format!("{dapp}::{dapp}"),
@@ -1904,7 +1904,7 @@ mod tests {
         client: Arc<acki_nacki_interface::MockAckiNacki>,
         with_code: bool,
     ) -> AnInterfaceSubmitter<acki_nacki_interface::MockAckiNacki> {
-        let dapp = "1a".repeat(32);
+        let dapp = "1c".repeat(32);
         let sub = AnInterfaceSubmitter::new(client, AnSubmitConfig {
             from: format!("{dapp}::{}", "ff".repeat(32)),
             token_bridge: format!("{dapp}::{dapp}"),
@@ -1923,7 +1923,7 @@ mod tests {
     async fn a_pending_submit_whose_voucher_was_paid_reads_as_already_finalized() {
         use acki_nacki_interface::{AccountInfo, MockAckiNacki};
 
-        let voucher = "aec6c94fdfb10681083f6f52ba9cece82ecd775d0b69bd4de1a32cfae53c7e63";
+        let voucher = "4b29cd10d70e244399a50da9e4e64a9c1c30a96fdc45c122d689d01c4677e642";
         let ev = payout_deposit();
         let client = Arc::new(MockAckiNacki::new());
         client.set_children(MockAckiNacki::CALL_TX_HASH, vec![]);
@@ -2037,7 +2037,7 @@ mod tests {
             "no payout and no event"
         );
         client.push_ext_out(
-            &"1a".repeat(32),
+            &"1c".repeat(32),
             DEPOSIT_FINALIZED_DST,
             PAYOUT_DEPOSIT_FINALIZED,
         );
@@ -2059,7 +2059,7 @@ mod tests {
     async fn voucher_precheck_reads_the_voucher_account() {
         use acki_nacki_interface::{AccountInfo, MockAckiNacki};
 
-        let voucher = "aec6c94fdfb10681083f6f52ba9cece82ecd775d0b69bd4de1a32cfae53c7e63";
+        let voucher = "4b29cd10d70e244399a50da9e4e64a9c1c30a96fdc45c122d689d01c4677e642";
         let ev = payout_deposit();
         let client = Arc::new(MockAckiNacki::new());
         let sub = voucher_submitter(client.clone(), true);

@@ -15,8 +15,7 @@ The TVM side of the bridge, deployed on Acki Nacki. These are the contracts in
   until deposits bring minted up to burned; a fresh zerostate starts both
   counters at 0. The owner can stop `finalizeDeposit` and `initiateWithdrawal`
   with `setPaused(true)`, which makes them throw `ERR_PAUSED` (231) until
-  it is lifted; `confirmDeposit`, owner mint (`mintAndSend`,
-  `mintAndSendBridged`, `mintAndSendAccumulator`) and TIP-3 mint keep running.
+  it is lifted; `confirmDeposit` and manual settlement (`mintAndSendBridged`) keep running.
   That switch is independent of `AckiNackiBridge.pause()` on Ethereum and
   of a Circle freeze of USDC — see *Two pause domains* below.
 - `DepositVoucher` — deployed once per finalized deposit at an address derived
@@ -48,7 +47,7 @@ The unreleased payout path uses four internal messages:
 4. The voucher forwards that exact ECC amount to its stored recipient without bounce.
 
 The final payment originates from the voucher, which has no authority over the bridge's
-TIP-3 wallet. TIP-3 exchange notifications and owner-authorized wallet operations are unchanged.
+TIP-3 wallet. Those operations remain on the unchanged original Exchange at `1a`.
 Only the bridge can call `pay`; a voucher pays once and cannot be released after payment.
 A refused confirmation still calls `release` before payment and can be retried.
 `DepositFinalized` includes the voucher address. It reports bridge confirmation and funding;
@@ -63,7 +62,8 @@ before funding; the voucher does not need mint authority.
 This change replaces voucher code and storage, even though release version assignment is
 pending. Rebuild and install both contracts together; do not keep the old voucher code with the
 new bridge. Apply the source cutover in *Upgrading the bridge* below. The first EVM launch has no
-old EVM deposits; an existing Exchange deployment still needs its separate migration payload.
+old EVM deposits. Install the dedicated bridge at `1c`; do not upgrade the existing
+Exchange at `1a` into this bridge.
 
 `finalizeDeposit(chainId, header, txIndex, receiptProof, logIndex)` is
 permissionless — the receipt is the authorization. It hashes the RLP block
@@ -250,12 +250,13 @@ The owner key can still replace the code with `updateCode`, and the bridge is a 
 that may mint ECC: only the node refusing `MintToken` and `BurnToken` with id 1 from this address
 takes that away.
 
-For an upgrade from 1.15.0, build `userCell` with
-`BridgeZerostateData.getTokenUpgradeData(newVoucherCode)` and pass it to the old `updateCode`.
-Register USDC for every source chain afterward and restore trusted bridge, EVM bridge (`setEvmBridge`) and
-anchor configuration before opening deposits and withdrawals. Newer `updateCode` calls preserve the token registry and outstanding balances.
-Voucher-code rotation still requires the source cutover described under *Upgrading the bridge*;
-there is no automatic block-number cutoff.
+Historical 1.15.0 bridge upgrades used `getTokenUpgradeData` and an older outer
+storage tuple. That procedure does not initialize the current eight-field
+layout and is not supported as a direct upgrade to this build. The mainnet
+first deployment uses a fresh dedicated account, as described below. Register
+USDC for each source and configure trusted bridges, EVM bridges and anchors
+before opening deposits. Voucher rotation on any already active network still
+requires source cutover; there is no automatic block-number cutoff.
 
 ## Arbitrum blocks
 
@@ -527,7 +528,7 @@ code. So, before paying the deposit by hand, in this order:
    was lost, or one another operator made from the same exit 37 report. Keep
    one record for everybody who holds the owner key, keyed by the deposit's
    `(chainId, contractAddr, depositId)`, write the nonce into it before the
-   call is sent and the transaction after it — `mintNonce`, the first value `getNonces()` returns, is the
+   call is sent and the transaction after it — `mintNonce`, the only field `getNonces()` returns, is the
    last one used, and the call takes the next. A nonce stands in the record for one deposit only. Two operators
    paying two deposits would otherwise both take the next nonce, and where
    the recipient, the amount and the chain are the same the two calls are
@@ -604,24 +605,13 @@ under the owner key, at most `2^127 - 1` (214 above that): a deposit is added
 to the counter after its voucher is spent, and the bound keeps that addition
 from overflowing. One deposit is below `2^64`, so every sum deposits can make
 fits under the bound, and no reachable number of deposits fills the room above it. It
-exists because that counter can legitimately be empty
-while the principal is still locked on L1. `onCodeUpgrade` does carry the field
-— `updateCode` hands it over as the tenth of eleven, and
-`test_upgrade_preserves_both_networks` covers it — but only between builds that
-both have it. 1.12.0 had nine fields and no such field to hand over.
-
-A 1.12.0 bridge therefore cannot reach this build in one `updateCode`:
-`onCodeUpgrade` decodes the eleven-field tuple only, and a direct attempt
-throws on the cell. It throws safely — `updateCode` commits before swapping the
-code, so the account keeps 1.12.0 and its state — but it does not arrive.
-Crossing that gap needs an intermediate build that decodes the old nine fields
-and hands over eleven, leaving the two new ones empty; the deployment procedure
-below is the supported alternative. A bridge that crossed it that way, or any
-bridge whose counter was never credited, holds a zero outstanding amount while
-its principal is still locked on L1, and refuses every withdrawal to that chain
-with 236. Nothing else repairs that: `mintAndSendBridged` raises the counter but
-mints as it goes, so repairing with it widens the gap between the copies on AN
-and the principal actually held on L1.
+exists because that counter can legitimately be empty while principal is locked on L1.
+The current eight-field upgrade tuple carries outstanding amounts as its seventh
+field. It does not decode historical nine- or eleven-field bridge layouts.
+Those deployed layouts require an explicitly reviewed migration; they are not
+initialization data for this first dedicated deployment at `1c`.
+A zero outstanding amount refuses withdrawals with 236. Do not repair a missing
+counter using `mintAndSendBridged`: that also mints ECC and changes inventory.
 
 What it does not do:
 
@@ -630,9 +620,9 @@ What it does not do:
   the withdrawal is refused with 233 however high the counter is set. Moving a
   chain's users onto a freshly deployed bridge needs the inventory migrated as
   well, alongside custody and the consumed withdrawal nullifiers.
-- It does not touch `_totalMinted` or the bridged counters, and `mintAndSend`
-  still does not credit the bridged counters. Owner-minted USDC is not
-  withdrawable inventory, by design: nothing is locked on L1 behind it.
+- It does not change the bridged minted or burned counters. The dedicated
+  bridge has no ordinary `mintAndSend` API or `_totalMinted` field. ECC minted
+  by the separate legacy Exchange does not add dedicated-bridge inventory.
 
 **The figure to write is not L1's balance.** Rearranging the identity above,
 
@@ -661,21 +651,19 @@ operating procedure.
 The ceiling itself still means what it says. It bounds the amount standing at
 one moment rather than the amount that may pass through over time, but that is
 a property of the accounting, not a budget to spend: the figure to write is
-always the measured L1 principal. And the function grants no authority the
-owner did not already hold — `mintAndSend` has no ceiling at all, only a nonce
-and a `uint64` width guard, so an owner key can already create arbitrary
-ECC[3], and a call that writes a counter without minting is strictly weaker
-than one that mints. The ceiling exists to bound what a bug, a forged proof or a
+always the measured L1 principal. The owner can already mint through manual settlement
+`mintAndSendBridged`, subject to its nonce, amount and chain checks.
+The ceiling exists to bound what a bug, a forged proof or a
 compromised L1 contract can extract, and it still does that: every path that is
 not owner-signed stays capped at the daily withdrawal limit and at the
 destination chain's outstanding amount.
 
 ### Deployment
 
-Deploy the 1.13.0 bridge as a fresh pair with empty accounting. Its
-upgrade tuple adds chain balances and external-message hashes; the previous
-1.12.0 tuple cannot initialize it. `BridgeZerostateData` encodes the new tuple.
-Normal upgrades within this format retain balances and unexpired replay hashes.
+Deploy the dedicated bridge at `1c` as a fresh pair with empty accounting.
+`BridgeZerostateData` encodes its eight-field tuple; historical pre-split tuples
+are incompatible. Upgrades within the current format retain chain balances
+and unexpired replay hashes.
 
 `mintAndSendBridged(recipient, value, nonce, chainId)` is the owner's mint for
 a deposit whose confirmation aborted; *An aborted confirmation* above says when
@@ -780,36 +768,35 @@ The first release procedure is:
    with their ABIs and the matching CLI. The voucher must implement `pay`.
    Compare the actual voucher code-cell hash with `EXPECTED_VOUCHER_CODE_HASH`
    in `crates/ackinacki-bridge/src/deposit/identity.rs`.
-2. Prepare the Exchange-to-bridge initialization data for the approved release.
-   Preserve the Exchange owner, USDC wallet, mint totals and nonces. The old
-   Exchange's five-field initialization cell is not the bridge's eleven-field
-   cell; an empty `userCell` is not an Exchange migration recipe. Verify the
-   release payload against `BridgeZerostateData.getBridgeData` and
-   `eccBridge.onCodeUpgrade` before submitting it.
-3. Install the approved bridge and its new voucher code during the mainnet
-   release. The existing Exchange exposes `updateCode(newcode, cell)`: pass
-   the reviewed eleven-field initialization cell from step 2, including the
-   release voucher code. This is different from the bridge's later
-   `updateCode(newcode, userCell)` interface. Its empty `userCell` retains only
-   the stored voucher code cell: it does not preserve the initial-data layout
-   compiled into the new bridge or guarantee unchanged voucher addresses.
-   It is not the first Exchange migration procedure.
-4. Before admitting the first EVM source, read `getDepositVoucherCodeHash()`
-   and verify it against the release artifact. Check the bridge/CLI artifacts,
-   retained exchange state, registry and configuration. Configure and enable
-   the new EVM deposit source only after those checks pass.
+2. Initialize the dedicated EVM bridge at `0:` followed by 32 `1c` bytes.
+   Leave the original `Exchange` 1.0.4 at `0:` followed by 32 `1a` bytes
+   unchanged, including its TIP-3 wallet and exchange operations. This is a
+   first deployment, not an Exchange migration; no old mainnet EVM vouchers exist.
+3. Install the approved bridge and voucher pair on the dedicated account.
+   The constructor takes only `pubkey`. `BridgeZerostateData.getBridgeData`
+   takes `(pubkey, mintNonce, mintedKeys, mintedValues, burnedKeys, burnedValues,
+   depositVoucherCode)`. Verify its payload against `eccBridge.onCodeUpgrade`.
+   The upgrade tuple is `(pubkey, mintNonce, totalMintedBridgeByToken,
+   totalBurnedBridgeByToken, depositVoucherCode, userCell, outstandingByChain, messages)`.
+4. Check `getDepositVoucherCodeHash()` against the compiled release artifact,
+   regenerate deterministic voucher fixtures using an independent TVM oracle,
+   and configure the registry and EVM source before enabling deposits.
+   New EVM deployments and proof account bindings must target `1c`; existing
+   deployments with immutable `1a` bindings do not acquire this binding automatically.
 
-Exchange migration interface (private source reference, not a public URL):
-repository `gosh-sh/acki-nacki`, commit
-`acb67c3575ac790fed45c7da951bb992ae72e40b`, file
-`contracts/exchange/Exchange.sol`, functions `updateCode`/`onCodeUpgrade`.
+The node initialization context is `ctxv2` and has no `usdc_wallet` entry.
+Do not pass the legacy Exchange wallet or its counters into this context.
+The dedicated bridge's manual-settlement `mintNonce` is independent of the
+legacy Exchange's mint nonce 408 and accumulator nonce 118 observed in the
+historical mainnet snapshot. Those are historical readings, not initialization
+values or current deployment defaults. `getNonces()` has no accumulator field.
 
-Source checked at `0e85aedc`: `contracts/an/exchange/DepositVoucher.sol`,
-`constructor`/`pay`; `eccBridge.sol`, `updateCode`/`onCodeUpgrade`; and
-`contracts/an/zerostate/BridgeZerostateData.sol`, `getBridgeData`/
-`getTokenUpgradeData`. That helper creates an empty pre-registry token map; it
-is not a registry-preserving migration for an already active bridge. This document does not claim that migration of the live
-Exchange has been executed or qualified by this PR.
+The dedicated bridge retains manual settlement `mintAndSendBridged` and
+`tokenBridged`; `getNonces()` returns only `mintNonce`. Exchanger APIs
+`onTransferReceived`, `mintAndSend`, `mintAndSendAccumulator`, `triggerTransaction`,
+`getUsdcWallet` and `getTotalMinted` are removed from the dedicated bridge.
+Voucher-mediated payout remains unchanged. Historical snapshots and legacy
+Exchange ABI fixtures retain their original addresses and layouts.
 
 ### Later upgrades and networks with existing EVM deposits
 
@@ -842,7 +829,7 @@ bridge again — read `getDepositLimits(chainId)` for every chain in use, compar
 from the EVM treasury, and write the right one with `setOutstandingByChain`,
 which from 1.21.0 refuses a figure above `2^127 - 1`.
 
-**What `updateCode` keeps.** The owner key, the USDC wallet, the mint counters
+**What `updateCode` keeps.** The owner key, the settlement mint nonce
 and per-token totals, each chain's outstanding amount, the replay-protection
 messages, the voucher code (or the one in `userCell`), the token registry, the
 NACKL locks and the withdrawal windows. Everything else starts empty, and the

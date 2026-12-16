@@ -38,7 +38,7 @@ pub const BRIDGE_ABI: &str = include_str!("../../abi/USDCBridge.abi.json");
 /// `getDepositVoucherCodeHash()` of a bridge this build can compute
 /// voucher addresses for.
 pub const EXPECTED_VOUCHER_CODE_HASH: [u8; 32] =
-    hex!("5ccc3356af371c0e4185236b2f3c1cc70a76cdbb1950d4c32847622203882489");
+    hex!("feea72b3c02af3ab5c78cc924d7aca70f1349acb5c8c0cc37b625715ba37572b");
 
 /// What the bridge keys a deposit by. The dapp id is always zero and is
 /// not stored.

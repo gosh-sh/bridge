@@ -38,7 +38,7 @@ The CLI, relayers and web form take their addresses from configuration.
 
 | | |
 |---|---|
-| `eccBridge` | `0:1a1a…1a1a` |
+| `eccBridge` (new EVM bridge) | `0:1c1c…1c1c` |
 | version | `1.19.0`, code hash `46def3aa…` |
 | Arbitrum block verifier (421614, parent chain Sepolia) | `0:0e0f4d3ce743d49237ff25dc91a58a6f9f1a9515e5bf9da17b1e246da08b1f33` |
 | Sepolia beacon light client | `0:fa76bee8d253174e8412d8f6bc14fd51363014ca806878021c3c6b61483f37f3` |
@@ -219,3 +219,14 @@ recovery — are documented next to the code they describe: the crate READMEs un
 Shellnet / Sepolia. Not audited for mainnet. Known trade-offs and limitations are enumerated in
 [`docs/EVM-contracts-spec.md`](docs/EVM-contracts-spec.md) §15 — read that section before making any
 claim about the bridge's security properties.
+
+### Dedicated AN bridge deployment
+
+The first mainnet EVM bridge uses `0:` followed by 32 `1c` bytes. Leave the
+original Exchange 1.0.4 at `0:` followed by 32 `1a` bytes and its TIP-3 wallet
+unchanged. No old mainnet EVM vouchers need migration. Use the matching bridge,
+voucher and client release artifacts; current client defaults target `1c`,
+not previously deployed EVM contracts with immutable historical `1a` bindings.
+The bridge constructor is `(pubkey)`; node initialization uses `ctxv2` without
+`usdc_wallet`. See [the first-release procedure](contracts/an/README.md#mainnet-first-release-boundary)
+for the eight-field upgrade layout and independent settlement nonce.

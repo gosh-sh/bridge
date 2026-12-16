@@ -453,7 +453,7 @@ Same as Steps 1–4 of the local-devnet runbook with two adjustments:
 
 **Run**
 
-The orchestrator is a single script driven by `MODE` (`local` (default) | `shellnet`); MODE selects per-network defaults (`NETWORK`, `GRAPHQL_URL`, `WORK_DIR`, USDC-bridge owner key path, timeouts, GQL User-Agent).
+The orchestrator is a single script driven by `MODE` (`local` (default) | `shellnet`); MODE selects per-network defaults (`NETWORK`, `GRAPHQL_URL`, `WORK_DIR`, timeouts, GQL User-Agent).
 
 **Local devnet** (default):
 ```bash
@@ -467,13 +467,14 @@ python3 python/generate_withdrawals_with_live_event_proving.py
 
 ```bash
 MODE=shellnet \
+USDC_BRIDGE_KEY_PATH=/private/path/to/bridge-owner.keys.json \
 BRIDGE_GQL_ENDPOINT="https://shellnet.ackinacki.org/graphql" \
     python3 python/generate_withdrawals_with_live_event_proving.py
 ```
 
-`MODE=shellnet` defaults: `NETWORK=shellnet.ackinacki.org`, `GRAPHQL_URL=https://shellnet.ackinacki.org/graphql`, `WORK_DIR=<repo>/work-shellnet`, test fixture key from `python/contracts/USDCBridge.shellnet.keys.json` unless `USDC_BRIDGE_KEY_PATH` is set, custom GQL User-Agent (the shellnet reverse proxy rejects default `urllib`), longer timeouts. Override any of `NETWORK` / `GRAPHQL_URL` / `WORK_DIR` / `CLI_NAME` / `PROVER_DIR` to deviate.
+`MODE=shellnet` defaults: `NETWORK=shellnet.ackinacki.org`, `GRAPHQL_URL=https://shellnet.ackinacki.org/graphql`, `WORK_DIR=<repo>/work-shellnet`, custom GQL User-Agent (the shellnet reverse proxy rejects default `urllib`), longer timeouts. Override any of `NETWORK` / `GRAPHQL_URL` / `WORK_DIR` / `CLI_NAME` / `PROVER_DIR` to deviate.
 
-Wall-clock on a fresh start against shellnet: **~10 min** end-to-end (daemon bootstrap + first bundle ~5 min, event capture + verifier catch-up to next bundle ~4 min, Circuit 4 prove ~3 min). The orchestrator deploys a fresh multisig funded by `GiverV3` (canonical 10 NACKL + 100T ECC[2]), mints ECC[3] (USDC) via `USDCBridge.mintAndSend` signed by the bundled bridge-owner key, fires `TokenBridge.initiateWithdrawal`, and chains the three event binaries once the verifier has crossed the event's anchor. `mintAndSend` does not add bridged inventory: finalize a deposit that covers `WITHDRAWAL_AMOUNT` first (`getTotalBridged(3)` minted − burned), or the driver refuses before the burn. It sends with bounce, so a 233 revert returns the ECC.
+Wall-clock on a fresh start against shellnet: **~10 min** end-to-end (daemon bootstrap + first bundle ~5 min, event capture + verifier catch-up to next bundle ~4 min, Circuit 4 prove ~3 min). The orchestrator deploys a fresh multisig funded by `GiverV3` (canonical 10 NACKL + 100T ECC[2]), mints ECC[3] (USDC) via `USDCBridge.mintAndSend` signed on the owner's machine with the key at `USDC_BRIDGE_KEY_PATH`, fires `TokenBridge.initiateWithdrawal`, and chains the three event binaries once the verifier has crossed the event's anchor. `mintAndSend` does not add bridged inventory: finalize a deposit that covers `WITHDRAWAL_AMOUNT` first (`getTotalBridged(3)` minted − burned), or the driver refuses before the burn. It sends with bounce, so a 233 revert returns the ECC.
 
 Phases printed are identical to Step 5 of the local-devnet runbook; exit code 0 only if the daemon's `result.json` shows `verified && anchor_matched && proof_valid`.
 
@@ -484,15 +485,16 @@ Phases printed are identical to Step 5 of the local-devnet runbook; exit code 0 
 - Verifier never reaches the event's anchor seq_no — almost always means the seed sits far behind chain head. Wipe + restart (`stop-bridge-test.sh` → `run-bridge-test.sh`) so auto-seed re-anchors at the next `W·P` boundary past current head.
 - `BRIDGE_BOOTSTRAP_SEQNO=<n> must be > 0 and divisible by W*P=<bundle_size>` — explicit seeds must be `W·P`-aligned; drop the override or pick a valid boundary (`echo $((N - N % 1024))` at the current `P=8`). The daemon prints the live `bundle_size`, so trust that number over any written here.
 
-### Shellnet key-refresh checklist (run this after every shellnet redeploy)
+### Check the shellnet owner after each redeploy
 
 The repository tracks `python/contracts/USDCBridge.keys.json` and
-`python/contracts/USDCBridge.shellnet.keys.json` as public test fixtures.
+`python/contracts/USDCBridge.shellnet.keys.json` as public fixtures for local networks only.
 If either public key matches `eccBridge.getOwnerPubkey()` on a shared deployment,
 [rotate that owner key](../../docker/README.md#moving-owner-keys-off-existing-hosts).
 
 Run the owner-signed test mint on the owner's machine. Set `USDC_BRIDGE_KEY_PATH`
-to a private file outside the checkout before running `test_deploy_and_withdraw_only.py`.
+to a private file outside the checkout before running `test_deploy_and_withdraw_only.py`,
+`generate_withdrawals_with_live_event_proving.py` or `test_arbitrum_block_proof.py`.
 A rejected `mintAndSend` with exit code 209 can mean that this key no longer
 matches `getOwnerPubkey()` after redeployment. Verify both public keys there.
 

@@ -36,9 +36,21 @@ GIVER_KEY_PATH   = os.path.join(CONTRACTS_DIR, "GiverV3.keys.json")
 MSIG_ABI         = os.path.join(CONTRACTS_DIR, "UpdateCustodianMultisigWallet.abi.json")
 MSIG_TVC_STEM    = os.path.join(CONTRACTS_DIR, "UpdateCustodianMultisigWallet")
 
-# Shellnet bridge-owner key (only loaded by the shellnet variant; placed here
-# alongside the other bundled key paths for parity).
+# Both tracked key files are public local-network fixtures.
 USDC_BRIDGE_KEYS_SHELLNET = os.path.join(CONTRACTS_DIR, "USDCBridge.shellnet.keys.json")
+
+
+def bridge_key_path(is_shellnet, override):
+    if not is_shellnet:
+        return override or USDC_BRIDGE_KEYS
+    fixtures = {os.path.realpath(path) for path in (USDC_BRIDGE_KEYS, USDC_BRIDGE_KEYS_SHELLNET)}
+    if not override or os.path.realpath(override) in fixtures:
+        raise SystemExit(
+            "On shellnet set USDC_BRIDGE_KEY_PATH to a private key file on the owner's machine. "
+            "The tracked bridge keys are public local-network fixtures."
+        )
+    return override
+
 
 # ── Withdrawal parameters ─────────────────────────────────────────────────────
 WITHDRAWAL_AMOUNT  = 1_000_000
@@ -582,8 +594,7 @@ def validate_usdc_bridge_key(tracer: Tracer, usdc_bridge_key_path: str, *,
 
     if on_chain_pub_hex != local_pub_hex:
         hint = (
-            "set USDC_BRIDGE_KEY_PATH to the keypair the contract was "
-            "deployed with"
+            "set USDC_BRIDGE_KEY_PATH to the current owner key on the owner's machine"
             if overridden
             else "rerun against a fresh local devnet, or unset "
                  "USDC_BRIDGE_KEY_PATH to let the orchestrator auto-sync"

@@ -36,9 +36,12 @@ assigns it when the release is tagged.
 - Shellnet shadow `deploy-contract.sh` now requires `--keys` on the owner's machine.
 - The previous preflight required `daemon-live` to own the EVM bridge. [Transfer and accept ownership](docker/README.md#moving-owner-keys-off-existing-hosts) before replacing `RELAYER_ADDRESS` and `RELAYER_PRIVATE_KEY` with a dedicated funded EOA.
 - All signing commands of the EVM `relayer` and both `preflight.sh` roles reject `owner()` and `pendingOwner()`. Use distinct bundle and withdrawal senders.
-- Relayers recheck ownership when preparing submissions. AN relayers wait for initialized owner keys. Stop the services during key rotation.
+- AN and EVM daemons stop if their sender becomes an owner or pending EVM owner. Stop services during ownership changes.
+- AN relayers refuse to send if the bridge or any registered light client has an unreadable or zero owner key. [Check the deployment](docker/README.md#recover-an-incomplete-light-client-deployment).
+- Shellnet Python bridge tests require `USDC_BRIDGE_KEY_PATH` on the owner's machine. The tracked keys are public local-network fixtures.
 - Set `BUNDLE_SENDER_ADDRESS` to `RELAYER_ADDRESS` for both preflight roles in Compose and on hosts. Install `sender-checks.sh` alongside `preflight.sh` on hosts.
 
+- Deploy `eccBridge` 1.23.0 (code hash `63da491c…`) for new bridges. `deployLightClient` rejects a zero owner key (232) and chains other than mainnet, Sepolia and Hoodi (227). Use the parent chain ID for L2s.
 - `eccBridge` 1.22.0 (code hash `2715643a…`) trusts an EVM bridge address under one chain only:
   `setTrustedL1Bridge(chainId, l1Bridge, true)` exits with 228 while `l1Bridge` is trusted under
   another `chainId`. Deploy EVM bridges on different chains at different addresses, trust each
@@ -65,7 +68,7 @@ assigns it when the release is tagged.
   `finalize` block of `<state-dir>/<op-id>.json`; an older CLI drops them, and with them the limit on its sends:
   do not resume an operation in `Finalizing` with one.
 - `ackinacki-bridge` needs `eccBridge` 1.20.0 (the receipt check of 1.21.0, without its `setOutstandingByChain`
-  bound), 1.21.0 or 1.22.0 (`MIN_BRIDGE_VERSION` 1.20.0, `NEWEST_KNOWN_BRIDGE_VERSION` 1.22.0):
+  bound), 1.21.0, 1.22.0 or 1.23.0 (`MIN_BRIDGE_VERSION` 1.20.0, `NEWEST_KNOWN_BRIDGE_VERSION` 1.23.0):
   deposit and `withdraw` preflight refuse an older bridge, shellnet's 1.19.0 included, whose receipt check
   costs other gas than the CLI estimates. Upgrade the AN bridge before the CLI.
 - `deposit-relayer` upgrade: deposits the previous relayer put in `unprovable_deposit_ids` for the 500,000
@@ -81,7 +84,7 @@ assigns it when the release is tagged.
 
 ### New / Improvements
 
-- `bridge-owner`, `eth-lc-relayer` and `deposit-relayer` use `tvm-sdk` `v3.1.2.an`. On nodes that return typed errors, account reads now distinguish a missing account from unavailable state. Update log filters that match the old error messages.
+- `bridge-owner`, `eth-lc-relayer` and `deposit-relayer` use `tvm-sdk` `v3.1.2.an`. On updated nodes account read errors say whether the account is missing or the node lacks its state. Relayers retry both as before. Update log filters that match the old error messages.
 - `eccBridge.finalizeDeposit` takes an external message for a receipt proof estimated at up to 500,000
   gas: 149 ERC-20 transfers of 157 bytes before the `Deposit`, 126 when it sits at the end of a large
   block (the size of the other logs decides, not only their number). A larger one needs a message from
@@ -131,6 +134,8 @@ assigns it when the release is tagged.
 
 ### Fixes
 
+- `eth-lc-relayer daemon` keeps a completed step proof in memory when the sender check fails temporarily and retries it on the next tick.
+- AN calls no longer re-sign expired messages inside the SDK. Daemons recheck ownership before a fresh signature. For a one-off call, check the on-chain result before retrying.
 - `ackinacki-bridge deposit` exit 37, `deposit-relayer`'s `confirmDeposit failed` and its text after a
   failed voucher callback point to `contracts/an/README.md`, *An aborted confirmation*.
 - `deposit-relayer` no longer sends `finalizeDeposit` for ever for a deposit whose recipient is its own

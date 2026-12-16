@@ -24,11 +24,9 @@ fresh network has none: `local` mode sets one for `DST_CHAIN_ID` with
 Modes (env `MODE`, default `local`):
   local     - local devnet cluster, keys auto-materialized from
               `$ACKI_NACKI_ROOT/config/`
-  shellnet  - live https://shellnet.ackinacki.org, no local config
-              auto-refresh. Assumes `python/contracts/USDCBridge.shellnet.keys.json`
-              has already been refreshed from the partner-posted `config-*/`
-              directory after any shellnet redeploy (see TECHNICAL_README
-              §"Shellnet key-refresh checklist").
+  shellnet  - run on the owner's machine with USDC_BRIDGE_KEY_PATH set to
+              the private owner key file. The tracked keys are public fixtures
+              for local networks only.
 
 Env vars: same subset the full orchestrator honors —
   MODE (local|shellnet), PROVER_DIR, NETWORK, GRAPHQL_URL, WORK_DIR,
@@ -46,7 +44,7 @@ os.environ["PATH"] = os.path.join(_HERE, "bin") + os.pathsep + os.environ.get("P
 from helper import common
 from helper import bridge_e2e as be
 from helper.bridge_e2e import (
-    USDC_BRIDGE_ADDRESS, USDC_BRIDGE_KEYS, USDC_BRIDGE_KEYS_SHELLNET,
+    USDC_BRIDGE_ADDRESS, bridge_key_path,
     WITHDRAWAL_AMOUNT, USDC_TOKEN_ID,
     DST_CHAIN_ID, RECIPIENT_HEX,
     materialize_usdc_bridge_key_from_node_config,
@@ -64,7 +62,6 @@ if IS_SHELLNET:
     DEFAULT_NETWORK = "shellnet.ackinacki.org"
     DEFAULT_GRAPHQL = "https://shellnet.ackinacki.org/graphql"
     DEFAULT_WORK    = "work-shellnet"
-    _DEFAULT_USDC_BRIDGE_KEY_PATH = USDC_BRIDGE_KEYS_SHELLNET
     GQL_KWARGS = {"user_agent": "bridge-e2e-orchestrator-shellnet/1.0",
                   "timeout": 30}
     EVENT_INDEXER_TIMEOUT_S = 240
@@ -72,7 +69,6 @@ else:
     DEFAULT_NETWORK = "http://127.0.0.1:80"
     DEFAULT_GRAPHQL = "http://localhost/graphql"
     DEFAULT_WORK    = "work-local"
-    _DEFAULT_USDC_BRIDGE_KEY_PATH = USDC_BRIDGE_KEYS
     GQL_KWARGS = {}
     EVENT_INDEXER_TIMEOUT_S = 180
 
@@ -83,7 +79,7 @@ USDC_BRIDGE_KEY_PATH_OVERRIDE = os.environ.get("USDC_BRIDGE_KEY_PATH")
 # How long the bridge account may take to read as Active after the network
 # is handed over (see the precheck below).
 BRIDGE_READY_TIMEOUT_SECS = float(os.environ.get("BRIDGE_READY_TIMEOUT_SECS", "180"))
-USDC_BRIDGE_KEY_PATH = USDC_BRIDGE_KEY_PATH_OVERRIDE or _DEFAULT_USDC_BRIDGE_KEY_PATH
+USDC_BRIDGE_KEY_PATH = bridge_key_path(IS_SHELLNET, USDC_BRIDGE_KEY_PATH_OVERRIDE)
 
 MSIG_KEY_PATH = os.path.join(WORK_DIR, "msig_withdrawals_e2e.keys.json")
 

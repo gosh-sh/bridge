@@ -27,12 +27,12 @@ Assumed running services (this script does NOT start them):
   script runs; a stuck daemon manifests as a verifier-state or
   daemon-result timeout below.
 
-Env vars (all optional, defaults are MODE-dependent):
+Env vars (defaults depend on MODE):
   MODE                  local | shellnet  (default: local)
   DST_CHAIN_ID          destination EIP-155 id (default: 11155111, Sepolia)
   PROVER_DIR            default: parent of this script
   NETWORK, GRAPHQL_URL, WORK_DIR
-  USDC_BRIDGE_KEY_PATH  override path to the keypair file used to sign
+  USDC_BRIDGE_KEY_PATH  required on shellnet, on the owner's machine. Signs
                         `USDCBridge.mintAndSend`. When unset and MODE=local,
                         the bundled `python/contracts/USDCBridge.keys.json`
                         is auto-overwritten from the sibling
@@ -70,7 +70,7 @@ os.environ["PATH"] = os.path.join(_HERE, "bin") + os.pathsep + os.environ.get("P
 from helper import common
 from helper import bridge_e2e as be
 from helper.bridge_e2e import (
-    USDC_BRIDGE_ADDRESS, USDC_BRIDGE_KEYS, USDC_BRIDGE_KEYS_SHELLNET,
+    USDC_BRIDGE_ADDRESS, bridge_key_path,
     WITHDRAWAL_AMOUNT, USDC_TOKEN_ID,
     DST_CHAIN_ID, RECIPIENT_HEX,
     W, P, MAX_LAYERS,
@@ -89,7 +89,6 @@ if IS_SHELLNET:
     DEFAULT_NETWORK = "shellnet.ackinacki.org"
     DEFAULT_GRAPHQL = "https://shellnet.ackinacki.org/graphql"
     DEFAULT_WORK    = "work-shellnet"
-    _DEFAULT_USDC_BRIDGE_KEY_PATH = USDC_BRIDGE_KEYS_SHELLNET
     GQL_KWARGS = {"user_agent": "bridge-e2e-orchestrator-shellnet/1.0",
                   "timeout": 30}
     EVENT_INDEXER_TIMEOUT_S    = 240
@@ -98,7 +97,6 @@ else:
     DEFAULT_NETWORK = "http://127.0.0.1:80"
     DEFAULT_GRAPHQL = "http://localhost/graphql"
     DEFAULT_WORK    = "work-local"
-    _DEFAULT_USDC_BRIDGE_KEY_PATH = USDC_BRIDGE_KEYS
     GQL_KWARGS = {}
     EVENT_INDEXER_TIMEOUT_S    = 180
     VERIFIER_STATE_TIMEOUT_S   = 1800
@@ -107,7 +105,7 @@ else:
 # fall back to the MODE-picked bundled file and — in local mode — refresh it
 # from the sibling acki-nacki checkout before use.
 USDC_BRIDGE_KEY_PATH_OVERRIDE = os.environ.get("USDC_BRIDGE_KEY_PATH")
-USDC_BRIDGE_KEY_PATH = USDC_BRIDGE_KEY_PATH_OVERRIDE or _DEFAULT_USDC_BRIDGE_KEY_PATH
+USDC_BRIDGE_KEY_PATH = bridge_key_path(IS_SHELLNET, USDC_BRIDGE_KEY_PATH_OVERRIDE)
 
 DAEMON_RESULT_TIMEOUT_S = 600
 RUST_BIN_TIMEOUT_S      = 600

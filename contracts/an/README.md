@@ -1,7 +1,7 @@
 # Acki Nacki contracts
 
 The TVM side of the bridge, deployed on Acki Nacki. These are the contracts in
-`exchange/` — `eccBridge` at version 1.22.0, `DepositVoucher` at 1.6.0,
+`exchange/` — `eccBridge` at version 1.23.0, `DepositVoucher` at 1.6.0,
 `EthBeaconLightClient` at 1.8.1 and `ArbitrumBlockVerifier` at 1.0.0:
 
 - `eccBridge`, which walks receipts with the `EthTrieFast` library (CI checks it against the `EthTrie` reference) — premined into the zerostate. Mints USDC on a proven
@@ -125,6 +125,11 @@ chain on the deposit allowlist keeps the owner writer until it has a verifier. `
 the client of a chain (`addr_none` if none), `isOwnerAnchorsEnabled(chainId)` the
 per-chain writer state, and `getAnchorConfig()` the pair for the chain
 deployed last — with clients on several chains, read the per-chain getters.
+`deployLightClient` rejects a zero owner key (232) and unsupported chains (227)
+before registering a client. Use Ethereum mainnet (1), Sepolia (11155111) or
+Hoodi (560048). For Arbitrum Sepolia deploy the client for Sepolia.
+A successful call queues deployment and initialization separately.
+Check the recorded address and its `getConfig()` before disabling owner anchors.
 The flip disables `setAcceptedBlockHash` for the selected chain; it does not
 revoke the owner's configuration or upgrade authority. There is no direct
 re-enable function in the current code. A bridge `updateCode` resets the

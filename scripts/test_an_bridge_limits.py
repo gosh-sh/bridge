@@ -1176,6 +1176,80 @@ class BridgeLimits(unittest.TestCase):
         self.trust(2, 43)
         self.finalize(logs=[vectors.deposit_log(43, 40, 1, 43, USDC_TOKEN)], log_index=0, expect=222)
 
+    def test_light_client_deployment_requires_a_supported_beacon_chain(self):
+        lc = REPO / "contracts/an/0.81.1_compiled/exchange/EthBeaconLightClient.tvc"
+        code = json.loads(command([DEBUGGER, "state-decode", "-s", str(lc)]))["code"]
+        self.call("setLightClientCode", {"code": code}, signed=True)
+        for chain in (0, 421614, 1, 11155111, 560048):
+            supported = chain in (1, 11155111, 560048)
+            params = {"l1ChainId": str(chain)}
+            args = dict(params, pubkey="0x" + self.keys["public"], bootstrapCommittee="0", bootstrapPeriod="0")
+            result = self.call("deployLightClient", args, signed=True, expect=0 if supported else 227)
+            address = self.call("getLightClient", params)["response"]["value0"]
+            if supported:
+                self.assertTrue(address.startswith("0:"))
+                self.assertEqual([m["destination"] for m in result["messages"]], [address] * 2)
+            else:
+                self.assertFalse(result.get("messages"))
+                self.assertEqual(address, "")
+
+    def test_light_client_retry_after_missing_deploy_or_initialize(self):
+        lc = REPO / "contracts/an/0.81.1_compiled/exchange/EthBeaconLightClient"
+        abi = str(lc.with_suffix(".abi.json"))
+        code = json.loads(command([DEBUGGER, "state-decode", "-s", str(lc.with_suffix(".tvc"))]))["code"]
+        self.call("setLightClientCode", {"code": code}, signed=True)
+        chain = {"l1ChainId": "11155111"}
+        args = dict(chain, pubkey="0x" + self.keys["public"], bootstrapCommittee="42", bootstrapPeriod="2")
+
+        def registered():
+            return self.call("getLightClient", chain)["response"]["value0"]
+
+        def deploy(expire):
+            messages = self.call("deployLightClient", args, signed=True, header={"expire": expire})["messages"]
+            self.assertEqual([m["destination"] for m in messages], [registered()] * 2)
+            return messages
+
+        before = registered()
+        refused = self.call("deployLightClient", dict(args, pubkey="0"), signed=True, expect=232)
+        self.assertFalse(refused.get("messages"))
+        self.assertEqual(registered(), before)
+
+        # Lose both messages, then repeat the call with a fresh signature.
+        expiry = int(time.time()) + 240
+        first = deploy(expiry)
+        address = registered()
+        second = deploy(expiry + 1)
+        self.assertEqual(registered(), address)
+        self.assertEqual(first[0]["state_init"], second[0]["state_init"])
+
+        tvc = self.root / "client.tvc"
+
+        def run(method, message=None, expect=0):
+            params, extra = {}, []
+            if message:
+                decoded = json.loads(command(["tvm-cli", "-j", "decode", "msg", message["boc"], "--abi", abi]))
+                params = decoded["BodyCall"][method]
+                extra = ["--internal", "--message-source", BRIDGE, "--message-value", decoded["Header"]["value"]]
+            result = json.loads(command([DEBUGGER, "run", "-i", str(tvc), "-a", abi, "--json",
+                                         "--address", address, "-m", method, "-p", json.dumps(params)] + extra))
+            self.assertEqual(result["exit_code"], expect, method)
+            return result.get("response")
+
+        for initialized_late in (False, True):
+            tvc.write_bytes(base64.b64decode(second[0]["state_init"]))
+            run("constructor", second[0])
+            self.assertEqual(int(run("getConfig")["ownerPubkey"], 0), 0)
+            # If only initialize was lost, the account already exists. Deliver
+            # the retry's initialize to that state without replacing its code.
+            retry = deploy(expiry + 2) if initialized_late else second
+            self.assertEqual(registered(), address)
+            run("initialize", retry[1])
+            config = run("getConfig")
+            self.assertEqual(int(config["ownerPubkey"], 0), int(args["pubkey"], 0))
+            self.assertEqual(int(config["l1ChainId"], 0), int(chain["l1ChainId"]))
+            self.assertEqual(int(run("getCommitteeState")["currentCommittee"], 0), 42)
+            run("initialize", retry[1], expect=257)
+
     def test_an_l1_bridge_is_trusted_under_one_chain_only(self):
         self.trust(2, 42, expect=228)
         self.assertFalse(self.trusted(2, 42))

@@ -1383,7 +1383,7 @@ mod tests {
         .account;
         assert_eq!(
             getter(boc.clone(), "getVersion", json!({})).await["value0"],
-            "1.22.0"
+            "1.23.0"
         );
         assert_eq!(
             getter(
@@ -1511,11 +1511,11 @@ mod tests {
             .get_code_hash()
             .expect("an Active bridge has a code hash")
             .as_hex_string();
-        // sold 0.80.1 build of eccBridge 1.22.0: 1.21.0 with each trusted L1
-        // bridge address bound to one chain.
+        // sold 0.80.1 build of eccBridge 1.23.0 with the owner and chain checks
+        // in deployLightClient.
         assert_eq!(
             &hash[..8],
-            "2715643a",
+            "63da491c",
             "full code hash {hash} — put the first eight hex digits in CHANGELOG"
         );
     }

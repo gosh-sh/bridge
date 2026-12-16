@@ -31,6 +31,7 @@ fi
 set -a && source L1_config/env && set +a
 source scripts/withdraw_shellnet.sh
 check_shellnet_owner_key
+: "${RPC_URL:?required for payout}" "${BRIDGE_ADDRESS:?required for payout}" "${RELAYER_PRIVATE_KEY:?required for payout}"
 
 # aggregate-proof runs in its own directory, so --snark-dir
 # must be an ABSOLUTE path (a relative "work_dir/..." would resolve against

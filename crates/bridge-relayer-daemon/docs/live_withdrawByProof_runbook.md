@@ -284,9 +284,13 @@ file before invoking the binary. Run the combined launchers only on the owner's
 machine with `USDC_BRIDGE_KEY_PATH` set to the private bridge key. To keep the
 key off the relayer host, run steps 4 and 5 separately.
 
-The launchers check the key before starting `withdraw-e2e`. Exit 78 means the
-Python driver failed during preparation and the launcher stopped the waiting
-relayer. If the driver fails after the burn may have been sent, the launcher
+The launchers check the AN key before starting `withdraw-e2e`. For a live payout,
+`launch_withdraw_e2e_real.sh` requires all three EVM settings below. The relayer
+checks the signer against `owner()` and `pendingOwner()` before it starts waiting
+for a burn and again before payout. The shellnet driver checks `BRIDGE_ADDRESS`
+against `getEvmBridge(DST_CHAIN_ID)` before sending the burn. Exit 78 means the Python driver failed
+during preparation, including inventory, daily limit, destination and payload
+checks, and the launcher stopped the waiting relayer. If the driver fails after the burn may have been sent, the launcher
 prints the PID and leaves the relayer running. Check the withdrawal event
 and the relayer log before sending another burn.
 

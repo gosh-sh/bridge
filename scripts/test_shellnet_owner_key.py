@@ -33,6 +33,7 @@ class ShellnetOwnerKey(unittest.TestCase):
         for level in (1, 2):
             (self.root / f"L{level}_config/env").write_text(f"BRIDGE_ANCHOR_LEVEL={level}\n")
         self.env = dict(PATH=f"{self.root}:{os.environ['PATH']}", BRIDGE_GQL_ENDPOINT="fake",
+                        RPC_URL="fake", BRIDGE_ADDRESS="fake", RELAYER_PRIVATE_KEY="fake",
                         BRIDGE_AGGREGATOR_DIR=".", BRIDGE_VERIFIERS_DIR=".", BRIDGE_PARAMS_DIR=".")
         self.executable("target/release/relayer", """
             test -z "${USDC_BRIDGE_KEY_PATH+x}" || exit 1
@@ -72,6 +73,33 @@ class ShellnetOwnerKey(unittest.TestCase):
                     self.assertIn("USDC_BRIDGE_KEY_PATH", result.stderr)
                     self.assertFalse((self.root / "running").exists())
 
+    def test_published_keys_stay_blocked_when_devnet_replaces_the_fixtures(self):
+        with patch.object(sys, "path", [str(PROVER / "python"), *sys.path]):
+            from helper import bridge_e2e as bridge
+        replaced = self.root / "replacement.json"
+        replaced.write_text(json.dumps({"public": "ab" * 32}))
+        with patch.object(bridge, "USDC_BRIDGE_KEYS", replaced), \
+                patch.object(bridge, "USDC_BRIDGE_KEYS_SHELLNET", replaced):
+            for public in (
+                "6d035eea4793ef1ea3892114b768c6c5fed21f8727610ac9933c876ead9dd256",
+                "3deb27eeaaad4d49e466009c417936fcbfd8f9f969eac3386260edd123a20042",
+            ):
+                copy = self.root / "copied.json"
+                copy.write_text(json.dumps({"public": public.upper(), "secret": "cd" * 32}))
+                with self.assertRaisesRegex(SystemExit, "public local-network fixture"):
+                    bridge.bridge_key_path(True, copy)
+
+    def test_real_launcher_requires_payout_configuration(self):
+        key = self.root / "private.keys.json"
+        key.write_text(json.dumps({"public": "ab" * 32, "secret": "cd" * 32}))
+        self.env["USDC_BRIDGE_KEY_PATH"] = str(key)
+        for field in ("RPC_URL", "BRIDGE_ADDRESS", "RELAYER_PRIVATE_KEY"):
+            with self.subTest(field=field), patch.dict(self.env, {field: ""}):
+                result = self.invoke(self.root / "scripts/launch_withdraw_e2e_real.sh")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(field, result.stderr)
+                self.assertFalse((self.root / "running").exists())
+
     def test_preparation_failure_stops_the_child_and_preserves_exit_code(self):
         key = self.root / "private.keys.json"
         key.write_text(json.dumps({"public": "ab" * 32, "secret": "cd" * 32}))
@@ -104,16 +132,38 @@ class ShellnetOwnerKey(unittest.TestCase):
         with patch.dict(os.environ, MODE="shellnet", USDC_BRIDGE_KEY_PATH=str(key)), \
                 patch.object(sys, "path", list(sys.path)):
             main = runpy.run_path(str(driver))["main"]
+        with patch.dict(os.environ, BRIDGE_READY_TIMEOUT_SECS="invalid"), \
+                self.assertRaises(SystemExit) as failure:
+            main()
+        self.assertEqual(failure.exception.code, 78)
         with patch.dict(main.__globals__, prepare_withdrawal=lambda: sys.exit("key mismatch")), \
                 self.assertRaises(SystemExit) as failure:
             main()
         self.assertEqual(failure.exception.code, 78)
+        bridge = main.__globals__["be"]
         with patch.dict(main.__globals__, prepare_withdrawal=lambda: ("msig", "abi", set()),
                         tracer=unittest.mock.Mock()), \
-                patch.object(main.__globals__["be"], "call_initiate_withdrawal", side_effect=SystemExit(1)), \
-                self.assertRaises(SystemExit) as failure:
-            main()
-        self.assertEqual(failure.exception.code, 1)
+                patch.object(bridge, "require_bridged_headroom") as limits, \
+                patch.dict(os.environ, BRIDGE_ADDRESS="0x" + "aB" * 20), \
+                patch.object(bridge, "require_evm_bridge", return_value=int("ab" * 20, 16)) as destination, \
+                patch.object(bridge, "encode_initiate_withdrawal_body") as encode, \
+                patch.object(bridge.common, "call_contract", side_effect=SystemExit(1)) as send:
+            for check in (limits, destination, encode):
+                check.side_effect = RuntimeError("before send")
+                with self.assertRaises(SystemExit) as failure:
+                    main()
+                self.assertEqual(failure.exception.code, 78)
+                send.assert_not_called()
+                check.side_effect = None
+            with patch.dict(os.environ, BRIDGE_ADDRESS="0x" + "ff" * 20), \
+                    self.assertRaises(SystemExit) as failure:
+                main()
+            self.assertEqual(failure.exception.code, 78)
+            send.assert_not_called()
+            with self.assertRaises(SystemExit) as failure:
+                main()
+            self.assertEqual(failure.exception.code, 1)
+            send.assert_called_once()
 
     def test_only_a_hex_dapp_id_can_reach_the_cli(self):
         with patch.object(sys, "path", [str(PROVER / "python"), *sys.path]):

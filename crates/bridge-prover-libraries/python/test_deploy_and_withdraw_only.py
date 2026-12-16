@@ -76,10 +76,6 @@ PROVER_DIR  = os.environ.get("PROVER_DIR", os.path.dirname(_HERE))
 WORK_DIR    = os.environ.get("WORK_DIR", os.path.join(PROVER_DIR, DEFAULT_WORK))
 GRAPHQL_URL = os.environ.get("GRAPHQL_URL", DEFAULT_GRAPHQL)
 USDC_BRIDGE_KEY_PATH_OVERRIDE = os.environ.get("USDC_BRIDGE_KEY_PATH")
-# How long the bridge account may take to read as Active after the network
-# is handed over (see the precheck below).
-BRIDGE_READY_TIMEOUT_SECS = float(os.environ.get("BRIDGE_READY_TIMEOUT_SECS", "180"))
-USDC_BRIDGE_KEY_PATH = bridge_key_path(IS_SHELLNET, USDC_BRIDGE_KEY_PATH_OVERRIDE)
 
 MSIG_KEY_PATH = os.path.join(WORK_DIR, "msig_withdrawals_e2e.keys.json")
 
@@ -93,11 +89,11 @@ tracer: be.Tracer
 gql: be.GqlClient
 
 
-def set_withdrawal_limit() -> None:
+def set_withdrawal_limit(key_path) -> None:
     """Give `DST_CHAIN_ID` a USDC daily limit and wait until the bridge reads it."""
     tracer.log_phase(f"Setting the withdrawal limit for chain {DST_CHAIN_ID}")
     result = common.call_contract(
-        USDC_BRIDGE_ADDRESS, be.USDC_BRIDGE_ABI, USDC_BRIDGE_KEY_PATH, "setBridgeToken",
+        USDC_BRIDGE_ADDRESS, be.USDC_BRIDGE_ABI, key_path, "setBridgeToken",
         {"chainId": str(DST_CHAIN_ID), "evmToken": str(LOCAL_EVM_USDC),
          "tokenId": USDC_TOKEN_ID, "maxTvl": str(LOCAL_DAILY_LIMIT),
          "dailyLimit": str(LOCAL_DAILY_LIMIT), "depositsEnabled": False},
@@ -148,6 +144,8 @@ def wait_for_withdrawal_event(baseline_ids: set, timeout_s: int) -> dict | None:
 
 def prepare_withdrawal():
     global tracer, gql
+    ready_timeout = float(os.environ.get("BRIDGE_READY_TIMEOUT_SECS", "180"))
+    key_path = bridge_key_path(IS_SHELLNET, USDC_BRIDGE_KEY_PATH_OVERRIDE)
     tracer = be.Tracer()
     gql = be.GqlClient(GRAPHQL_URL, **GQL_KWARGS)
     os.makedirs(WORK_DIR, exist_ok=True)
@@ -164,29 +162,29 @@ def prepare_withdrawal():
     tracer.log(f"  PROVER_DIR:  {PROVER_DIR}")
     tracer.log(f"  GRAPHQL_URL: {GRAPHQL_URL}")
     tracer.log(f"  WORK_DIR:    {WORK_DIR}")
-    tracer.log(f"  USDC_BRIDGE_KEY_PATH: {USDC_BRIDGE_KEY_PATH}")
+    tracer.log(f"  USDC_BRIDGE_KEY_PATH: {key_path}")
     # A local network hands over as soon as blocks finalize and one external
     # message lands; the API node behind the endpoint can still be catching
     # up on account state for a while after that (nodes restart during
     # start-up), so the bridge is waited for, not asserted once.
     if not common.wait_account_status(USDC_BRIDGE_ADDRESS, "Active",
-                                      timeout=BRIDGE_READY_TIMEOUT_SECS):
+                                      timeout=ready_timeout):
         raise SystemExit(f"USDCBridge not active at {USDC_BRIDGE_ADDRESS} "
-                         f"after {BRIDGE_READY_TIMEOUT_SECS:.0f} s")
+                         f"after {ready_timeout:.0f} s")
     tracer.log(f"  USDCBridge active at {USDC_BRIDGE_ADDRESS}")
 
     # The BK set: the daemons build it from GraphQL themselves, and the
     # isolated test does not run daemons, so nothing is materialized here.
     if not IS_SHELLNET and USDC_BRIDGE_KEY_PATH_OVERRIDE is None:
         tracer.log_phase("Materializing USDCBridge.keys.json from local cluster config")
-        materialize_usdc_bridge_key_from_node_config(tracer, PROVER_DIR, USDC_BRIDGE_KEY_PATH)
+        materialize_usdc_bridge_key_from_node_config(tracer, PROVER_DIR, key_path)
 
     tracer.log_phase("Validating USDCBridge owner key against on-chain getOwnerPubkey")
-    validate_usdc_bridge_key(tracer, USDC_BRIDGE_KEY_PATH,
+    validate_usdc_bridge_key(tracer, key_path,
                              overridden=USDC_BRIDGE_KEY_PATH_OVERRIDE is not None)
 
     if not IS_SHELLNET:
-        set_withdrawal_limit()
+        set_withdrawal_limit(key_path)
 
     baseline = gql.fetch_bridge_extouts(limit=500)
     baseline_ids = {n["id"] for n in baseline}
@@ -195,7 +193,7 @@ def prepare_withdrawal():
     msig_address, msig_abi = deploy_multisig(
         tracer, gql,
         work_dir=WORK_DIR, msig_key_path=MSIG_KEY_PATH,
-        usdc_bridge_key_path=USDC_BRIDGE_KEY_PATH,
+        usdc_bridge_key_path=key_path,
         is_shellnet=IS_SHELLNET, verbose_faucet=True,
         mint_bridged=not IS_SHELLNET,
     )
@@ -206,6 +204,11 @@ def prepare_withdrawal():
 def main():
     try:
         msig_address, msig_abi, baseline_ids = prepare_withdrawal()
+        params = be.withdrawal_params(DST_CHAIN_ID, RECIPIENT_HEX,
+                                      os.environ.get("BRIDGE_ADDRESS") if IS_SHELLNET else None)
+        tracer.log_phase("Dispatching initiateWithdrawal")
+        tracer.log(f"  dstChainId={DST_CHAIN_ID}, recipient=0x{RECIPIENT_HEX}, "
+                   f"amount={WITHDRAWAL_AMOUNT}, tokenId={USDC_TOKEN_ID}")
     except (Exception, SystemExit) as error:
         if not IS_SHELLNET:
             raise
@@ -214,11 +217,8 @@ def main():
         print(f"Withdrawal preparation failed: {error}", file=sys.stderr)
         raise SystemExit(78) from error
 
-    tracer.log_phase("Dispatching initiateWithdrawal")
-    tracer.log(f"  dstChainId={DST_CHAIN_ID}, recipient=0x{RECIPIENT_HEX}, "
-               f"amount={WITHDRAWAL_AMOUNT}, tokenId={USDC_TOKEN_ID}")
-    call_result = be.call_initiate_withdrawal(
-        msig_address, msig_abi, MSIG_KEY_PATH, DST_CHAIN_ID, RECIPIENT_HEX
+    call_result = common.call_contract(
+        msig_address, msig_abi, MSIG_KEY_PATH, "sendTransaction", params, True
     )
     if not common.is_ok(call_result):
         tracer.log(f"  call result (may still emit asynchronously): {call_result}")

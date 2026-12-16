@@ -2337,6 +2337,24 @@ async fn withdraw_e2e_cli(args: WithdrawE2ECliArgs) -> anyhow::Result<()> {
         replay_latest: args.replay_latest,
     };
 
+    // Shellnet launchers burn as soon as capture starts. Check the payout
+    // signer first. prepare_send checks ownership again after proving.
+    let submit = match (args.rpc_url, args.bridge_address, args.private_key) {
+        (Some(rpc), Some(addr), Some(pk)) => {
+            let signer = if args.dry_run {
+                None
+            } else {
+                Some(wallet_provider(&rpc, &pk, addr).await?)
+            };
+            Some((rpc, addr, signer))
+        },
+        (None, None, None) => None,
+        _ => anyhow::bail!(
+            "must supply all three of --rpc-url / --bridge-address / --private-key together (or \
+             none)"
+        ),
+    };
+
     let summary = run_withdraw_e2e_once(cfg).await?;
 
     info!(
@@ -2351,24 +2369,16 @@ async fn withdraw_e2e_cli(args: WithdrawE2ECliArgs) -> anyhow::Result<()> {
         "withdraw-e2e: capture + prove complete",
     );
 
-    let submit = match (args.rpc_url, args.bridge_address, args.private_key) {
-        (Some(rpc), Some(addr), Some(pk)) => Some((rpc, addr, pk)),
-        (None, None, None) => {
-            info!("no ETH submit trio supplied — stopping after prove");
-            return Ok(());
-        },
-        _ => anyhow::bail!(
-            "must supply all three of --rpc-url / --bridge-address / --private-key together (or \
-             none)"
-        ),
+    let Some((rpc_url, bridge_address, signer)) = submit else {
+        info!("no ETH submit trio supplied — stopping after prove");
+        return Ok(());
     };
-    let (rpc_url, bridge_address, private_key) = submit.unwrap();
 
     let proof_bytes = summary.proof.proof_bytes()?;
     let pub_inputs = summary.proof.public_inputs()?;
     ensure_names_bridge(&pub_inputs, bridge_address)?;
 
-    if args.dry_run {
+    let Some((provider, sender)) = signer else {
         let provider = read_provider(&rpc_url).await?;
         let bridge = EthBridgeClient::new(bridge_address, provider);
         match bridge.dry_run_withdraw(&proof_bytes, &pub_inputs).await? {
@@ -2378,9 +2388,7 @@ async fn withdraw_e2e_cli(args: WithdrawE2ECliArgs) -> anyhow::Result<()> {
             } => anyhow::bail!("dry-run reverted: {reason}"),
         }
         return Ok(());
-    }
-
-    let (provider, sender) = wallet_provider(&rpc_url, &private_key, bridge_address).await?;
+    };
     let bridge = EthBridgeClient::new(bridge_address, provider).with_sender(sender);
 
     match bridge.submit_withdraw(&proof_bytes, &pub_inputs).await? {

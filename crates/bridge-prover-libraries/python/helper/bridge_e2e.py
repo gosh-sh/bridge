@@ -39,6 +39,12 @@ MSIG_TVC_STEM    = os.path.join(CONTRACTS_DIR, "UpdateCustodianMultisigWallet")
 
 # Both tracked key files are public local-network fixtures.
 USDC_BRIDGE_KEYS_SHELLNET = os.path.join(CONTRACTS_DIR, "USDCBridge.shellnet.keys.json")
+# Local devnet setup can replace the files. Reject copies of either published
+# key even after that happens.
+PUBLIC_BRIDGE_KEYS = {
+    "6d035eea4793ef1ea3892114b768c6c5fed21f8727610ac9933c876ead9dd256",
+    "3deb27eeaaad4d49e466009c417936fcbfd8f9f969eac3386260edd123a20042",
+}
 
 
 def bridge_key_path(is_shellnet, override):
@@ -58,6 +64,8 @@ def bridge_key_path(is_shellnet, override):
             for field in ("public", "secret")
         ):
             raise ValueError("expected a TVM key pair")
+        if key["public"].lower() in PUBLIC_BRIDGE_KEYS:
+            raise SystemExit("USDC_BRIDGE_KEY_PATH contains a public local-network fixture")
         for path in fixtures:
             with open(path) as fixture:
                 if json.load(fixture)["public"].lower() == key["public"].lower():
@@ -283,12 +291,16 @@ def require_evm_bridge(chain_id: int = DST_CHAIN_ID) -> int:
     return bridge
 
 
-def call_initiate_withdrawal(msig_address: str, msig_abi: str, msig_key_path: str,
-                             dst_chain_id: int, recipient_hex: str):
+def withdrawal_params(dst_chain_id: int, recipient_hex: str, expected_bridge: str | None = None):
     require_bridged_headroom(WITHDRAWAL_AMOUNT, dst_chain_id)
-    require_evm_bridge(dst_chain_id)
+    bridge = require_evm_bridge(dst_chain_id)
+    if expected_bridge is not None and (
+        not re.fullmatch(r"(?:0[xX])?[a-fA-F0-9]{40}", expected_bridge)
+        or int(expected_bridge, 16) != bridge
+    ):
+        raise RuntimeError(f"BRIDGE_ADDRESS does not match getEvmBridge({dst_chain_id}) = 0x{bridge:040x}")
     payload = encode_initiate_withdrawal_body(dst_chain_id, recipient_hex)
-    params = {
+    return {
         "dest":    USDC_BRIDGE_ADDRESS_LEGACY,   # ABI `address` field — legacy form
         "value":   "1000000000",
         "cc":      {str(USDC_TOKEN_ID): str(WITHDRAWAL_AMOUNT)},   # ECC[3] USDC required by USDCBridge
@@ -296,6 +308,11 @@ def call_initiate_withdrawal(msig_address: str, msig_abi: str, msig_key_path: st
         "flags":   1,
         "payload": payload,
     }
+
+
+def call_initiate_withdrawal(msig_address: str, msig_abi: str, msig_key_path: str,
+                             dst_chain_id: int, recipient_hex: str):
+    params = withdrawal_params(dst_chain_id, recipient_hex)
     return common.call_contract(
         msig_address, msig_abi, msig_key_path,
         "sendTransaction", params, True,

@@ -45,6 +45,7 @@ async fn signing_commands_refuse_the_current_and_pending_owner() {
             "daemon-withdraw",
             "daemon-live",
             "daemon-withdraw-live",
+            "withdraw-e2e",
         ] {
             let dir = tempfile::tempdir().unwrap();
             let exe = env!("CARGO_BIN_EXE_relayer");
@@ -69,6 +70,24 @@ async fn signing_commands_refuse_the_current_and_pending_owner() {
                 },
                 "daemon-bridge" | "daemon-withdraw" => {
                     cmd.args(["--proofs-dir", "."]);
+                },
+                "withdraw-e2e" => {
+                    // A request to capture an event would hit an unavailable
+                    // GraphQL endpoint instead of returning the owner error.
+                    cmd.args([
+                        "--gql-endpoint",
+                        "http://127.0.0.1:1/graphql",
+                        "--prover-state-path",
+                        "state.json",
+                        "--bridge-account-id",
+                        &"1a".repeat(32),
+                        "--bridge-dapp-id",
+                        &"00".repeat(32),
+                        "--work-dir",
+                        "work",
+                        "--aggregate-proof-bin",
+                        exe,
+                    ]);
                 },
                 _ => {
                     cmd.args([

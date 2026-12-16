@@ -38,7 +38,7 @@ assigns it when the release is tagged.
 - All signing commands of the EVM `relayer` and both `preflight.sh` roles reject `owner()` and `pendingOwner()`. Use distinct bundle and withdrawal senders.
 - AN and EVM daemons stop if their sender becomes an owner or pending EVM owner. Stop services during ownership changes.
 - AN relayers refuse to send if the bridge or any registered light client has an unreadable or zero owner key. [Check the deployment](docker/README.md#recover-an-incomplete-light-client-deployment).
-- Use `tvm-cli` from `v3.1.2.an` for the Python bridge tests. On shellnet set `USDC_BRIDGE_KEY_PATH` on the owner's machine. The tracked keys are public local-network fixtures.
+- Use `tvm-cli` from `v3.1.2.an` for the Python bridge tests. For shellnet tests and `deploy_msig_and_mint.sh`, set `USDC_BRIDGE_KEY_PATH` on the owner's machine. The tracked keys are public local-network fixtures.
 - Set `BUNDLE_SENDER_ADDRESS` to `RELAYER_ADDRESS` for both preflight roles in Compose and on hosts. Install `sender-checks.sh` alongside `preflight.sh` on hosts.
 
 - Deploy `eccBridge` 1.23.0 (code hash `63da491c…`) for new bridges. `deployLightClient` rejects a zero owner key (232) and chains other than mainnet, Sepolia and Hoodi (227). Use the parent chain ID for L2s.
@@ -134,8 +134,9 @@ assigns it when the release is tagged.
 
 ### Fixes
 
-- `eth-lc-relayer daemon` keeps a completed step proof in memory when the sender check fails temporarily and retries it on the next tick.
-- AN calls no longer re-sign expired messages inside the SDK. Daemons recheck ownership before a fresh signature. For a one-off call, check the on-chain result before retrying.
+- `eth-lc-relayer`, `deposit-relayer` and `bridge-owner` no longer let the SDK re-sign expired messages. Check the on-chain result before repeating a one-off call.
+- The shellnet `launch_withdraw_e2e*.sh` scripts stop the relayer on preparation failure (exit 78) and leave it running if a burn may have been sent. Check the event before retrying.
+- `deposit-relayer` treats local message expiry and missing confirmation as pending. Neither counts toward `SKIP_AFTER_ATTEMPTS`.
 - `ackinacki-bridge deposit` exit 37, `deposit-relayer`'s `confirmDeposit failed` and its text after a
   failed voucher callback point to `contracts/an/README.md`, *An aborted confirmation*.
 - `deposit-relayer` no longer sends `finalizeDeposit` for ever for a deposit whose recipient is its own

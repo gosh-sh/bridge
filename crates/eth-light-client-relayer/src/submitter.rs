@@ -1156,6 +1156,11 @@ impl AnSubmitConfig {
             Err(e @ acki_nacki_interface::AckiNackiError::ExpiredBeforeSend) => {
                 return Err(e.into())
             },
+            Err(e @ acki_nacki_interface::AckiNackiError::TransactionNotFound(_)) => {
+                return Ok(SubmitOutcome::Pending {
+                    reason: format!("{function}: {e}"),
+                })
+            },
             Err(e) => return Ok(classify_call_error(function, &e.to_string())),
         };
         let receipt = client
@@ -1577,9 +1582,9 @@ mod classify_tests {
         ));
     }
 
-    /// SDK 507. The chain never ran it, so it must not cost a paid attempt.
+    /// Legacy text without a receipt. Ancestry still charges an attempt.
     #[test]
-    fn an_expired_message_was_never_sent() {
+    fn legacy_expiry_text_allows_a_retry() {
         let msg = "Message expired. Contract was not executed on chain.";
         assert!(matches!(
             classify_call_error("submitAncestry", msg),

@@ -26,8 +26,14 @@ between adjacent checkpoints only with `--submit-ancestry` (default off).
 `arbitrum-anchors` sends the span for the epoch each Arbitrum assertion
 landed in, which is all the Arbitrum path needs; its own `--metrics-addr`
 (`ARBITRUM_ANCHORS_METRICS_ADDR`) serves `arbitrum_anchors_*`
-(`src/arbitrum_metrics.rs`). The light client keeps a
-proven hash 14 days. One-shot:
+(`src/arbitrum_metrics.rs`).
+
+Both daemons limit retries of a stalled `submitAncestry` batch to three potentially
+paid attempts. Each attempt signs once. A confirmation timeout counts because the
+light client may already have paid for execution. A failed sender check or an expiry
+before broadcast costs no attempt. After three lost confirmations, check the block
+hash on chain before retrying manually. The light client keeps a proven hash for
+14 days. To submit a span manually, run
 `eth-lc-relayer submit-ancestry --checkpoint-hash <newer> --older-anchor-hash
 <older>`. `ancestry-one` only reports whether a block sits on a checkpoint's
 parent chain, which is necessary for a span to carry it, not sufficient.

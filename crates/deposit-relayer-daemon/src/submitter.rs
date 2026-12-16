@@ -378,6 +378,15 @@ impl<C: IAckiNacki> AnInterfaceSubmitter<C> {
 
         let sent = match self.client.call_contract(call).await {
             Ok(hash) => hash,
+            // Neither a local expiry nor a missing confirmation is evidence
+            // of a refusal. Leave the retry budget intact and check the voucher.
+            Err(
+                e @ (AckiNackiError::ExpiredBeforeSend | AckiNackiError::TransactionNotFound(_)),
+            ) => {
+                return Ok(SubmitOutcome::Pending {
+                    reason: e.to_string(),
+                });
+            },
             Err(e) => return Ok(classify_call_error(&e.to_string())),
         };
         let receipt = self
@@ -1232,6 +1241,7 @@ mod tests {
     struct EncodingClient {
         inner: acki_nacki_interface::MockAckiNacki,
         encoded: Mutex<Vec<ContractCallRequest>>,
+        call_error: Mutex<Option<AckiNackiError>>,
     }
 
     #[async_trait]
@@ -1247,6 +1257,9 @@ mod tests {
             &self,
             call: ContractCallRequest,
         ) -> acki_nacki_interface::Result<TxHash> {
+            if let Some(error) = self.call_error.lock().unwrap().take() {
+                return Err(error);
+            }
             self.inner.call_contract(call).await
         }
 
@@ -1301,10 +1314,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn expiry_and_unknown_confirmation_leave_the_deposit_pending() {
+        for error in [
+            AckiNackiError::ExpiredBeforeSend,
+            AckiNackiError::TransactionNotFound("confirmation timeout (outcome unknown)".into()),
+        ] {
+            let reason = error.to_string();
+            let client = Arc::new(EncodingClient {
+                inner: acki_nacki_interface::MockAckiNacki::new(),
+                encoded: Mutex::new(Vec::new()),
+                call_error: Mutex::new(Some(error)),
+            });
+            let dapp = "1a".repeat(32);
+            let sub = AnInterfaceSubmitter::new(client, AnSubmitConfig {
+                from: format!("{dapp}::{}", "ff".repeat(32)),
+                token_bridge: format!("{dapp}::{dapp}"),
+                confirm_timeout_secs: 1,
+            });
+            let outcome = sub.submit_witness(&witness(&event(5))).await.unwrap();
+            assert!(
+                matches!(outcome, SubmitOutcome::Pending { reason: actual } if actual == reason)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn the_external_message_is_measured_on_the_finalize_call_a_send_makes_and_not_sent() {
         let client = Arc::new(EncodingClient {
             inner: acki_nacki_interface::MockAckiNacki::new(),
             encoded: Mutex::new(Vec::new()),
+            call_error: Mutex::new(None),
         });
         let dapp = "1a".repeat(32);
         let sub = AnInterfaceSubmitter::new(client.clone(), AnSubmitConfig {

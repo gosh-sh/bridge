@@ -151,15 +151,6 @@ steps:
         ssh $SSH_OPTS "$E2E_CI_USER@$E2E_HOST"
         "REGISTRY='$REGISTRY' TAG='$TAG' AUX_FALLBACK_TAG='$AUX_FALLBACK_TAG' WORK_ROOT=\$HOME/'$WORK_ROOT' bash -s"
         < $CI_WORKSPACE/tests/e2e/local-net/resolve-acki-on-host.sh | grep -E '^[A-Z_]+=' > .acki/env
-      # Temporary for PR #199 until latest-dev includes acki-nacki#3696.
-      # Pipeline 18955 published this digest for 03e3dc37899bf83f2c7d67ddc07791f4cfa252be.
-      - |
-        if [ "$CI_COMMIT_PULL_REQUEST" = 199 ]; then
-          preview="$REGISTRY/ackinacki-gql-server@sha256:cede9868329cf27dfff020ef93bc3486299c9eea800669af05b4549ec56d331f"
-          ssh $SSH_OPTS "$E2E_CI_USER@$E2E_HOST" "docker pull -q '$preview'" || exit 1
-          sed -i "s|^GQL_IMG=.*|GQL_IMG=$preview|" .acki/env
-          grep -Fx "GQL_IMG=$preview" .acki/env
-        fi
       - cat .acki/env
       - . ./.acki/env && scp $SSH_OPTS "$E2E_CI_USER@$E2E_HOST:$HELPERS_DIR/node-helper" "$E2E_CI_USER@$E2E_HOST:$HELPERS_DIR/zerostate-helper" .acki/helpers/
       - chmod +x .acki/helpers/node-helper .acki/helpers/zerostate-helper

@@ -38,7 +38,7 @@ assigns it when the release is tagged.
 - All signing commands of the EVM `relayer` and both `preflight.sh` roles reject `owner()` and `pendingOwner()`. Use distinct bundle and withdrawal senders.
 - AN and EVM daemons stop if their sender becomes an owner or pending EVM owner. Stop services during ownership changes.
 - AN relayers refuse to send if the bridge or any registered light client has an unreadable or zero owner key. [Check the deployment](docker/README.md#recover-an-incomplete-light-client-deployment).
-- Shellnet Python bridge tests require `USDC_BRIDGE_KEY_PATH` on the owner's machine. The tracked keys are public local-network fixtures.
+- Use `tvm-cli` from `v3.1.2.an` for the Python bridge tests. On shellnet set `USDC_BRIDGE_KEY_PATH` on the owner's machine. The tracked keys are public local-network fixtures.
 - Set `BUNDLE_SENDER_ADDRESS` to `RELAYER_ADDRESS` for both preflight roles in Compose and on hosts. Install `sender-checks.sh` alongside `preflight.sh` on hosts.
 
 - Deploy `eccBridge` 1.23.0 (code hash `63da491c…`) for new bridges. `deployLightClient` rejects a zero owner key (232) and chains other than mainnet, Sepolia and Hoodi (227). Use the parent chain ID for L2s.

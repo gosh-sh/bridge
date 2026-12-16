@@ -251,12 +251,14 @@ def chain_in_use() -> list:
 
 def account(address: str):
     """The account as `tvm-cli -j account` answers it, or `None` for one that does not exist.
-    `tvm-cli` reports both a missing account and a failed read as `{"Error": ...}`; the missing
-    one says `Not found`. Any other error is a read that failed, not an account that is gone."""
+    Only the node's explicit missing-account reply can indicate voucher removal.
+    Retry unavailable state and generic HTTP errors, including a bare 404."""
     out = common.get_account(address)
     if isinstance(out, dict) and "Error" not in out:
         return out
-    if isinstance(out, dict) and "Not found" in str(out["Error"]):
+    if isinstance(out, dict) and str(out["Error"]).startswith(
+        "failed to get account: Account not found: account_id "
+    ):
         return None
     raise Unread(f"account {address} answered {out!r}")
 

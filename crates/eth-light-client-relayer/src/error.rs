@@ -10,6 +10,11 @@ pub enum RelayerError {
     #[error("sender check failed: {0}")]
     SenderCheck(String),
 
+    /// An account the sender check reads has stayed missing while its
+    /// thread moved on: the daemon stops, as it does for an owner key.
+    #[error("sender check failed for good: {0}")]
+    AccountGone(String),
+
     #[error("message expired before broadcast")]
     ExpiredBeforeSend,
 
@@ -35,6 +40,11 @@ pub enum RelayerError {
     #[error("acki-nacki interface error: {0}")]
     AckiNacki(String),
 
+    /// An error of the Acki Nacki client, with its kind: a missing account, a
+    /// failed transaction and its exit code.
+    #[error("acki-nacki interface error: {0}")]
+    An(acki_nacki_interface::AckiNackiError),
+
     #[error("relayer error: {0}")]
     Other(String),
 }
@@ -43,24 +53,40 @@ impl From<acki_nacki_interface::AckiNackiError> for RelayerError {
     fn from(e: acki_nacki_interface::AckiNackiError) -> Self {
         match e {
             acki_nacki_interface::AckiNackiError::ExpiredBeforeSend => Self::ExpiredBeforeSend,
-            other => Self::AckiNacki(other.to_string()),
+            other => Self::An(other),
         }
     }
 }
 
 impl RelayerError {
-    pub(crate) fn sender_check(self) -> Self {
+    /// The errors a daemon stops on instead of trying again.
+    pub fn stops_daemon(&self) -> bool {
+        matches!(self, Self::OwnerKey(_) | Self::AccountGone(_))
+    }
+
+    /// The exit code of a transaction Acki Nacki reported failed.
+    pub fn exit_code(&self) -> Option<i32> {
         match self {
-            Self::OwnerKey(_) => self,
-            other => Self::SenderCheck(other.to_string()),
+            Self::An(e) => e.exit_code(),
+            _ => None,
         }
+    }
+
+    pub(crate) fn sender_check(self) -> Self {
+        if self.stops_daemon() {
+            return self;
+        }
+        Self::SenderCheck(self.to_string())
     }
 
     /// Retrying starts with a fresh sender check and costs no paid attempt.
     pub(crate) fn not_broadcast(&self) -> bool {
         matches!(
             self,
-            Self::OwnerKey(_) | Self::SenderCheck(_) | Self::ExpiredBeforeSend
+            Self::OwnerKey(_)
+                | Self::AccountGone(_)
+                | Self::SenderCheck(_)
+                | Self::ExpiredBeforeSend
         )
     }
 

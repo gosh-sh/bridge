@@ -2,8 +2,10 @@
 //! after the daemon starts.
 use std::sync::Arc;
 
+pub use acki_nacki_interface::account_watch::StartCheck;
 use acki_nacki_interface::{
-    bridge::{bridge_owner, light_client_owner, registered_light_clients},
+    account_watch::AccountWatch,
+    bridge::{bridge_account, bridge_owner, light_client_owner, registered_light_clients},
     ExtendedAddress, IAckiNacki,
 };
 use alloy::primitives::U256;
@@ -59,6 +61,7 @@ impl SenderCheck {
         chain_id: u64,
         sender: Option<[u8; 32]>,
         wallet: Option<&str>,
+        start: StartCheck,
     ) -> Result<Self, RelayerError> {
         if !deposit_chain_ids::is_supported_deposit_chain(chain_id) {
             return Err(RelayerError::other(format!(
@@ -81,7 +84,11 @@ impl SenderCheck {
             sender,
             wallet,
         };
-        check.verify().await?;
+        match check.verify().await {
+            Ok(()) => {},
+            Err(RelayerError::An(error)) => start.accept(error)?,
+            Err(e) => return Err(e),
+        }
         Ok(check)
     }
 
@@ -110,6 +117,13 @@ impl SenderCheck {
         Ok(())
     }
 
+    /// The record of the accounts the check's client could not read.
+    pub(crate) fn account_watch(&self) -> Option<&AccountWatch> {
+        self.client.account_watch()
+    }
+
+    /// Check both signing roles against the owners of the bridge and of
+    /// every light client it registers. A failure signs nothing.
     pub(crate) async fn verify(&self) -> Result<(), RelayerError> {
         self.reject_owner(
             bridge_owner(self.client.as_ref(), &self.bridge).await?,
@@ -141,7 +155,8 @@ impl SenderCheck {
                 "getL2Verifier",
                 json!({"l2ChainId":self.chain_id.to_string()}),
             )
-            .await?;
+            .await
+            .map_err(|e| e.naming_account(|| bridge_account(&self.bridge)))?;
         let parent = output["parentChainId"]
             .as_str()
             .and_then(|s| s.parse::<U256>().ok())
@@ -161,7 +176,7 @@ impl SenderCheck {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use acki_nacki_interface::MockAckiNacki;
     use tvm_client::abi::{encode_message, CallSet, ParamsOfEncodeMessage, Signer};
 
@@ -190,6 +205,106 @@ mod tests {
             })
             .await;
             assert_eq!(encoded.is_ok(), allowed, "{function}: {:?}", encoded.err());
+        }
+    }
+
+    /// A Sepolia check whose bridge at `11::11` registers the light client
+    /// at `11::22` for chain 11155111; the owners' keys are 1 and 2.
+    pub(crate) fn sepolia_bridge() -> (Arc<MockAckiNacki>, ExtendedAddress, String) {
+        let client = Arc::new(MockAckiNacki::new());
+        let bridge = ExtendedAddress::from_legacy(&"11".repeat(32), None).unwrap();
+        let lc = format!("{}::{}", bridge.dapp_id(), "22".repeat(32));
+        let addr = bridge.to_string();
+        client.set_getter(&addr, "getOwnerPubkey", json!({}), json!({"value0":"1"}));
+        for (id, value) in [
+            ("1", String::new()),
+            ("11155111", format!("0:{}", "22".repeat(32))),
+            ("560048", String::new()),
+        ] {
+            client.set_getter(
+                &addr,
+                "getLightClient",
+                json!({"l1ChainId":id}),
+                json!({"value0":value}),
+            );
+        }
+        client.set_getter(&lc, "getConfig", json!({}), json!({"ownerPubkey":"2"}));
+        (client, bridge, lc)
+    }
+
+    fn start(
+        client: &Arc<MockAckiNacki>,
+        bridge: &ExtendedAddress,
+        start: StartCheck,
+    ) -> impl std::future::Future<Output = Result<SenderCheck, RelayerError>> {
+        SenderCheck::start(
+            client.clone(),
+            bridge.clone(),
+            deposit_chain_ids::CHAIN_ID_SEPOLIA,
+            Some([9; 32]),
+            None,
+            start,
+        )
+    }
+
+    /// The daemon starts while an account is missing or its state cannot be
+    /// read now, and checks again before every send; `finalize-one` does
+    /// not start. A failure that tells nothing about the account stops both,
+    /// as before.
+    #[tokio::test]
+    async fn only_the_daemon_starts_while_an_account_cannot_be_read() {
+        use acki_nacki_interface::MockAccountError;
+
+        let (client, bridge, lc) = sepolia_bridge();
+        for (address, error, daemon_starts) in [
+            (lc.clone(), MockAccountError::missing_at(7), true),
+            (bridge.to_string(), MockAccountError::Unavailable, true),
+            (lc.clone(), MockAccountError::Unknown, false),
+        ] {
+            client.set_account_error(&address, Some(error.clone()));
+            let refused = start(&client, &bridge, StartCheck::MustPass)
+                .await
+                .err()
+                .unwrap();
+            assert!(!refused.stops_daemon(), "{refused}");
+            let daemon = start(&client, &bridge, StartCheck::RetryBeforeSends).await;
+            assert_eq!(daemon.is_ok(), daemon_starts, "{error:?}");
+            client.set_account_error(&address, None);
+        }
+        assert!(start(&client, &bridge, StartCheck::MustPass).await.is_ok());
+    }
+
+    /// Every failed check signs nothing and is retried: a missing account,
+    /// named with its thread and height, as well as a state the node cannot
+    /// read now or a read that tells nothing about the account (a BK of an
+    /// earlier release answers every failure with a bare 404). The client
+    /// records each read for the daemon to judge after the tick.
+    #[tokio::test]
+    async fn a_failed_check_is_retried_and_recorded() {
+        use acki_nacki_interface::MockAccountError;
+
+        let (client, bridge, lc) = sepolia_bridge();
+        let check = start(&client, &bridge, StartCheck::MustPass).await.unwrap();
+        for (address, error) in [
+            (bridge.to_string(), MockAccountError::Unavailable),
+            (lc.clone(), MockAccountError::Unknown),
+            (bridge.to_string(), MockAccountError::missing_at(100)),
+        ] {
+            client.set_account_error(&address, Some(error));
+            let failed = check.verify().await.unwrap_err();
+            assert!(!failed.stops_daemon(), "{failed}");
+            assert!(check.account_watch().unwrap().unreadable_since().is_some());
+            if address == bridge.to_string() && failed.to_string().contains("does not exist") {
+                assert!(
+                    failed.to_string().contains(&format!(
+                        "eccBridge at {bridge} does not exist in thread 00ab at height 100"
+                    )),
+                    "{failed}"
+                );
+            }
+            client.set_account_error(&address, None);
+            check.verify().await.unwrap();
+            assert_eq!(check.account_watch().unwrap().unreadable_since(), None);
         }
     }
 
@@ -227,8 +342,16 @@ mod tests {
                 json!({}),
                 json!({"ownerPubkey":format!("0x{}", "ab".repeat(32))}),
             );
-            let start =
-                || SenderCheck::start(client.clone(), bridge.clone(), l2, Some([0xab; 32]), None);
+            let start = || {
+                SenderCheck::start(
+                    client.clone(),
+                    bridge.clone(),
+                    l2,
+                    Some([0xab; 32]),
+                    None,
+                    StartCheck::MustPass,
+                )
+            };
             let location = format!("chain {parent} ({}::{})", bridge.dapp_id(), "22".repeat(32));
             assert!(
                 matches!(start().await, Err(RelayerError::OwnerKey { owner, .. }) if owner.contains(&location))

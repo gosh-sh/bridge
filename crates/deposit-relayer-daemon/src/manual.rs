@@ -561,7 +561,7 @@ impl<'a> Deposit<'a> {
                 ))),
             },
             SubmitOutcome::Rejected {
-                reason,
+                reason, ..
             } => match flow::voucher_outcome(read, &self.id).await {
                 // A refusal carries no payout. When the deposit's voucher
                 // shows its callback failed, the owner needs what that
@@ -830,7 +830,7 @@ fn may_still_run(
 fn bridge_refusal(exit_code: Option<i32>, detail: &str) -> String {
     match exit_code.map(|code| classify_exit(code, "finalizeDeposit refused", detail)) {
         Some(SubmitOutcome::Rejected {
-            reason,
+            reason, ..
         }) => reason,
         Some(SubmitOutcome::Pending {
             reason,

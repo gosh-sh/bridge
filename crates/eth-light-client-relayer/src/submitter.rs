@@ -3,7 +3,10 @@
 
 use std::{collections::HashSet, sync::Mutex};
 
-use acki_nacki_interface::{ContractCallRequest, ExtendedAddress, IAckiNacki, TransactionStatus};
+use acki_nacki_interface::{
+    account_watch::AccountWatch, AckiNackiError, ContractCallRequest, ExtendedAddress, IAckiNacki,
+    TransactionStatus,
+};
 use async_trait::async_trait;
 use serde_json::json;
 
@@ -19,8 +22,12 @@ pub enum SubmitOutcome {
         tx_hash: Option<[u8; 32]>,
     },
     AlreadyOnHead,
+    /// Acki Nacki did not take the call. `exit_code` is the compute-phase
+    /// exit code it reported, `None` when it reported none; only that code,
+    /// never `reason`, tells what the contract refused.
     Rejected {
         reason: String,
+        exit_code: Option<i32>,
     },
     Pending {
         reason: String,
@@ -100,6 +107,17 @@ pub trait AnSubmitter: Send + Sync {
         &self,
         block_hash: [u8; 32],
     ) -> Result<bool, RelayerError>;
+
+    /// Where the clients record the account reads they make.
+    fn account_watch(&self) -> Option<&AccountWatch> {
+        None
+    }
+
+    /// The sender check, which reads every account a send needs. It signs
+    /// nothing.
+    async fn check_accounts(&self) -> Result<(), RelayerError> {
+        Ok(())
+    }
 }
 
 /// Step PI word (32-byte little-endian BN254 scalar) → `uint256` argument
@@ -161,7 +179,9 @@ struct MockInner {
     committee_period_read_fails: bool,
     refuse_signed_before: Option<(u64, i32)>,
     previous_dropped: bool,
-    update_error: Option<&'static str>,
+    /// What every `submitUpdate` call fails with: the error's message and
+    /// the exit code reported with it.
+    update_error: Option<(&'static str, Option<i32>)>,
     /// Answer every `submitUpdate` the way a node did whose answer got lost:
     /// an update that lands comes back as "Unknown error", and a resend the
     /// contract refuses as stale comes back with no exit code.
@@ -298,10 +318,10 @@ impl MockAnSubmitter {
     /// Answer every `submitUpdate` as a gateway that fails before the chain
     /// runs the call: an HTTP 500 with no exit code.
     pub fn set_gateway_error(&self, on: bool) {
-        self.set_update_error(on.then_some("HTTP status 500 Internal Server Error"));
+        self.set_update_error(on.then_some(("HTTP status 500 Internal Server Error", None)));
     }
 
-    pub(crate) fn set_update_error(&self, error: Option<&'static str>) {
+    pub(crate) fn set_update_error(&self, error: Option<(&'static str, Option<i32>)>) {
         self.inner.lock().expect("poisoned").update_error = error;
     }
 
@@ -436,25 +456,34 @@ impl AnSubmitter for MockAnSubmitter {
         let mut inner = self.inner.lock().expect("poisoned");
         inner.check_send()?;
         inner.update_submits += 1;
-        if let Some(msg) = inner.update_error {
-            return Ok(classify_call_error("submitUpdate", msg));
+        if let Some((message, exit_code)) = inner.update_error {
+            return Ok(classify_call_error(
+                "submitUpdate",
+                &AckiNackiError::TransactionFailed {
+                    message: message.to_owned(),
+                    exit_code,
+                },
+            ));
         }
         let refused_without_code = SubmitOutcome::Rejected {
             reason: "submitUpdate failed: Transaction failed: Failed to execute the message. \
                      Error occurred during the compute phase."
                 .into(),
+            exit_code: None,
         };
         if inner.reject {
             return Ok(SubmitOutcome::Rejected {
                 reason: "submitUpdate failed: ZKHALO2VERIFYWITHVK rejected the step proof, \
                          exit_code=220"
                     .into(),
+                exit_code: Some(220),
             });
         }
         if let Some((p, code)) = inner.refuse_signed_before {
             if bundle.parsed.attested_slot / crate::types::SLOTS_PER_SYNC_PERIOD < p {
                 return Ok(SubmitOutcome::Rejected {
                     reason: format!("submitUpdate failed: tvm error (exit_code={code})"),
+                    exit_code: Some(code),
                 });
             }
         }
@@ -473,6 +502,7 @@ impl AnSubmitter for MockAnSubmitter {
             }
             return Ok(SubmitOutcome::Rejected {
                 reason: format!("ERR_STALE_UPDATE exit_code=244 slot={slot}"),
+                exit_code: Some(244),
             });
         }
         inner.proven.insert(hash);
@@ -489,6 +519,7 @@ impl AnSubmitter for MockAnSubmitter {
         if inner.lose_update_answers {
             return Ok(SubmitOutcome::Rejected {
                 reason: "submitUpdate failed: Transaction failed: Unknown error".into(),
+                exit_code: None,
             });
         }
         Ok(SubmitOutcome::Accepted {
@@ -509,11 +540,13 @@ impl AnSubmitter for MockAnSubmitter {
         if inner.reject {
             return Ok(SubmitOutcome::Rejected {
                 reason: "ZKHALO2VERIFYWITHVK rejected the rotate proof".into(),
+                exit_code: None,
             });
         }
         if inner.period.map(|p| bundle.period <= p).unwrap_or(false) {
             return Ok(SubmitOutcome::Rejected {
                 reason: format!("ERR_STALE_PERIOD period={}", bundle.period),
+                exit_code: None,
             });
         }
         inner.period = Some(bundle.period);
@@ -549,6 +582,7 @@ impl AnSubmitter for MockAnSubmitter {
         if inner.reject || inner.reject_ancestry {
             return Ok(SubmitOutcome::Rejected {
                 reason: "submitAncestry rejected".into(),
+                exit_code: None,
             });
         }
         // As the contract: the newest end proven, every header behind it
@@ -556,6 +590,7 @@ impl AnSubmitter for MockAnSubmitter {
         if !inner.proven.contains(&newer) {
             return Ok(SubmitOutcome::Rejected {
                 reason: "ERR_UNKNOWN_CHECKPOINT".into(),
+                exit_code: None,
             });
         }
         let last = header_rlps.len() - 1;
@@ -577,11 +612,13 @@ impl AnSubmitter for MockAnSubmitter {
         if inner.reject {
             return Ok(SubmitOutcome::Rejected {
                 reason: "rePushAnchor rejected".into(),
+                exit_code: None,
             });
         }
         if !inner.proven.contains(&block_hash) {
             return Ok(SubmitOutcome::Rejected {
                 reason: "ERR_NOT_PROVEN".into(),
+                exit_code: None,
             });
         }
         inner.re_push_count += 1;
@@ -641,12 +678,13 @@ mod set_committee_tests {
     use super::*;
 
     fn mock_submitter(output: serde_json::Value) -> AnInterfaceSubmitter<MockAckiNacki> {
-        let client = Arc::new(MockAckiNacki::new());
+        let watch = Arc::<AccountWatch>::default();
+        let client = MockAckiNacki::new().recording_in(watch.clone());
         client.set_getter_response(output);
         AnInterfaceSubmitter {
-            client,
+            client: Arc::new(client),
             sender: [3; 32],
-            bridge: Arc::new(MockAckiNacki::new()),
+            bridge: Arc::new(MockAckiNacki::new().recording_in(watch)),
             bridge_address: String::new(),
             config: AnSubmitConfig {
                 from: format!("{0}::{0}", "33".repeat(32)),
@@ -746,6 +784,227 @@ mod set_committee_tests {
             Err(RelayerError::SenderCheck(_))
         ));
         assert_eq!(shadow.client.transaction_count(), 0);
+    }
+
+    /// A submitter whose sender check passes: the light client at `22::22`
+    /// names the bridge at `22::1a`, which registers the light client at
+    /// `22::44` for chain 560048; the owners' keys are 1, 2 and 3, the
+    /// sender's 9.
+    fn checked_submitter() -> (AnInterfaceSubmitter<MockAckiNacki>, String, String) {
+        let mut submitter = mock_submitter(
+            json!({"usdcBridge":format!("0:{}", "1a".repeat(32)), "ownerPubkey":"1"}),
+        );
+        let bridge = format!("{}::{}", "22".repeat(32), "1a".repeat(32));
+        let other = format!("{}::{}", "22".repeat(32), "44".repeat(32));
+        submitter
+            .bridge
+            .set_getter(&bridge, "getOwnerPubkey", json!({}), json!({"value0":"2"}));
+        for id in ["1", "11155111", "560048"] {
+            let registered = if id == "560048" {
+                format!("0:{}", "44".repeat(32))
+            } else {
+                String::new()
+            };
+            submitter.bridge.set_getter(
+                &bridge,
+                "getLightClient",
+                json!({"l1ChainId":id}),
+                json!({"value0":registered}),
+            );
+        }
+        submitter
+            .client
+            .set_getter(&other, "getConfig", json!({}), json!({"ownerPubkey":"3"}));
+        submitter.sender = [0; 32];
+        submitter.sender[31] = 9;
+        (submitter, bridge, other)
+    }
+
+    fn missing_at(height: u64) -> Option<acki_nacki_interface::MockAccountError> {
+        Some(acki_nacki_interface::MockAccountError::missing_at(height))
+    }
+
+    /// A missing account fails the sender check before every send, which
+    /// names the chain, the address, the thread and the height, and signs
+    /// nothing; the client records it.
+    #[tokio::test]
+    async fn a_missing_account_fails_the_check_and_is_recorded() {
+        let (submitter, bridge, other) = checked_submitter();
+        let own = submitter.config.light_client.clone();
+        for (client, address, name) in [
+            (&submitter.client, &own, format!("light client at {own}")),
+            (&submitter.bridge, &bridge, format!("eccBridge at {bridge}")),
+            (
+                &submitter.client,
+                &other,
+                format!("light client for chain 560048 ({other})"),
+            ),
+        ] {
+            client.set_account_error(address, missing_at(100));
+            let retried = submitter.re_push_anchor([0; 32]).await;
+            assert!(
+                matches!(&retried, Err(e @ RelayerError::SenderCheck(why))
+                    if !e.stops_daemon()
+                        && why.contains(&format!("{name} does not exist in thread 00ab at height 100"))),
+                "{retried:?}"
+            );
+            assert!(unreadable(&submitter));
+            client.set_account_error(address, None);
+        }
+        assert_eq!(submitter.client.transaction_count(), 0);
+        assert!(matches!(
+            submitter.re_push_anchor([0; 32]).await,
+            Ok(SubmitOutcome::Accepted { .. })
+        ));
+        assert!(!unreadable(&submitter));
+    }
+
+    /// A failed read is on record.
+    fn unreadable(submitter: &AnInterfaceSubmitter<MockAckiNacki>) -> bool {
+        let watch = submitter.account_watch().unwrap();
+        watch.unreadable_since().is_some()
+    }
+
+    /// A daemon over `submitter` with nothing to prove or send, whose state
+    /// file is in `dir`.
+    fn idle_relayer(
+        submitter: std::sync::Arc<AnInterfaceSubmitter<MockAckiNacki>>,
+        dir: &std::path::Path,
+    ) -> crate::Relayer<
+        crate::InMemoryBeaconSource,
+        crate::MockProofGenerator,
+        AnInterfaceSubmitter<MockAckiNacki>,
+    > {
+        let mut cfg = crate::RelayerConfig::new(dir.join("state.json"));
+        cfg.enable_rotate = false;
+        crate::Relayer::new(
+            cfg,
+            std::sync::Arc::new(crate::InMemoryBeaconSource::new(vec![])),
+            std::sync::Arc::new(crate::MockProofGenerator::new()),
+            submitter,
+        )
+        .unwrap()
+    }
+
+    /// A light client the bridge registers was missing at one check and is
+    /// there now. Nothing reads it again before the next send, so the round
+    /// after the failure checks once more and forgets the failure: no alarm,
+    /// and no stop when a send an hour later meets a single miss. While it
+    /// stays missing after that, the rounds' checks find it so, and the
+    /// daemon stops.
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_daemon_rechecks_an_account_it_failed_to_read() {
+        use std::sync::Arc;
+
+        use acki_nacki_interface::account_watch::{ABSENT_AT_LEAST, ABSENT_FOR_BLOCKS};
+
+        let (submitter, _, other) = checked_submitter();
+        let client = submitter.client.clone();
+        let submitter = Arc::new(submitter);
+        let dir = tempfile::tempdir().unwrap();
+        let mut relayer = idle_relayer(submitter.clone(), dir.path());
+        client.set_account_error(&other, missing_at(100));
+        assert!(submitter.re_push_anchor([0; 32]).await.is_err());
+        client.set_account_error(&other, None);
+        let _ = relayer.work().await;
+        assert!(!unreadable(&submitter));
+        tokio::time::advance(ABSENT_AT_LEAST * 12).await;
+        let mut height = 100 + 10 * ABSENT_FOR_BLOCKS;
+        client.set_account_error(&other, missing_at(height));
+        assert!(submitter.re_push_anchor([0; 32]).await.is_err());
+        assert!(
+            !relayer.work().await.is_err_and(|e| e.stops_daemon()),
+            "a miss an hour old was kept"
+        );
+        let stopped = loop {
+            height += ABSENT_FOR_BLOCKS / 2;
+            tokio::time::advance(ABSENT_AT_LEAST / 2).await;
+            client.set_account_error(&other, missing_at(height));
+            match relayer.work().await {
+                Err(e) if e.stops_daemon() => break e,
+                _ => assert!(
+                    height < 100 + 14 * ABSENT_FOR_BLOCKS,
+                    "never taken for gone"
+                ),
+            }
+        };
+        assert!(
+            matches!(&stopped, RelayerError::AccountGone(why) if why.contains(&other)),
+            "{stopped}"
+        );
+        assert_eq!(client.transaction_count(), 0);
+    }
+
+    /// The daemon stops on its own light client missing from its thread's
+    /// finalized state once the thread has moved on without it for a while,
+    /// though every round fails on the light client's getters before any
+    /// sender check; until then each round is retried.
+    #[tokio::test(start_paused = true)]
+    async fn the_daemon_stops_once_its_light_client_stays_missing() {
+        use std::sync::Arc;
+
+        use acki_nacki_interface::account_watch::{ABSENT_AT_LEAST, ABSENT_FOR_BLOCKS};
+
+        let (submitter, _, _) = checked_submitter();
+        let own = submitter.config.light_client.clone();
+        let client = submitter.client.clone();
+        let dir = tempfile::tempdir().unwrap();
+        let mut relayer = idle_relayer(Arc::new(submitter), dir.path());
+        let mut height = 100;
+        for _ in 0..3 {
+            client.set_account_error(&own, missing_at(height));
+            let error = relayer.work().await.unwrap_err();
+            assert!(!error.stops_daemon(), "{error}");
+            height += ABSENT_FOR_BLOCKS;
+            tokio::time::advance(ABSENT_AT_LEAST / 4).await;
+        }
+        tokio::time::advance(ABSENT_AT_LEAST).await;
+        client.set_account_error(&own, missing_at(height));
+        let stopped = relayer.work().await.unwrap_err();
+        assert!(
+            matches!(&stopped, e @ RelayerError::AccountGone(why)
+                if e.stops_daemon() && why.contains(&own) && why.contains("moved from height 100")),
+            "{stopped}"
+        );
+    }
+
+    /// A state the node cannot read now, or a read that tells nothing about
+    /// the account (a BK of an earlier release answers every failure with a
+    /// bare 404), fails the sender check for as long as it lasts, and never
+    /// takes the account for gone.
+    #[tokio::test(start_paused = true)]
+    async fn an_unreadable_state_is_retried_without_end() {
+        use acki_nacki_interface::{account_watch::ABSENT_FOR, MockAccountError};
+
+        for (unread, error) in [
+            ("bridge", MockAccountError::Unavailable),
+            ("registered light client", MockAccountError::Unknown),
+            ("own light client", MockAccountError::Unknown),
+        ] {
+            let (submitter, bridge, other) = checked_submitter();
+            let (client, address) = match unread {
+                "bridge" => (&submitter.bridge, &bridge),
+                "own light client" => (&submitter.client, &submitter.config.light_client),
+                _ => (&submitter.client, &other),
+            };
+            client.set_account_error(address, Some(error));
+            for _ in 0..30 {
+                assert!(matches!(
+                    submitter.re_push_anchor([0; 32]).await,
+                    Err(RelayerError::SenderCheck(_))
+                ));
+                tokio::time::advance(ABSENT_FOR).await;
+            }
+            assert_eq!(submitter.account_watch().unwrap().gone(), None);
+            assert!(unreadable(&submitter));
+            assert_eq!(submitter.client.transaction_count(), 0);
+            client.set_account_error(address, None);
+            assert!(matches!(
+                submitter.re_push_anchor([0; 32]).await,
+                Ok(SubmitOutcome::Accepted { .. })
+            ));
+            assert!(!unreadable(&submitter));
+        }
     }
 
     #[tokio::test]
@@ -873,7 +1132,7 @@ mod ancestry_submit_tests {
         let out = mock.submit_ancestry(&chain).await.unwrap();
         match out {
             SubmitOutcome::Rejected {
-                reason,
+                reason, ..
             } => {
                 assert!(reason.contains("UNKNOWN_CHECKPOINT"), "{reason}");
             },
@@ -887,7 +1146,7 @@ mod ancestry_submit_tests {
         let h = [0x11; 32];
         match mock.re_push_anchor(h).await.unwrap() {
             SubmitOutcome::Rejected {
-                reason,
+                reason, ..
             } => {
                 assert!(reason.contains("NOT_PROVEN"), "{reason}");
             },
@@ -938,7 +1197,11 @@ mod ancestry_submit_tests {
         match mock.submit_update(&late).await.unwrap() {
             SubmitOutcome::Rejected {
                 reason,
-            } => assert!(reason.contains("exit_code=244")),
+                exit_code,
+            } => {
+                assert!(reason.contains("exit_code=244"));
+                assert_eq!(exit_code, Some(244));
+            },
             other => panic!("{other:?}"),
         }
         assert_eq!(mock.head_slot(), Some(192));
@@ -946,7 +1209,7 @@ mod ancestry_submit_tests {
         assert!(!mock.is_proven(&[0xBB; 32]));
         match mock.submit_update(&late).await.unwrap() {
             SubmitOutcome::Rejected {
-                reason,
+                reason, ..
             } => {
                 assert!(reason.contains("STALE_UPDATE"), "{reason}");
             },
@@ -982,6 +1245,7 @@ impl<C: IAckiNacki> AnInterfaceSubmitter<C> {
     pub async fn connect(
         an: &crate::AnConfig,
         keys: tvm_client::crypto::KeyPair,
+        start: acki_nacki_interface::account_watch::StartCheck,
         connect: impl Fn(acki_nacki_interface::TvmClientConfig) -> acki_nacki_interface::Result<C>,
     ) -> anyhow::Result<Self> {
         use std::sync::Arc;
@@ -994,11 +1258,13 @@ impl<C: IAckiNacki> AnInterfaceSubmitter<C> {
             .map_err(|_| anyhow::anyhow!("invalid AN_KEYS_PATH key pair"))?
             .verifying_key()
             .to_bytes();
+        let watch = Arc::<AccountWatch>::default();
         let client = |abi| {
             connect(TvmClientConfig {
                 graphql_endpoints: vec![an.graphql_url.clone()],
                 keys: keys.clone(),
                 bridge_abi: abi,
+                watch: watch.clone(),
             })
             .map(Arc::new)
         };
@@ -1009,10 +1275,13 @@ impl<C: IAckiNacki> AnInterfaceSubmitter<C> {
             bridge_address: an.usdc_bridge.clone(),
             sender: public_key,
         };
-        if submitter.check_sender().await?.is_none() {
-            tracing::warn!(
+        match submitter.check_sender().await {
+            Ok(Some(_)) => {},
+            Ok(None) => tracing::warn!(
                 "shadow light client with no usdcBridge, only the light-client owner was checked"
-            );
+            ),
+            Err(RelayerError::An(error)) => start.accept(error).map_err(RelayerError::from)?,
+            Err(e) => return Err(e.into()),
         }
         Ok(submitter)
     }
@@ -1150,7 +1419,7 @@ impl AnSubmitConfig {
                     reason: format!("{function}: {e}"),
                 })
             },
-            Err(e) => return Ok(classify_call_error(function, &e.to_string())),
+            Err(e) => return Ok(classify_call_error(function, &e)),
         };
         let receipt = client
             .wait_for_confirmation(&sent, self.confirm_timeout_secs)
@@ -1175,6 +1444,7 @@ impl AnSubmitConfig {
                         receipt.status,
                         receipt.exit_code
                     ),
+                    exit_code: receipt.exit_code,
                 })
             },
             TransactionStatus::Pending => Ok(SubmitOutcome::Pending {
@@ -1363,6 +1633,15 @@ impl<C: IAckiNacki> AnSubmitter for AnInterfaceSubmitter<C> {
         json_bool(v.get("value0"))
             .ok_or_else(|| RelayerError::other("isProvenExecutionBlockHash: missing value0"))
     }
+
+    /// Both clients record in one watch.
+    fn account_watch(&self) -> Option<&AccountWatch> {
+        self.client.account_watch()
+    }
+
+    async fn check_accounts(&self) -> Result<(), RelayerError> {
+        self.check_sender().await.map(|_| ())
+    }
 }
 
 pub(crate) async fn check_light_client_sender<C: IAckiNacki>(
@@ -1456,51 +1735,13 @@ fn tvm_account_hex(s: &str) -> Option<String> {
     }
 }
 
-/// The exit code out of an error string, or `None` when the message carries
-/// none. The same shapes `acki-nacki-interface` emits; kept local because that
-/// crate's parser lives behind the `tvm-sdk` feature, which the default build
-/// and the tests do not enable.
-pub(crate) fn parsed_exit_code(msg: &str) -> Option<i32> {
-    for marker in [
-        "exit_code=Some(",
-        "exit_code=",
-        "local_exit_code=",
-        "\"exit_code\":",
-    ] {
-        if let Some(rest) = msg.split(marker).nth(1) {
-            let digits: String = rest
-                .trim_start()
-                .chars()
-                .take_while(|c| c.is_ascii_digit() || *c == '-')
-                .collect();
-            if let Ok(code) = digits.parse::<i32>() {
-                return Some(code);
-            }
-        }
-    }
-    None
-}
-
-/// An action can abort after successful computation. The transaction failed,
-/// but a zero compute exit code gives no reason to discard the proof.
-pub(crate) fn proof_refusal_code(msg: &str) -> Option<i32> {
-    parsed_exit_code(msg).filter(|&code| code != 0)
-}
-
-fn classify_call_error(function: &str, msg: &str) -> SubmitOutcome {
-    // A reported abort is a failed attempt even with compute exit zero.
-    // Parse the exit code field explicitly. A `244` in an account address
-    // or timestamp could otherwise mark a checkpoint as already on chain.
-    if parsed_exit_code(msg).is_some() {
-        return SubmitOutcome::Rejected {
-            reason: format!("{function} failed: {msg}"),
-        };
-    }
-    if msg.contains("STALE_UPDATE") {
-        return SubmitOutcome::Rejected {
-            reason: format!("{function} failed: {msg}; exit_code=244"),
-        };
-    }
+fn classify_call_error(function: &str, error: &AckiNackiError) -> SubmitOutcome {
+    // A reported abort is a failed attempt even with compute exit zero. Only
+    // the code the node or the SDK reported counts: the text quotes account
+    // addresses and timestamps, and a `244` in one could otherwise mark a
+    // checkpoint as already on chain.
+    let msg = error.to_string();
+    let exit_code = error.exit_code();
     // Transport failures can arrive after broadcast. Keep step and rotate
     // proofs for retry, but charge ancestry attempts unless the SDK explicitly
     // refused to send. Match on words to avoid numbers inside addresses.
@@ -1520,19 +1761,27 @@ fn classify_call_error(function: &str, msg: &str) -> SubmitOutcome {
         "was not executed",
         "Message expired",
     ];
-    if not_sent.iter().any(|m| msg.contains(m)) {
+    if exit_code.is_none() && not_sent.iter().any(|m| msg.contains(m)) {
         return SubmitOutcome::NotSent {
             reason: format!("{function}: {msg}"),
         };
     }
     SubmitOutcome::Rejected {
         reason: format!("{function} failed: {msg}"),
+        exit_code,
     }
 }
 
 #[cfg(test)]
 mod classify_tests {
     use super::*;
+
+    fn failed(message: &str, exit_code: Option<i32>) -> AckiNackiError {
+        AckiNackiError::TransactionFailed {
+            message: message.to_owned(),
+            exit_code,
+        }
+    }
 
     /// The error text carries the account address and timestamps. A 64-hex
     /// address holding `244` must not turn a refusal into "already on head":
@@ -1543,9 +1792,12 @@ mod classify_tests {
         let msg = "Contract execution was terminated with error \
                    (account=244be1a9c3d05507f0e1b2449f3cc8a7d4e5f60718293a4b5c6d7e8f90a1b2c3) \
                    data={\"exit_code\":220}";
-        let out = classify_call_error("submitUpdate", msg);
+        let out = classify_call_error("submitUpdate", &failed(msg, Some(220)));
         assert!(
-            matches!(out, SubmitOutcome::Rejected { .. }),
+            matches!(out, SubmitOutcome::Rejected {
+                exit_code: Some(220),
+                ..
+            }),
             "a 244 in the address must not be read as ERR_STALE_UPDATE: {out:?}"
         );
     }
@@ -1554,20 +1806,46 @@ mod classify_tests {
     fn code_244_requires_an_independent_head_and_hash_check() {
         let msg = "tvm error (account=0abc) (exit_code=244)";
         assert!(matches!(
-            classify_call_error("submitUpdate", msg),
-            SubmitOutcome::Rejected { .. }
+            classify_call_error("submitUpdate", &failed(msg, Some(244))),
+            SubmitOutcome::Rejected {
+                exit_code: Some(244),
+                ..
+            }
         ));
     }
 
     #[test]
-    fn another_parsed_exit_code_is_a_refusal_not_a_transport_failure() {
+    fn another_exit_code_is_a_refusal_not_a_transport_failure() {
         // The address holds 503; without the exit code this used to be read as
         // an unreachable endpoint and retried for free, forever.
         let msg = "tvm error (account=503f1a2b) (exit_code=249)";
         assert!(matches!(
-            classify_call_error("submitAncestry", msg),
-            SubmitOutcome::Rejected { .. }
+            classify_call_error("submitAncestry", &failed(msg, Some(249))),
+            SubmitOutcome::Rejected {
+                exit_code: Some(249),
+                ..
+            }
         ));
+    }
+
+    /// An exit code in the text is not one the node reported: a node's or a
+    /// proxy's words quoted in an error are not the contract's answer.
+    #[test]
+    fn an_exit_code_only_in_the_text_is_not_a_refusal_code() {
+        for msg in [
+            "queue full: exit_code=244 STALE_UPDATE",
+            "local run: \"exit_code\":262 (local_exit_code=259)",
+        ] {
+            for error in [failed(msg, None), AckiNackiError::NetworkError(msg.into())] {
+                assert!(matches!(
+                    classify_call_error("submitUpdate", &error),
+                    SubmitOutcome::Rejected {
+                        exit_code: None,
+                        ..
+                    }
+                ));
+            }
+        }
     }
 
     /// Legacy text without a receipt. Ancestry still charges an attempt.
@@ -1575,7 +1853,7 @@ mod classify_tests {
     fn legacy_expiry_text_allows_a_retry() {
         let msg = "Message expired. Contract was not executed on chain.";
         assert!(matches!(
-            classify_call_error("submitAncestry", msg),
+            classify_call_error("submitAncestry", &failed(msg, None)),
             SubmitOutcome::NotSent { .. }
         ));
     }
@@ -1584,8 +1862,11 @@ mod classify_tests {
     fn a_refusal_with_no_exit_code_and_no_transport_word_is_a_refusal() {
         let msg = "unexpected failure (account=502aa1)";
         assert!(matches!(
-            classify_call_error("submitAncestry", msg),
-            SubmitOutcome::Rejected { .. }
+            classify_call_error("submitAncestry", &failed(msg, None)),
+            SubmitOutcome::Rejected {
+                exit_code: None,
+                ..
+            }
         ));
     }
 }

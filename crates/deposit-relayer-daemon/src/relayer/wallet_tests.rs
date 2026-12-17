@@ -113,6 +113,7 @@ impl Measured {
             graphql_endpoints: vec!["http://127.0.0.1:1/graphql".to_owned()],
             keys,
             bridge_abi: crate::an_config::bridge_abi(),
+            watch: Default::default(),
         })
         .unwrap();
         let dapp = "1a".repeat(32);
@@ -1146,6 +1147,7 @@ async fn a_new_wallet_owner_cannot_sign_a_replacement_and_releases_the_reservati
         event.source_chain_id,
         None,
         Some(&wallet),
+        crate::sender::StartCheck::MustPass,
     )
     .await
     .unwrap();

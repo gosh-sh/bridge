@@ -33,8 +33,6 @@ use alloy::{
 };
 use clap::{Parser, Subcommand};
 #[cfg(feature = "live-submit")]
-use eth_light_client_relayer::AnInterfaceSubmitter;
-#[cfg(feature = "live-submit")]
 use eth_light_client_relayer::RelayerState;
 use eth_light_client_relayer::{
     arbitrum, arbitrum_metrics, metrics as relayer_metrics, prepare_dir, refuse_unrecognised_state,
@@ -45,6 +43,8 @@ use eth_light_client_relayer::{
     SubprocessRotateRunner, ANCHORS_LOG_FILE_PREFIX, ANCHORS_STATE_FILE_NAME, LOG_FILE_PREFIX,
     STATE_FILE_NAME,
 };
+#[cfg(feature = "live-submit")]
+use eth_light_client_relayer::{AnInterfaceSubmitter, StartCheck};
 #[cfg(feature = "live-submit")]
 use eth_light_client_relayer::{RotateProofBundle, StepProofBundle};
 use tracing::{error, info, warn};
@@ -1075,9 +1075,10 @@ fn sender_keys(path: &str) -> anyhow::Result<KeyPair> {
 #[cfg(feature = "live-submit")]
 async fn live_submitter<C: acki_nacki_interface::IAckiNacki>(
     an: &AnConfig,
+    start: StartCheck,
     connect: impl Fn(TvmClientConfig) -> acki_nacki_interface::Result<C>,
 ) -> anyhow::Result<AnInterfaceSubmitter<C>> {
-    AnInterfaceSubmitter::connect(an, sender_keys(&an.keys_path)?, connect).await
+    AnInterfaceSubmitter::connect(an, sender_keys(&an.keys_path)?, start, connect).await
 }
 
 #[cfg(feature = "live-submit")]
@@ -1095,6 +1096,7 @@ async fn one_shot_submitter(
             sender,
             ..AnConfig::default()
         },
+        StartCheck::MustPass,
         TvmAckiNacki::connect,
     )
     .await
@@ -1394,7 +1396,9 @@ async fn run_daemon(
                  pass --dry-run)"
             );
         }
-        let submitter = Arc::new(live_submitter(&an, TvmAckiNacki::connect).await?);
+        let submitter = Arc::new(
+            live_submitter(&an, StartCheck::RetryBeforeSends, TvmAckiNacki::connect).await?,
+        );
 
         if mock_prove {
             let relayer =
@@ -1634,11 +1638,12 @@ async fn arbitrum_anchors(
         !an.token_bridge.is_empty(),
         "token_bridge is required (dapp_id::account_id form)"
     );
-    let target = arbitrum::TvmAnchorTarget::connect(
+    let target = arbitrum::TvmAnchorTarget::connect_waiting(
         &an.graphql_url,
         keys,
         acki_nacki_interface::ExtendedAddress::parse(&an.token_bridge)?,
         &chain,
+        poll,
         TvmAckiNacki::connect,
     )
     .await?;
@@ -1694,12 +1699,15 @@ async fn arbitrum_anchors(
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         let saved = state.save(state_path);
-        if let Err(owner @ eth_light_client_relayer::RelayerError::OwnerKey(_)) = result {
-            if let Err(e) = saved {
-                warn!(error = %e, "could not save anchor state before stopping");
-            }
-            return Err(owner.into());
-        }
+        let result = match result {
+            Err(stop) if stop.stops_daemon() => {
+                if let Err(e) = saved {
+                    warn!(error = %e, "could not save anchor state before stopping");
+                }
+                return Err(stop.into());
+            },
+            other => other,
+        };
         saved?;
         match result {
             Ok(r) if r != arbitrum::TickReport::default() => info!(?r, "arbitrum-anchors tick"),
@@ -1942,7 +1950,7 @@ mod tests {
             ("1", "2", &public[..], "EthBeaconLightClient"),
             ("1", "2", "3", ""),
         ] {
-            let result = live_submitter(&an, |config| {
+            let result = live_submitter(&an, StartCheck::MustPass, |config| {
                 assert_eq!(config.keys.public, keys.public);
                 let client = MockAckiNacki::new();
                 use serde_json::json;
@@ -1990,6 +1998,66 @@ mod tests {
                     .contains(&format!("{refused} owner")));
             }
         }
+    }
+
+    /// A light client the bridge has just registered can be missing from its
+    /// thread's finalized state: the daemon starts and checks again before
+    /// every send, a one-shot command fails with the chain, the address, the
+    /// thread and the height.
+    #[cfg(feature = "live-submit")]
+    #[tokio::test]
+    async fn only_the_daemon_starts_while_a_light_client_is_missing() {
+        use acki_nacki_interface::{MockAccountError, MockAckiNacki};
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sender.json");
+        let ctx = tvm_client::ClientContext::new(Default::default()).unwrap();
+        let keys = tvm_client::crypto::generate_random_sign_keys(Arc::new(ctx)).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&keys).unwrap()).unwrap();
+        let an = AnConfig {
+            keys_path: path.display().to_string(),
+            light_client: format!("{0}::{0}", "22".repeat(32)),
+            ..AnConfig::default()
+        };
+        let bridge = format!("{}::{}", "22".repeat(32), "1a".repeat(32));
+        let other = format!("{}::{}", "22".repeat(32), "44".repeat(32));
+        let client = MockAckiNacki::new();
+        client.set_getter(
+            &an.light_client,
+            "getConfig",
+            json!({}),
+            json!({"ownerPubkey":"1","usdcBridge":format!("0:{}", "1a".repeat(32))}),
+        );
+        client.set_getter(&bridge, "getOwnerPubkey", json!({}), json!({"value0":"2"}));
+        for id in ["1", "11155111", "560048"] {
+            let registered = if id == "1" {
+                format!("0:{}", "44".repeat(32))
+            } else {
+                String::new()
+            };
+            client.set_getter(
+                &bridge,
+                "getLightClient",
+                json!({"l1ChainId":id}),
+                json!({"value0":registered}),
+            );
+        }
+        client.set_account_error(&other, Some(MockAccountError::missing_at(7)));
+        let error = live_submitter(&an, StartCheck::MustPass, |_| Ok(client.clone()))
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains(&format!(
+                "light client for chain 1 ({other}) does not exist in thread 00ab at height 7"
+            )),
+            "{error}"
+        );
+        assert!(
+            live_submitter(&an, StartCheck::RetryBeforeSends, |_| Ok(client.clone()))
+                .await
+                .is_ok()
+        );
     }
 
     #[test]

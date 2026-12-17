@@ -15,7 +15,7 @@ use tvm_client::{
     abi::{encode_message, Abi, CallSet, FunctionHeader, ParamsOfEncodeMessage, Signer},
     account::{get_account, ParamsOfGetAccount},
     crypto::KeyPair,
-    error::ClientResult,
+    error::{ClientError, ClientResult},
     net::{query, NetworkConfig, ParamsOfQuery},
     processing::{
         send_message, wait_for_transaction, ParamsOfSendMessage, ParamsOfWaitForTransaction,
@@ -26,10 +26,12 @@ use tvm_client::{
 };
 
 use crate::{
+    account_read::{account_error, read_with_retries, worth_another_read},
     account_reads::{
         last_deploy_strict, normalize_message_id, parse_account_state_at_index, parse_history_page,
         parse_index_time, parse_message, HistoryReader,
     },
+    account_watch::AccountWatch,
     address::ExtendedAddress,
     children::{
         last_deploy, parse_events, parse_events_strict, parse_ext_out_page,
@@ -42,6 +44,19 @@ use crate::{
         AccountHistory, AccountInfo, AckiNackiTransaction, ChildTransaction, ContractCallRequest,
         ExtOutPage, MessageInfo, TransactionReceipt, TransactionStatus, TxHash,
     },
+};
+
+/// `account_read` builds without the SDK and repeats its codes.
+const _: () = {
+    use tvm_client::{client::ErrorCode as Client, net::ErrorCode as Net};
+
+    use crate::account_read::*;
+    assert!(ACCOUNT_NOT_FOUND == Net::AccountNotFound as u32);
+    assert!(STATE_UNAVAILABLE == Net::StateUnavailable as u32);
+    assert!(NOT_FOUND == Net::NotFound as u32);
+    assert!(INVALID_SERVER_RESPONSE == Net::InvalidServerResponse as u32);
+    assert!(HTTP_REQUEST_SEND_ERROR == Client::HttpRequestSendError as u32);
+    assert!(HTTP_REQUEST_PARSE_ERROR == Client::HttpRequestParseError as u32);
 };
 
 /// Default HD derivation path in tvm-sdk 3.0.0 (was `m/44'/396'/0'/0/0` in
@@ -60,6 +75,9 @@ pub struct TvmClientConfig {
     pub keys: KeyPair,
     /// USDCBridge (or TokenBridge) contract ABI.
     pub bridge_abi: Abi,
+    /// Where the client records the account reads its getters make. The
+    /// clients of one relayer share it.
+    pub watch: Arc<AccountWatch>,
 }
 
 /// Live Acki Nacki client using tvm_client 3.0.
@@ -76,6 +94,8 @@ pub struct TvmAckiNacki {
     /// endpoint is disabled on current AN networks and the blockchain-API
     /// fallback can lag the transaction by longer than the confirm timeout.
     receipts: Arc<Mutex<HashMap<TxHash, TransactionReceipt>>>,
+    /// Every read of an account for a getter, as it ended.
+    watch: Arc<AccountWatch>,
 }
 
 impl TvmAckiNacki {
@@ -101,6 +121,7 @@ impl TvmAckiNacki {
             bridge_abi: config.bridge_abi,
             keys: config.keys,
             receipts: Arc::new(Mutex::new(HashMap::new())),
+            watch: config.watch,
         })
     }
 
@@ -111,18 +132,45 @@ impl TvmAckiNacki {
         Ok(Abi::Json(json))
     }
 
-    /// Probe account state via SDK 3.0 `ParamsOfGetAccount { account_id,
-    /// dapp_id }`.
+    /// [`read_account_boc`] over this client's connection, recorded in its
+    /// [`AccountWatch`].
     pub async fn fetch_account_boc(&self, addr: &ExtendedAddress) -> Result<String> {
-        let params = ParamsOfGetAccount {
-            account_id: addr.account_id().to_owned(),
-            dapp_id: addr.dapp_id().to_owned(),
-        };
-        let res = get_account(self.context.clone(), params)
-            .await
-            .map_err(|e| AckiNackiError::NetworkError(e.to_string()))?;
-        Ok(res.boc)
+        let address = addr.to_string();
+        let read = read_account_boc(self.context.clone(), addr).await;
+        match &read {
+            Ok(_) => self.watch.found(&address),
+            Err(e) => self.watch.failed(&address, e),
+        }
+        read
     }
+}
+
+/// The account's state, read with SDK 3.0 `ParamsOfGetAccount { account_id,
+/// dapp_id }` from the finalized state of its thread.
+///
+/// A read the server could not answer, or whose answer tells nothing, is made
+/// again, a bounded number of times. Then a missing account is
+/// [`AckiNackiError::AccountNotFound`], a server with no state to read it from
+/// [`AckiNackiError::StateUnavailable`], and any other failure a
+/// `NetworkError`, which tells nothing about the account.
+pub async fn read_account_boc(
+    context: Arc<ClientContext>,
+    addr: &ExtendedAddress,
+) -> Result<String> {
+    let params = ParamsOfGetAccount {
+        account_id: addr.account_id().to_owned(),
+        dapp_id: addr.dapp_id().to_owned(),
+    };
+    let res = read_with_retries(
+        || get_account(context.clone(), params.clone()),
+        |e: &ClientError| worth_another_read(e.code()),
+    )
+    .await
+    .map_err(|e| {
+        account_error(&addr.to_string(), e.code(), e.message(), e.data())
+            .unwrap_or_else(|| AckiNackiError::NetworkError(e.to_string()))
+    })?;
+    Ok(res.boc)
 }
 
 #[async_trait]
@@ -158,9 +206,12 @@ impl IAckiNacki for TvmAckiNacki {
             status,
             TransactionStatus::Confirmed | TransactionStatus::Included
         ) {
-            return Err(AckiNackiError::TransactionFailed(format!(
-                "contract call aborted (exit_code={exit_code:?}, aborted={aborted})"
-            )));
+            return Err(AckiNackiError::TransactionFailed {
+                message: format!(
+                    "contract call aborted (exit_code={exit_code:?}, aborted={aborted})"
+                ),
+                exit_code,
+            });
         }
 
         let tx_id = result
@@ -274,23 +325,24 @@ impl IAckiNacki for TvmAckiNacki {
 
     async fn get_balance(&self, address: &str) -> Result<u64> {
         let addr = ExtendedAddress::parse(address)?;
-        let boc = self.fetch_account_boc(&addr).await?;
-        if boc.is_empty() {
-            return Ok(0);
-        }
         // Balance decoding is deployment-specific; return non-zero when account
-        // exists.
-        Ok(1)
+        // exists. Not recorded: an account without a balance may be missing.
+        match read_account_boc(self.context.clone(), &addr).await {
+            Ok(_) => Ok(1),
+            Err(AckiNackiError::AccountNotFound {
+                ..
+            }) => Ok(0),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn account_watch(&self) -> Option<&AccountWatch> {
+        Some(&self.watch)
     }
 
     async fn run_getter(&self, to: &str, function: &str, params: Value) -> Result<Value> {
         let addr = ExtendedAddress::parse(to)?;
         let boc = self.fetch_account_boc(&addr).await?;
-        if boc.is_empty() {
-            return Err(AckiNackiError::NetworkError(format!(
-                "run_getter {function}: account {to} has empty boc"
-            )));
-        }
         let encoded = encode_message(self.context.clone(), ParamsOfEncodeMessage {
             abi: self.bridge_abi.clone(),
             address: Some(addr.workchain_address()),
@@ -613,30 +665,15 @@ pub fn classify_tx_json(tx: &Value) -> (TransactionStatus, Option<i32>, bool) {
     (status, exit_code, aborted)
 }
 
-/// Parse `exit_code=N` / `exit_code=Some(N)` from an error string.
-pub fn parse_exit_code_from_message(msg: &str) -> Option<i32> {
-    for marker in ["exit_code=Some(", "exit_code=", "local_exit_code="] {
-        if let Some(rest) = msg.split(marker).nth(1) {
-            let digits: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_digit() || *c == '-')
-                .collect();
-            if let Ok(code) = digits.parse::<i32>() {
-                return Some(code);
-            }
-        }
-    }
-    None
-}
-
 fn replay_or_expiry(exit: i64) -> bool {
     use tvm_client::tvm::StdContractError;
     exit == StdContractError::ReplayProtection as i64
         || exit == StdContractError::ExtMessageExpired as i64
 }
 
-/// Relayers parse exit codes from error strings. A node or transport
-/// diagnostic must never look like a receipt, even when it quotes one.
+/// A node or transport failure for a message whose outcome is unknown, on
+/// one line and bounded. Such an error carries no exit code: whatever its
+/// text quotes is not a receipt.
 fn sdk_diagnostic(error: &tvm_client::error::ClientError) -> String {
     fn excerpt(text: &str, limit: usize) -> String {
         let mut chars = text.chars();
@@ -648,8 +685,7 @@ fn sdk_diagnostic(error: &tvm_client::error::ClientError) -> String {
         if chars.next().is_some() {
             line.push('…');
         }
-        line.replace("exit_code", "exit code")
-            .replace("STALE_UPDATE", "stale update")
+        line
     }
 
     let node = crate::node_error::node_code(error.data())
@@ -706,10 +742,10 @@ async fn send_and_wait(
         .is_some_and(|code| replay_or_expiry(i64::from(code)));
     let Some(tx_hash) = sent.tx_hash.filter(|hash| !hash.is_empty()) else {
         if (sent.aborted == Some(true) || sent.exit_code.is_some_and(|code| code != 0)) && !replay {
-            return Err(AckiNackiError::TransactionFailed(format!(
-                "contract call aborted (exit_code={:?})",
-                sent.exit_code
-            )));
+            return Err(AckiNackiError::TransactionFailed {
+                message: format!("contract call aborted (exit_code={:?})", sent.exit_code),
+                exit_code: sent.exit_code,
+            });
         }
         return Err(AckiNackiError::TransactionNotFound(format!(
             "confirmation unavailable for message {} (no transaction hash, outcome unknown)",
@@ -729,7 +765,7 @@ async fn send_and_wait(
         use tvm_client::{processing::ErrorCode as WaitError, tvm::ErrorCode};
 
         // A failed poll is not a failed transaction. Preserve actual execution
-        // failures from the SDK, but never parse an exit code from transport text.
+        // failures from the SDK, but never take a transport failure for one.
         let code = error.code();
         let execution_error = [
             ErrorCode::TransactionAborted as u32,
@@ -750,11 +786,14 @@ async fn send_and_wait(
         } else if sent.aborted == Some(true) {
             // The producer already reported an abort. A failed SDK lookup
             // for extra details cannot undo it, even with compute exit zero.
-            AckiNackiError::TransactionFailed(format!(
-                "transaction {tx_hash} aborted (exit_code={:?}), confirmation failed ({})",
-                sent.exit_code,
-                sdk_diagnostic(&error)
-            ))
+            AckiNackiError::TransactionFailed {
+                message: format!(
+                    "transaction {tx_hash} aborted (exit_code={:?}), confirmation failed ({})",
+                    sent.exit_code,
+                    sdk_diagnostic(&error)
+                ),
+                exit_code: sent.exit_code,
+            }
         } else if execution_error {
             format_tvm_client_error(error)
         } else if [
@@ -788,43 +827,34 @@ async fn send_and_wait(
     Ok(confirmed)
 }
 
+/// A refusal or a failed execution the SDK reported, with the exit code its
+/// data carries: the code itself, then the local run's, then the
+/// transaction's compute phase's, then the one in the node's own answer. The
+/// message names them for people.
 fn format_tvm_client_error(e: tvm_client::error::ClientError) -> AckiNackiError {
     let mut msg = e.message().to_string();
     let data = e.data();
-    if let Some(code) = data.get("exit_code").and_then(|v| v.as_i64()) {
+    let at = |path: &str| data.pointer(path).and_then(Value::as_i64);
+    let own = at("/exit_code");
+    let local = at("/local_error/data/exit_code");
+    let nested = at("/transaction/compute/exit_code")
+        .or_else(|| at("/compute/exit_code"))
+        .or_else(|| crate::node_error::node_exit_code(data));
+    if let Some(code) = own {
         msg.push_str(&format!(" (exit_code={code})"));
     }
-    if let Some(local) = data.get("local_error") {
-        if let Some(local_code) = local
-            .get("data")
-            .and_then(|d| d.get("exit_code"))
-            .and_then(|v| v.as_i64())
-        {
-            msg.push_str(&format!(" (local_exit_code={local_code})"));
-        }
-        if let Some(local_msg) = local.get("message").and_then(|v| v.as_str()) {
-            msg.push_str(&format!(" [{local_msg}]"));
-        }
+    if let Some(code) = local {
+        msg.push_str(&format!(" (local_exit_code={code})"));
     }
-    // Nested compute.exit_code inside error data.
-    if let Some(code) = data
-        .pointer("/transaction/compute/exit_code")
-        .and_then(|v| v.as_i64())
-        .or_else(|| data.pointer("/compute/exit_code").and_then(|v| v.as_i64()))
+    if let Some(local_msg) = data
+        .pointer("/local_error/message")
+        .and_then(|v| v.as_str())
     {
-        if !msg.contains("exit_code=") {
-            msg.push_str(&format!(" (exit_code={code})"));
-        }
+        msg.push_str(&format!(" [{local_msg}]"));
     }
-    // A message the node refused before accepting it: the SDK files the
-    // node's answer under `node_error.extensions.details`
-    // (`send_message_server_error`), and the node puts the compute-phase exit
-    // code there. Read from nowhere else, the code never reached the message,
-    // and callers took a contract refusal for one that carries no code.
-    if let Some(code) = crate::node_error::node_exit_code(data) {
-        if !msg.contains("exit_code=") {
-            msg.push_str(&format!(" (exit_code={code})"));
-        }
+    let exit_code = own.or(local).or(nested);
+    if let (None, None, Some(code)) = (own, local, nested) {
+        msg.push_str(&format!(" (exit_code={code})"));
     }
     if let Some(addr) = data.get("account_address").and_then(|v| v.as_str()) {
         msg.push_str(&format!(" (account={addr})"));
@@ -836,7 +866,10 @@ fn format_tvm_client_error(e: tvm_client::error::ClientError) -> AckiNackiError 
             }
         }
     }
-    AckiNackiError::TransactionFailed(msg)
+    AckiNackiError::TransactionFailed {
+        message: msg,
+        exit_code: exit_code.and_then(|code| i32::try_from(code).ok()),
+    }
 }
 
 fn parse_tx_hash(id: Option<&str>) -> Result<TxHash> {
@@ -911,17 +944,18 @@ mod tests {
             .await
             .unwrap_err();
             if refused {
-                assert!(matches!(error, AckiNackiError::TransactionFailed(_)));
+                assert!(matches!(error, AckiNackiError::TransactionFailed { .. }));
+                assert_eq!(error.exit_code(), Some(224));
                 assert!(error.to_string().contains("exit_code=224"));
             } else {
                 assert!(matches!(error, AckiNackiError::TransactionNotFound(_)));
-                assert!(!error.to_string().contains("exit_code"));
+                assert_eq!(error.exit_code(), None);
             }
         }
     }
 
     #[tokio::test]
-    async fn unknown_outcomes_preserve_bounded_diagnostics_without_faking_an_exit_code() {
+    async fn unknown_outcomes_preserve_bounded_diagnostics_without_an_exit_code() {
         for broadcast in [true, false] {
             let failure = || {
                 tvm_client::error::ClientError::new(
@@ -958,8 +992,7 @@ mod tests {
                     && msg.contains("queue full")
             );
             assert!(msg.contains('…') && !msg.contains("end") && !msg.contains('\n'));
-            assert!(!msg.contains("exit_code") && !msg.contains("STALE_UPDATE"));
-            assert_eq!(parse_exit_code_from_message(&msg), None);
+            assert_eq!(result.exit_code(), None);
         }
     }
 
@@ -994,8 +1027,8 @@ mod tests {
                 .await
                 .unwrap_err();
                 if failed {
-                    assert!(matches!(result, AckiNackiError::TransactionFailed(_)));
-                    assert_eq!(parse_exit_code_from_message(&result.to_string()), exit);
+                    assert!(matches!(result, AckiNackiError::TransactionFailed { .. }));
+                    assert_eq!(result.exit_code(), exit);
                 } else {
                     assert!(matches!(result, AckiNackiError::TransactionNotFound(_)));
                 }
@@ -1084,11 +1117,12 @@ mod tests {
             .await
             .unwrap_err();
             if code == 414 {
-                assert!(matches!(error, AckiNackiError::TransactionFailed(_)));
+                assert!(matches!(error, AckiNackiError::TransactionFailed { .. }));
+                assert_eq!(error.exit_code(), Some(224));
                 assert!(error.to_string().contains("exit_code=224"));
             } else {
                 assert!(matches!(error, AckiNackiError::TransactionNotFound(_)));
-                assert!(!error.to_string().contains("exit_code"));
+                assert_eq!(error.exit_code(), None);
             }
         }
     }
@@ -1126,10 +1160,46 @@ mod tests {
                 .await
                 .unwrap_err();
                 assert!(matches!(error, AckiNackiError::TransactionNotFound(_)));
+                assert_eq!(error.exit_code(), None);
                 let msg = error.to_string();
                 assert!(msg.contains("abc") && msg.contains(&code.to_string()));
-                assert!(!msg.contains("exit_code"));
             }
+        }
+    }
+
+    #[test]
+    fn a_failed_execution_reports_the_exit_code_its_data_carries() {
+        let node =
+            |exit: Value| json!({"node_error":{"extensions":{"details":{"exit_code":exit}}}});
+        for (data, exit) in [
+            (
+                json!({"exit_code": 224, "local_error": {"data": {"exit_code": 51}}}),
+                Some(224),
+            ),
+            (
+                json!({"local_error": {"data": {"exit_code": 51}, "message": "local"}}),
+                Some(51),
+            ),
+            (
+                json!({"transaction": {"compute": {"exit_code": 242}}}),
+                Some(242),
+            ),
+            (json!({"compute": {"exit_code": 0}}), Some(0)),
+            (node(json!(259)), Some(259)),
+            (node(json!("262")), Some(262)),
+            (
+                json!({"exit_code": "224", "account_address": "0:244"}),
+                None,
+            ),
+            (json!({}), None),
+        ] {
+            let error = format_tvm_client_error(tvm_client::error::ClientError::new(
+                414,
+                "Contract execution was terminated with error, exit code: 1",
+                data.clone(),
+            ));
+            assert!(matches!(error, AckiNackiError::TransactionFailed { .. }));
+            assert_eq!(error.exit_code(), exit, "{data}");
         }
     }
 
@@ -1168,23 +1238,6 @@ mod tests {
         assert_eq!(code, Some(EXIT_CONSTRUCTOR_ALREADY_CALLED));
     }
 
-    #[test]
-    fn parse_exit_code_variants() {
-        assert_eq!(
-            parse_exit_code_from_message("contract call aborted (exit_code=Some(51))"),
-            Some(51)
-        );
-        assert_eq!(
-            parse_exit_code_from_message("oops (exit_code=220) more"),
-            Some(220)
-        );
-        assert_eq!(
-            parse_exit_code_from_message("x (local_exit_code=51) y"),
-            Some(51)
-        );
-        assert_eq!(parse_exit_code_from_message("no code here"), None);
-    }
-
     const FINALIZE_ABI: &str = r#"{
         "ABI version": 2, "version": "2.4", "header": ["pubkey", "time", "expire"],
         "functions": [{ "name": "finalizeDeposit", "inputs": [
@@ -1202,6 +1255,7 @@ mod tests {
             graphql_endpoints: vec!["http://127.0.0.1:1/graphql".to_owned()],
             keys,
             bridge_abi: Abi::Json(FINALIZE_ABI.to_owned()),
+            watch: Default::default(),
         })
         .unwrap()
     }

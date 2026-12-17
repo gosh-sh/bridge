@@ -38,6 +38,7 @@ pub mod submitter;
 pub mod types;
 pub mod watcher;
 
+pub use acki_nacki_interface::account_watch::StartCheck;
 pub use an_config::AnConfig;
 pub use ancestry::{covers_deposit, ExecLink};
 pub use daemon::{BackoffConfig, RelayerMetrics};

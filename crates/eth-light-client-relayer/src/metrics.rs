@@ -31,6 +31,7 @@
 //! | `eth_lc_relayer_rotate_running` | gauge | | 1 while a rotate is being proven in the background, else 0 |
 //! | `eth_lc_relayer_owed_spans` | gauge | | Spans of blocks still owed to `submitAncestry` (state file `owed_spans`) |
 //! | `eth_lc_relayer_ancestry_spans_total` | counter | `outcome` | Owed spans that left the queue: `closed` (sent, or nothing lay between the two checkpoints), `given_up` (their blocks need the owner's `setAcceptedBlockHash`) |
+//! | `eth_lc_relayer_account_unreadable_since_timestamp_seconds` | gauge | | Unix time since which an account the daemon reads (its light client, the bridge, a light client the bridge registers) has not been readable: missing from its thread's finalized state, a state the node cannot read now, or no answer; 0 while every account read last answered. Nothing that needs the account is signed meanwhile; after 10 minutes it is also logged as an error, every 10 minutes |
 //! | `eth_lc_relayer_build_info` | gauge | `version` | Always 1; the crate version |
 //! | `eth_lc_relayer_start_timestamp_seconds` | gauge | | Unix time the daemon started |
 
@@ -60,6 +61,8 @@ pub const ROTATE_PROOF_DURATION_SECONDS: &str = "eth_lc_relayer_rotate_proof_dur
 pub const ROTATE_RUNNING: &str = "eth_lc_relayer_rotate_running";
 pub const OWED_SPANS: &str = "eth_lc_relayer_owed_spans";
 pub const ANCESTRY_SPANS_TOTAL: &str = "eth_lc_relayer_ancestry_spans_total";
+pub const ACCOUNT_UNREADABLE_SINCE: &str =
+    "eth_lc_relayer_account_unreadable_since_timestamp_seconds";
 pub const BUILD_INFO: &str = "eth_lc_relayer_build_info";
 pub const START_TIMESTAMP_SECONDS: &str = "eth_lc_relayer_start_timestamp_seconds";
 
@@ -155,6 +158,11 @@ pub fn describe() {
     describe_counter!(
         ANCESTRY_SPANS_TOTAL,
         "Owed spans that left the queue (label `outcome`: closed, given_up)."
+    );
+    describe_gauge!(
+        ACCOUNT_UNREADABLE_SINCE,
+        Unit::Seconds,
+        "Unix time since which an account the daemon reads has not been readable; 0 when none."
     );
     describe_gauge!(
         BUILD_INFO,
@@ -269,6 +277,11 @@ pub fn record_tick(outcome: &'static str, success: bool) {
     if success {
         gauge!(LAST_SUCCESSFUL_TICK_TIMESTAMP_SECONDS).set(now);
     }
+}
+
+/// When the oldest account the daemon reads became unreadable, if one is.
+pub fn set_account_unreadable_since(since: Option<SystemTime>) {
+    gauge!(ACCOUNT_UNREADABLE_SINCE).set(acki_nacki_interface::account_watch::unix_seconds(since));
 }
 
 /// One more failed attempt at the front checkpoint, at `stage`.
@@ -493,7 +506,7 @@ mod tests {
         let (declared, documented) =
             declared_and_documented(include_str!("metrics.rs"), "eth_lc_relayer_");
         assert_eq!(declared, documented);
-        assert_eq!(declared.len(), 19);
+        assert_eq!(declared.len(), 20);
     }
 
     #[test]
@@ -505,6 +518,7 @@ mod tests {
             Ok(SubmitOutcome::AlreadyOnHead),
             Ok(SubmitOutcome::Rejected {
                 reason: "exit_code=244".into(),
+                exit_code: Some(244),
             }),
             Ok(SubmitOutcome::Pending {
                 reason: "no answer yet".into(),

@@ -3,6 +3,7 @@
 use async_trait::async_trait;
 
 use crate::{
+    account_watch::AccountWatch,
     address::ExtendedAddress,
     error::{AckiNackiError, Result},
     types::{
@@ -39,6 +40,12 @@ pub trait IAckiNacki: Send + Sync {
 
     /// Get account balance
     async fn get_balance(&self, address: &str) -> Result<u64>;
+
+    /// The record of the accounts [`Self::run_getter`] could not read, when
+    /// the client keeps one.
+    fn account_watch(&self) -> Option<&AccountWatch> {
+        None
+    }
 
     /// Local `run_tvm` of a getter (no on-chain message). Used to read
     /// `getAnchorConfig` before `disableOwnerAnchors`.

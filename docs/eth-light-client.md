@@ -650,6 +650,7 @@ Every name, with its type and labels, is in the table at the top of
 | What fails, and where? | `eth_lc_relayer_checkpoint_failures_total{stage}`, `eth_lc_relayer_an_calls_total{function,outcome}` |
 | How long do the provers take? | `eth_lc_relayer_step_proof_duration_seconds{outcome}`, `eth_lc_relayer_step_proofs_running`, `eth_lc_relayer_rotate_proof_duration_seconds{outcome}`, `eth_lc_relayer_rotate_running` |
 | Are blocks left without an anchor? | `eth_lc_relayer_owed_spans`, `eth_lc_relayer_ancestry_spans_total{outcome}` |
+| Can the daemon read the accounts it needs? | `eth_lc_relayer_account_unreadable_since_timestamp_seconds` |
 
 A round that ends as `proving` counts as a good one: a prover that hangs shows in the queue and
 the head, not in the time of the last good round. Suggested alert rules; the thresholds are
@@ -668,6 +669,7 @@ recommendations, not tested values. Gate each condition except target health wit
 | `increase(eth_lc_relayer_ancestry_spans_total{outcome="given_up"}[1h]) > 0` | a span was given up: its blocks need the owner's `setAcceptedBlockHash` (§3.4) |
 | `increase(eth_lc_relayer_missed_checkpoints_total[1h]) > 0` | the watcher missed a checkpoint while the daemon ran, or over a stop shorter than the hour; a span closes its blocks |
 | `increase(eth_lc_relayer_step_proof_duration_seconds_count{outcome="failed"}[1h]) > 2` | the step prover keeps failing |
+| `eth_lc_relayer_account_unreadable_since_timestamp_seconds > 0` and `time() - eth_lc_relayer_account_unreadable_since_timestamp_seconds > 900` | the daemon's light client, the bridge or a light client the bridge registers has not been readable for 15 minutes and nothing that needs it is signed ([recovery](../docker/README.md#recover-an-incomplete-light-client-deployment)) |
 
 Every counter is there at zero from the start, so `increase()` sees the first event of a kind.
 The exception is an event counted before the first scrape after a start: the checkpoints missed

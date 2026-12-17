@@ -84,7 +84,10 @@ assigns it when the release is tagged.
 
 ### New / Improvements
 
-- `bridge-owner`, `eth-lc-relayer` and `deposit-relayer` use `tvm-sdk` `v3.1.2.an`. On updated nodes account read errors say whether the account is missing or the node lacks its state. Relayers retry both as before. Update log filters that match the old error messages.
+- `bridge-owner`, `eth-lc-relayer` and `deposit-relayer` use `tvm-sdk` `v3.1.2.an`. On updated nodes account read errors say whether the account is missing or the node lacks its state, with its thread and height. Update log filters that match the old error messages.
+- `bridge-owner`, `eth-lc-relayer` and `deposit-relayer` read an AN account twice more within three seconds when the node has no state for it, answers a bare 404 or another error status, or does not answer.
+- `eth-lc-relayer daemon`, `eth-lc-relayer arbitrum-anchors` and `deposit-relayer daemon` start, and sign nothing, while the bridge or a light client it registers is missing from its thread's finalized state or unreadable, and check again before each send; `arbitrum-anchors` waits at start for its bridge and verifier. They stop once such an account is still missing after its thread moved 1,000 blocks on over at least five minutes (10 minutes without a height), naming the address, thread and height: [check the deployment](docker/README.md#recover-an-incomplete-light-client-deployment). `submit-one`, `submit-rotate`, `submit-ancestry` and `finalize-one` fail at once; `deposit-relayer daemon --an-wallet` still exits at start on a wallet the node cannot read.
+- New gauges `eth_lc_relayer_account_unreadable_since_timestamp_seconds`, `arbitrum_anchors_account_unreadable_since_timestamp_seconds` and `deposit_relayer_account_unreadable_since_timestamp_seconds` hold the Unix time since which an account the relayer needs has not been readable (0 while all are); after 10 minutes it is logged as an error every 10 minutes. Alert on 15 minutes ([eth-light-client.md](docs/eth-light-client.md), operator runbook §7 and §9).
 - `eccBridge.finalizeDeposit` takes an external message for a receipt proof estimated at up to 500,000
   gas: 149 ERC-20 transfers of 157 bytes before the `Deposit`, 126 when it sits at the end of a large
   block (the size of the other logs decides, not only their number). A larger one needs a message from
@@ -139,6 +142,7 @@ assigns it when the release is tagged.
 - The shellnet `launch_withdraw_e2e*.sh` scripts stop the relayer on preparation failure (exit 78) and leave it running if a burn may have been sent. Check the event before retrying.
 - `deposit-relayer` retains reported aborts when confirmation fails. Local expiry, unconfirmed sends and codes 52, 57, 231, 235, 236, 241, 243, 400 and 402 stay pending without counting toward `SKIP_AFTER_ATTEMPTS`. Code 51 means already finalized.
 - `deposit-relayer`, `eth-lc-relayer` and `bridge-owner` include the node error code when available and a short SDK message in unconfirmed send and confirmation errors.
+- `eth-lc-relayer` and `deposit-relayer` take a refused call's exit code only from the node's or the SDK's answer, never from error text; unconfirmed send and confirmation errors quote the node's text unchanged, `exit_code` and `STALE_UPDATE` included.
 - `ackinacki-bridge deposit` exit 37, `deposit-relayer`'s `confirmDeposit failed` and its text after a
   failed voucher callback point to `contracts/an/README.md`, *An aborted confirmation*.
 - `deposit-relayer` no longer sends `finalizeDeposit` for ever for a deposit whose recipient is its own

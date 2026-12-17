@@ -1291,6 +1291,7 @@ async fn an_external_refusal_is_an_error_and_one_whose_own_callback_failed_gives
     // The bridge refused the message: no voucher.
     let read = FakeWalletRead::new();
     let external = FakeExternal::new().answer_submit(Ok(SubmitOutcome::Rejected {
+        exit_code: Some(224),
         reason: "ERR_UNKNOWN_BLOCK — the deposit's block is not in the canonical-chain anchor set"
             .to_owned(),
     }));
@@ -1305,6 +1306,7 @@ async fn an_external_refusal_is_an_error_and_one_whose_own_callback_failed_gives
         .answer_voucher_callback(Ok(Some(callback(7, false))));
     let external = FakeExternal::new().answer_submit(Ok(SubmitOutcome::Rejected {
         reason: "confirmDeposit failed (exit_code=Some(235), aborted=true)".to_owned(),
+        exit_code: None,
     }));
     let err = run(&w, &read, None, &external).await.unwrap_err();
     assert!(needs_owner(&err, 7), "{err:?}");
@@ -1316,6 +1318,7 @@ async fn an_external_refusal_is_an_error_and_one_whose_own_callback_failed_gives
         .answer_voucher_active(Err("the node does not answer"));
     let external = FakeExternal::new().answer_submit(Ok(SubmitOutcome::Rejected {
         reason: "confirmDeposit failed (exit_code=Some(235), aborted=true)".to_owned(),
+        exit_code: None,
     }));
     let err = run(&w, &read, None, &external).await.unwrap_err();
     assert!(matches!(err, RelayerError::AnRejected(_)), "{err:?}");

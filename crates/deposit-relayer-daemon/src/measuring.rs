@@ -53,6 +53,7 @@ impl MeasuringClient {
             graphql_endpoints: vec![graphql_url.to_owned()],
             keys,
             bridge_abi,
+            watch: Default::default(),
         })?;
         Ok(Self {
             inner,
@@ -144,6 +145,10 @@ impl IAckiNacki for MeasuringClient {
         params: serde_json::Value,
     ) -> acki_nacki_interface::Result<serde_json::Value> {
         self.inner.run_getter(to, function, params).await
+    }
+
+    fn account_watch(&self) -> Option<&acki_nacki_interface::account_watch::AccountWatch> {
+        self.inner.account_watch()
     }
 
     async fn get_internal_children(
@@ -283,6 +288,7 @@ mod tests {
                     graphql_endpoints: vec![endpoint.to_owned()],
                     keys: generate_random_sign_keys(voucher::offline_context().unwrap()).unwrap(),
                     bridge_abi: bridge_abi(),
+                    watch: Default::default(),
                 })
                 .unwrap(),
             ),

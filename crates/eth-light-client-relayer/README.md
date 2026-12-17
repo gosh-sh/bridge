@@ -89,6 +89,22 @@ Both daemons check at startup and again before sending, including clients
 deployed since startup. A matching owner key stops the daemon. A failed read
 or zero owner key blocks submission. During operation the daemon retries the
 check and keeps the completed step proof in memory for the next tick.
+A node that cannot read an account now (no state, a bare 404, no answer) is
+asked twice more within three seconds. An account missing from its thread's
+finalized state, which a just-deployed light client can be, blocks submission
+the same way and does not stop a daemon at startup; `arbitrum-anchors` waits
+at startup while its bridge or verifier is missing or unreadable. The sender check's
+error names the account, with its chain for a light client the bridge
+registers, the address, the thread and the height. A daemon stops once an
+account it reads (its light client, the bridge, a light client the bridge
+registers, the Arbitrum verifier) is still missing after its thread has moved
+1,000 blocks on over at least five minutes, or after 10 minutes when the node
+reports no height; the error names the address, the thread and the height.
+`submit-one`, `submit-rotate` and `submit-ancestry` fail on the first such
+error. `eth_lc_relayer_account_unreadable_since_timestamp_seconds` and
+`arbitrum_anchors_account_unreadable_since_timestamp_seconds` hold the Unix time
+since which such an account has not been readable, 0 while all are; after 10
+minutes this is also logged as an error, every 10 minutes.
 If the SDK rejects an already expired message before sending (501), both
 daemons retry after checking the sender again. This costs no ancestry attempt.
 A timeout waiting for the transaction (including 507) can follow an executed

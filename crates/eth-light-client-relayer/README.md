@@ -89,6 +89,16 @@ Both daemons check at startup and again before sending, including clients
 deployed since startup. A matching owner key stops the daemon. A failed read
 or zero owner key blocks submission. During operation the daemon retries the
 check and keeps the completed step proof in memory for the next tick.
+A node that cannot read an account now (no state, a bare 404, no answer) is
+asked twice more within three seconds. An account missing from its thread's
+finalized state, which a just-deployed light client can be, blocks submission
+the same way and does not stop a daemon at startup. A daemon stops once the
+account is still missing after its thread has moved 1,000 blocks on, or after
+10 minutes when the node reports no height; the error names the chain, the
+address, the thread and the height. `submit-one`, `submit-rotate` and
+`submit-ancestry` fail on the first such error. `eth_lc_relayer_sender_check_failures`
+and `arbitrum_anchors_sender_check_failures` count the checks that failed in a
+row, and every tenth is also logged as an error.
 If the SDK rejects an already expired message before sending (501), both
 daemons retry after checking the sender again. This costs no ancestry attempt.
 A timeout waiting for the transaction (including 507) can follow an executed

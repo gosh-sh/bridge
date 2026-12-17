@@ -611,7 +611,7 @@ Permissionless. Gate: `primaryVerifier` and `fallbackVerifier` both non-zero (`:
 1. `oldCommitmentL2 == storedBkSetCommitment` else `StaleBkSetCommitment` (`:913`).
 2. `blockSeqNo > storedLastBkSetUpdateSeqNo` else `BkUpdateSeqNoNotMonotonic` (`:916`) — an
    **independent** cursor from `storedLastSeenBlockSeqNo`.
-3. Attestation proof verified with `(blockId, oldCommitmentL2, blockSeqNo, storedLastSeenBlockSeqNo)`
+3. Attestation proof verified with `(blockId, oldCommitmentL2, blockSeqNo, attestationLastSeen)`
    (`:947-965`).
 4. Open the depth-4 / 16-leaf block-id tree at leaves 2 and 3 (`:980-985`):
 

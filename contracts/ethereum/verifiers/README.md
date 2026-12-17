@@ -29,13 +29,17 @@ source, `<name>.sol`. The two roles are different and both matter:
 - the `.sol` is what `aggregate-proof` compares every proof's regenerated verifier against. It does
   not compile anything, so neither the withdrawal CLI nor the relayer needs `solc`.
 
-Nothing at run time checks that a `.sol` compiles to its `.bin`. `scripts/check_verifier_sources.sh`
-does, with `solc 0.8.19`, and `.woodpecker/verifier_sources.yaml` runs it on every pull request that
-touches this directory:
+`.woodpecker/verifier_sources.yaml` runs `scripts/check_verifier_sources.sh` on pull requests
+touching this directory. The script checks the Hermez ceremony coordinates at the generated
+ECMUL and pairing inputs, then compares each `.sol` compiled with `solc 0.8.19` against its `.bin`.
+The ceremony gate supports the generated Yul layout and rejects other layouts until reviewed.
 
 ```bash
 SOLC=/path/to/solc-0.8.19 scripts/check_verifier_sources.sh contracts/ethereum/verifiers
 ```
+
+The point reference is the [published Hermez PPoT file](https://github.com/iden3/snarkjs#bn128-bn254---deprecated)
+and the coordinates use the [EIP-197 encoding](https://eips.ethereum.org/EIPS/eip-197).
 
 **Regenerate the pair together.** `export-inner-aggregator` writes both files from one run; never
 replace one of them alone. A `snark-verifier` upgrade can change the generated source without

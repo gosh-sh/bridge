@@ -1,4 +1,4 @@
-# Verifier pairs: does every committed `.sol` compile to its committed `.bin`.
+# Check the Hermez ceremony operands and every committed `.sol` / `.bin` pair.
 #
 # The bridge deploys `contracts/ethereum/verifiers/<name>.bin`; `aggregate-proof`
 # self-checks every proof against `<name>.sol`. No run-time step compiles one
@@ -22,6 +22,8 @@ when:
       include:
         - 'contracts/ethereum/verifiers/**'
         - 'scripts/check_verifier_sources.sh'
+        - 'scripts/check_verifier_ceremony.py'
+        - 'scripts/test_verifier_ceremony.py'
         - '.woodpecker/verifier_sources.yaml'
   - event: push
     branch: main
@@ -29,6 +31,8 @@ when:
       include:
         - 'contracts/ethereum/verifiers/**'
         - 'scripts/check_verifier_sources.sh'
+        - 'scripts/check_verifier_ceremony.py'
+        - 'scripts/test_verifier_ceremony.py'
         - '.woodpecker/verifier_sources.yaml'
 
 variables:
@@ -41,7 +45,8 @@ steps:
       SOLC_URL: https://github.com/ethereum/solidity/releases/download/v0.8.19/solc-static-linux
       SOLC_SHA256: 7a5c1d3dc9a8eba62bb2ec37192c9178ae5fe8a54a56e5573fd3c9c17cd9eb48
     commands:
-      - apk add --no-cache gcompat
+      - apk add --no-cache gcompat python3
+      - python3 -B scripts/test_verifier_ceremony.py
       - curl -fsSL "$SOLC_URL" -o /tmp/solc
       - echo "$SOLC_SHA256  /tmp/solc" | sha256sum -c -
       - chmod +x /tmp/solc

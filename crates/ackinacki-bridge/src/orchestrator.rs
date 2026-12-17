@@ -6340,7 +6340,7 @@ mod witness_endpoint_tests {
             block_height: 200,
             envelope_hash_hex: "33".repeat(32),
             account_dapp_id_hex: "00".repeat(32),
-            account_id_hex: "1a".repeat(32),
+            account_id_hex: "1c".repeat(32),
             message_id: "44".repeat(32),
             key_block: false,
         }
@@ -6351,7 +6351,7 @@ mod witness_endpoint_tests {
             gql_endpoint: gql_endpoint.to_string(),
             prover_state_path: PathBuf::new(),
             window_size: 0,
-            bridge_account_id_hex: "1a".repeat(32),
+            bridge_account_id_hex: "1c".repeat(32),
             bridge_dapp_id_hex: "00".repeat(32),
             event_dst_filter: DEFAULT_EVENT_DST.to_string(),
             event_wait: Duration::from_secs(1),

@@ -381,8 +381,8 @@ mod tests {
     fn dst_matches_is_case_insensitive_on_hex() {
         // USDCBridge legacy comes out as `0:<lower>`; a nearly-identical
         // uppercase form should still match.
-        let a = "0:1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a";
-        let b = "0:1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A";
+        let a = "0:1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c";
+        let b = "0:1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C1C";
         assert!(dst_matches(a, b));
     }
 

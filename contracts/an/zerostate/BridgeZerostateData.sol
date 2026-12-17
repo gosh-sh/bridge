@@ -12,8 +12,7 @@ import "../exchange/modifiers/modifiers.sol";
 ///      which is why it carries no constructor and its code hash does not matter.
 contract BridgeZerostateData is eccBridgeModifiers {
     function getBridgeData(
-        uint256 pubkey, address usdcWallet,
-        uint128 totalMinted, uint64 mintNonce, uint64 mintAccumulatorNonce,
+        uint256 pubkey, uint64 mintNonce,
         uint32[] mintedKeys, uint128[] mintedValues,
         uint32[] burnedKeys, uint128[] burnedValues,
         TvmCell depositVoucherCode
@@ -26,13 +25,13 @@ contract BridgeZerostateData is eccBridgeModifiers {
         for (uint i = 0; i < burnedKeys.length; i++) {
             totalBurnedBridgeByToken[burnedKeys[i]] = burnedValues[i];
         }
-        // The ninth field mirrors eccBridge.updateCode's `userCell`
+        // The sixth field mirrors eccBridge.updateCode's `userCell`
         // passthrough, so onCodeUpgrade decodes one shape on both paths. Empty
         // here: the zerostate carries the voucher code in `depositVoucherCode`.
         TvmCell userCell;
         mapping(uint256 => uint128) outstandingByChain;
         mapping(uint32 => mapping(uint256 => bool)) messages;
-        return abi.encode(pubkey, usdcWallet, totalMinted, mintNonce, mintAccumulatorNonce,
+        return abi.encode(pubkey, mintNonce,
                           totalMintedBridgeByToken, totalBurnedBridgeByToken, depositVoucherCode,
                           userCell, outstandingByChain, messages);
     }

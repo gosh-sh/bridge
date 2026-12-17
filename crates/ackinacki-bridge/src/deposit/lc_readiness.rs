@@ -1001,7 +1001,7 @@ mod tests {
         ui::RecordingUi,
     };
 
-    const BRIDGE: [u8; 32] = [0x1a; 32];
+    const BRIDGE: [u8; 32] = [0x1c; 32];
     const LC: [u8; 32] = [0x20; 32];
     const SEPOLIA: u64 = 11_155_111;
 
@@ -1647,7 +1647,7 @@ mod tests {
             crate::deposit::evm::AlloyEvm::connect("https://ethereum-sepolia-rpc.publicnode.com")
                 .unwrap();
         let ui = RecordingUi::new(true);
-        let bridge = [0x1a; 32];
+        let bridge = [0x1c; 32];
         let cfg = an
             .run_getter(
                 bridge,

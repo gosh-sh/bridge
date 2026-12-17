@@ -32,7 +32,7 @@ multisig's key file to tvm-cli and does not read it.
   SOAK_TVM_CLI         tvm-cli (`tvm-cli`)
   SOAK_ABI_DIR         holds USDCBridge.abi.json and the multisig's ABI
                        (crates/ackinacki-bridge/abi)
-  SOAK_AN_BRIDGE       the Acki Nacki bridge (`0:1a1a...1a1a`)
+  SOAK_AN_BRIDGE       the Acki Nacki bridge (`0:1c1c...1c1c`)
   SOAK_CHAIN_ID        EVM chain id (421614)
   SOAK_AMOUNT          USDC per withdrawal (`0.0005`)
   SOAK_INTERVAL_S      from the start of one burn to the next (600)
@@ -129,7 +129,7 @@ class Config:
             an_url=os.environ["SOAK_AN_URL"],
             tvm_cli=env("SOAK_TVM_CLI", "tvm-cli"),
             abi_dir=Path(env("SOAK_ABI_DIR", str(default_abi))),
-            an_bridge=env("SOAK_AN_BRIDGE", "0:" + "1a" * 32),
+            an_bridge=env("SOAK_AN_BRIDGE", "0:" + "1c" * 32),
             chain_id=int(env("SOAK_CHAIN_ID", "421614")),
             amount=amount,
             units=int(Decimal(amount) * 1_000_000),

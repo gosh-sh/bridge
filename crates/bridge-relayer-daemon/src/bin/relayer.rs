@@ -2871,8 +2871,8 @@ async fn run_daemon_withdraw_live(
     }
 }
 
-/// The zerostate's token bridge: System dApp, account `1a…1a`.
-const DEFAULT_AN_TOKEN_BRIDGE: &str = "0000000000000000000000000000000000000000000000000000000000000000::1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a";
+/// The zerostate's dedicated bridge: System dApp, account `1c…1c`.
+const DEFAULT_AN_TOKEN_BRIDGE: &str = "0000000000000000000000000000000000000000000000000000000000000000::1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c";
 
 /// `dapp_id::account_id`, each 64 hex digits, into lower-case halves.
 fn parse_an_address(raw: &str) -> anyhow::Result<(String, String)> {

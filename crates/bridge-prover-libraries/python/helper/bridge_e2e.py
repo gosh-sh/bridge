@@ -19,7 +19,10 @@ _PY_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # ── Addresses ─────────────────────────────────────────────────────────────────
 # tvm-cli v3 requires `<dapp_id>::<account_id>` for CLI args / `account` queries.
 # ABI payload `address` fields (e.g. `dest`) still take legacy `0:<acc_id>`.
-USDC_BRIDGE_ADDRESS_LEGACY = "0:1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a"
+USDC_BRIDGE_ADDRESS_LEGACY = "0:1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c"
+EXCHANGE_ACCOUNT_ID = "1a" * 32
+EXCHANGE_DAPP_ID = "0" * 64
+EXCHANGE_ADDRESS = f"{EXCHANGE_DAPP_ID}::{EXCHANGE_ACCOUNT_ID}"
 GIVER_ADDRESS_LEGACY       = "0:1111111111111111111111111111111111111111111111111111111111111111"
 
 USDC_BRIDGE_ADDRESS = common.to_dapp_address(USDC_BRIDGE_ADDRESS_LEGACY)
@@ -29,6 +32,9 @@ USDC_BRIDGE_DAPP_ID, USDC_BRIDGE_ACCOUNT_ID = USDC_BRIDGE_ADDRESS.split("::", 1)
 
 # ── ABIs / TVCs (bundled under python/contracts/) ─────────────────────────────
 CONTRACTS_DIR    = os.path.join(_PY_DIR, "contracts")
+EXCHANGE_ABI = os.path.join(CONTRACTS_DIR, "Exchange.abi.json")
+EXCHANGE_KEYS = os.path.join(CONTRACTS_DIR, "Exchange.keys.json")
+EXCHANGE_KEYS_SHELLNET = os.path.join(CONTRACTS_DIR, "Exchange.shellnet.keys.json")
 USDC_BRIDGE_ABI  = os.path.join(CONTRACTS_DIR, "USDCBridge.abi.json")
 USDC_BRIDGE_KEYS = os.path.join(CONTRACTS_DIR, "USDCBridge.keys.json")
 GIVER_ABI        = os.path.join(CONTRACTS_DIR, "GiverV3.abi.json")
@@ -589,10 +595,32 @@ def validate_usdc_bridge_key(tracer: Tracer, usdc_bridge_key_path: str, *,
                  "USDC_BRIDGE_KEY_PATH to let the orchestrator auto-sync"
         )
         raise RuntimeError(
-            "USDCBridge owner key mismatch — mintAndSend would bounce with "
+            "USDCBridge owner key mismatch — settlement would bounce with "
             f"TVM exit_code 209.\n"
             f"  local  ({usdc_bridge_key_path}): {local_pub_hex}\n"
             f"  on-chain (getOwnerPubkey):       {on_chain_pub_hex}\n"
             f"  hint: {hint}"
         )
     tracer.log(f"  USDCBridge owner key OK ({local_pub_hex[:16]}…)")
+
+
+def prepare_exchange_key(tracer, *, is_shellnet: bool):
+    """Resolve only the Exchange owner key; never reuse the dedicated bridge key."""
+    overridden = os.environ.get("EXCHANGE_KEY_PATH")
+    path = overridden or (EXCHANGE_KEYS_SHELLNET if is_shellnet else EXCHANGE_KEYS)
+    if not overridden and not is_shellnet:
+        root = os.environ.get("ACKI_NACKI_ROOT", os.path.abspath(
+            os.path.join(_PY_DIR, "..", "..", "..", "..", "acki-nacki")))
+        source = os.path.join(root, "config", "Exchange.keys.json")
+        if os.path.realpath(source) != os.path.realpath(path):
+            with open(source, "rb") as src:
+                descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(descriptor, "wb") as dst:
+                    os.fchmod(dst.fileno(), 0o600)
+                    shutil.copyfileobj(src, dst)
+    with open(path) as stream:
+        local = int(json.load(stream)["public"], 16)
+    owner = common.run_getter(EXCHANGE_ADDRESS, EXCHANGE_ABI, "getOwnerPubkey")
+    if int(str(owner["value0"]), 0) != local:
+        raise RuntimeError("Exchange owner key mismatch; set EXCHANGE_KEY_PATH to its owner key")
+    return path

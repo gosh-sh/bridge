@@ -449,22 +449,22 @@ pub async fn run_for_token(
                     .to_string()
             } else if amount.0 > daily_limit {
                 format!(
-                    "is {daily_limit} base units per rolling 24 hours, so this amount can \
-                     never fit; withdraw at most {daily_limit} at a time"
+                    "is {daily_limit} base units per rolling 24 hours, so this amount can never \
+                     fit; withdraw at most {daily_limit} at a time"
                 )
             } else {
                 format!(
-                    "is {daily_limit} base units and {used} were withdrawn in the current \
-                     hour and the 24 before it (getWithdrawalWindow); {} fits now. The window \
-                     frees as each hour's withdrawals age out, at most 25 hours after they \
-                     were made; re-run then",
+                    "is {daily_limit} base units and {used} were withdrawn in the current hour \
+                     and the 24 before it (getWithdrawalWindow); {} fits now. The window frees as \
+                     each hour's withdrawals age out, at most 25 hours after they were made; \
+                     re-run then",
                     daily_limit.saturating_sub(used)
                 )
             };
             CliError::Preflight {
                 reason: format!(
-                    "the Acki Nacki bridge's daily withdrawal limit for ECC[{token_id}] to \
-                     chain {} {detail}. initiateWithdrawal of {} would be refunded with 247 \
+                    "the Acki Nacki bridge's daily withdrawal limit for ECC[{token_id}] to chain \
+                     {} {detail}. initiateWithdrawal of {} would be refunded with 247 \
                      (ERR_DAILY_LIMIT, AN daily withdrawal limit). Nothing was sent.",
                     to.chain_id, amount.0
                 ),
@@ -5809,7 +5809,7 @@ pub(crate) mod tests {
         // which is 64 lowercase hex characters in the profile. `U256`'s
         // `Display` is decimal, so the shipped message printed
         // `11806252235961651298089590628336806290921645495320214372650577192963691649562`
-        // where the operator had to compare `1a1a…1a1a` — the one rendering
+        // where the operator had to compare `1c1c…1c1c` — the one rendering
         // that makes the instruction impossible to follow. Both sides are
         // asserted: the hex must be there AND the decimal must not, because
         // adding hex somewhere else in the sentence would satisfy the first
@@ -5853,7 +5853,7 @@ pub(crate) mod tests {
     /// building them from one pair of variables is the point.
     fn sample_report() -> PreflightReport {
         let dapp_id = [0u8; 32];
-        let account_id = [0x1au8; 32];
+        let account_id = [0x1cu8; 32];
         PreflightReport {
             evm_token: None,
             token_id: 3,

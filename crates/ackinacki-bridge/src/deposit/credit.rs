@@ -6,7 +6,7 @@
 //!
 //! Primary path: the voucher's deploy transaction → its `confirmDeposit`
 //! to the bridge → the bridge transaction that ran it → the ECC[3]
-//! transfer to the recipient and `DepositFinalized` → the transfer's
+//! funding of the voucher and `DepositFinalized` → the voucher payout → its
 //! delivery. Fallback, in parallel: the bridge's `DepositFinalized`
 //! events filtered by identity. The bridge pins `dappId` to zero.
 
@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use crate::{
     deposit::{
         an::{AccStatus, AnRead, ExtDir, TxView},
-        identity::BRIDGE_ABI,
+        identity::{BRIDGE_ABI, VOUCHER_ABI},
         retry::{deadline_after, once, until},
         store::CreditInfo,
         ui::Ui,
@@ -177,11 +177,50 @@ pub async fn bridge_tx_verdict(
         .filter_map(|m| an.decode(BRIDGE_ABI, m.body.as_deref()?, false))
         .filter(|(n, v)| n == "DepositFinalized" && same_payout(v))
         .position(|(_, v)| id.matches(&v));
+    // Current vouchers relay the payout. Follow the funded pay call before
+    // looking for the recipient transfer; an event or voucher credit alone
+    // never proves delivery. Direct transfers still require this build's event
+    // ABI; this does not add support for earlier DepositFinalized layouts.
+    let mut voucher_txs = Vec::new();
+    let mut funding_hashes = std::collections::HashSet::new();
+    for funding in &tx.out {
+        if funding.bounce != Some(false)
+            || !funding
+                .ecc
+                .iter()
+                .any(|(c, v)| *c == id.token_id && *v == id.amount)
+            || !funding
+                .body
+                .as_deref()
+                .and_then(|b| an.decode(VOUCHER_ABI, b, true))
+                .is_some_and(|(name, values)| {
+                    name == "pay" && u256(&values["tokenId"]) == Some(U256::from(id.token_id))
+                })
+        {
+            continue;
+        }
+        let Some(full) = an.message(&funding.hash).await? else {
+            return Ok(Credit::NotYet);
+        };
+        let Some(delivery) = full.dst_tx else {
+            return Ok(Credit::NotYet);
+        };
+        let Some(voucher_tx) = an.transaction(&delivery.hash).await? else {
+            return Ok(Credit::NotYet);
+        };
+        if voucher_tx.aborted {
+            return Ok(Credit::NotYet);
+        }
+        funding_hashes.insert(funding.hash.as_str());
+        voucher_txs.push(voucher_tx);
+    }
     let transfers: Vec<_> = tx
         .out
         .iter()
+        .chain(voucher_txs.iter().flat_map(|t| t.out.iter()))
         .filter(|m| {
-            is_recipient(&m.dst, &id.account)
+            !funding_hashes.contains(m.hash.as_str())
+                && is_recipient(&m.dst, &id.account)
                 && m.ecc
                     .iter()
                     .any(|(c, v)| *c == id.token_id && *v == id.amount)
@@ -804,7 +843,7 @@ mod tests {
     use super::*;
     use crate::deposit::{an::*, testkit::*};
 
-    const BRIDGE: [u8; 32] = [0x1a; 32];
+    const BRIDGE: [u8; 32] = [0x1c; 32];
     const VOUCHER: [u8; 32] = [0xee; 32];
     const ACC: [u8; 32] = [0xa3; 32];
 
@@ -955,6 +994,89 @@ mod tests {
             (c.confirm_tx.as_str(), c.delivery_tx.as_str(), c.via_events),
             ("btx", "rtx", false)
         );
+    }
+
+    #[tokio::test]
+    async fn voucher_funding_is_not_credit_until_its_recipient_transfer_arrives() {
+        for recipient in [ACC, VOUCHER] {
+            let an = FakeAn::default();
+            let mut identity = id(0);
+            identity.account = recipient;
+            chain(&an, &identity, false, false);
+            let voucher = format!("0:{}", hex::encode(VOUCHER));
+            let mut payout = an.messages.lock().unwrap()["xfer"].clone();
+            payout.src = voucher.clone();
+            payout.dst = format!("0:{}", hex::encode(recipient));
+            an.transactions
+                .lock()
+                .unwrap()
+                .get_mut("rtx")
+                .unwrap()
+                .account = payout.dst.clone();
+            let mut funding = payout.clone();
+            funding.hash = "fund-voucher".into();
+            funding.src = format!("0:{}", hex::encode(BRIDGE));
+            funding.dst = voucher.clone();
+            funding.body = Some("B-pay".into());
+            funding.dst_tx = None;
+            an.bodies
+                .lock()
+                .unwrap()
+                .insert("B-pay".into(), ("pay".into(), json!({"tokenId": "3"})));
+            an.transactions.lock().unwrap().get_mut("btx").unwrap().out[0] = funding.clone();
+            an.messages
+                .lock()
+                .unwrap()
+                .insert(funding.hash.clone(), funding.clone());
+            assert_eq!(
+                by_voucher(&an, VOUCHER, BRIDGE, &identity).await.unwrap(),
+                Credit::NotYet
+            );
+            funding.dst_tx = Some(TxRef {
+                hash: "vpay".into(),
+                aborted: false,
+                account: voucher.clone(),
+                now: 4,
+            });
+            an.messages
+                .lock()
+                .unwrap()
+                .insert(funding.hash.clone(), funding);
+            an.transactions
+                .lock()
+                .unwrap()
+                .insert("vpay".into(), TxView {
+                    hash: "vpay".into(),
+                    aborted: false,
+                    exit_code: Some(0),
+                    account: voucher,
+                    now: 4,
+                    out: vec![payout.clone()],
+                    ecc_delta: vec![],
+                });
+            an.messages.lock().unwrap().remove("xfer");
+            assert_eq!(
+                by_voucher(&an, VOUCHER, BRIDGE, &identity).await.unwrap(),
+                Credit::NotYet
+            );
+            an.messages.lock().unwrap().insert("xfer".into(), payout);
+            let Credit::Confirmed(credit) =
+                by_voucher(&an, VOUCHER, BRIDGE, &identity).await.unwrap()
+            else {
+                panic!("the voucher payout was delivered");
+            };
+            assert_eq!(credit.delivery_tx, "rtx");
+            an.transactions
+                .lock()
+                .unwrap()
+                .get_mut("vpay")
+                .unwrap()
+                .aborted = true;
+            assert_eq!(
+                by_voucher(&an, VOUCHER, BRIDGE, &identity).await.unwrap(),
+                Credit::NotYet
+            );
+        }
     }
 
     #[tokio::test]
@@ -1717,6 +1839,38 @@ mod tests {
         assert!(!other.matches(&v));
     }
 
+    #[tokio::test]
+    async fn voucher_pay_body_requires_internal_sdk_decoding() {
+        use tvm_client::abi::{
+            encode_message_body, Abi, CallSet, ParamsOfEncodeMessageBody, Signer,
+        };
+        let body = encode_message_body(
+            crate::deposit::identity::offline_context(),
+            ParamsOfEncodeMessageBody {
+                abi: Abi::Json(VOUCHER_ABI.into()),
+                call_set: CallSet {
+                    function_name: "pay".into(),
+                    header: None,
+                    input: Some(json!({"tokenId": 3})),
+                },
+                is_internal: true,
+                signer: Signer::None,
+                processing_try_index: None,
+                address: None,
+                signature_id: None,
+            },
+        )
+        .await
+        .unwrap()
+        .body;
+        // Both calls decode locally; the endpoint is never contacted.
+        let an = LiveAn::connect("https://shellnet.ackinacki.org/graphql").unwrap();
+        assert!(an.decode(VOUCHER_ABI, &body, false).is_none());
+        let (name, value) = an.decode(VOUCHER_ABI, &body, true).unwrap();
+        assert_eq!(name, "pay");
+        assert_eq!(u256(&value["tokenId"]), Some(U256::from(3u32)));
+    }
+
     /// The newest `DepositFinalized` of the shellnet bridge, confirmed by
     /// its events and, while the voucher code is the one this build knows,
     /// through its voucher.
@@ -1724,7 +1878,7 @@ mod tests {
     #[ignore = "reads shellnet; run by hand"]
     async fn live_shellnet_confirms_its_newest_finalized_deposit() {
         let an = LiveAn::connect("https://shellnet.ackinacki.org/graphql").unwrap();
-        let bridge = [0x1a; 32];
+        let bridge = [0x1c; 32];
         let mut before = None;
         let (event, v) = 'found: loop {
             let page = an.ext_messages(bridge, ExtDir::Out, before).await.unwrap();

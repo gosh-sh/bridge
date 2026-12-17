@@ -71,7 +71,7 @@ time they take.
   and its owner key file at mode `0400`. This is the wallet the USDC is
   coming out of, so you have it already. The AN bridge must also have
   bridged inventory (`getTotalBridged(3)` minted − burned) covering the
-  amount: `mintAndSend` ECC does not add that headroom, and
+  amount: ECC from the separate legacy Exchange does not add that headroom, and
   `initiateWithdrawal` refuses the burn with 233 without it. (If you are
   only testing, the repository's `scripts/deploy_msig_and_mint.sh` deploys
   one and seeds it with 1 USDC — that one needs a checkout and `tvm-cli`,

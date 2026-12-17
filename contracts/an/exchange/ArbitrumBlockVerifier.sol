@@ -64,7 +64,7 @@ contract ArbitrumBlockVerifier {
     uint64 constant MIN_BALANCE = 100 vmshell;
 
     address constant USDC_BRIDGE_ADDRESS =
-        address.makeAddrStd(0, 0x1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a);
+        address.makeAddrStd(0, 0x1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c);
 
     uint256 _l2ChainId;
     uint256 _l1ChainId;

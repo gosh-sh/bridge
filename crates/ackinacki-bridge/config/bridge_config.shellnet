@@ -66,9 +66,9 @@ BRIDGE_GQL_ENDPOINT=https://shellnet.ackinacki.org/graphql
 # eccBridge and was rolled back the same day. Both deploys exist and
 # both answer; only the one the relayer advances is usable, and the
 # check below is what tells them apart.
-USDC_BRIDGE_ACCOUNT_ID=1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a
+USDC_BRIDGE_ACCOUNT_ID=1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c
 
-# Partner-provided bridge-owner key for `USDCBridge.mintAndSend`. Used
+# Partner-provided bridge-owner key for dedicated bridge manual settlement (`mintAndSendBridged`). Used
 # only by `scripts/deploy_msig_and_mint.py` to seed a fresh multisig
 # with 1 USDC on ECC[3]. The Rust CLI does not read this.
 USDC_BRIDGE_KEY_PATH=../bridge-prover-libraries/python/contracts/USDCBridge.shellnet.keys.json

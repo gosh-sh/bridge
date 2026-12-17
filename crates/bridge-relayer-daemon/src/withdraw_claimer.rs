@@ -114,14 +114,20 @@ pub enum ClaimState {
     /// Waiting for coverage, or for the next round after a failure.
     Pending,
     /// The event names another chain or another EVM bridge.
-    NotOurs { reason: String },
+    NotOurs {
+        reason: String,
+    },
     /// This relayer's `withdrawByProof` paid it.
-    Paid { tx_hash: String },
+    Paid {
+        tx_hash: String,
+    },
     /// Its nullifier was spent before this relayer's send landed: somebody
     /// else paid it, or an earlier send of this relayer whose receipt it
     /// did not see.
     AlreadyPaid,
-    Parked { reason: String },
+    Parked {
+        reason: String,
+    },
 }
 
 /// One `WithdrawalInitiated` the claimer saw.

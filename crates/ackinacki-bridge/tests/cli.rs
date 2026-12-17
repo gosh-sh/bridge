@@ -94,7 +94,7 @@ const BASE: &[&str] = &[
     "usdc",
     // `dapp_id::account_id`, both bare 64-hex: no `0x`, no workchain.
     "--from",
-    "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a::3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c",
+    "1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c::3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c",
     "--from-keys",
     "/nonexistent/keys.json",
     "--to",
@@ -411,7 +411,7 @@ fn a_dry_run_does_not_refuse_over_somebody_elses_record() {
         &keys,
         format!(
             r#"{{"public":"{}","secret":"{}"}}"#,
-            "1a".repeat(32),
+            "1c".repeat(32),
             "2b".repeat(32)
         ),
     )
@@ -711,7 +711,7 @@ fn an_unset_home_is_refused_rather_than_silently_using_the_cwd() {
         "--json",
         "--yes",
         "--eth-private-key",
-        "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a",
+        "1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c",
         "--aggregator-dir",
         p,
         "--verifiers-dir",
@@ -881,7 +881,7 @@ fn deposit_without_home_refuses_to_default_its_directories() {
         "a resumed operation has its own: {e}"
     );
     // A new deposit records the work directory it proves in.
-    let account = "1a".repeat(32);
+    let account = "1c".repeat(32);
     let to = format!("{}::{}", "0".repeat(64), "a3".repeat(32));
     let out = run(&[
         "deposit",

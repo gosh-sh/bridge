@@ -24,7 +24,7 @@ fi
 LIVE=${LIVE:-$HERE/fixtures/live_steps.json}
 SOLD=${SOLD:-sold}
 DBG=${TVM_DEBUGGER:-tvm-debugger}
-BRIDGE=0:1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a
+BRIDGE=0:1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c
 case ${1:-} in -h|--help) sed -n 2,12p "$0"; exit 0 ;; esac
 command -v "$SOLD" >/dev/null || { echo "sold not found (SOLD=$SOLD)" >&2; exit 2; }
 command -v "$DBG" >/dev/null || { echo "tvm-debugger not found (TVM_DEBUGGER=$DBG)" >&2; exit 2; }

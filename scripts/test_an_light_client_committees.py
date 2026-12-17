@@ -24,7 +24,7 @@ import unittest
 REPO = Path(__file__).resolve().parents[1]
 DEBUGGER = os.environ.get("TVM_DEBUGGER", "tvm-debugger")
 ADDRESS = "0:" + "9c" * 32
-BRIDGE = "0:" + "1a" * 32
+BRIDGE = "0:" + "1c" * 32
 SLOTS_PER_PERIOD = 8192
 KEPT = 3
 GLOAS = 11_296_768

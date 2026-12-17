@@ -7,7 +7,7 @@
 //!
 //! Run: cargo test --release test_both_circuits -- --nocapture
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use halo2_base::halo2_proofs::halo2curves::bn256::Fr;
@@ -271,8 +271,12 @@ fn test_circuit1a_real_proof() {
 fn test_circuit2_keygen() {
     let t_total = Instant::now();
 
-    let params_dir = Path::new("./params");
-    let mut key_manager = KeyManager::new(params_dir);
+    // Use the explicitly provisioned ceremony and keep generated key caches
+    // outside the checkout when the full test runner supplies this directory.
+    let params_dir = std::env::var_os("BRIDGE_TEST_SRS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("./params"));
+    let mut key_manager = KeyManager::new(&params_dir);
 
     println!("generating Circuit 2 keys...");
     let t = Instant::now();

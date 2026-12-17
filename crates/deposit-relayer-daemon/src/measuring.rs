@@ -273,7 +273,7 @@ mod tests {
     /// no signed message out.
     #[tokio::test]
     async fn a_client_without_a_signer_measures_what_a_signer_sends_and_sends_nothing() {
-        let dapp = "1a".repeat(32);
+        let dapp = "1c".repeat(32);
         let bridge = ExtendedAddress::parse(&format!("{dapp}::{dapp}")).unwrap();
         let endpoint = "http://127.0.0.1:1/graphql";
         let measuring = MeasuringClient::connect(endpoint, bridge.clone(), bridge_abi()).unwrap();

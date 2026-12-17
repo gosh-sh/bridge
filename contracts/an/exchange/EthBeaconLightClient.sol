@@ -209,7 +209,7 @@ contract EthBeaconLightClient {
     // The sink that receives every proven anchor: the bridge at its zerostate
     // address, which is also the only account allowed to deploy this contract.
     address constant USDC_BRIDGE_ADDRESS =
-        address.makeAddrStd(0, 0x1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a);
+        address.makeAddrStd(0, 0x1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c);
 
     // Head (last accepted finality update).
     uint64  _finalizedSlot;

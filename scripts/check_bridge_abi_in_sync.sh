@@ -1,13 +1,9 @@
 #!/usr/bin/env bash
-# Guard: the on-AN USDCBridge ABI ships in two runtime copies.
-#
-#   crates/bridge-prover-libraries/python/contracts/USDCBridge.abi.json   (tvm-cli)
-#   crates/ackinacki-bridge/abi/USDCBridge.abi.json         (include_str!)
-#
-# Both must stay byte-identical and in sync with the deployed shellnet
-# contract (acki-nacki @ cf664666b). This script only checks the two
-# runtime copies agree with each other; drift versus the .sol is caught
-# by scripts/check_voucher_abi_consistency.py.
+# Guard: Python, Rust CLI and circuits bundle the compiled AN bridge ABI.
+# All four copies must be byte-identical within this release candidate.
+# Source callback consistency is checked separately by
+# scripts/check_voucher_abi_consistency.py; this is not a claim about a
+# particular live network deployment.
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 PY="$REPO/crates/bridge-prover-libraries/python/contracts/USDCBridge.abi.json"

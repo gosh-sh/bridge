@@ -23,22 +23,33 @@ assigns it when the release is tagged.
 
 ### Breaking Changes
 
-- `eccBridge` 1.22.0 (code hash `2715643a…`) trusts an EVM bridge address under one chain only:
+- Deploy the dedicated AN EVM bridge at `0:1c…1c` with constructor `(pubkey)` and new settlement-only ABI/upgrade layout; update client and EVM proof bindings. Keep Exchange 1.0.4 at `0:1a…1a` and its TIP-3 wallet unchanged. Regenerate voucher identity pins for the new release pair.
+
+- AN deposits now pay through `DepositVoucher.pay(uint32 tokenId)` in four internal messages:
+  bridge -> voucher -> bridge -> voucher -> recipient. `DepositFinalized` adds `address voucher`;
+  update event consumers and the CLI together. Install the rebuilt bridge and voucher code as a
+  pair at the first mainnet bridge release, before enabling deposits. Mainnet currently has
+  Exchange only: no production voucher update is needed before release. Follow the initialization
+  and code-hash checks in `contracts/an/README.md`, Mainnet first-release boundary.
+- `eccBridge` (candidate code hash `e908c6a3…`) trusts an EVM bridge address under one chain only:
   `setTrustedL1Bridge(chainId, l1Bridge, true)` exits with 228 while `l1Bridge` is trusted under
   another `chainId`. Deploy EVM bridges on different chains at different addresses, trust each
   only under its own chain and never move it to another, and leave no contract at a trusted
   bridge's address on another chain. The new getter
   `getTrustedL1BridgeChain(uint256 l1Bridge)` returns the chain an address is trusted under, or null;
-  the ABI in `contracts/an/0.80.1_compiled/exchange/eccBridge.abi.json` gains it. Upgrade a 1.19.0,
-  1.20.0 or 1.21.0 bridge with `updateCode` and an empty `userCell` first, then `ackinacki-bridge` (an earlier
-  CLI refuses 1.22.0 at preflight) and `deposit-relayer`: neither build of the relayer reads the other
+  the ABI in `contracts/an/0.80.1_compiled/exchange/eccBridge.abi.json` gains it.
+  For the first mainnet release install the reviewed voucher together with the bridge, then
+  `ackinacki-bridge` and `deposit-relayer`: neither build of the relayer reads the other
   bridge version's storage, and a running one keeps the voucher code it has read, so restart it only
-  on the new build. Then restore what `updateCode` resets: trusted EVM bridges, each
-  under the chain it was trusted under before, `setEvmBridge`, anchors, light clients, Arbitrum
-  verifiers, owner-anchor flips and the pause (`contracts/an/README.md`, Upgrading the bridge).
-- `eccBridge` 1.21.0, code hash `de0ae85b…`, checks a deposit's receipt for less gas, with the
-  `DepositVoucher` 1.6.0 of 1.19.0: upgrade a 1.19.0 bridge with `updateCode` and an empty `userCell`,
-  which keeps every voucher address (from 1.17.0 or 1.18.0, take the 1.19.0 step of 0.10.0 first).
+  on the new build. Configure the approved new EVM sources and their anchors; after voucher-code
+  rotation never re-admit an old emitter whose deposits were finalized. Restore `setEvmBridge`,
+  light clients, Arbitrum verifiers, owner-anchor flips and the intended pause only under the
+  source-cutover procedure (`contracts/an/README.md`, Upgrading the bridge).
+- `eccBridge` checks a deposit's receipt for less gas, with the
+  voucher code from the same release candidate. An empty `userCell` retains only the stored
+  voucher code cell; a changed initial-data layout can still change every voucher address.
+  It neither preserves voucher identity by itself nor installs the new `pay` path. Follow
+  the code-and-layout checks in `contracts/an/README.md`.
   acki-nacki places the new `contracts/an/exchange/EthTrieFast.sol` (`contracts/an/place.json`). Upgrade
   `ackinacki-bridge` and `deposit-relayer` with the bridge.
 - `eccBridge` 1.21.0: `setOutstandingByChain` refuses an amount above `2^127 - 1` with 214. An upgrade carries
@@ -48,10 +59,15 @@ assigns it when the release is tagged.
 - `ackinacki-bridge deposit` adds `refused_txs`, `settled_sends`, `accepted_txs` and `accepted_untraced` to the
   `finalize` block of `<state-dir>/<op-id>.json`; an older CLI drops them, and with them the limit on its sends:
   do not resume an operation in `Finalizing` with one.
-- `ackinacki-bridge` needs `eccBridge` 1.20.0 (the receipt check of 1.21.0, without its `setOutstandingByChain`
-  bound), 1.21.0 or 1.22.0 (`MIN_BRIDGE_VERSION` 1.20.0, `NEWEST_KNOWN_BRIDGE_VERSION` 1.22.0):
-  deposit and `withdraw` preflight refuse an older bridge, shellnet's 1.19.0 included, whose receipt check
-  costs other gas than the CLI estimates. Upgrade the AN bridge before the CLI.
+- `ackinacki-bridge deposit` requires the matching `pay`-capable voucher code
+  (`feea72b3c02af3ab5c78cc924d7aca70f1349acb5c8c0cc37b625715ba37572b`) and the
+  seven-field `DepositFinalized` ABI. Version checks alone are not sufficient: earlier
+  1.20.0-1.22.0 artifacts with voucher code `ebae00d2...` are not compatible with this deposit
+  CLI. Use the bridge, voucher and CLI from the same approved release. Historical deposit
+  events with the six-field ABI require the CLI that supports that deployment.
+- `ackinacki-bridge` retains the version floor `MIN_BRIDGE_VERSION` 1.20.0 and the known
+  upper version `NEWEST_KNOWN_BRIDGE_VERSION` 1.22.0. These version checks do not replace
+  the deposit voucher-code check above. Upgrade the AN bridge before the matching CLI.
 - `deposit-relayer` upgrade: deposits the previous relayer put in `unprovable_deposit_ids` for the 500,000
   gas credit alone are not revisited; finish them with `prove-one` and `finalize-one` (with `--an-wallet`
   when the witness needs a wallet).
@@ -114,6 +130,8 @@ assigns it when the release is tagged.
 
 ### Fixes
 
+- `fetch_lc_fixtures.sh` captures the bootstrap for the finalized beacon header's
+  SSZ root. Regenerate `bootstrap.json` if an earlier capture omitted it.
 - `ackinacki-bridge deposit` exit 37, `deposit-relayer`'s `confirmDeposit failed` and its text after a
   failed voucher callback point to `contracts/an/README.md`, *An aborted confirmation*.
 - `deposit-relayer` no longer sends `finalizeDeposit` for ever for a deposit whose recipient is its own

@@ -461,10 +461,13 @@ pub async fn run_with(
             hex::encode(EXPECTED_VOUCHER_CODE_HASH)
         );
         if !resuming {
-            return Err(refuse(format!("{msg}. Install a newer CLI")));
+            return Err(refuse(format!(
+                "{msg}. Use matching CLI and bridge/voucher artifacts from the same release"
+            )));
         }
         ui.warn(&format!(
-            "{msg}; the credit will be confirmed by the bridge's events"
+            "{msg}; event confirmation requires this build's event ABI. Earlier event layouts \
+             require a CLI matching that deployment"
         ));
     }
     if resuming {
@@ -560,7 +563,7 @@ mod tests {
     use super::*;
     use crate::deposit::{an::*, args::AnTarget, testkit::*, ui::RecordingUi};
 
-    const BRIDGE: [u8; 32] = [0x1a; 32];
+    const BRIDGE: [u8; 32] = [0x1c; 32];
     const ACC: [u8; 32] = [0xa3; 32];
 
     fn healthy() -> FakeAn {
@@ -745,6 +748,14 @@ mod tests {
         .await
         .unwrap();
         assert!(ui.warnings().iter().any(|w| w.contains("voucher")));
+        assert!(ui
+            .warnings()
+            .iter()
+            .any(|w| w.contains("Earlier event layouts")));
+        assert!(!ui
+            .warnings()
+            .iter()
+            .any(|w| w.contains("will be confirmed")));
     }
 
     #[test]

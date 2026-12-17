@@ -1,3 +1,6 @@
+//! Historical pre-split shellnet voucher pre-check (bridge 1a, voucher ffd5c4e7).
+//! Requires the historical deployed ABI/code pair; the current dedicated bridge ABI
+//! and voucher image cannot qualify this historical deployment.
 //! Live voucher pre-check against shellnet: reads `_depositVoucherCode` from
 //! the deployed bridge, derives the voucher of a deposit finalized there, and
 //! finds it active.
@@ -23,7 +26,7 @@ const BRIDGE_ABI: &str = concat!(
 );
 
 #[tokio::test]
-#[ignore = "needs the shellnet GraphQL endpoint"]
+#[ignore = "historical shellnet fixture: requires matching pre-split bridge ABI/code and endpoint"]
 async fn live_voucher_precheck_finds_a_finalized_deposit() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("deposit_relayer_daemon=debug")

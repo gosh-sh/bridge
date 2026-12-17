@@ -112,6 +112,7 @@ STANDALONE_CRATES := eth-light-client-prover frontend \
 test-all: ## Run every Rust crate outside crates/bridge-circuits + the Solidity suite, then list what failed
 	@failed=""; \
 	run() { dir=$$1; shift; echo "$(BLUE)── $$dir: $$*$(NC)"; (cd $$dir && "$$@") || failed="$$failed $$dir"; }; \
+	run . python3 eth-light-client-prover/scripts/test_fetch_lc_fixtures.py; \
 	run . cargo test --workspace --locked; \
 	run crates/bridge-prover-libraries cargo test --workspace --locked; \
 	for d in $(STANDALONE_CRATES); do \
@@ -261,6 +262,7 @@ english-check: ## Check that every tracked file is English-only (matches the Woo
 pre-push: ## Mirror CI: format-check + clippy + tests + Solidity coverage. Run before `git push`.
 	@echo "$(BLUE)── pre-push: mirroring CI ──$(NC)"
 	@$(MAKE) english-check
+	@python3 eth-light-client-prover/scripts/test_fetch_lc_fixtures.py
 	@$(MAKE) format-check
 	@$(MAKE) lint
 	@$(MAKE) relayer-fmt

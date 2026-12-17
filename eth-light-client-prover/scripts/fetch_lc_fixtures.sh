@@ -44,7 +44,7 @@ curl -fsS -H 'accept: application/json' \
 echo "update(period=$PREV): -> $UPD"
 
 # 3. bootstrap at the finalized beacon root — WS anchor (current_sync_committee + branch).
-ROOT="$(jq -r '.data.finalized_header.beacon.parent_root' "$FU")"
+ROOT="$(python3 "$(dirname "$0")/beacon_header_root.py" "$FU")"
 BS="$OUT_DIR/bootstrap.json"
 if curl -fsS -H 'accept: application/json' \
      "$BEACON/eth/v1/beacon/light_client/bootstrap/${ROOT}" -o "$BS"; then

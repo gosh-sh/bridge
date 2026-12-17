@@ -31,7 +31,7 @@ assigns it when the release is tagged.
   pair at the first mainnet bridge release, before enabling deposits. Mainnet currently has
   Exchange only: no production voucher update is needed before release. Follow the initialization
   and code-hash checks in `contracts/an/README.md`, Mainnet first-release boundary.
-- `eccBridge` (candidate code hash `bbcd8581…`) trusts an EVM bridge address under one chain only:
+- `eccBridge` (candidate code hash `e908c6a3…`) trusts an EVM bridge address under one chain only:
   `setTrustedL1Bridge(chainId, l1Bridge, true)` exits with 228 while `l1Bridge` is trusted under
   another `chainId`. Deploy EVM bridges on different chains at different addresses, trust each
   only under its own chain and never move it to another, and leave no contract at a trusted
@@ -60,7 +60,7 @@ assigns it when the release is tagged.
   `finalize` block of `<state-dir>/<op-id>.json`; an older CLI drops them, and with them the limit on its sends:
   do not resume an operation in `Finalizing` with one.
 - `ackinacki-bridge deposit` requires the matching `pay`-capable voucher code
-  (`5ccc3356af371c0e4185236b2f3c1cc70a76cdbb1950d4c32847622203882489`) and the
+  (`feea72b3c02af3ab5c78cc924d7aca70f1349acb5c8c0cc37b625715ba37572b`) and the
   seven-field `DepositFinalized` ABI. Version checks alone are not sufficient: earlier
   1.20.0-1.22.0 artifacts with voucher code `ebae00d2...` are not compatible with this deposit
   CLI. Use the bridge, voucher and CLI from the same approved release. Historical deposit
@@ -130,6 +130,8 @@ assigns it when the release is tagged.
 
 ### Fixes
 
+- `fetch_lc_fixtures.sh` captures the bootstrap for the finalized beacon header's
+  SSZ root. Regenerate `bootstrap.json` if an earlier capture omitted it.
 - `ackinacki-bridge deposit` exit 37, `deposit-relayer`'s `confirmDeposit failed` and its text after a
   failed voucher callback point to `contracts/an/README.md`, *An aborted confirmation*.
 - `deposit-relayer` no longer sends `finalizeDeposit` for ever for a deposit whose recipient is its own

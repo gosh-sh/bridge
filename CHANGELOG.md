@@ -135,9 +135,9 @@ assigns it when the release is tagged.
 ### Fixes
 
 - `eth-lc-relayer`, `deposit-relayer` and `bridge-owner` no longer let the SDK re-sign expired messages. Check the on-chain result before repeating a one-off call.
-- For `launch_withdraw_e2e_real.sh` on Arbitrum Sepolia, set `RPC_URL`, `BRIDGE_ADDRESS` and `DST_CHAIN_ID=421614` in `L1_config/env` after sourcing `shellnet.common`. Keep `RELAYER_PRIVATE_KEY` in the untracked `.env`. Before burning, the launcher rejects either EVM owner as signer and a bridge address that differs from `getEvmBridge(DST_CHAIN_ID)`.
+- For `launch_withdraw_e2e_real.sh` on Arbitrum Sepolia, set `RPC_URL`, `BRIDGE_ADDRESS` and `DST_CHAIN_ID=421614` in `L1_config/env` after sourcing `shellnet.common`. Clear `RPC_FAILOVER_URLS` or set it to endpoints on chain 421614. Keep `RELAYER_PRIVATE_KEY` in the untracked `.env`. Before burning, the launcher rejects the owner and pending owner as signers and checks the bridge address against `getEvmBridge(DST_CHAIN_ID)`.
 - The shellnet `launch_withdraw_e2e*.sh` scripts stop the relayer on preparation failure (exit 78) and leave it running if a burn may have been sent. Check the event before retrying.
-- `deposit-relayer` treats local expiry and unconfirmed sends as pending. A reported abort counts toward `SKIP_AFTER_ATTEMPTS` even if the follow-up lookup fails, except for replay and expiry codes 52 and 57.
+- `deposit-relayer` retains reported aborts when confirmation fails. Local expiry, unconfirmed sends and codes 52, 57, 231, 235, 236, 241, 243, 400 and 402 stay pending without counting toward `SKIP_AFTER_ATTEMPTS`. Code 51 means already finalized.
 - `deposit-relayer`, `eth-lc-relayer` and `bridge-owner` include the node error code when available and a short SDK message in unconfirmed send and confirmation errors.
 - `ackinacki-bridge deposit` exit 37, `deposit-relayer`'s `confirmDeposit failed` and its text after a
   failed voucher callback point to `contracts/an/README.md`, *An aborted confirmation*.

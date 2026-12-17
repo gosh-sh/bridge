@@ -373,7 +373,7 @@ chain", instead.
 
 ### Step 2 — Seed the bridge treasury (fresh deploy only)
 
-`withdrawByProof` pays out from `treasuryBalance` (`AckiNackiBridge.sol:1188`).
+`withdrawByProof` pays USDC from `treasuryBalance` through `_payFromTreasury`.
 A fresh deploy starts at zero; the crypto path can pass and the tx will
 still revert with `WithdrawTreasuryShortfall(pub.amount, treasuryBalance)`
 (selector `0xbb651fce`). `deposit()` raises `treasuryBalance`, and so does
@@ -382,25 +382,24 @@ on Acki Nacki. There is no setter.
 Seed it once, then reuse across demos on the same deploy.
 
 Full recipe in [Case 3d](#case-3d--withdrawtreasuryshortfall--bridge-treasury-empty).
-Quick version — fund the wallet from Circle's Sepolia faucet, then
-approve + deposit into the bridge:
+Fund the wallet from Circle's Arbitrum Sepolia faucet, then approve USDC and
+deposit it into the bridge.
 
 ```bash
 export BRIDGE='<new_address>'
-# Confirm which USDC the fresh deploy wired (DeployShellnetE2EBridge.s.sol
-# pins Circle canonical Sepolia USDC; the older Pruvendo mock
-# 0x94a9D9…5e4C8 is retired):
+# Check the chain and the AAVE market's USDC pinned in ArbitrumSepoliaAave.sol.
+cast chain-id --rpc-url "$RPC"  # 421614
 cast call $BRIDGE 'usdc()(address)' --rpc-url $RPC
-# expect: 0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238
+# expect: 0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d
 
-export USDC=0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238         # Circle canonical Sepolia USDC
+export USDC=0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d         # Arbitrum Sepolia USDC
 export WALLET=$(cast wallet address --private-key "$RELAYER_PRIVATE_KEY")   # dedicated sender EOA
 export AMOUNT=1000000                                          # 1.000000 USDC (6 decimals)
 : "${AN_RECIPIENT:?set AN_RECIPIENT to a 0x-prefixed 32-byte AN account ID you control}"
 
 # 1. Fund $WALLET from Circle's public faucet.
-#    Open https://faucet.circle.com, pick "Ethereum Sepolia",
-#    paste $WALLET, request USDC (10 per call, throttled per addr/IP).
+#    Open https://faucet.circle.com, select Arbitrum Sepolia,
+#    paste $WALLET and request USDC.
 #    Confirm balance landed:
 cast call $USDC 'balanceOf(address)(uint256)' $WALLET --rpc-url $RPC
 
@@ -695,7 +694,8 @@ before proceeding to Step 4.
 ```bash
 cd crates/bridge-prover-libraries
 # On the owner's machine
-USDC_BRIDGE_KEY_PATH=/private/path/to/bridge-owner.keys.json \
+DST_CHAIN_ID=421614 BRIDGE_ADDRESS="${BRIDGE_ADDRESS:?set the deployed Arbitrum Sepolia address}" \
+  USDC_BRIDGE_KEY_PATH=/private/path/to/bridge-owner.keys.json \
   MODE=shellnet python3 python/test_deploy_and_withdraw_only.py
 ```
 
@@ -776,9 +776,10 @@ cast call $BRIDGE 'treasuryBalance()(uint256)' --rpc-url $RPC
   ... same flags as Case 2a Step 3 ... \
   --prover-seq-no $(date +%s)
 
-# 4. Fire fresh burn in another shell
-# On the owner's machine
-USDC_BRIDGE_KEY_PATH=/private/path/to/bridge-owner.keys.json \
+# 4. Fire a fresh burn in another shell on the owner's machine.
+cd crates/bridge-prover-libraries
+DST_CHAIN_ID=421614 BRIDGE_ADDRESS="${BRIDGE_ADDRESS:?set the deployed Arbitrum Sepolia address}" \
+  USDC_BRIDGE_KEY_PATH=/private/path/to/bridge-owner.keys.json \
   MODE=shellnet python3 python/test_deploy_and_withdraw_only.py
 
 # 5. Wait for the Step 3 shell to complete dry-run OK (~50–101 min).
@@ -876,7 +877,7 @@ Sepolia revert. The log prints the selector.
 | `NullifierAlreadyUsed(uint256)` | Same nullifier consumed twice | The `withdraw-e2e` command was re-run against the same captured event (identical `(block_id, tokenId, amount, recipient, sender, events_pos)` 7-tuple → identical Poseidon nullifier). Fire a fresh burn — no proof-side workaround exists. `events_pos` is bound into the preimage, so two *distinct* `WithdrawalInitiated` events in the same AN block do not collide — this error truly means the same event was replayed. |
 | `UnknownAnchor(uint256 finalRoot)` | `pub.finalRoot` not present in `_layerWindows[pub.anchorLayer]` | Covering bundle not yet on-chain at the given anchor layer, or the proof was built against a stale/mis-selected anchor. Wait for the bundle daemon to submit + confirm the covering bundle, then retry — or fix the anchor selection upstream. A proof whose dry-run passed earlier and now reverts here has lost its anchor to eviction — [Case 3e](#case-3e--anchor-eviction-deadline----anchor-layer-runway-is-finite). |
 | `InvalidNumLayers(uint256 numLayers)` | `pub.anchorLayer` outside `1..=MAX_LAYER_HASHES` | Wrong anchor layer supplied. `MAX_LAYER_HASHES = 10` is a compile-time constant in `AckiNackiBridge.sol:65`; check the witness picked a layer inside that range. |
-| `WithdrawTreasuryShortfall(uint256,uint256)` = `0xbb651fce` | `pub.amount > treasuryBalance` (AckiNackiBridge.sol:1188) | Crypto path already passed; only the payout leg is blocked. Seed the treasury via `deposit()` — see [Case 3d](#case-3d--withdrawtreasuryshortfall--bridge-treasury-empty). |
+| `WithdrawTreasuryShortfall(uint256,uint256)` = `0xbb651fce` | `pub.amount > treasuryBalance` (`_payFromTreasury`) | Crypto path already passed; only the payout leg is blocked. Seed the treasury via `deposit()` — see [Case 3d](#case-3d--withdrawtreasuryshortfall--bridge-treasury-empty). |
 
 **Dry-run trace (any revert):**
 
@@ -922,38 +923,29 @@ seed followed by a larger burn is the other.
 grown by users bridging IN (`deposit()`), and payouts on the AN→ETH leg
 draw from that pool. Shellnet demos usually burn on the AN side without a
 prior ETH→AN deposit — so the treasury never funds itself organically.
-`AckiNackiBridge.sol:1188` enforces `pub.amount > treasuryBalance` →
-revert; there is no admin bypass and no auto-supply from AAVE (the AAVE
-integration is a yield sink for surplus, not a payout source).
+`_payFromTreasury` checks the amount owed before pulling USDC from AAVE.
+Withdrawing from AAVE cannot increase the amount owed.
 
-**Fix — fund the wallet from Circle's Sepolia faucet, then deposit.**
-`DeployShellnetE2EBridge.s.sol` wires the bridge against Circle
-canonical Sepolia USDC (`0x1c7D…7238`) — the same contract Circle's
-public faucet at <https://faucet.circle.com> dispenses. The retired
-Pruvendo mock (`0x94a9D9…5e4C8`) with permissionless `mint(…)` no
-longer applies. Circle's FiatToken has a minter allowlist, so
-self-`mint` via `cast send` reverts with `FiatToken: caller is not a
-minter`.
+**Fund the wallet and deposit USDC.** On Arbitrum Sepolia,
+`DeployShellnetE2EBridge.s.sol` uses the AAVE market's USDC from
+`ArbitrumSepoliaAave.sol`. Select Arbitrum Sepolia at <https://faucet.circle.com>.
 
 ```bash
 cd crates/bridge-prover-libraries
 # BRIDGE_CONFIG_DIR must already be exported (./L1_config or ./L2_config)
 set -a && source "$BRIDGE_CONFIG_DIR/env" && set +a
 
-# Confirm which USDC the fresh deploy wired (defends against future
-# USDC rotations — the address below assumes the current pin):
+cast chain-id --rpc-url "$RPC_URL"  # 421614
 cast call $BRIDGE_ADDRESS 'usdc()(address)' --rpc-url $RPC_URL
-# expect: 0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238
+# expect: 0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d
 
-export USDC=0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238   # Circle canonical Sepolia USDC
+export USDC=0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d   # Arbitrum Sepolia USDC
 export WALLET=$(cast wallet address --private-key $RELAYER_PRIVATE_KEY)
 export AMOUNT=1000000    # cover at least one burn (1.000000 USDC)
 : "${AN_RECIPIENT:?set AN_RECIPIENT to a 0x-prefixed 32-byte AN account ID you control}"
 
 # 1. Fund $WALLET from Circle's faucet.
-#    Open https://faucet.circle.com, pick "Ethereum Sepolia",
-#    paste $WALLET, request USDC (10 per call, throttled per addr/IP;
-#    repeat for larger AMOUNT budgets).
+#    Select Arbitrum Sepolia, paste $WALLET and request USDC.
 cast call $USDC 'balanceOf(address)(uint256)' $WALLET --rpc-url $RPC_URL   # should show ≥ $AMOUNT
 
 # TWO contracts, TWO methods — only step 3 touches the bridge:

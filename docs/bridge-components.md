@@ -1,10 +1,8 @@
 # Bridge components
 
-> **Verified against `bfbd83d4` and the component documentation update in `8a88fd9c`,**
-> with bridge-audit#163 updates for committee expiry, trusted checkpoint recovery and ancestry
-> provenance. The NACKL/ERC-20 connections and voucher release from PR #189 are retained.
-> Changed light-client and relayer connections cite stable symbols; other references retain
-> the baseline commit's line numbers.
+> The tables identify call sites by source file and function or type.
+> Where a line number appears, use it as a starting point and search for
+> the named operation if the code has moved.
 
 A UML component diagram of the whole bridge as deployed on Arbitrum Sepolia: the contracts on the
 three chains, the relayers and the end-user CLI between them, and the interfaces that connect them.
@@ -49,7 +47,7 @@ Paths are relative to the repository root.
 |---|---|---|---|
 | `ackinacki-bridge` (CLI) | USDC, NACKL | `approve` | `crates/ackinacki-bridge/src/deposit/evm.rs:288` |
 | `ackinacki-bridge` (CLI) | `AckiNackiBridge` | `deposit` | `crates/ackinacki-bridge/src/deposit/evm.rs:277` |
-| `ackinacki-bridge` (CLI) | `deposit-receipt` | library: `fetch` | `crates/ackinacki-bridge/src/deposit/evm.rs:809` |
+| `ackinacki-bridge` (CLI) | `deposit-receipt` | library: `fetch` | `deposit_witness` in `crates/ackinacki-bridge/src/deposit/evm.rs` |
 | `ackinacki-bridge` (CLI) | `eccBridge` | `finalizeDeposit` | `crates/ackinacki-bridge/src/deposit/an.rs:773` |
 | `ackinacki-bridge` (CLI) | user multisig | `sendTransaction` carrying `initiateWithdrawal` | `crates/ackinacki-bridge/src/burn.rs:267`, payload `burn.rs:497` |
 | `ackinacki-bridge` (CLI) | Block Manager | `REST /v2/account`, `/v2/messages`: getters, `finalizeDeposit`, `sendTransaction` | getters `crates/ackinacki-bridge/src/deposit/an.rs:501`, `deposit/an_preflight.rs:90`, `:333`, `:384`, `:512`; messages `deposit/an.rs:857`, `burn.rs:359` |
@@ -57,8 +55,8 @@ Paths are relative to the repository root.
 | `ackinacki-bridge` (CLI) | WalletConnect relay | wss | `crates/ackinacki-bridge/src/deposit/args.rs:407`, `deposit/wc/mod.rs:168` |
 | `ackinacki-bridge` (CLI) | `AckiNackiBridge` | `withdrawByProof` | `EthBridgeClient::submit_withdraw` in `crates/bridge-relayer-daemon/src/bridge.rs`, called from `prove_and_submit` in `crates/ackinacki-bridge/src/orchestrator.rs` |
 | `ackinacki-bridge` (CLI), `relayer daemon-live`, `relayer daemon-withdraw-live` | `aggregate-proof` | process | `SubprocessAggregator::command` in `crates/bridge-relayer-daemon/src/aggregator.rs`. The binary path comes from `prove_and_submit` in `crates/ackinacki-bridge/src/orchestrator.rs` or `run_daemon_live` and `run_daemon_withdraw_live` in `crates/bridge-relayer-daemon/src/bin/relayer.rs`. |
-| `deposit-relayer daemon` | `deposit-receipt` | library: `fetch` | `crates/deposit-relayer-daemon/src/witness.rs:161` |
-| `deposit-receipt` | Arbitrum RPC node | JSON-RPC: `eth_getTransactionReceipt`, `eth_getBlockByHash`, `eth_getBlockReceipts` | `crates/deposit-receipt/src/lib.rs:791`, `:798`, `:811`; through the caller's provider, so the same RPC node the CLI or the daemon uses |
+| `deposit-relayer daemon` | `deposit-receipt` | library: `fetch` | `ReceiptWitnessBuilder::build` in `crates/deposit-relayer-daemon/src/witness.rs` |
+| `deposit-receipt` | Arbitrum RPC node | JSON-RPC: `eth_getTransactionReceipt`, `eth_getBlockByHash`, `eth_getBlockReceipts` | `fetch` calls `rpc` in `crates/deposit-receipt/src/lib.rs` using the CLI's or daemon's provider. |
 | `deposit-relayer daemon` | `eccBridge` | `finalizeDeposit` | `finalize_call` in `crates/deposit-relayer-daemon/src/submitter.rs`, through `call_contract` in `crates/acki-nacki-interface/src/tvm_client.rs` |
 | `deposit-relayer daemon` | operator's wallet (`UpdateCustodianMultisigWallet` 1.x or `_v2` 2.x, one custodian) | `sendTransaction` carrying `finalizeDeposit`, for a deposit an external message cannot carry | `SdkWalletIo::sign` and `SdkWalletIo::send` in `crates/deposit-relayer-daemon/src/wallet/sdk.rs` |
 | operator's wallet | `eccBridge` | `finalizeDeposit` as an internal message with the value that pays for the receipt check | `internal_message` in `crates/deposit-relayer-daemon/src/wallet/sdk.rs` |
@@ -77,11 +75,11 @@ Paths are relative to the repository root.
 | `deposit-relayer daemon`, `deposit-relayer finalize-one`, `eth-lc-relayer arbitrum-anchors` | `eccBridge`, `EthBeaconLightClient` | Reject senders and wallet custodians matching `getOwnerPubkey()` or `getConfig().ownerPubkey` on any client returned by `getLightClient` for 1, 11155111, 560048 or the L2 parent | `crates/deposit-relayer-daemon/src/sender.rs` in `SenderCheck`, `crates/eth-light-client-relayer/src/arbitrum.rs` in `TvmAnchorTarget::connect` |
 | `eth-lc-relayer daemon` | Block Manager | `REST /v2/account`, `/v2/messages`: light-client `getConfig`, `getGloasForkSlot`, `getCommitteeState`, `getTrustState`, `getHead`, `isProvenExecutionBlockHash`; bridge `getOwnerPubkey`, `getLightClient` for 1, 11155111 and 560048, each registered client's `getConfig().ownerPubkey`, `isAcceptedBlockHash`; and the calls above | `crates/eth-light-client-relayer/src/submitter.rs`: `check_sender`, `get_trust_state`, `get_committee_state`, `get_head_finalized_slot`, `call_on`; transport: `crates/acki-nacki-interface/src/tvm_client.rs` |
 | `eth-lc-relayer daemon` | `eth-light-client-prover` | process: step (`export_step_vk_blob`); the rotate in three stages, `export_shard_snark`, `export_step_snark`, `rotate_tree_n8` | `SubprocessProofGenerator::run_step` in `crates/eth-light-client-relayer/src/prover.rs` and `SubprocessRotateRunner::command` in `crates/eth-light-client-relayer/src/rotate.rs` |
-| `AckiNackiBridge` | verifiers | `verify*` | `verifyBlock`: `contracts/ethereum/src/AckiNackiBridge.sol:1324`, `:1332`, `:1344`; `applyBkSetUpdate`: `:1476`, `:1484`; `withdrawByProof`: `:1913` |
-| `AckiNackiBridge` | USDC | `approve` | `contracts/ethereum/src/AckiNackiBridge.sol:2425` (the AAVE pool), `:2207` (the successor bridge) |
-| `AckiNackiBridge` | NACKL (ERC-20) | `burnFrom`, `mint`, `transferOwnership` | `burnFrom`: `contracts/ethereum/src/AckiNackiBridge.sol:1007`, in `deposit`. `mint`: `contracts/ethereum/src/NacklMint.sol:36`, in the library `NacklMint`, from `withdrawByProof` (`AckiNackiBridge.sol:1921`). `transferOwnership`: `NacklMint.sol:47`, from `migrateToken` (`AckiNackiBridge.sol:2247`) |
-| `AckiNackiBridge` | Pool (AAVE V3) | `supply`, `withdraw` | `supply`: `contracts/ethereum/src/AckiNackiBridge.sol:2427`, from `deposit` at `:1017`. `withdraw`: `:2442`, `:2465`, from `withdrawByProof` through `_payFromTreasury` at `:1965`; and from the owner's `withdrawFromAave` (`:2061` → `:2465`), `harvestYield` (`:2128`) and `emergencyWithdrawAll` (`:2073`) |
-| `AckiNackiBridge` | aUSDC (AAVE V3) | `balanceOf` | `contracts/ethereum/src/AckiNackiBridge.sol:2484` |
+| `AckiNackiBridge` | verifiers | `verify*` | In `contracts/ethereum/src/AckiNackiBridge.sol`, `verifyBlock` and `applyBkSetUpdate` check attestations. `verifyBlock` also calls `verifyLayerHashesMovement`. `withdrawByProof` calls `verifyWithdrawal`. |
+| `AckiNackiBridge` | USDC | `approve` | `supplyForSelf` approves the AAVE pool and `migrateTreasury` approves the successor bridge in `contracts/ethereum/src/AckiNackiBridge.sol`. |
+| `AckiNackiBridge` | NACKL (ERC-20) | `burnFrom`, `mint`, `transferOwnership` | In `contracts/ethereum/src/AckiNackiBridge.sol`, `deposit` calls `burnFrom`, `withdrawByProof` mints through `NacklMint.pay` and `migrateToken` transfers ownership through `NacklMint.handOver` in `contracts/ethereum/src/NacklMint.sol`. |
+| `AckiNackiBridge` | Pool (AAVE V3) | `supply`, `withdraw` | In `contracts/ethereum/src/AckiNackiBridge.sol`, `deposit` supplies USDC through `_supplyAboveTarget` and `supplyForSelf`. Payouts withdraw through `_payFromTreasury` and `_refillFromAave`. Both `_refillFromAave` and `withdrawFromAave` can call `_pullFromAave`. The owner can also withdraw through `harvestYield` and `emergencyWithdrawAll`. |
+| `AckiNackiBridge` | aUSDC (AAVE V3) | `balanceOf` | `aUsdcBalance` in `contracts/ethereum/src/AckiNackiBridge.sol` |
 | `ArbitrumBlockVerifier` | `eccBridge` | `acceptBlockHashFromL2Verifier` | `contracts/an/exchange/ArbitrumBlockVerifier.sol:136` |
 | `EthBeaconLightClient` | `eccBridge` | `acceptBlockHashFromLightClient` | `contracts/an/exchange/EthBeaconLightClient.sol`: `_notifySink` |
 | `DepositVoucher` | `eccBridge` | `confirmTokenDeposit` | `contracts/an/exchange/DepositVoucher.sol:54` |
@@ -168,7 +166,7 @@ container layout is in [`docker/README.md`](../docker/README.md).
   (`_refundWithdrawal` in the same contract).
 - Reads one contract makes of another, other than aUSDC's `balanceOf`: among them NACKL's `owner`
   and `decimals` (`contracts/ethereum/src/NacklMint.sol:22`, `:26`, `:34`) and USDC's `balanceOf`
-  (`contracts/ethereum/src/AckiNackiBridge.sol:1947`).
+  (for example, in `_payFromTreasury` in `contracts/ethereum/src/AckiNackiBridge.sol`).
 - What the AAVE pool calls itself: it takes the USDC with `transferFrom` on `supply`, pays it out
   with `transfer` on `withdraw`, and mints and burns aUSDC. That is AAVE's code, not this
   repository's.

@@ -101,9 +101,8 @@ else:
     EVENT_INDEXER_TIMEOUT_S    = 180
     VERIFIER_STATE_TIMEOUT_S   = 1800
 
-# An explicit override pins the key path (no auto-materialize). Otherwise we
-# fall back to the MODE-picked bundled file and — in local mode — refresh it
-# from the sibling acki-nacki checkout before use.
+# Shellnet requires the owner's private key path. Only local runs without
+# an explicit path copy the key from the sibling acki-nacki checkout.
 USDC_BRIDGE_KEY_PATH_OVERRIDE = os.environ.get("USDC_BRIDGE_KEY_PATH")
 USDC_BRIDGE_KEY_PATH = bridge_key_path(IS_SHELLNET, USDC_BRIDGE_KEY_PATH_OVERRIDE)
 

@@ -1,10 +1,10 @@
-# Live `withdrawByProof` E2E Runbook — shellnet → Sepolia (Circuit 4)
+# Live `withdrawByProof` E2E Runbook — shellnet → Arbitrum Sepolia (Circuit 4)
 
-> **`deploy_bridge_bundle.sh` is gone.** The bridge is deployed on Arbitrum Sepolia (421614)
-> only, against the AAVE market there, with `DeployShellnetE2EBridge`;
+> Deploy new bridges on Arbitrum Sepolia (421614) against the AAVE market
+> with `DeployShellnetE2EBridge`. Follow the [deployment steps](./live_relayer_bridge_runbook.md#33-deploy).
 > [`tests/e2e/local-net/prover-host/jobs/deploy.sh`](../../../tests/e2e/local-net/prover-host/jobs/deploy.sh)
-> is the worked example, fed by `compute_bridge_anchors`. The Sepolia steps below that name
-> the script describe bridges already deployed and no longer apply to a new one.
+> shows how to use the output of `compute_bridge_anchors`. References to Ethereum
+> Sepolia (11155111) below apply only to existing deployments.
 
 For paying every withdrawal as it comes, run `relayer daemon-withdraw-live` (compose
 service `withdraw-live`, [`docker/README.md`](../../../docker/README.md)). On the CI prover host
@@ -13,7 +13,7 @@ minutes: Circuit 4 about 80 s, `aggregate-proof` 92–94 s (local-network e2e, 2
 
 Operational guide for driving a full AN→ETH withdrawal E2E through the
 in-process `relayer withdraw-e2e` orchestrator against a deployed
-`AckiNackiBridge` on Sepolia. Covers first-time end-to-end demo from a
+`AckiNackiBridge` on Arbitrum Sepolia. Covers first-time end-to-end demo from a
 fresh deploy, follow-up withdrawals on an existing deploy, and the failure
 modes we have actually hit.
 
@@ -174,12 +174,12 @@ table (warm PK cache; C4+submit took ~5 min then, ~3 min on the CI prover host i
 | 1 (burn during bundle 2 window) | 12 | 12 | 5 | **~29 min** |
 | 7 (Deploy #7 accident, see change log) | 84 | 12 | 5 | **~101 min** |
 
-**Consequence for fresh demos.** Genesis anchors baked into
-`L{1,2}_config/env` by `compute_bridge_anchors --level {1|2} --at-head`
+**Consequence for fresh demos.** The genesis anchors printed by
+`compute_bridge_anchors --level {1|2} --at-head`
 embed the chain-head lookahead at the time you run the tool. That
 lookahead **is** the daemon's starting lag. Two rules:
 
-1. **L1 only — run `deploy_bridge_bundle.sh` immediately after
+1. **L1 only — run `DeployShellnetE2EBridge` immediately after
    `compute_bridge_anchors`.** Chain moves at 3 b/s (~180 seq_nos/min)
    while your seed stays fixed; a 10 min gap costs a whole bundle of
    L1 catch-up because the L1 daemon is subcritical (τ ≈ 13.5 min per
@@ -196,12 +196,10 @@ lookahead **is** the daemon's starting lag. Two rules:
 
 ## Reference values (chain-invariant on shellnet)
 
-Per-deploy addresses (`BRIDGE_ADDRESS`, the four aggregator verifiers,
-`MockBlockHeaderOracle`, `BRIDGE_BOOTSTRAP_SEQNO`, genesis
-`prev_max_level_layer_hash`) rotate on every redeploy — read them from
-`crates/bridge-prover-libraries/L{1,2}_config/env` (rewritten by
-`scripts/deploy_bridge_bundle.sh` on each deploy), not from this doc.
-The relayer uses its own non-owner Sepolia EOA. Store its key in
+After each deployment, copy the new bridge address from the Forge broadcast
+and the seed from `compute_bridge_anchors` into the local
+`crates/bridge-prover-libraries/L{1,2}_config/env` as `BRIDGE_ADDRESS`
+and `BRIDGE_BOOTSTRAP_SEQNO`. The relayer uses its own non-owner EOA. Store its key in
 the untracked `crates/bridge-prover-libraries/.env` as `RELAYER_PRIVATE_KEY`
 ([`shellnet.common`](../../bridge-prover-libraries/shellnet.common) carries no
 key; see how to fund a wallet and deploy in
@@ -229,15 +227,15 @@ print(int.from_bytes(b, 'little'))   # 11806252235961651298089590628336806290921
 "
 
 # Verify on-chain equality
-cast call $BRIDGE 'expectedWithdrawAcc()(uint256)' --rpc-url $RPC
+cast call $BRIDGE 'bridgeWithdrawalAccFr()(uint256)' --rpc-url $RPC
 # should print: 11806252235961651298089590628336806290921645495320214372650577192963691649562
 ```
 
-If `expectedWithdrawAcc()` returns anything other than the palindromic
+If `bridgeWithdrawalAccFr()` returns anything other than the palindromic
 value above, the deploy used a non-canonical `WITHDRAW_ACC_FR`. Every C4
 submit will revert on the equality check — **stop and redeploy** with the
 correct `WITHDRAW_ACC_FR` exported before invoking
-`deploy_bridge_bundle.sh`.
+`DeployShellnetE2EBridge`.
 
 ---
 
@@ -262,15 +260,34 @@ cargo build --release -p bridge-event-halo2-prover
 #      BRIDGE_WITHDRAW_PROVER_BIN names; the relayer never builds it)
 ```
 
-**Env sanity (in addition to bundle-lane vars from parent runbook):**
+**Configure the withdrawal destination.** The launchers source the mode's
+`env` file, which overrides `RPC_URL` and `BRIDGE_ADDRESS` supplied on the
+command line. Edit the local `L1_config/env` for `launch_withdraw_e2e_real.sh`
+and `launch_withdraw_e2e.sh`, or `L2_config/env` for `launch_withdraw_e2e_l2.sh`.
+After the `source` line, replace the old settings with the values for your deployment.
+
+```bash
+RPC_URL="${ARBITRUM_SEPOLIA_RPC:?set the endpoint in the untracked .env}"
+RPC_FAILOVER_URLS=""  # Or use endpoints for the same chain.
+BRIDGE_ADDRESS="<deployed Arbitrum Sepolia bridge address>"
+DST_CHAIN_ID=421614
+```
+
+The Python driver defaults to Ethereum Sepolia (11155111). With that default,
+an Arbitrum Sepolia deployment fails the destination check before the burn
+(exit 78). For a separate burn, pass the same chain ID and bridge address on
+the owner's machine. Keep `RELAYER_PRIVATE_KEY` in the relayer's untracked `.env`.
+
+**Check the effective settings**
 
 ```bash
 cd crates/bridge-prover-libraries
 # BRIDGE_CONFIG_DIR must already be exported (./L1_config or ./L2_config)
 set -a && source "$BRIDGE_CONFIG_DIR/env" && set +a
-for v in RPC_URL BRIDGE_ADDRESS RELAYER_PRIVATE_KEY BRIDGE_GQL_ENDPOINT; do
+for v in RPC_URL BRIDGE_ADDRESS RELAYER_PRIVATE_KEY BRIDGE_GQL_ENDPOINT DST_CHAIN_ID; do
   [ -n "${!v}" ] && echo "  ok  $v" || echo "  FAIL $v"
 done
+cast chain-id --rpc-url "$RPC_URL"  # Must match DST_CHAIN_ID.
 ```
 
 `shellnet.common` holds `RPC_URL`, `RPC_FAILOVER_URLS`,
@@ -285,7 +302,7 @@ machine with `USDC_BRIDGE_KEY_PATH` set to the private bridge key. To keep the
 key off the relayer host, run steps 4 and 5 separately.
 
 The launchers check the AN key before starting `withdraw-e2e`. For a live payout,
-`launch_withdraw_e2e_real.sh` requires all three EVM settings below. The relayer
+`launch_withdraw_e2e_real.sh` requires the RPC URL, bridge address and signing key. The relayer
 checks the signer against `owner()` and `pendingOwner()` before it starts waiting
 for a burn and again before payout. The shellnet driver checks `BRIDGE_ADDRESS`
 against `getEvmBridge(DST_CHAIN_ID)` before sending the burn. Exit 78 means the Python driver failed
@@ -325,21 +342,23 @@ lookahead is tight before running forge.
 ```bash
 cd crates/bridge-prover-libraries/bridge-prover-lib
 cargo run --release --bin compute_bridge_anchors -- \
-  --at-head \
-  --gql-endpoint https://shellnet.ackinacki.org/graphql
+  --at-head --level 1 \
+  --endpoint https://shellnet.ackinacki.org/graphql
 # note the printed seed_seqno and (chain_head - seed_seqno) — should be < 200
 ```
 
-The printed anchors do not need to be pasted anywhere by hand —
-`deploy_bridge_bundle.sh`
-re-derives them internally and writes the corresponding
-`L{1,2}_config/env`. The manual `compute_bridge_anchors` call above is
-only useful for a freshness sanity-check before triggering the script.
+On the owner's machine, export the printed `GENESIS_BK_SET_COMMITMENT`,
+`GENESIS_PREV_MAX_LEVEL_LAYER_HASH`, `GENESIS_LAST_BK_SET_UPDATE_SEQNO`,
+`GENESIS_SEED_SEQNO` and `BUNDLE_STRIDE`. Set
+`GENESIS_LAST_SEEN_BLOCK_SEQNO="$GENESIS_SEED_SEQNO"` and export it as well.
 
 ### Step 1 — Deploy the bridge
 
-Deploy off the relayer host with the owner's `PRIVATE_KEY` following the
-[deployment instructions](../../../docs/aave-yield.md#deploy-inputs-that-cannot-be-changed-later).
+Set the [deployment inputs](../../../docs/aave-yield.md#deploy-inputs-that-cannot-be-changed-later)
+off the relayer host. Run `DeployShellnetE2EBridge` with the owner's `PRIVATE_KEY`
+as in [§3.3, step 2](./live_relayer_bridge_runbook.md#33-deploy).
+For this L1 example, record the new address and seed in `L1_config/env`
+with `BRIDGE_ANCHOR_LEVEL=1` before starting the daemon.
 If a separate deployer signs, complete `transferOwnership` and `acceptOwnership` immediately.
 Verify that both `owner()` and `pendingOwner()` differ from every daemon EOA. The daemons refuse either key.
 
@@ -466,7 +485,8 @@ proceed.
 ```bash
 cd crates/bridge-prover-libraries
 # On the owner's machine
-USDC_BRIDGE_KEY_PATH=/private/path/to/bridge-owner.keys.json \
+DST_CHAIN_ID=421614 BRIDGE_ADDRESS="${BRIDGE_ADDRESS:?set the deployed Arbitrum Sepolia address}" \
+  USDC_BRIDGE_KEY_PATH=/private/path/to/bridge-owner.keys.json \
   MODE=shellnet python3 python/test_deploy_and_withdraw_only.py
 ```
 
@@ -603,11 +623,10 @@ the level-swaps below; those are the only L2-specific deviations.
 
 Follow the relayer runbook
 [Case 1](./live_relayer_bridge_runbook.md#3-case-1--fresh-deploy-and-cold-start)
-end-to-end; it is written for L2 (`LEVEL=2`,
-`BRIDGE_CONFIG_DIR=./L2_config`, `BRIDGE_ANCHOR_LEVEL=2`) and covers
-the GraphQL check, `deploy_bridge_bundle.sh LEVEL=2` (which runs
-`compute_bridge_anchors --level 2`), and `daemon-live` startup with its
-refusal diagnostics.
+for L2. Check GraphQL, run `compute_bridge_anchors --level 2` and deploy
+with `DeployShellnetE2EBridge`. Set the address, seed and destination in
+`L2_config/env` with `BRIDGE_CONFIG_DIR=./L2_config` and `BRIDGE_ANCHOR_LEVEL=2`
+before starting `daemon-live`.
 
 **Two withdraw-side sanity checks worth doing inline:**
 

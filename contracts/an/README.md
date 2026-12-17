@@ -754,9 +754,9 @@ the new EVM bridge (`setTrustedL1Bridge`), whose deposits were never finalized
 under the old code, and never trust again an EVM bridge whose deposits were.
 Finish every deposit of the old EVM bridge before the upgrade.
 
-**1.20.0, 1.21.0 and 1.22.0 keep the 1.6.0 voucher.** From 1.19.0, `updateCode` with an
+**1.20.0 through 1.23.0 keep the 1.6.0 voucher.** From 1.19.0, `updateCode` with an
 empty `userCell` keeps the voucher code, and every past deposit keeps its
-voucher. An upgrade from 1.17.0 or 1.18.0 straight to 1.20.0, 1.21.0 or 1.22.0
+voucher. An upgrade from 1.17.0 or 1.18.0 straight to any of these versions
 follows the 1.19.0 rule above. 1.22.0 binds each trusted address to one chain,
 and `updateCode` drops that binding together with the allowlist: trust each EVM
 bridge again under its own chain.

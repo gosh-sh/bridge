@@ -24,7 +24,8 @@
 # shellnet palindromic — pull from the mainnet generate_zerostate config.
 # USDC_BRIDGE_ACCOUNT_ID=
 
-# USDC_BRIDGE_KEY_PATH=…                        # bridge-owner key (mainnet)
+# Owner tools read USDC_BRIDGE_KEY_PATH from the process environment.
+# Set it on the owner's machine. This profile does not supply the key.
 
 # --- Anchor selection (mainnet is L2 — always) --------------------------------
 # BRIDGE_ANCHOR_LAYER=2

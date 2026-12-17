@@ -268,6 +268,9 @@ An unreadable light client or a zero owner key blocks AN submissions across the
 bridge. Use the chain and address in the error to check `getLightClient` and
 `getConfig`. Allow time for deployment messages to arrive and confirm the state
 on a second, up-to-date node. A single missing-account response can mean node lag.
+The AN relayers stop only when the account is still missing after its thread has moved
+1,000 blocks on, or after 10 minutes when the node reports no height; their error names
+the thread and the height the node read.
 
 If deployment failed and the account is absent or uninitialized, fix the cause
 and have the bridge owner repeat `deployLightClient` on the owner's machine.

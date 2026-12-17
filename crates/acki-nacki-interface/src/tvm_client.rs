@@ -635,6 +635,36 @@ fn replay_or_expiry(exit: i64) -> bool {
         || exit == StdContractError::ExtMessageExpired as i64
 }
 
+/// Relayers parse exit codes from error strings. A node or transport
+/// diagnostic must never look like a receipt, even when it quotes one.
+fn sdk_diagnostic(error: &tvm_client::error::ClientError) -> String {
+    fn excerpt(text: &str, limit: usize) -> String {
+        let mut chars = text.chars();
+        let mut line: String = chars
+            .by_ref()
+            .take(limit)
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        if chars.next().is_some() {
+            line.push('…');
+        }
+        line.replace("exit_code", "exit code")
+            .replace("STALE_UPDATE", "stale update")
+    }
+
+    let node = error
+        .data()
+        .pointer("/node_error/extensions/code")
+        .and_then(Value::as_str)
+        .map(|code| format!(", node {}", excerpt(code, 64)))
+        .unwrap_or_default();
+    format!(
+        "SDK {}{node}: {}",
+        error.code(),
+        excerpt(error.message(), 200)
+    )
+}
+
 /// A broadcast and its confirmation must refer to the same signed bytes.
 /// Only the send phase can establish that the message never left the client.
 async fn send_and_wait(
@@ -670,16 +700,16 @@ async fn send_and_wait(
         } else {
             // The node may have accepted the message before its reply was lost.
             AckiNackiError::TransactionNotFound(format!(
-                "broadcast unconfirmed (SDK {code}, outcome unknown)"
+                "broadcast unconfirmed ({}, outcome unknown)",
+                sdk_diagnostic(&error)
             ))
         }
     })?;
+    let replay = sent
+        .exit_code
+        .is_some_and(|code| replay_or_expiry(i64::from(code)));
     let Some(tx_hash) = sent.tx_hash.filter(|hash| !hash.is_empty()) else {
-        if (sent.aborted == Some(true) || sent.exit_code.is_some_and(|code| code != 0))
-            && !sent
-                .exit_code
-                .is_some_and(|code| replay_or_expiry(i64::from(code)))
-        {
+        if (sent.aborted == Some(true) || sent.exit_code.is_some_and(|code| code != 0)) && !replay {
             return Err(AckiNackiError::TransactionFailed(format!(
                 "contract call aborted (exit_code={:?})",
                 sent.exit_code
@@ -705,23 +735,36 @@ async fn send_and_wait(
         // A failed poll is not a failed transaction. Preserve actual execution
         // failures from the SDK, but never parse an exit code from transport text.
         let code = error.code();
-        if error.data()["exit_code"]
-            .as_i64()
-            .is_some_and(replay_or_expiry)
+        let execution_error = code == ErrorCode::TransactionAborted as u32
+            || code == ErrorCode::ActionPhaseFailed as u32
+            || code == ErrorCode::ContractExecutionError as u32;
+        if replay
+            || (execution_error
+                && error.data()["exit_code"]
+                    .as_i64()
+                    .is_some_and(replay_or_expiry))
         {
             AckiNackiError::TransactionNotFound(format!(
-                "replay or expiry for transaction {tx_hash} (first delivery unknown)"
+                "replay or expiry for transaction {tx_hash} (first delivery unknown, {})",
+                sdk_diagnostic(&error)
             ))
-        } else if code == ErrorCode::TransactionAborted as u32
-            || code == ErrorCode::ActionPhaseFailed as u32
-            || code == ErrorCode::ContractExecutionError as u32
+        } else if sent.aborted == Some(true) {
+            // The producer already reported an abort. A failed SDK lookup
+            // for extra details cannot undo it, even with compute exit zero.
+            AckiNackiError::TransactionFailed(format!(
+                "transaction {tx_hash} aborted (exit_code={:?}), confirmation failed ({})",
+                sent.exit_code,
+                sdk_diagnostic(&error)
+            ))
+        } else if execution_error
             || code == tvm_client::processing::ErrorCode::MessageExpired as u32
             || code == tvm_client::processing::ErrorCode::TransactionWaitTimeout as u32
         {
             format_tvm_client_error(error)
         } else {
             AckiNackiError::TransactionNotFound(format!(
-                "confirmation unavailable for transaction {tx_hash} (SDK {code}, outcome unknown)"
+                "confirmation unavailable for transaction {tx_hash} ({}, outcome unknown)",
+                sdk_diagnostic(&error)
             ))
         }
     })?;
@@ -741,15 +784,14 @@ fn format_tvm_client_error(e: tvm_client::error::ClientError) -> AckiNackiError 
 
     // On a wait timeout the SDK simulates the message locally and can put
     // that exit code in both the text and the JSON. Neither is a receipt.
-    // Forward only the identifiers so callers cannot infer a contract
-    // refusal from the simulation and retry a paid attempt for free.
+    // Keep diagnostic text separate from the exit codes callers parse.
     if e.code() == ErrorCode::MessageExpired as u32
         || e.code() == ErrorCode::TransactionWaitTimeout as u32
     {
         let id = e.data()["message_id"].as_str().unwrap_or("unknown");
         return AckiNackiError::TransactionNotFound(format!(
-            "confirmation timeout for message {id} (SDK {}, outcome unknown)",
-            e.code()
+            "confirmation timeout for message {id} ({}, outcome unknown)",
+            sdk_diagnostic(&e)
         ));
     }
     let mut msg = e.message().to_string();
@@ -879,6 +921,91 @@ mod tests {
             } else {
                 assert!(matches!(error, AckiNackiError::TransactionNotFound(_)));
                 assert!(!error.to_string().contains("exit_code"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_outcomes_preserve_bounded_diagnostics_without_faking_an_exit_code() {
+        for broadcast in [true, false] {
+            let failure = || {
+                tvm_client::error::ClientError::new(
+                    621,
+                    format!(
+                        "queue full\nexit_code=259 local_exit_code=Some(262) \"exit_code\":224 \
+                         STALE_UPDATE {}end",
+                        "\u{754c}".repeat(300)
+                    ),
+                    json!({"node_error":{"extensions":{"code":"QUEUE_OVERFLOW"}}}),
+                )
+            };
+            let result = send_and_wait(
+                ParamsOfSendMessage::default(),
+                |_| async {
+                    if broadcast {
+                        Err(failure())
+                    } else {
+                        Ok(ResultOfSendMessage {
+                            tx_hash: Some("abc".into()),
+                            ..Default::default()
+                        })
+                    }
+                },
+                |_| async { Err(failure()) },
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(result, AckiNackiError::TransactionNotFound(_)));
+            let msg = result.to_string();
+            assert!(
+                msg.contains("SDK 621")
+                    && msg.contains("QUEUE_OVERFLOW")
+                    && msg.contains("queue full")
+            );
+            assert!(msg.contains('…') && !msg.contains("end") && !msg.contains('\n'));
+            assert!(!msg.contains("exit_code") && !msg.contains("STALE_UPDATE"));
+            assert_eq!(parse_exit_code_from_message(&msg), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_lookup_cannot_hide_a_reported_action_abort() {
+        for (exit, failed) in [
+            (None, true),
+            (Some(0), true),
+            (Some(52), false),
+            (Some(57), false),
+        ] {
+            for code in [601, 508] {
+                let result = send_and_wait(
+                    ParamsOfSendMessage::default(),
+                    |_| async {
+                        Ok(ResultOfSendMessage {
+                            aborted: Some(true),
+                            exit_code: exit,
+                            tx_hash: Some("abc".into()),
+                            ..Default::default()
+                        })
+                    },
+                    |p: ParamsOfWaitForTransaction| async move {
+                        assert_eq!(p.tx_hash.as_deref(), Some("abc"));
+                        Err(tvm_client::error::ClientError::new(
+                            code,
+                            "unknown account field, exit_code=51",
+                            json!({}),
+                        ))
+                    },
+                )
+                .await
+                .unwrap_err();
+                if failed {
+                    assert!(matches!(result, AckiNackiError::TransactionFailed(_)));
+                    assert_eq!(parse_exit_code_from_message(&result.to_string()), exit);
+                } else {
+                    assert!(matches!(result, AckiNackiError::TransactionNotFound(_)));
+                }
+                let msg = result.to_string();
+                assert!(msg.contains("abc") && msg.contains("unknown account field"));
             }
         }
     }

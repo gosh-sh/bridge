@@ -684,6 +684,23 @@ mod set_committee_tests {
     }
 
     #[tokio::test]
+    async fn call_on_distinguishes_local_expiry_from_a_missing_confirmation() {
+        use acki_nacki_interface::AckiNackiError;
+
+        let submitter = mock_submitter(json!({}));
+        let config = &submitter.config;
+        let client = submitter.client.as_ref();
+        let call = || config.call_on(client, &config.light_client, "submitRotate", json!({}));
+        client.fail_next_call(AckiNackiError::ExpiredBeforeSend);
+        assert!(matches!(call().await, Err(RelayerError::ExpiredBeforeSend)));
+        client.fail_next_call(AckiNackiError::TransactionNotFound("lost reply".into()));
+        assert!(matches!(
+            call().await.unwrap(),
+            SubmitOutcome::Pending { reason } if reason.contains("submitRotate") && reason.contains("lost reply")
+        ));
+    }
+
+    #[tokio::test]
     async fn missing_owner_rotation_flag_is_unknown() {
         let output = json!({"committeePeriod":"1", "currentCommittee":"2","prevCommittee":"0"});
         assert_eq!(

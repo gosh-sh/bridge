@@ -31,6 +31,7 @@ pub struct MockAckiNacki {
     block_number: Arc<Mutex<u64>>,
     /// Whether to simulate failures
     fail_mode: Arc<Mutex<bool>>,
+    next_call_error: Arc<Mutex<Option<AckiNackiError>>>,
     getter_responses: Arc<Mutex<GetterResponses>>,
     /// What `run_getter` returns; `None` makes it fail.
     getter_response: Arc<Mutex<Option<serde_json::Value>>>,
@@ -53,6 +54,7 @@ impl MockAckiNacki {
             receipts: Arc::new(Mutex::new(HashMap::new())),
             block_number: Arc::new(Mutex::new(1)),
             fail_mode: Arc::new(Mutex::new(false)),
+            next_call_error: Default::default(),
             getter_responses: Default::default(),
             getter_response: Arc::new(Mutex::new(None)),
             children: Arc::new(Mutex::new(HashMap::new())),
@@ -83,7 +85,12 @@ impl MockAckiNacki {
             });
     }
 
-    /// Hash every `call_contract` returns.
+    /// Return this error once, before recording a contract call.
+    pub fn fail_next_call(&self, error: AckiNackiError) {
+        *self.next_call_error.lock().unwrap() = Some(error);
+    }
+
+    /// Hash every successful `call_contract` returns.
     pub const CALL_TX_HASH: TxHash = {
         let mut h = [0u8; 32];
         h[0] = 0xCC;
@@ -187,6 +194,9 @@ impl IAckiNacki for MockAckiNacki {
     }
 
     async fn call_contract(&self, call: ContractCallRequest) -> Result<TxHash> {
+        if let Some(error) = self.next_call_error.lock().unwrap().take() {
+            return Err(error);
+        }
         let tx = AckiNackiTransaction::new(
             Self::CALL_TX_HASH,
             call.from.to_string(),

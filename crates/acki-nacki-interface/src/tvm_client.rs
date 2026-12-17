@@ -46,6 +46,19 @@ use crate::{
     },
 };
 
+/// `account_read` builds without the SDK and repeats its codes.
+const _: () = {
+    use tvm_client::{client::ErrorCode as Client, net::ErrorCode as Net};
+
+    use crate::account_read::*;
+    assert!(ACCOUNT_NOT_FOUND == Net::AccountNotFound as u32);
+    assert!(STATE_UNAVAILABLE == Net::StateUnavailable as u32);
+    assert!(NOT_FOUND == Net::NotFound as u32);
+    assert!(INVALID_SERVER_RESPONSE == Net::InvalidServerResponse as u32);
+    assert!(HTTP_REQUEST_SEND_ERROR == Client::HttpRequestSendError as u32);
+    assert!(HTTP_REQUEST_PARSE_ERROR == Client::HttpRequestParseError as u32);
+};
+
 /// Default HD derivation path in tvm-sdk 3.0.0 (was `m/44'/396'/0'/0/0` in
 /// 2.x).
 pub const HD_PATH_V3: &str = "m/44'/1331'/0'/0/0";
@@ -62,6 +75,9 @@ pub struct TvmClientConfig {
     pub keys: KeyPair,
     /// USDCBridge (or TokenBridge) contract ABI.
     pub bridge_abi: Abi,
+    /// Where the client records the account reads its getters make. The
+    /// clients of one relayer share it.
+    pub watch: Arc<AccountWatch>,
 }
 
 /// Live Acki Nacki client using tvm_client 3.0.
@@ -79,7 +95,7 @@ pub struct TvmAckiNacki {
     /// fallback can lag the transaction by longer than the confirm timeout.
     receipts: Arc<Mutex<HashMap<TxHash, TransactionReceipt>>>,
     /// Every read of an account for a getter, as it ended.
-    watch: AccountWatch,
+    watch: Arc<AccountWatch>,
 }
 
 impl TvmAckiNacki {
@@ -105,7 +121,7 @@ impl TvmAckiNacki {
             bridge_abi: config.bridge_abi,
             keys: config.keys,
             receipts: Arc::new(Mutex::new(HashMap::new())),
-            watch: AccountWatch::new(),
+            watch: config.watch,
         })
     }
 
@@ -818,48 +834,27 @@ async fn send_and_wait(
 fn format_tvm_client_error(e: tvm_client::error::ClientError) -> AckiNackiError {
     let mut msg = e.message().to_string();
     let data = e.data();
-    let exit_code = data
-        .get("exit_code")
-        .and_then(|v| v.as_i64())
-        .or_else(|| data.pointer("/local_error/data/exit_code")?.as_i64())
-        .or_else(|| data.pointer("/transaction/compute/exit_code")?.as_i64())
-        .or_else(|| data.pointer("/compute/exit_code")?.as_i64())
-        .or_else(|| crate::node_error::node_exit_code(data))
-        .and_then(|code| i32::try_from(code).ok());
-    if let Some(code) = data.get("exit_code").and_then(|v| v.as_i64()) {
+    let at = |path: &str| data.pointer(path).and_then(Value::as_i64);
+    let own = at("/exit_code");
+    let local = at("/local_error/data/exit_code");
+    let nested = at("/transaction/compute/exit_code")
+        .or_else(|| at("/compute/exit_code"))
+        .or_else(|| crate::node_error::node_exit_code(data));
+    if let Some(code) = own {
         msg.push_str(&format!(" (exit_code={code})"));
     }
-    if let Some(local) = data.get("local_error") {
-        if let Some(local_code) = local
-            .get("data")
-            .and_then(|d| d.get("exit_code"))
-            .and_then(|v| v.as_i64())
-        {
-            msg.push_str(&format!(" (local_exit_code={local_code})"));
-        }
-        if let Some(local_msg) = local.get("message").and_then(|v| v.as_str()) {
-            msg.push_str(&format!(" [{local_msg}]"));
-        }
+    if let Some(code) = local {
+        msg.push_str(&format!(" (local_exit_code={code})"));
     }
-    // Nested compute.exit_code inside error data.
-    if let Some(code) = data
-        .pointer("/transaction/compute/exit_code")
-        .and_then(|v| v.as_i64())
-        .or_else(|| data.pointer("/compute/exit_code").and_then(|v| v.as_i64()))
+    if let Some(local_msg) = data
+        .pointer("/local_error/message")
+        .and_then(|v| v.as_str())
     {
-        if !msg.contains("exit_code=") {
-            msg.push_str(&format!(" (exit_code={code})"));
-        }
+        msg.push_str(&format!(" [{local_msg}]"));
     }
-    // A message the node refused before accepting it: the SDK files the
-    // node's answer under `node_error.extensions.details`
-    // (`send_message_server_error`), and the node puts the compute-phase exit
-    // code there. Read from nowhere else, the code never reached the message,
-    // and callers took a contract refusal for one that carries no code.
-    if let Some(code) = crate::node_error::node_exit_code(data) {
-        if !msg.contains("exit_code=") {
-            msg.push_str(&format!(" (exit_code={code})"));
-        }
+    let exit_code = own.or(local).or(nested);
+    if let (None, None, Some(code)) = (own, local, nested) {
+        msg.push_str(&format!(" (exit_code={code})"));
     }
     if let Some(addr) = data.get("account_address").and_then(|v| v.as_str()) {
         msg.push_str(&format!(" (account={addr})"));
@@ -873,7 +868,7 @@ fn format_tvm_client_error(e: tvm_client::error::ClientError) -> AckiNackiError 
     }
     AckiNackiError::TransactionFailed {
         message: msg,
-        exit_code,
+        exit_code: exit_code.and_then(|code| i32::try_from(code).ok()),
     }
 }
 
@@ -1260,6 +1255,7 @@ mod tests {
             graphql_endpoints: vec!["http://127.0.0.1:1/graphql".to_owned()],
             keys,
             bridge_abi: Abi::Json(FINALIZE_ABI.to_owned()),
+            watch: Default::default(),
         })
         .unwrap()
     }

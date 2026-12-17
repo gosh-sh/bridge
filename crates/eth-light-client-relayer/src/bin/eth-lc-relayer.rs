@@ -2042,13 +2042,7 @@ mod tests {
                 json!({"value0":registered}),
             );
         }
-        client.set_account_error(
-            &other,
-            Some(MockAccountError::NotFound {
-                thread_id: "00ab".into(),
-                height: 7,
-            }),
-        );
+        client.set_account_error(&other, Some(MockAccountError::missing_at(7)));
         let error = live_submitter(&an, StartCheck::MustPass, |_| Ok(client.clone()))
             .await
             .err()

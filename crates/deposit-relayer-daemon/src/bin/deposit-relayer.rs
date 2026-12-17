@@ -683,6 +683,7 @@ fn live_client(an_cfg: &AnConfig) -> anyhow::Result<(Arc<TvmAckiNacki>, [u8; 32]
                 graphql_endpoints: vec![an_cfg.graphql_url.clone()],
                 keys,
                 bridge_abi: deposit_client_abi(),
+                watch: Default::default(),
             })
             .map_err(|e| anyhow::anyhow!("connect tvm_client: {e}"))?,
         ),

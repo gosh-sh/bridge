@@ -108,16 +108,14 @@ pub trait AnSubmitter: Send + Sync {
         block_hash: [u8; 32],
     ) -> Result<bool, RelayerError>;
 
-    /// The records of the accounts the submitter's clients could not read.
-    fn account_watches(&self) -> Vec<&AccountWatch> {
-        Vec::new()
+    /// Where the clients record the account reads they make.
+    fn account_watch(&self) -> Option<&AccountWatch> {
+        None
     }
 
-    /// Run the sender check, which reads every account the submitter needs,
-    /// and if it passes forget every failed read on record: after a round
-    /// that leaves one there, since the rounds may not read that account
-    /// again.
-    async fn recheck_accounts(&self) -> Result<(), RelayerError> {
+    /// The sender check, which reads every account a send needs. It signs
+    /// nothing.
+    async fn check_accounts(&self) -> Result<(), RelayerError> {
         Ok(())
     }
 }
@@ -680,12 +678,13 @@ mod set_committee_tests {
     use super::*;
 
     fn mock_submitter(output: serde_json::Value) -> AnInterfaceSubmitter<MockAckiNacki> {
-        let client = Arc::new(MockAckiNacki::new());
+        let watch = Arc::<AccountWatch>::default();
+        let client = MockAckiNacki::new().recording_in(watch.clone());
         client.set_getter_response(output);
         AnInterfaceSubmitter {
-            client,
+            client: Arc::new(client),
             sender: [3; 32],
-            bridge: Arc::new(MockAckiNacki::new()),
+            bridge: Arc::new(MockAckiNacki::new().recording_in(watch)),
             bridge_address: String::new(),
             config: AnSubmitConfig {
                 from: format!("{0}::{0}", "33".repeat(32)),
@@ -822,10 +821,7 @@ mod set_committee_tests {
     }
 
     fn missing_at(height: u64) -> Option<acki_nacki_interface::MockAccountError> {
-        Some(acki_nacki_interface::MockAccountError::NotFound {
-            thread_id: "00ab".into(),
-            height,
-        })
+        Some(acki_nacki_interface::MockAccountError::missing_at(height))
     }
 
     /// A missing account fails the sender check before every send, which
@@ -852,10 +848,7 @@ mod set_committee_tests {
                         && why.contains(&format!("{name} does not exist in thread 00ab at height 100"))),
                 "{retried:?}"
             );
-            assert!(acki_nacki_interface::account_watch::unreadable_since(
-                submitter.account_watches()
-            )
-            .is_some());
+            assert!(unreadable(&submitter));
             client.set_account_error(address, None);
         }
         assert_eq!(submitter.client.transaction_count(), 0);
@@ -863,10 +856,13 @@ mod set_committee_tests {
             submitter.re_push_anchor([0; 32]).await,
             Ok(SubmitOutcome::Accepted { .. })
         ));
-        assert_eq!(
-            acki_nacki_interface::account_watch::unreadable_since(submitter.account_watches()),
-            None
-        );
+        assert!(!unreadable(&submitter));
+    }
+
+    /// A failed read is on record.
+    fn unreadable(submitter: &AnInterfaceSubmitter<MockAckiNacki>) -> bool {
+        let watch = submitter.account_watch().unwrap();
+        watch.unreadable_since().is_some()
     }
 
     /// A daemon over `submitter` with nothing to prove or send, whose state
@@ -900,7 +896,7 @@ mod set_committee_tests {
     async fn an_idle_daemon_rechecks_an_account_it_failed_to_read() {
         use std::sync::Arc;
 
-        use acki_nacki_interface::account_watch::{self, ABSENT_AT_LEAST, ABSENT_FOR_BLOCKS};
+        use acki_nacki_interface::account_watch::{ABSENT_AT_LEAST, ABSENT_FOR_BLOCKS};
 
         let (submitter, _, other) = checked_submitter();
         let client = submitter.client.clone();
@@ -911,10 +907,7 @@ mod set_committee_tests {
         assert!(submitter.re_push_anchor([0; 32]).await.is_err());
         client.set_account_error(&other, None);
         let _ = relayer.work().await;
-        assert_eq!(
-            account_watch::unreadable_since(submitter.account_watches()),
-            None
-        );
+        assert!(!unreadable(&submitter));
         tokio::time::advance(ABSENT_AT_LEAST * 12).await;
         let mut height = 100 + 10 * ABSENT_FOR_BLOCKS;
         client.set_account_error(&other, missing_at(height));
@@ -981,40 +974,36 @@ mod set_committee_tests {
     /// takes the account for gone.
     #[tokio::test(start_paused = true)]
     async fn an_unreadable_state_is_retried_without_end() {
-        use acki_nacki_interface::{account_watch, MockAccountError};
+        use acki_nacki_interface::{account_watch::ABSENT_FOR, MockAccountError};
 
-        let (submitter, bridge, other) = checked_submitter();
-        for (client, address, error) in [
-            (&submitter.bridge, &bridge, MockAccountError::Unavailable),
-            (&submitter.client, &other, MockAccountError::Unknown),
-            (
-                &submitter.client,
-                &submitter.config.light_client,
-                MockAccountError::Unknown,
-            ),
+        for (unread, error) in [
+            ("bridge", MockAccountError::Unavailable),
+            ("registered light client", MockAccountError::Unknown),
+            ("own light client", MockAccountError::Unknown),
         ] {
+            let (submitter, bridge, other) = checked_submitter();
+            let (client, address) = match unread {
+                "bridge" => (&submitter.bridge, &bridge),
+                "own light client" => (&submitter.client, &submitter.config.light_client),
+                _ => (&submitter.client, &other),
+            };
             client.set_account_error(address, Some(error));
             for _ in 0..30 {
                 assert!(matches!(
                     submitter.re_push_anchor([0; 32]).await,
                     Err(RelayerError::SenderCheck(_))
                 ));
-                tokio::time::advance(account_watch::ABSENT_FOR).await;
+                tokio::time::advance(ABSENT_FOR).await;
             }
-            assert_eq!(account_watch::first_gone(submitter.account_watches()), None);
-            assert!(account_watch::unreadable_since(submitter.account_watches()).is_some());
+            assert_eq!(submitter.account_watch().unwrap().gone(), None);
+            assert!(unreadable(&submitter));
             assert_eq!(submitter.client.transaction_count(), 0);
             client.set_account_error(address, None);
             assert!(matches!(
                 submitter.re_push_anchor([0; 32]).await,
                 Ok(SubmitOutcome::Accepted { .. })
             ));
-            assert_eq!(
-                account_watch::unreadable_since(submitter.account_watches()),
-                None
-            );
-            // The mock files every call under one hash.
-            submitter.client.clear_transactions();
+            assert!(!unreadable(&submitter));
         }
     }
 
@@ -1251,24 +1240,12 @@ pub struct AnInterfaceSubmitter<C: IAckiNacki> {
     config: AnSubmitConfig,
 }
 
-/// What a sender check that fails when the submitter connects does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StartCheck {
-    /// Any failure is an error: one-shot commands.
-    MustPass,
-    /// An account that is missing, or whose state the node cannot read now,
-    /// is logged and the submitter is returned: the daemon checks again
-    /// before every send and signs nothing until a check passes. Any other
-    /// failure is an error.
-    RetryBeforeSends,
-}
-
 impl<C: IAckiNacki> AnInterfaceSubmitter<C> {
     #[cfg(feature = "live-submit")]
     pub async fn connect(
         an: &crate::AnConfig,
         keys: tvm_client::crypto::KeyPair,
-        start: StartCheck,
+        start: acki_nacki_interface::account_watch::StartCheck,
         connect: impl Fn(acki_nacki_interface::TvmClientConfig) -> acki_nacki_interface::Result<C>,
     ) -> anyhow::Result<Self> {
         use std::sync::Arc;
@@ -1281,11 +1258,13 @@ impl<C: IAckiNacki> AnInterfaceSubmitter<C> {
             .map_err(|_| anyhow::anyhow!("invalid AN_KEYS_PATH key pair"))?
             .verifying_key()
             .to_bytes();
+        let watch = Arc::<AccountWatch>::default();
         let client = |abi| {
             connect(TvmClientConfig {
                 graphql_endpoints: vec![an.graphql_url.clone()],
                 keys: keys.clone(),
                 bridge_abi: abi,
+                watch: watch.clone(),
             })
             .map(Arc::new)
         };
@@ -1301,15 +1280,7 @@ impl<C: IAckiNacki> AnInterfaceSubmitter<C> {
             Ok(None) => tracing::warn!(
                 "shadow light client with no usdcBridge, only the light-client owner was checked"
             ),
-            Err(RelayerError::An(error))
-                if start == StartCheck::RetryBeforeSends && error.is_account_state() =>
-            {
-                tracing::warn!(
-                    %error,
-                    "the sender check did not pass at start; it runs again before every send, \
-                     and nothing is signed until it passes"
-                );
-            },
+            Err(RelayerError::An(error)) => start.accept(error).map_err(RelayerError::from)?,
             Err(e) => return Err(e.into()),
         }
         Ok(submitter)
@@ -1663,19 +1634,13 @@ impl<C: IAckiNacki> AnSubmitter for AnInterfaceSubmitter<C> {
             .ok_or_else(|| RelayerError::other("isProvenExecutionBlockHash: missing value0"))
     }
 
-    fn account_watches(&self) -> Vec<&AccountWatch> {
-        [self.client.account_watch(), self.bridge.account_watch()]
-            .into_iter()
-            .flatten()
-            .collect()
+    /// Both clients record in one watch.
+    fn account_watch(&self) -> Option<&AccountWatch> {
+        self.client.account_watch()
     }
 
-    async fn recheck_accounts(&self) -> Result<(), RelayerError> {
-        self.check_sender().await?;
-        for watch in self.account_watches() {
-            watch.clear();
-        }
-        Ok(())
+    async fn check_accounts(&self) -> Result<(), RelayerError> {
+        self.check_sender().await.map(|_| ())
     }
 }
 
@@ -1776,12 +1741,7 @@ fn classify_call_error(function: &str, error: &AckiNackiError) -> SubmitOutcome 
     // addresses and timestamps, and a `244` in one could otherwise mark a
     // checkpoint as already on chain.
     let msg = error.to_string();
-    if let Some(code) = error.exit_code() {
-        return SubmitOutcome::Rejected {
-            reason: format!("{function} failed: {msg}"),
-            exit_code: Some(code),
-        };
-    }
+    let exit_code = error.exit_code();
     // Transport failures can arrive after broadcast. Keep step and rotate
     // proofs for retry, but charge ancestry attempts unless the SDK explicitly
     // refused to send. Match on words to avoid numbers inside addresses.
@@ -1801,14 +1761,14 @@ fn classify_call_error(function: &str, error: &AckiNackiError) -> SubmitOutcome 
         "was not executed",
         "Message expired",
     ];
-    if not_sent.iter().any(|m| msg.contains(m)) {
+    if exit_code.is_none() && not_sent.iter().any(|m| msg.contains(m)) {
         return SubmitOutcome::NotSent {
             reason: format!("{function}: {msg}"),
         };
     }
     SubmitOutcome::Rejected {
         reason: format!("{function} failed: {msg}"),
-        exit_code: None,
+        exit_code,
     }
 }
 

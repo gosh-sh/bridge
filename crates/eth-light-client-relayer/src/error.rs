@@ -40,9 +40,8 @@ pub enum RelayerError {
     #[error("acki-nacki interface error: {0}")]
     AckiNacki(String),
 
-    /// An Acki Nacki error that is acted on by its kind: a missing account, a
-    /// state the node cannot read now, a failed transaction and its exit
-    /// code.
+    /// An error of the Acki Nacki client, with its kind: a missing account, a
+    /// failed transaction and its exit code.
     #[error("acki-nacki interface error: {0}")]
     An(acki_nacki_interface::AckiNackiError),
 
@@ -52,19 +51,9 @@ pub enum RelayerError {
 
 impl From<acki_nacki_interface::AckiNackiError> for RelayerError {
     fn from(e: acki_nacki_interface::AckiNackiError) -> Self {
-        use acki_nacki_interface::AckiNackiError;
         match e {
-            AckiNackiError::ExpiredBeforeSend => Self::ExpiredBeforeSend,
-            e @ (AckiNackiError::AccountNotFound {
-                ..
-            }
-            | AckiNackiError::StateUnavailable {
-                ..
-            }
-            | AckiNackiError::TransactionFailed {
-                ..
-            }) => Self::An(e),
-            other => Self::AckiNacki(other.to_string()),
+            acki_nacki_interface::AckiNackiError::ExpiredBeforeSend => Self::ExpiredBeforeSend,
+            other => Self::An(other),
         }
     }
 }

@@ -11,16 +11,16 @@
 //!
 //! The client records every read of an account here: one that answered
 //! clears what was recorded for the account, a failed one starts or extends
-//! its series. After a round that leaves a failed read on record, a relayer
-//! runs its sender check, which reads every account it needs, and clears the
-//! record if the check passes: an account a round reads only now and then
-//! must not stay on record. Then it asks [`AccountWatch::gone`] and stops on
-//! the answer. Whatever the error, a sender check that fails signs
-//! nothing: what is recorded here only chooses between reading again and
-//! stopping, and says why.
+//! its series. A relayer judges the record after each round
+//! ([`AccountWatch::after_round`]) and stops on an account gone for good.
+//! Whatever the error, a sender check that fails signs nothing: what is
+//! recorded here only chooses between reading again and stopping, and says
+//! why.
 
 use std::{
     collections::HashMap,
+    fmt::Display,
+    future::Future,
     sync::Mutex,
     time::{Duration, SystemTime},
 };
@@ -95,11 +95,6 @@ impl AccountWatch {
         self.lock().accounts.remove(address);
     }
 
-    /// Every account the relayer needs was read: forget every failed read.
-    pub fn clear(&self) {
-        self.lock().accounts.clear();
-    }
-
     /// A read of `address` failed with `error`. A missing account is
     /// recorded with the thread and the height the node reported.
     pub fn failed(&self, address: &str, error: &AckiNackiError) {
@@ -124,19 +119,13 @@ impl AccountWatch {
                 height: *height,
                 at: now,
             };
-            match &mut account.missing {
-                Some(missing) => {
-                    missing.last = seen;
-                    missing.error = error.to_string();
-                },
-                None => {
-                    account.missing = Some(Missing {
-                        first: seen.clone(),
-                        last: seen,
-                        error: error.to_string(),
-                    })
-                },
-            }
+            let missing = account.missing.get_or_insert_with(|| Missing {
+                first: seen.clone(),
+                last: seen.clone(),
+                error: String::new(),
+            });
+            missing.last = seen;
+            missing.error = error.to_string();
         }
         let since = account.since;
         if now.duration_since(since) >= LONG_SERIES
@@ -153,6 +142,43 @@ impl AccountWatch {
                 "an account the relayer needs has not been readable for {minutes} minutes"
             );
         }
+    }
+
+    /// Judge the record after a round, whatever the round did with a failed
+    /// read: `Some` with the reason when an account is gone and the relayer
+    /// must stop.
+    ///
+    /// If a failed read is on record, `check` runs first: the relayer's
+    /// sender check, which reads every account a send needs. The round may
+    /// not read that account again, so without it an old failure would stay.
+    /// A check that passes clears the record; its error is returned when
+    /// `stops` says the relayer stops on it. `gauge` takes the time since
+    /// which an account has been unreadable.
+    pub async fn after_round<E: Display>(
+        &self,
+        check: impl Future<Output = Result<(), E>>,
+        stops: impl FnOnce(&E) -> bool,
+        gauge: impl FnOnce(Option<SystemTime>),
+    ) -> Result<Option<String>, E> {
+        if self.unreadable_since().is_some() {
+            match check.await {
+                Ok(()) => self.lock().accounts.clear(),
+                Err(error) if stops(&error) => return Err(error),
+                Err(error) => {
+                    tracing::debug!(%error, "an account the relayer needs is still unreadable");
+                },
+            }
+        }
+        Ok(self.judge(gauge))
+    }
+
+    /// [`Self::after_round`] without the check, for a relayer that has just
+    /// read the accounts.
+    pub fn judge(&self, gauge: impl FnOnce(Option<SystemTime>)) -> Option<String> {
+        gauge(self.unreadable_since());
+        let why = self.gone()?;
+        tracing::error!(%why, "an account the relayer needs is gone; stopping");
+        Some(why)
     }
 
     /// An account that stayed missing while its thread moved on, with what
@@ -210,19 +236,32 @@ impl Missing {
     }
 }
 
-/// The first account any of `watches` takes for gone.
-pub fn first_gone<'a>(watches: impl IntoIterator<Item = &'a AccountWatch>) -> Option<String> {
-    watches.into_iter().find_map(AccountWatch::gone)
+/// What a relayer does with a sender check that fails when it starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartCheck {
+    /// Any failure is an error: one-shot commands.
+    MustPass,
+    /// An account that is missing, or whose state the node cannot read now,
+    /// is logged and the relayer starts: a daemon checks again before every
+    /// send and signs nothing until a check passes. Any other failure is an
+    /// error.
+    RetryBeforeSends,
 }
 
-/// When the oldest series of failed reads in any of `watches` began.
-pub fn unreadable_since<'a>(
-    watches: impl IntoIterator<Item = &'a AccountWatch>,
-) -> Option<SystemTime> {
-    watches
-        .into_iter()
-        .filter_map(AccountWatch::unreadable_since)
-        .min()
+impl StartCheck {
+    /// Whether the relayer may start although its check failed with `error`:
+    /// the error is returned when it may not.
+    pub fn accept(self, error: AckiNackiError) -> Result<(), AckiNackiError> {
+        if self == Self::MustPass || !error.is_account_state() {
+            return Err(error);
+        }
+        tracing::warn!(
+            %error,
+            "the sender check did not pass at start; it runs again before every send, and nothing \
+             is signed until it passes"
+        );
+        Ok(())
+    }
 }
 
 /// When a series began, as a gauge takes it: Unix seconds, 0 for `None`.
@@ -352,13 +391,33 @@ mod tests {
         assert_eq!(unix_seconds(None), 0.0);
     }
 
+    /// The check runs only while a failed read is on record. Passed, it
+    /// clears every one; failed, it leaves them to be judged, or stops the
+    /// relayer itself.
     #[tokio::test(start_paused = true)]
-    async fn clearing_forgets_every_failed_read() {
+    async fn a_passing_check_after_a_round_forgets_every_failed_read() {
         let watch = AccountWatch::new();
+        let never = async { panic!("nothing is on record") };
+        let judged = watch
+            .after_round::<String>(never, |_| true, |since| assert_eq!(since, None))
+            .await;
+        assert_eq!(judged, Ok(None));
+
         watch.failed("a", &missing("a", Some("t"), Some(100)));
         watch.failed("b", &unavailable("b"));
-        watch.clear();
-        assert_eq!(watch.unreadable_since(), None);
+        let failed = || async { Err("still unreadable") };
+        let judged = watch
+            .after_round(failed(), |_| false, |since| assert!(since.is_some()))
+            .await;
+        assert_eq!(judged, Ok(None));
+        let stopped = watch.after_round(failed(), |_| true, |_| {}).await;
+        assert_eq!(stopped, Err("still unreadable"));
+
+        let passed = async { Ok::<_, String>(()) };
+        let judged = watch
+            .after_round(passed, |_| true, |since| assert_eq!(since, None))
+            .await;
+        assert_eq!(judged, Ok(None));
         tokio::time::advance(ABSENT_FOR * 2).await;
         watch.failed("a", &missing("a", Some("t"), Some(100 + ABSENT_FOR_BLOCKS)));
         assert_eq!(watch.gone(), None);
@@ -366,12 +425,14 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn each_account_has_its_own_first_miss() {
-        let (a, b) = (AccountWatch::new(), AccountWatch::new());
-        a.failed("a", &missing("a", Some("t"), Some(100)));
+        let watch = AccountWatch::new();
+        watch.failed("a", &missing("a", Some("t"), Some(100)));
         tokio::time::advance(ABSENT_FOR).await;
-        b.failed("b", &missing("b", Some("t"), Some(1_500)));
-        a.failed("a", &missing("a", Some("t"), Some(1_500)));
-        assert_eq!(b.gone(), None);
-        assert!(first_gone([&b, &a]).is_some_and(|why| why.starts_with("account a ")));
+        watch.failed("b", &missing("b", Some("t"), Some(1_500)));
+        assert_eq!(watch.gone(), None);
+        watch.failed("a", &missing("a", Some("t"), Some(1_500)));
+        assert!(watch
+            .gone()
+            .is_some_and(|why| why.starts_with("account a ")));
     }
 }

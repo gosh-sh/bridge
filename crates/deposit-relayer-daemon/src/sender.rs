@@ -2,14 +2,14 @@
 //! after the daemon starts.
 use std::sync::Arc;
 
+pub use acki_nacki_interface::account_watch::StartCheck;
 use acki_nacki_interface::{
     account_watch::AccountWatch,
-    bridge::{bridge_owner, light_client_owner, registered_light_clients},
+    bridge::{bridge_account, bridge_owner, light_client_owner, registered_light_clients},
     ExtendedAddress, IAckiNacki,
 };
 use alloy::primitives::U256;
 use serde_json::{json, Value};
-use tracing::warn;
 use tvm_client::abi::Abi;
 
 use crate::RelayerError;
@@ -52,18 +52,6 @@ pub struct SenderCheck {
     wallet: Option<[u8; 32]>,
 }
 
-/// What a check that fails at start does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StartCheck {
-    /// Any failure is an error: `finalize-one`.
-    MustPass,
-    /// An account that is missing, or whose state the node cannot read now,
-    /// is logged and the check is returned: the daemon checks again before
-    /// every send and signs nothing until a check passes. Any other failure
-    /// is an error.
-    RetryBeforeSends,
-}
-
 impl SenderCheck {
     /// Check the loaded signers before startup and retain them for subsequent
     /// sends.
@@ -98,11 +86,7 @@ impl SenderCheck {
         };
         match check.verify().await {
             Ok(()) => {},
-            Err(RelayerError::An(error)) if start == StartCheck::RetryBeforeSends => warn!(
-                %error,
-                "the sender check did not pass at start; it runs again before every send, and \
-                 nothing is signed until it passes"
-            ),
+            Err(RelayerError::An(error)) => start.accept(error)?,
             Err(e) => return Err(e),
         }
         Ok(check)
@@ -172,7 +156,7 @@ impl SenderCheck {
                 json!({"l2ChainId":self.chain_id.to_string()}),
             )
             .await
-            .map_err(|e| e.naming_account(|| format!("eccBridge at {}", self.bridge)))?;
+            .map_err(|e| e.naming_account(|| bridge_account(&self.bridge)))?;
         let parent = output["parentChainId"]
             .as_str()
             .and_then(|s| s.parse::<U256>().ok())
@@ -192,7 +176,7 @@ impl SenderCheck {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use acki_nacki_interface::MockAckiNacki;
     use tvm_client::abi::{encode_message, CallSet, ParamsOfEncodeMessage, Signer};
 
@@ -226,7 +210,7 @@ mod tests {
 
     /// A Sepolia check whose bridge at `11::11` registers the light client
     /// at `11::22` for chain 11155111; the owners' keys are 1 and 2.
-    fn sepolia_bridge() -> (Arc<MockAckiNacki>, ExtendedAddress, String) {
+    pub(crate) fn sepolia_bridge() -> (Arc<MockAckiNacki>, ExtendedAddress, String) {
         let client = Arc::new(MockAckiNacki::new());
         let bridge = ExtendedAddress::from_legacy(&"11".repeat(32), None).unwrap();
         let lc = format!("{}::{}", bridge.dapp_id(), "22".repeat(32));
@@ -273,14 +257,7 @@ mod tests {
 
         let (client, bridge, lc) = sepolia_bridge();
         for (address, error, daemon_starts) in [
-            (
-                lc.clone(),
-                MockAccountError::NotFound {
-                    thread_id: "00ab".into(),
-                    height: 7,
-                },
-                true,
-            ),
+            (lc.clone(), MockAccountError::missing_at(7), true),
             (bridge.to_string(), MockAccountError::Unavailable, true),
             (lc.clone(), MockAccountError::Unknown, false),
         ] {
@@ -311,10 +288,7 @@ mod tests {
         for (address, error) in [
             (bridge.to_string(), MockAccountError::Unavailable),
             (lc.clone(), MockAccountError::Unknown),
-            (bridge.to_string(), MockAccountError::NotFound {
-                thread_id: "00ab".into(),
-                height: 100,
-            }),
+            (bridge.to_string(), MockAccountError::missing_at(100)),
         ] {
             client.set_account_error(&address, Some(error));
             let failed = check.verify().await.unwrap_err();

@@ -24,7 +24,7 @@ fn owner_pubkey(value: &Value, contract: &str) -> Result<[u8; 32]> {
 }
 
 /// The bridge as a missing or unreadable account is named in messages.
-fn bridge_account(bridge: &ExtendedAddress) -> String {
+pub fn bridge_account(bridge: &ExtendedAddress) -> String {
     format!("eccBridge at {bridge}")
 }
 
@@ -266,10 +266,7 @@ mod tests {
     #[tokio::test]
     async fn missing_accounts_keep_their_error_and_are_named_by_role() {
         let client = MockAckiNacki::new();
-        let missing = || crate::MockAccountError::NotFound {
-            thread_id: "00ab".into(),
-            height: 7,
-        };
+        let missing = || crate::MockAccountError::missing_at(7);
         client.set_account_error(&bridge().to_string(), Some(missing()));
         let error = bridge_owner(&client, &bridge()).await.unwrap_err();
         assert!(matches!(error, AckiNackiError::AccountNotFound { .. }));

@@ -1363,6 +1363,7 @@ mod tests {
                 graphql_endpoints: vec!["http://127.0.0.1:1/graphql".to_owned()],
                 keys: tvm_client::crypto::generate_random_sign_keys(ctx.clone()).unwrap(),
                 bridge_abi: crate::an_config::bridge_abi(),
+                watch: Default::default(),
             })
             .unwrap(),
         );

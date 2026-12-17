@@ -9,23 +9,23 @@ use crate::AckiNackiError;
 
 /// `tvm_client::net::ErrorCode::AccountNotFound`: the finalized state of the
 /// account's thread has no such account.
-const ACCOUNT_NOT_FOUND: u32 = 624;
+pub(crate) const ACCOUNT_NOT_FOUND: u32 = 624;
 /// `tvm_client::net::ErrorCode::StateUnavailable`: the server has no state to
 /// read the account from right now.
-const STATE_UNAVAILABLE: u32 = 625;
+pub(crate) const STATE_UNAVAILABLE: u32 = 625;
 /// `tvm_client::net::ErrorCode::NotFound`: a 404 that does not say the
 /// account is missing. A BK that predates the typed answers sends it for any
 /// failure, so it tells nothing about the account.
-const NOT_FOUND: u32 = 622;
+pub(crate) const NOT_FOUND: u32 = 622;
 /// `tvm_client::net::ErrorCode::InvalidServerResponse`: a status other than
 /// 200, 401, 404 and 503 (a proxy's 502, say), or a 200 with an empty `boc`.
-const INVALID_SERVER_RESPONSE: u32 = 605;
+pub(crate) const INVALID_SERVER_RESPONSE: u32 = 605;
 /// `tvm_client::client::ErrorCode::HttpRequestSendError`: the request did not
 /// get an answer.
-const HTTP_REQUEST_SEND_ERROR: u32 = 11;
+pub(crate) const HTTP_REQUEST_SEND_ERROR: u32 = 11;
 /// `tvm_client::client::ErrorCode::HttpRequestParseError`: a 200 whose body
 /// is not JSON.
-const HTTP_REQUEST_PARSE_ERROR: u32 = 12;
+pub(crate) const HTTP_REQUEST_PARSE_ERROR: u32 = 12;
 
 /// Reads of one account before its error is returned.
 pub(crate) const ACCOUNT_READ_ATTEMPTS: u32 = 3;

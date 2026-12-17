@@ -614,9 +614,8 @@ mod tests {
     async fn daemon_stops_once_a_missing_account_is_gone() {
         use acki_nacki_interface::{
             account_watch::{ABSENT_AT_LEAST, ABSENT_FOR_BLOCKS},
-            ExtendedAddress, MockAccountError, MockAckiNacki,
+            MockAccountError,
         };
-        use serde_json::json;
 
         use crate::sender::{SenderCheck, StartCheck};
 
@@ -627,33 +626,8 @@ mod tests {
             ..deposit(0)
         });
         let submitter = Arc::new(MockAnSubmitter::accepting());
-        let client = Arc::new(MockAckiNacki::new());
-        let bridge = ExtendedAddress::from_legacy(&"11".repeat(32), None).unwrap();
-        let lc = format!("{}::{}", bridge.dapp_id(), "22".repeat(32));
-        client.set_getter(
-            &bridge.to_string(),
-            "getOwnerPubkey",
-            json!({}),
-            json!({"value0":"1"}),
-        );
-        for (id, value) in [
-            ("1", String::new()),
-            ("11155111", format!("0:{}", "22".repeat(32))),
-            ("560048", String::new()),
-        ] {
-            client.set_getter(
-                &bridge.to_string(),
-                "getLightClient",
-                json!({"l1ChainId":id}),
-                json!({"value0":value}),
-            );
-        }
-        let missing = |height| {
-            Some(MockAccountError::NotFound {
-                thread_id: "00ab".into(),
-                height,
-            })
-        };
+        let (client, bridge, lc) = crate::sender::tests::sepolia_bridge();
+        let missing = |height| Some(MockAccountError::missing_at(height));
         client.set_account_error(&lc, missing(100));
         let check = SenderCheck::start(
             client.clone(),
@@ -712,12 +686,7 @@ mod tests {
         });
         let client = Arc::new(MockAckiNacki::new());
         let bridge = ExtendedAddress::from_legacy(&"11".repeat(32), None).unwrap();
-        let missing = |height| {
-            Some(MockAccountError::NotFound {
-                thread_id: "00ab".into(),
-                height,
-            })
-        };
+        let missing = |height| Some(MockAccountError::missing_at(height));
         client.set_account_error(&bridge.to_string(), missing(100));
         let check = SenderCheck::start(
             client.clone(),
@@ -777,42 +746,14 @@ mod tests {
         String,
         tempfile::TempDir,
     ) {
-        use acki_nacki_interface::{ExtendedAddress, MockAccountError, MockAckiNacki};
-        use serde_json::json;
+        use acki_nacki_interface::MockAccountError;
 
         use crate::sender::{SenderCheck, StartCheck};
 
         let dir = tempdir().unwrap();
         let source = Arc::new(InMemoryDepositSource::new());
-        let client = Arc::new(MockAckiNacki::new());
-        let bridge = ExtendedAddress::from_legacy(&"11".repeat(32), None).unwrap();
-        let lc = format!("{}::{}", bridge.dapp_id(), "22".repeat(32));
-        client.set_getter(
-            &bridge.to_string(),
-            "getOwnerPubkey",
-            json!({}),
-            json!({"value0":"1"}),
-        );
-        for (id, value) in [
-            ("1", String::new()),
-            ("11155111", format!("0:{}", "22".repeat(32))),
-            ("560048", String::new()),
-        ] {
-            client.set_getter(
-                &bridge.to_string(),
-                "getLightClient",
-                json!({"l1ChainId":id}),
-                json!({"value0":value}),
-            );
-        }
-        client.set_getter(&lc, "getConfig", json!({}), json!({"ownerPubkey":"2"}));
-        client.set_account_error(
-            &lc,
-            Some(MockAccountError::NotFound {
-                thread_id: "00ab".into(),
-                height: 100,
-            }),
-        );
+        let (client, bridge, lc) = crate::sender::tests::sepolia_bridge();
+        client.set_account_error(&lc, Some(MockAccountError::missing_at(100)));
         let check = SenderCheck::start(
             client.clone(),
             bridge,
@@ -849,13 +790,7 @@ mod tests {
             source_chain_id: 11_155_111,
             ..deposit(0)
         });
-        client.set_account_error(
-            &lc,
-            Some(MockAccountError::NotFound {
-                thread_id: "00ab".into(),
-                height: 11_000,
-            }),
-        );
+        client.set_account_error(&lc, Some(MockAccountError::missing_at(11_000)));
         let missed = relayer.tick().await.unwrap_err();
         assert!(!missed.stops_daemon(), "{missed}");
     }
@@ -874,13 +809,7 @@ mod tests {
         let stopped = loop {
             height += ABSENT_FOR_BLOCKS / 2;
             tokio::time::advance(ABSENT_AT_LEAST / 2).await;
-            client.set_account_error(
-                &lc,
-                Some(MockAccountError::NotFound {
-                    thread_id: "00ab".into(),
-                    height,
-                }),
-            );
+            client.set_account_error(&lc, Some(MockAccountError::missing_at(height)));
             match relayer.tick().await {
                 Err(e) if e.stops_daemon() => break e,
                 _ => assert!(height < 100 + 4 * ABSENT_FOR_BLOCKS, "never taken for gone"),

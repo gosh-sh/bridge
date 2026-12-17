@@ -99,6 +99,7 @@ fn connect(
                 graphql_endpoints: vec![url.to_owned()],
                 keys,
                 bridge_abi: abi,
+                watch: Default::default(),
             })
             .map_err(|e| anyhow::anyhow!("tvm connect: {e}"))?,
         ),

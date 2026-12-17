@@ -38,6 +38,7 @@ pub mod submitter;
 pub mod types;
 pub mod watcher;
 
+pub use acki_nacki_interface::account_watch::StartCheck;
 pub use an_config::AnConfig;
 pub use ancestry::{covers_deposit, ExecLink};
 pub use daemon::{BackoffConfig, RelayerMetrics};
@@ -60,7 +61,7 @@ pub use source::{
 pub use state::{RelayerState, StateLock};
 pub use submitter::{
     build_submit_params, le_word_to_uint256_hex, AnInterfaceSubmitter, AnSubmitConfig, AnSubmitter,
-    MockAnSubmitter, StartCheck, SubmitOutcome,
+    MockAnSubmitter, SubmitOutcome,
 };
 pub use types::{
     gloas_is_scheduled, pack_step_public_inputs, parse_finality_update, BeaconChainParams,

@@ -34,6 +34,7 @@ async fn live_finalize_deposit_children_resolve() {
             secret: "00".repeat(32),
         },
         bridge_abi: TvmAckiNacki::load_abi(BRIDGE_ABI).unwrap(),
+        watch: Default::default(),
     })
     .unwrap();
 

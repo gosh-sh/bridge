@@ -72,15 +72,13 @@ pub enum RelayerError {
     #[error("relayer state serde error: {0}")]
     StateSerde(#[from] serde_json::Error),
 
-    /// An error surfacing from `acki-nacki-interface` (the AN client /
-    /// transaction sender). Recoverable — the caller decides whether to
-    /// retry.
+    /// A failure on the Acki Nacki side described here. Recoverable — the
+    /// caller decides whether to retry.
     #[error("acki-nacki interface error: {0}")]
     AckiNacki(String),
 
-    /// An Acki Nacki read that tells what happened to the account: it is
-    /// missing, or the node cannot read its state now. Recoverable, like
-    /// [`RelayerError::AckiNacki`]; the sender check counts on its kind.
+    /// An error of the Acki Nacki client, with its kind. Recoverable, like
+    /// [`RelayerError::AckiNacki`].
     #[error("acki-nacki interface error: {0}")]
     An(acki_nacki_interface::AckiNackiError),
 
@@ -96,10 +94,7 @@ pub enum RelayerError {
 
 impl From<acki_nacki_interface::AckiNackiError> for RelayerError {
     fn from(e: acki_nacki_interface::AckiNackiError) -> Self {
-        if e.is_account_state() {
-            return Self::An(e);
-        }
-        Self::AckiNacki(e.to_string())
+        Self::An(e)
     }
 }
 

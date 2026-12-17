@@ -53,6 +53,7 @@ impl MeasuringClient {
             graphql_endpoints: vec![graphql_url.to_owned()],
             keys,
             bridge_abi,
+            watch: Default::default(),
         })?;
         Ok(Self {
             inner,
@@ -287,6 +288,7 @@ mod tests {
                     graphql_endpoints: vec![endpoint.to_owned()],
                     keys: generate_random_sign_keys(voucher::offline_context().unwrap()).unwrap(),
                     bridge_abi: bridge_abi(),
+                    watch: Default::default(),
                 })
                 .unwrap(),
             ),

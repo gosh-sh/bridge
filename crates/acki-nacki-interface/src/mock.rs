@@ -34,6 +34,14 @@ pub enum MockAccountError {
 }
 
 impl MockAccountError {
+    /// [`Self::NotFound`] from thread `00ab` at `height`.
+    pub fn missing_at(height: u64) -> Self {
+        Self::NotFound {
+            thread_id: "00ab".into(),
+            height,
+        }
+    }
+
     fn error(&self, address: &str) -> AckiNackiError {
         let account = format!("account {address}");
         match self {
@@ -108,6 +116,13 @@ impl MockAckiNacki {
             account_errors: Default::default(),
             watch: Default::default(),
         }
+    }
+
+    /// This mock with its getters recorded in `watch`, as
+    /// `TvmClientConfig::watch` has a live client do.
+    pub fn recording_in(mut self, watch: Arc<AccountWatch>) -> Self {
+        self.watch = watch;
+        self
     }
 
     /// Fail every `run_getter` of the account at `address` (as `to` names
@@ -211,14 +226,6 @@ impl MockAckiNacki {
         self.transactions.lock().unwrap().len()
     }
 
-    /// Forget the transactions sent so far. Every `call_contract` is filed
-    /// under [`Self::CALL_TX_HASH`], so this is how a test sees a later call.
-    pub fn clear_transactions(&self) {
-        self.transactions.lock().unwrap().clear();
-    }
-}
-
-impl MockAckiNacki {
     fn getter_answer(
         &self,
         to: &str,

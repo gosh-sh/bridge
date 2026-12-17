@@ -110,7 +110,7 @@ fn in_thread(thread_id: Option<&str>, height: Option<u64>) -> String {
 
 impl AckiNackiError {
     /// A refusal or abort with no exit code to report.
-    pub fn transaction_failed(message: impl Into<String>) -> Self {
+    pub(crate) fn transaction_failed(message: impl Into<String>) -> Self {
         Self::TransactionFailed {
             message: message.into(),
             exit_code: None,
@@ -136,20 +136,6 @@ impl AckiNackiError {
             self,
             Self::AccountNotFound { .. } | Self::StateUnavailable { .. }
         )
-    }
-
-    /// The address an [`AckiNackiError::AccountNotFound`] or
-    /// [`AckiNackiError::StateUnavailable`] is about.
-    pub fn account_address(&self) -> Option<&str> {
-        match self {
-            Self::AccountNotFound {
-                address, ..
-            }
-            | Self::StateUnavailable {
-                address, ..
-            } => Some(address),
-            _ => None,
-        }
     }
 
     /// Name the account of an [`AckiNackiError::AccountNotFound`] or

@@ -1211,9 +1211,10 @@ async fn wallet_provider(
 }
 
 /// A bridge without `expectedBkSetCommitment` keeps one outgoing BK set, and
-/// this relayer no longer follows its rotation rule. Every command that
-/// submits to the bridge, or reads the set a block needs, calls this before
-/// anything else touches the bridge.
+/// this relayer no longer follows its rotation rule. Every command that sends
+/// `verifyBlock` or `applyBkSetUpdate`, or reads the set a block needs, calls
+/// this before anything else touches the bridge. The withdrawal commands do
+/// not: payouts from an older bridge keep working.
 async fn require_bk_set_history<P, N>(
     bridge: &EthBridgeClient<P, N>,
     bridge_address: Address,

@@ -107,8 +107,8 @@ pub trait Circuit4SnarkProver: Send + Sync {
 ///   3. Load event PK.
 ///   4. `generate_event_proof_with_transcript(&km, &witness, Poseidon)`.
 ///   5. Native `verify_event_proof_with_transcript` self-check.
-///   6. Save the 12 field-element instances (`WITHDRAWAL_PUBLIC_INPUTS`) as flat LE-Fr
-///      bytes (`.instances.bin`).
+///   6. Save the 12 field-element instances (`WITHDRAWAL_PUBLIC_INPUTS`) as
+///      flat LE-Fr bytes (`.instances.bin`).
 ///   7. `bridge_snark_wrap::wrap_poseidon_snark_in_memory` → serialise
 ///      snark-verifier `Snark` bincode → write `.snark`.
 ///
@@ -834,10 +834,10 @@ pub fn read_instances_le(path: &Path) -> Result<Vec<String>, RelayerError> {
 ///
 /// Also validates the trailing inner-VK digest slot (word 24, i.e.
 /// `12 + WITHDRAWAL_PUBLIC_INPUTS`):
-///   * the blob must be exactly [`WITHDRAWAL_CALLDATA_LEN`] bytes. A
-///     withdrawal blob from the circuit before `dstBridge` is 3 680 B; its
-///     word 24 is the first word of the outer proof (a G1 coordinate, below
-///     `r`), so a zero / `< r` check does not tell it from this build;
+///   * the blob must be exactly [`WITHDRAWAL_CALLDATA_LEN`] bytes. A withdrawal
+///     blob from the circuit before `dstBridge` is 3 680 B; its word 24 is the
+///     first word of the outer proof (a G1 coordinate, below `r`), so a zero /
+///     `< r` check does not tell it from this build;
 ///   * the word must be non-zero and strictly less than the BN254 scalar-field
 ///     modulus `r`.
 ///

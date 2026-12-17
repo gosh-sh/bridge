@@ -1,7 +1,7 @@
-//! Regression suite locking that [`bridge_evm_aggregator::vk_binding::expose_vk_digest`]
-//! actually depends on the inner circuit's preprocessed data — not just on
-//! `k`, not just on the aggregator's shape, and not on the inner proof's
-//! witnesses.
+//! Regression suite locking that
+//! [`bridge_evm_aggregator::vk_binding::expose_vk_digest`] actually depends on
+//! the inner circuit's preprocessed data — not just on `k`, not just on the
+//! aggregator's shape, and not on the inner proof's witnesses.
 //!
 //! # Why a separate suite is necessary
 //!
@@ -21,23 +21,23 @@
 //!
 //! # What each test locks
 //!
-//! * [`digest_binds_preprocessed_full`] and its `PreprocessedAsWitness`
-//!   twin — a shape-preserving inner variant (identical
+//! * [`digest_binds_preprocessed_full`] and its `PreprocessedAsWitness` twin —
+//!   a shape-preserving inner variant (identical
 //!   [`halo2_base::gates::circuit::BaseCircuitParams`], identical gate
-//!   expressions, one extra copy-constraint edge in the permutation graph)
-//!   must produce a *different* digest. If someone drops `pw.preprocessed`
-//!   from the preimage this assertion fails, because permutation
-//!   commitments live inside `preprocessed`.
-//! * The same tests also lock same-circuit / different-witness *stability*:
-//!   two proofs of the base circuit with different `(a, b)` inputs must
-//!   produce the *same* digest. If someone accidentally hashed the proof
-//!   transcript into the preimage, this assertion fails and every live
-//!   proof would be rejected on chain.
+//!   expressions, one extra copy-constraint edge in the permutation graph) must
+//!   produce a *different* digest. If someone drops `pw.preprocessed` from the
+//!   preimage this assertion fails, because permutation commitments live inside
+//!   `preprocessed`.
+//! * The same tests also lock same-circuit / different-witness *stability*: two
+//!   proofs of the base circuit with different `(a, b)` inputs must produce the
+//!   *same* digest. If someone accidentally hashed the proof transcript into
+//!   the preimage, this assertion fails and every live proof would be rejected
+//!   on chain.
 //! * [`shape_preserving_variant_yields_identical_yul`] regenerates the Yul
 //!   verifier for both the base and the variant and asserts they are
-//!   byte-identical. That closes the loop: the on-chain Yul alone would
-//!   accept the variant, so it really is the adapter's `vkDigest` gate
-//!   (and not any Yul-level check) that rejects it.
+//!   byte-identical. That closes the loop: the on-chain Yul alone would accept
+//!   the variant, so it really is the adapter's `vkDigest` gate (and not any
+//!   Yul-level check) that rejects it.
 //!
 //! All three tests are `#[ignore]`d because the aggregator's `Keygen`-stage
 //! synthesis at `K_OUTER = 21` is minutes-scale. Run locally with
@@ -58,10 +58,7 @@ use bridge_evm_aggregator::{
     vk_binding::expected_vk_digest,
 };
 use halo2_base::{
-    gates::{
-        circuit::builder::BaseCircuitBuilder,
-        GateChip, GateInstructions,
-    },
+    gates::{circuit::builder::BaseCircuitBuilder, GateChip, GateInstructions},
     halo2_proofs::{
         halo2curves::bn256::{Bn256, Fr},
         poly::kzg::commitment::ParamsKZG,
@@ -114,7 +111,8 @@ fn build_multiply_circuit_variant(
 
 fn prove_variant(params: &ParamsKZG<Bn256>, a: Fr, b: Fr) -> Snark {
     let (builder, _) = build_multiply_circuit_variant(
-        /* witness_gen_only = */ false,
+        // witness_gen_only =
+        false,
         K_INNER_SPIKE as usize,
         LOOKUP_BITS_INNER_SPIKE,
         a,
@@ -190,7 +188,9 @@ fn digests_for(universality: VerifierUniversality) -> (Fr, Fr, Fr, Fr) {
 }
 
 #[test]
-#[ignore = "long-running (~4 min, three inner keygens + four aggregator Keygen-stage syntheses at K_OUTER=21); run with `cargo test --release -- --ignored digest_binds_preprocessed_full`"]
+#[ignore = "long-running (~4 min, three inner keygens + four aggregator Keygen-stage syntheses at \
+            K_OUTER=21); run with `cargo test --release -- --ignored \
+            digest_binds_preprocessed_full`"]
 fn digest_binds_preprocessed_full() {
     // `gen_srs` reads cwd-relative `params/kzg_bn254_{k}.srs`; chdir into a
     // stable per-suite scratch dir so the SRS cache lives on disk across
@@ -210,24 +210,24 @@ fn digest_binds_preprocessed_full() {
     );
     assert_eq!(
         d1, d2,
-        "same inner circuit with different witnesses must produce the same VK digest. \
-         A digest that depended on the proof would pass every existing test — because the \
-         pin is only ever compared against the one calldata it was copied from — and reject \
-         every live proof on chain.",
+        "same inner circuit with different witnesses must produce the same VK digest. A digest \
+         that depended on the proof would pass every existing test — because the pin is only ever \
+         compared against the one calldata it was copied from — and reject every live proof on \
+         chain.",
     );
     assert_ne!(
         d1, dv,
         "a shape-preserving inner variant (extra copy-constraint edge, identical \
-         BaseCircuitParams, identical gate arity, identical instance count) must produce \
-         a DIFFERENT digest under VerifierUniversality::Full. If this fails, the \
-         `pw.preprocessed` limbs have been dropped from `expose_vk_digest`'s preimage — \
-         the VK-binding guard is back to shape-only: any inner circuit of the same shape \
-         passes `withdrawByProof`.",
+         BaseCircuitParams, identical gate arity, identical instance count) must produce a \
+         DIFFERENT digest under VerifierUniversality::Full. If this fails, the `pw.preprocessed` \
+         limbs have been dropped from `expose_vk_digest`'s preimage — the VK-binding guard is \
+         back to shape-only: any inner circuit of the same shape passes `withdrawByProof`.",
     );
 }
 
 #[test]
-#[ignore = "long-running (~4 min); run with `cargo test --release -- --ignored digest_binds_preprocessed_preprocessed_as_witness`"]
+#[ignore = "long-running (~4 min); run with `cargo test --release -- --ignored \
+            digest_binds_preprocessed_preprocessed_as_witness`"]
 fn digest_binds_preprocessed_preprocessed_as_witness() {
     let scratch = scratch_dir("preprocessed_as_witness");
     let _guard = chdir_lock().lock().expect("chdir lock");
@@ -251,7 +251,9 @@ fn digest_binds_preprocessed_preprocessed_as_witness() {
 }
 
 #[test]
-#[ignore = "long-running (~4 min, two full aggregator keygens + two Yul generations at K_OUTER=21); run with `cargo test --release -- --ignored shape_preserving_variant_yields_identical_yul`"]
+#[ignore = "long-running (~4 min, two full aggregator keygens + two Yul generations at \
+            K_OUTER=21); run with `cargo test --release -- --ignored \
+            shape_preserving_variant_yields_identical_yul`"]
 fn shape_preserving_variant_yields_identical_yul() {
     let workdir = scratch_dir("yul_identity");
     let _guard = chdir_lock().lock().expect("chdir lock");
@@ -281,7 +283,8 @@ fn shape_preserving_variant_yields_identical_yul() {
         &base,
         &base_yul,
         AggregatorConfig::default(),
-        /* enforce_eip170 = */ true,
+        // enforce_eip170 =
+        true,
     )
     .expect("Yul base");
     generate_yul_verifier(
@@ -297,9 +300,8 @@ fn shape_preserving_variant_yields_identical_yul() {
     let variant_src = std::fs::read(&variant_yul).expect("read variant Yul");
     assert_eq!(
         base_src, variant_src,
-        "shape-preserving inner variants must yield byte-identical Yul verifiers. \
-         When they do, the on-chain Yul alone cannot distinguish base from variant \
-         — the adapter's `vkDigest` gate is the only thing that stops the variant's \
-         aggregated proof from being accepted.",
+        "shape-preserving inner variants must yield byte-identical Yul verifiers. When they do, \
+         the on-chain Yul alone cannot distinguish base from variant — the adapter's `vkDigest` \
+         gate is the only thing that stops the variant's aggregated proof from being accepted.",
     );
 }

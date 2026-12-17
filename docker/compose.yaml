@@ -3,10 +3,10 @@
 #
 # Nothing here names a host, an address or a key: every value comes from
 # `.env` next to this file (image tags, the two directory roots, the metrics
-# address, the service UID) and from the env files under $BRIDGE_OPT/env/
+# address, public bundle sender, service UID) and from the env files under $BRIDGE_OPT/env/
 # (chain addresses, endpoints; the EOA keys of daemon-live and withdraw-live).
 # The Acki Nacki keys are files under $BRIDGE_OPT/keys/: each daemon is given only
-# the one it signs with, the operator's `cli` one-shot gets the directory.
+# the one it signs with, the `cli` one-shot gets cli/keys/.
 # `.env.example` and `env/*.env.example` are the templates.
 #
 # Layout on the host (bridge-audit#132), two roots:
@@ -50,6 +50,7 @@ services:
     pull_policy: ${BRIDGE_PULL_POLICY:-missing}
     environment:
       RELAYER_RUNTIME_ENV_FILE: /run/secrets/runtime-env
+      BUNDLE_SENDER_ADDRESS: ${BUNDLE_SENDER_ADDRESS:?}
       RELAYER_METRICS_ADDR: 0.0.0.0:9464
     volumes:
       - type: bind
@@ -105,6 +106,7 @@ services:
     pull_policy: ${BRIDGE_PULL_POLICY:-missing}
     environment:
       RELAYER_RUNTIME_ENV_FILE: /run/secrets/runtime-env
+      BUNDLE_SENDER_ADDRESS: ${BUNDLE_SENDER_ADDRESS:?}
       RELAYER_ROLE: withdrawals
     volumes:
       - type: bind
@@ -188,17 +190,17 @@ services:
     # the step proofs (~25 GB each, LIGHT_CLIENT_PARALLEL_PROOFS at once,
     # default 2) keep running beside them, so a memory limit, if one is set,
     # has to sit above ~100 GB (~75 GB with LIGHT_CLIENT_PARALLEL_PROOFS=1).
-    command: ["daemon", "--no-flip-owner", "--owner-hop", "--poll-secs", "64", "--prove-timeout-secs", "7200", "--rotate-timeout-secs", "10800"]
+    command: ["daemon", "--poll-secs", "64", "--prove-timeout-secs", "7200", "--rotate-timeout-secs", "10800"]
     env_file:
       - path: ${BRIDGE_OPT}/env/eth-lc-relayer.env
         required: true
     environment:
-      AN_KEYS_PATH: /run/keys/an-owner.keys.json
+      AN_KEYS_PATH: /run/keys/lc-sender.keys.json
       ETH_LC_RELAYER_METRICS_ADDR: 0.0.0.0:9468
     volumes:
       - type: bind
-        source: ${BRIDGE_OPT}/keys/an-owner.keys.json
-        target: /run/keys/an-owner.keys.json
+        source: ${BRIDGE_OPT}/keys/lc-sender.keys.json
+        target: /run/keys/lc-sender.keys.json
         read_only: true
         bind: { create_host_path: false }
       - type: bind
@@ -290,6 +292,7 @@ services:
     command: ["preflight"]
     environment:
       RELAYER_RUNTIME_ENV_FILE: /run/secrets/runtime-env
+      BUNDLE_SENDER_ADDRESS: ${BUNDLE_SENDER_ADDRESS:?}
     volumes:
       - type: bind
         source: ${BRIDGE_OPT}/env/daemon-live.env
@@ -374,7 +377,7 @@ services:
       BRIDGE_PK_CACHE_DIR: /data/params/relayer/pk_cache
     volumes:
       - type: bind
-        source: ${BRIDGE_OPT}/keys
+        source: ${BRIDGE_OPT}/cli/keys
         target: /run/keys
         read_only: true
         bind: { create_host_path: false }

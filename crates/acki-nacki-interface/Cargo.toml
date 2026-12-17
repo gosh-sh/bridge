@@ -11,6 +11,7 @@ default = []
 tvm-sdk = ["dep:tvm_client"]
 
 [dependencies]
+alloy-primitives = { version = "1", default-features = false }
 async-trait.workspace = true
 thiserror.workspace = true
 serde.workspace = true

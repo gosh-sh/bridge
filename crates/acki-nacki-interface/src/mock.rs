@@ -18,6 +18,8 @@ use crate::{
     },
 };
 
+type GetterResponses = HashMap<(String, String, String), serde_json::Value>;
+
 /// Mock Acki Nacki blockchain for testing
 #[derive(Debug, Clone)]
 pub struct MockAckiNacki {
@@ -29,6 +31,8 @@ pub struct MockAckiNacki {
     block_number: Arc<Mutex<u64>>,
     /// Whether to simulate failures
     fail_mode: Arc<Mutex<bool>>,
+    next_call_error: Arc<Mutex<Option<AckiNackiError>>>,
+    getter_responses: Arc<Mutex<GetterResponses>>,
     /// What `run_getter` returns; `None` makes it fail.
     getter_response: Arc<Mutex<Option<serde_json::Value>>>,
     /// What `get_internal_children` returns per parent tx; unknown parents
@@ -50,6 +54,8 @@ impl MockAckiNacki {
             receipts: Arc::new(Mutex::new(HashMap::new())),
             block_number: Arc::new(Mutex::new(1)),
             fail_mode: Arc::new(Mutex::new(false)),
+            next_call_error: Default::default(),
+            getter_responses: Default::default(),
             getter_response: Arc::new(Mutex::new(None)),
             children: Arc::new(Mutex::new(HashMap::new())),
             events: Arc::new(Mutex::new(HashMap::new())),
@@ -79,7 +85,12 @@ impl MockAckiNacki {
             });
     }
 
-    /// Hash every `call_contract` returns.
+    /// Return this error once, before recording a contract call.
+    pub fn fail_next_call(&self, error: AckiNackiError) {
+        *self.next_call_error.lock().unwrap() = Some(error);
+    }
+
+    /// Hash every successful `call_contract` returns.
     pub const CALL_TX_HASH: TxHash = {
         let mut h = [0u8; 32];
         h[0] = 0xCC;
@@ -102,6 +113,21 @@ impl MockAckiNacki {
             .lock()
             .unwrap()
             .insert(account_id.to_owned(), info);
+    }
+
+    /// Match a getter by contract, method and ABI arguments. Unmatched calls
+    /// fail unless a fallback has been configured.
+    pub fn set_getter(
+        &self,
+        to: &str,
+        function: &str,
+        params: serde_json::Value,
+        output: serde_json::Value,
+    ) {
+        self.getter_responses
+            .lock()
+            .unwrap()
+            .insert((to.into(), function.into(), params.to_string()), output);
     }
 
     /// Set the decoded output every `run_getter` call returns.
@@ -168,6 +194,9 @@ impl IAckiNacki for MockAckiNacki {
     }
 
     async fn call_contract(&self, call: ContractCallRequest) -> Result<TxHash> {
+        if let Some(error) = self.next_call_error.lock().unwrap().take() {
+            return Err(error);
+        }
         let tx = AckiNackiTransaction::new(
             Self::CALL_TX_HASH,
             call.from.to_string(),
@@ -230,10 +259,17 @@ impl IAckiNacki for MockAckiNacki {
 
     async fn run_getter(
         &self,
-        _to: &str,
+        to: &str,
         function: &str,
-        _params: serde_json::Value,
+        params: serde_json::Value,
     ) -> Result<serde_json::Value> {
+        if let Some(output) = self.getter_responses.lock().unwrap().get(&(
+            to.into(),
+            function.into(),
+            params.to_string(),
+        )) {
+            return Ok(output.clone());
+        }
         self.getter_response.lock().unwrap().clone().ok_or_else(|| {
             AckiNackiError::NetworkError(format!(
                 "MockAckiNacki: no getter response set for {function}"

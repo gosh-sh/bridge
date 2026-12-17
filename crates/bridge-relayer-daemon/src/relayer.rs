@@ -1841,6 +1841,7 @@ mod tests {
     /// what every read returns.
     struct FlakyBridge {
         inner: MockBridgeClient,
+        sender_is_owner: bool,
         verify_script: std::sync::Mutex<std::collections::VecDeque<Option<String>>>,
         bk_script: std::sync::Mutex<std::collections::VecDeque<Option<(String, bool)>>>,
         rewound: std::sync::Mutex<Option<BridgeOnChainState>>,
@@ -1850,6 +1851,7 @@ mod tests {
         fn new(inner: MockBridgeClient) -> Self {
             Self {
                 inner,
+                sender_is_owner: false,
                 verify_script: std::sync::Mutex::new(Default::default()),
                 bk_script: std::sync::Mutex::new(Default::default()),
                 rewound: std::sync::Mutex::new(None),
@@ -1868,6 +1870,12 @@ mod tests {
         }
 
         async fn submit_block(&self, block: &AnBlockData) -> Result<SubmitOutcome, RelayerError> {
+            if self.sender_is_owner {
+                return Err(RelayerError::OwnerKey {
+                    sender: alloy::primitives::Address::repeat_byte(1),
+                    role: "bridge owner",
+                });
+            }
             let next = self.verify_script.lock().unwrap().pop_front().flatten();
             match next {
                 Some(reason) => Ok(SubmitOutcome::Reverted {
@@ -2037,6 +2045,32 @@ mod tests {
         };
         assert_eq!(threshold(BUNDLE_STRIDE_L1), 16);
         assert_eq!(threshold(bridge_prover_lib::BUNDLE_STRIDE_L2), 256);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_daemon_stops_on_the_first_owner_key_refusal() {
+        let dir = tempdir().unwrap();
+        let mut bridge = FlakyBridge::new(MockBridgeClient::with_genesis(
+            U256::from(BK),
+            U256::ZERO,
+            Arc::new(|_| true),
+        ));
+        bridge.sender_is_owner = true;
+        let source = Arc::new(InMemoryBlockSource::new());
+        source.insert(block(1, U256::ZERO));
+        let cfg = cfg_with(dir.path().join("state.json"), BUNDLE_STRIDE_L1, 3);
+        let mut r =
+            Relayer::new(cfg, source, Arc::new(EmptyBkUpdateSource), Arc::new(bridge)).unwrap();
+        let metrics = crate::daemon::RelayerMetrics::new();
+        let result = r
+            .run_until_shutdown(
+                crate::daemon::BackoffConfig::default(),
+                Some(metrics.clone()),
+                tokio::time::sleep(Duration::from_secs(60)),
+            )
+            .await;
+        assert!(matches!(result, Err(RelayerError::OwnerKey { .. })));
+        assert_eq!(metrics.snapshot().ticks, 1);
     }
 
     #[tokio::test]

@@ -52,6 +52,7 @@ use crate::{
         classify_withdraw_revert, decode_withdraw_revert, DryRunOutcome, EthBridgeClient,
         WithdrawRevertKind, WithdrawSubmitOutcome, HISTORY_PROOF_WINDOW,
     },
+    error::RelayerError,
     withdraw_e2e::{
         driver::{enrich_captured_with, prove_enriched},
         CapturedEvent, WithdrawE2EConfig,
@@ -114,14 +115,20 @@ pub enum ClaimState {
     /// Waiting for coverage, or for the next round after a failure.
     Pending,
     /// The event names another chain or another EVM bridge.
-    NotOurs { reason: String },
+    NotOurs {
+        reason: String,
+    },
     /// This relayer's `withdrawByProof` paid it.
-    Paid { tx_hash: String },
+    Paid {
+        tx_hash: String,
+    },
     /// Its nullifier was spent before this relayer's send landed: somebody
     /// else paid it, or an earlier send of this relayer whose receipt it
     /// did not see.
     AlreadyPaid,
-    Parked { reason: String },
+    Parked {
+        reason: String,
+    },
 }
 
 /// One `WithdrawalInitiated` the claimer saw.
@@ -350,11 +357,14 @@ where
         })
     }
 
-    /// A round every [`POLL_INTERVAL`], forever. A round that fails is
-    /// logged and the next one starts on time.
-    pub async fn run(mut self) {
+    /// Retry failed rounds every [`POLL_INTERVAL`] unless the signer
+    /// became the bridge owner or pending owner.
+    pub async fn run(mut self) -> Result<()> {
         loop {
             if let Err(e) = self.round().await {
+                if RelayerError::is_owner_key(&e) {
+                    return Err(e);
+                }
                 warn!(error = %format!("{e:#}"), "withdraw claimer: the round failed");
             }
             tokio::time::sleep(POLL_INTERVAL).await;
@@ -404,6 +414,7 @@ where
                     self.proofs.remove(&id);
                     let _ = std::fs::remove_dir_all(self.work_dir_for(&id));
                 },
+                Err(StepError::Retry(e)) if RelayerError::is_owner_key(&e) => return Err(e),
                 Err(StepError::Retry(e)) => {
                     let text = format!("{e:#}");
                     warn!(message_id = %id, error = %text, "withdraw claimer: will try again next round");

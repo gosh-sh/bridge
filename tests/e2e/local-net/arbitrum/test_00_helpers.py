@@ -101,3 +101,40 @@ def test_usdc_owed_is_the_liabilities_of_the_bridges_usdc():
     arb = WordsOf([0xAA, 6, 1, 10**10, 10**10, 2_020_000])
     assert usdc_owed(arb, "0xbridge") == 2_020_000
     assert arb.asked == [("0xbridge", "tokenInfo(uint32)", (3).to_bytes(32, "big"))]
+
+
+@pytest.mark.parametrize("first, second", [("usdc", "nackl"), ("nackl", "usdc")])
+def test_credit_wait_requires_both_deposit_blocks(monkeypatch, first, second):
+    from unittest.mock import Mock
+
+    import test_arbitrum_e2e as scenario
+
+    arb, run = Mock(), Mock()
+    blocks = {"usdc": "0x" + "ab" * 32, "nackl": "0x" + "cd" * 32}
+    receipts = {tx: Mock(side_effect=[OSError("RPC unavailable"), None, {"blockHash": blocks[tx]}])
+                for tx in blocks}
+    arb.receipt.side_effect = lambda tx: receipts[tx]()
+    run.log.return_value = "proveBlock sent\nthe bridge accepts the deposit block"
+    accepted = {blocks[first]}
+    failures = [AssertionError("getter unavailable")]
+
+    def an(method, chain, block):
+        assert (method, chain) == ("accepted", scenario.ARB_CHAIN)
+        if failures:
+            raise failures.pop()
+        return {"ACCEPTED": "true" if block in accepted else "false"}
+
+    def wait(what, check, timeout, interval=10, log=None):
+        if timeout == 300:
+            assert not check()
+            assert not check()
+            return check()
+        if timeout == scenario.ANCHOR_SECS:
+            assert not check()
+            assert not check()
+            accepted.add(blocks[second])
+        assert check(), what
+
+    monkeypatch.setattr(scenario, "wait_for", wait)
+    scenario.test_61_deposit_block_anchored(run, an, arb, {"deposit_tx": "usdc", "nackl_deposit_tx": "nackl"})
+    assert blocks[second] in accepted

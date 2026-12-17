@@ -1,10 +1,10 @@
-# Live `withdrawByProof` E2E Runbook — shellnet → Sepolia (Circuit 4)
+# Live `withdrawByProof` E2E Runbook — shellnet → Arbitrum Sepolia (Circuit 4)
 
-> **`deploy_bridge_bundle.sh` is gone.** The bridge is deployed on Arbitrum Sepolia (421614)
-> only, against the AAVE market there, with `DeployShellnetE2EBridge`;
+> Deploy new bridges on Arbitrum Sepolia (421614) against the AAVE market
+> with `DeployShellnetE2EBridge`. Follow the [deployment steps](./live_relayer_bridge_runbook.md#33-deploy).
 > [`tests/e2e/local-net/prover-host/jobs/deploy.sh`](../../../tests/e2e/local-net/prover-host/jobs/deploy.sh)
-> is the worked example, fed by `compute_bridge_anchors`. The Sepolia steps below that name
-> the script describe bridges already deployed and no longer apply to a new one.
+> shows how to use the output of `compute_bridge_anchors`. References to Ethereum
+> Sepolia (11155111) below apply only to existing deployments.
 
 For paying every withdrawal as it comes, run `relayer daemon-withdraw-live` (compose
 service `withdraw-live`, [`docker/README.md`](../../../docker/README.md)). On the CI prover host
@@ -13,7 +13,7 @@ minutes: Circuit 4 about 80 s, `aggregate-proof` 92–94 s (local-network e2e, 2
 
 Operational guide for driving a full AN→ETH withdrawal E2E through the
 in-process `relayer withdraw-e2e` orchestrator against a deployed
-`AckiNackiBridge` on Sepolia. Covers first-time end-to-end demo from a
+`AckiNackiBridge` on Arbitrum Sepolia. Covers first-time end-to-end demo from a
 fresh deploy, follow-up withdrawals on an existing deploy, and the failure
 modes we have actually hit.
 
@@ -174,12 +174,12 @@ table (warm PK cache; C4+submit took ~5 min then, ~3 min on the CI prover host i
 | 1 (burn during bundle 2 window) | 12 | 12 | 5 | **~29 min** |
 | 7 (Deploy #7 accident, see change log) | 84 | 12 | 5 | **~101 min** |
 
-**Consequence for fresh demos.** Genesis anchors baked into
-`L{1,2}_config/env` by `compute_bridge_anchors --level {1|2} --at-head`
+**Consequence for fresh demos.** The genesis anchors printed by
+`compute_bridge_anchors --level {1|2} --at-head`
 embed the chain-head lookahead at the time you run the tool. That
 lookahead **is** the daemon's starting lag. Two rules:
 
-1. **L1 only — run `deploy_bridge_bundle.sh` immediately after
+1. **L1 only — run `DeployShellnetE2EBridge` immediately after
    `compute_bridge_anchors`.** Chain moves at 3 b/s (~180 seq_nos/min)
    while your seed stays fixed; a 10 min gap costs a whole bundle of
    L1 catch-up because the L1 daemon is subcritical (τ ≈ 13.5 min per
@@ -196,12 +196,10 @@ lookahead **is** the daemon's starting lag. Two rules:
 
 ## Reference values (chain-invariant on shellnet)
 
-Per-deploy addresses (`BRIDGE_ADDRESS`, the four aggregator verifiers,
-`MockBlockHeaderOracle`, `BRIDGE_BOOTSTRAP_SEQNO`, genesis
-`prev_max_level_layer_hash`) rotate on every redeploy — read them from
-`crates/bridge-prover-libraries/L{1,2}_config/env` (rewritten by
-`scripts/deploy_bridge_bundle.sh` on each deploy), not from this doc.
-Deployer / relayer / owner wallet is a Sepolia EOA of your own, its key in
+After each deployment, copy the new bridge address from the Forge broadcast
+and the seed from `compute_bridge_anchors` into the local
+`crates/bridge-prover-libraries/L{1,2}_config/env` as `BRIDGE_ADDRESS`
+and `BRIDGE_BOOTSTRAP_SEQNO`. The relayer uses its own non-owner EOA. Store its key in
 the untracked `crates/bridge-prover-libraries/.env` as `RELAYER_PRIVATE_KEY`
 ([`shellnet.common`](../../bridge-prover-libraries/shellnet.common) carries no
 key; see how to fund a wallet and deploy in
@@ -229,15 +227,15 @@ print(int.from_bytes(b, 'little'))   # 11806252235961651298089590628336806290921
 "
 
 # Verify on-chain equality
-cast call $BRIDGE 'expectedWithdrawAcc()(uint256)' --rpc-url $RPC
+cast call $BRIDGE 'bridgeWithdrawalAccFr()(uint256)' --rpc-url $RPC
 # should print: 11806252235961651298089590628336806290921645495320214372650577192963691649562
 ```
 
-If `expectedWithdrawAcc()` returns anything other than the palindromic
+If `bridgeWithdrawalAccFr()` returns anything other than the palindromic
 value above, the deploy used a non-canonical `WITHDRAW_ACC_FR`. Every C4
 submit will revert on the equality check — **stop and redeploy** with the
 correct `WITHDRAW_ACC_FR` exported before invoking
-`deploy_bridge_bundle.sh`.
+`DeployShellnetE2EBridge`.
 
 ---
 
@@ -262,15 +260,34 @@ cargo build --release -p bridge-event-halo2-prover
 #      BRIDGE_WITHDRAW_PROVER_BIN names; the relayer never builds it)
 ```
 
-**Env sanity (in addition to bundle-lane vars from parent runbook):**
+**Configure the withdrawal destination.** The launchers source the mode's
+`env` file, which overrides `RPC_URL` and `BRIDGE_ADDRESS` supplied on the
+command line. Edit the local `L1_config/env` for `launch_withdraw_e2e_real.sh`
+and `launch_withdraw_e2e.sh`, or `L2_config/env` for `launch_withdraw_e2e_l2.sh`.
+After the `source` line, replace the old settings with the values for your deployment.
+
+```bash
+RPC_URL="${ARBITRUM_SEPOLIA_RPC:?set the endpoint in the untracked .env}"
+RPC_FAILOVER_URLS=""  # Or use endpoints for the same chain.
+BRIDGE_ADDRESS="<deployed Arbitrum Sepolia bridge address>"
+DST_CHAIN_ID=421614
+```
+
+The Python driver defaults to Ethereum Sepolia (11155111). With that default,
+an Arbitrum Sepolia deployment fails the destination check before the burn
+(exit 78). For a separate burn, pass the same chain ID and bridge address on
+the owner's machine. Keep `RELAYER_PRIVATE_KEY` in the relayer's untracked `.env`.
+
+**Check the effective settings**
 
 ```bash
 cd crates/bridge-prover-libraries
 # BRIDGE_CONFIG_DIR must already be exported (./L1_config or ./L2_config)
 set -a && source "$BRIDGE_CONFIG_DIR/env" && set +a
-for v in RPC_URL BRIDGE_ADDRESS RELAYER_PRIVATE_KEY BRIDGE_GQL_ENDPOINT; do
+for v in RPC_URL BRIDGE_ADDRESS RELAYER_PRIVATE_KEY BRIDGE_GQL_ENDPOINT DST_CHAIN_ID; do
   [ -n "${!v}" ] && echo "  ok  $v" || echo "  FAIL $v"
 done
+cast chain-id --rpc-url "$RPC_URL"  # Must match DST_CHAIN_ID.
 ```
 
 `shellnet.common` holds `RPC_URL`, `RPC_FAILOVER_URLS`,
@@ -280,7 +297,19 @@ and layers on `BRIDGE_ADDRESS`, `BRIDGE_BOOTSTRAP_SEQNO`,
 `BRIDGE_ANCHOR_LEVEL`, `BRIDGE_CONFIG_DIR`. `RELAYER_PRIVATE_KEY` and the RPC
 API keys come from the untracked `.env` that `shellnet.common` sources. The withdraw scripts
 under `scripts/launch_withdraw_e2e*.sh` source the same per-mode env
-file before invoking the binary.
+file before invoking the binary. Run the combined launchers only on the owner's
+machine with `USDC_BRIDGE_KEY_PATH` set to the private bridge key. To keep the
+key off the relayer host, run steps 4 and 5 separately.
+
+The launchers check the AN key before starting `withdraw-e2e`. For a live payout,
+`launch_withdraw_e2e_real.sh` requires the RPC URL, bridge address and signing key. The relayer
+checks the signer against `owner()` and `pendingOwner()` before it starts waiting
+for a burn and again before payout. The shellnet driver checks `BRIDGE_ADDRESS`
+against `getEvmBridge(DST_CHAIN_ID)` before sending the burn. Exit 78 means the Python driver failed
+during preparation, including inventory, daily limit, destination and payload
+checks, and the launcher stopped the waiting relayer. If the driver fails after the burn may have been sent, the launcher
+prints the PID and leaves the relayer running. Check the withdrawal event
+and the relayer log before sending another burn.
 
 The withdraw command reads `RPC_URL`, `BRIDGE_ADDRESS`, `RELAYER_PRIVATE_KEY`
 via clap `env` attrs; `BRIDGE_GQL_ENDPOINT` must be aliased to
@@ -313,31 +342,25 @@ lookahead is tight before running forge.
 ```bash
 cd crates/bridge-prover-libraries/bridge-prover-lib
 cargo run --release --bin compute_bridge_anchors -- \
-  --at-head \
-  --gql-endpoint https://shellnet.ackinacki.org/graphql
+  --at-head --level 1 \
+  --endpoint https://shellnet.ackinacki.org/graphql
 # note the printed seed_seqno and (chain_head - seed_seqno) — should be < 200
 ```
 
-The printed anchors do not need to be pasted anywhere by hand —
-`deploy_bridge_bundle.sh`
-re-derives them internally and writes the corresponding
-`L{1,2}_config/env`. The manual `compute_bridge_anchors` call above is
-only useful for a freshness sanity-check before triggering the script.
+On the owner's machine, export the printed `GENESIS_BK_SET_COMMITMENT`,
+`GENESIS_PREV_MAX_LEVEL_LAYER_HASH`, `GENESIS_LAST_BK_SET_UPDATE_SEQNO`,
+`GENESIS_SEED_SEQNO` and `BUNDLE_STRIDE`. Set
+`GENESIS_LAST_SEEN_BLOCK_SEQNO="$GENESIS_SEED_SEQNO"` and export it as well.
 
 ### Step 1 — Deploy the bridge
 
-Delegate to the automated wrapper — it derives anchors against fresh
-chain head, deploys the 6-bridge contract bundle in Ethereum, extracts `BRIDGE_ADDRESS`,
-and rewrites `L1_config/env`:
-
-```bash
-cd crates/bridge-prover-libraries
-set -a && source shellnet.common && set +a
-CONFIRM_NEW_BRIDGE_DEPLOY=DEPLOY_NEW_CONTRACTS PRIVATE_KEY=$RELAYER_PRIVATE_KEY LEVEL=1 \
-WITHDRAW_ACC_FR=<AN bridge account field element> \
-PREDECESSOR_BRIDGE=<the bridge whose treasury this one takes over, or 0x0000000000000000000000000000000000000000> \
-  ./scripts/deploy_bridge_bundle.sh
-```
+Set the [deployment inputs](../../../docs/aave-yield.md#deploy-inputs-that-cannot-be-changed-later)
+off the relayer host. Run `DeployShellnetE2EBridge` with the owner's `PRIVATE_KEY`
+as in [§3.3, step 2](./live_relayer_bridge_runbook.md#33-deploy).
+For this L1 example, record the new address and seed in `L1_config/env`
+with `BRIDGE_ANCHOR_LEVEL=1` before starting the daemon.
+If a separate deployer signs, complete `transferOwnership` and `acceptOwnership` immediately.
+Verify that both `owner()` and `pendingOwner()` differ from every daemon EOA. The daemons refuse either key.
 
 Then bind the new bridge on Acki Nacki: the owner of `eccBridge` calls
 `setTrustedL1Bridge(<chain id>, <new bridge>, true)` and
@@ -350,7 +373,7 @@ chain", instead.
 
 ### Step 2 — Seed the bridge treasury (fresh deploy only)
 
-`withdrawByProof` pays out from `treasuryBalance` (`AckiNackiBridge.sol:1188`).
+`withdrawByProof` pays USDC from `treasuryBalance` through `_payFromTreasury`.
 A fresh deploy starts at zero; the crypto path can pass and the tx will
 still revert with `WithdrawTreasuryShortfall(pub.amount, treasuryBalance)`
 (selector `0xbb651fce`). `deposit()` raises `treasuryBalance`, and so does
@@ -359,25 +382,24 @@ on Acki Nacki. There is no setter.
 Seed it once, then reuse across demos on the same deploy.
 
 Full recipe in [Case 3d](#case-3d--withdrawtreasuryshortfall--bridge-treasury-empty).
-Quick version — fund the wallet from Circle's Sepolia faucet, then
-approve + deposit into the bridge:
+Fund the wallet from Circle's Arbitrum Sepolia faucet, then approve USDC and
+deposit it into the bridge.
 
 ```bash
 export BRIDGE='<new_address>'
-# Confirm which USDC the fresh deploy wired (DeployShellnetE2EBridge.s.sol
-# pins Circle canonical Sepolia USDC; the older Pruvendo mock
-# 0x94a9D9…5e4C8 is retired):
+# Check the chain and the AAVE market's USDC pinned in ArbitrumSepoliaAave.sol.
+cast chain-id --rpc-url "$RPC"  # 421614
 cast call $BRIDGE 'usdc()(address)' --rpc-url $RPC
-# expect: 0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238
+# expect: 0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d
 
-export USDC=0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238         # Circle canonical Sepolia USDC
-export WALLET=$(cast wallet address --private-key "$RELAYER_PRIVATE_KEY")   # relayer/deployer: your own EOA
+export USDC=0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d         # Arbitrum Sepolia USDC
+export WALLET=$(cast wallet address --private-key "$RELAYER_PRIVATE_KEY")   # dedicated sender EOA
 export AMOUNT=1000000                                          # 1.000000 USDC (6 decimals)
 : "${AN_RECIPIENT:?set AN_RECIPIENT to a 0x-prefixed 32-byte AN account ID you control}"
 
 # 1. Fund $WALLET from Circle's public faucet.
-#    Open https://faucet.circle.com, pick "Ethereum Sepolia",
-#    paste $WALLET, request USDC (10 per call, throttled per addr/IP).
+#    Open https://faucet.circle.com, select Arbitrum Sepolia,
+#    paste $WALLET and request USDC.
 #    Confirm balance landed:
 cast call $USDC 'balanceOf(address)(uint256)' $WALLET --rpc-url $RPC
 
@@ -461,7 +483,10 @@ proceed.
 
 ```bash
 cd crates/bridge-prover-libraries
-MODE=shellnet python3 python/test_deploy_and_withdraw_only.py
+# On the owner's machine
+DST_CHAIN_ID=421614 BRIDGE_ADDRESS="${BRIDGE_ADDRESS:?set the deployed Arbitrum Sepolia address}" \
+  USDC_BRIDGE_KEY_PATH=/private/path/to/bridge-owner.keys.json \
+  MODE=shellnet python3 python/test_deploy_and_withdraw_only.py
 ```
 
 The script deploys a fresh Multisig (two-shot GiverV3.sendCurrencyWithFlag
@@ -597,11 +622,10 @@ the level-swaps below; those are the only L2-specific deviations.
 
 Follow the relayer runbook
 [Case 1](./live_relayer_bridge_runbook.md#3-case-1--fresh-deploy-and-cold-start)
-end-to-end; it is written for L2 (`LEVEL=2`,
-`BRIDGE_CONFIG_DIR=./L2_config`, `BRIDGE_ANCHOR_LEVEL=2`) and covers
-the GraphQL check, `deploy_bridge_bundle.sh LEVEL=2` (which runs
-`compute_bridge_anchors --level 2`), and `daemon-live` startup with its
-refusal diagnostics.
+for L2. Check GraphQL, run `compute_bridge_anchors --level 2` and deploy
+with `DeployShellnetE2EBridge`. Set the address, seed and destination in
+`L2_config/env` with `BRIDGE_CONFIG_DIR=./L2_config` and `BRIDGE_ANCHOR_LEVEL=2`
+before starting `daemon-live`.
 
 **Two withdraw-side sanity checks worth doing inline:**
 
@@ -669,7 +693,10 @@ before proceeding to Step 4.
 
 ```bash
 cd crates/bridge-prover-libraries
-MODE=shellnet python3 python/test_deploy_and_withdraw_only.py
+# On the owner's machine
+DST_CHAIN_ID=421614 BRIDGE_ADDRESS="${BRIDGE_ADDRESS:?set the deployed Arbitrum Sepolia address}" \
+  USDC_BRIDGE_KEY_PATH=/private/path/to/bridge-owner.keys.json \
+  MODE=shellnet python3 python/test_deploy_and_withdraw_only.py
 ```
 
 Same script as Case 1 — burn side is level-agnostic. Note the printed
@@ -749,8 +776,11 @@ cast call $BRIDGE 'treasuryBalance()(uint256)' --rpc-url $RPC
   ... same flags as Case 2a Step 3 ... \
   --prover-seq-no $(date +%s)
 
-# 4. Fire fresh burn in another shell
-MODE=shellnet python3 python/test_deploy_and_withdraw_only.py
+# 4. Fire a fresh burn in another shell on the owner's machine.
+cd crates/bridge-prover-libraries
+DST_CHAIN_ID=421614 BRIDGE_ADDRESS="${BRIDGE_ADDRESS:?set the deployed Arbitrum Sepolia address}" \
+  USDC_BRIDGE_KEY_PATH=/private/path/to/bridge-owner.keys.json \
+  MODE=shellnet python3 python/test_deploy_and_withdraw_only.py
 
 # 5. Wait for the Step 3 shell to complete dry-run OK (~50–101 min).
 
@@ -847,7 +877,7 @@ Sepolia revert. The log prints the selector.
 | `NullifierAlreadyUsed(uint256)` | Same nullifier consumed twice | The `withdraw-e2e` command was re-run against the same captured event (identical `(block_id, tokenId, amount, recipient, sender, events_pos)` 7-tuple → identical Poseidon nullifier). Fire a fresh burn — no proof-side workaround exists. `events_pos` is bound into the preimage, so two *distinct* `WithdrawalInitiated` events in the same AN block do not collide — this error truly means the same event was replayed. |
 | `UnknownAnchor(uint256 finalRoot)` | `pub.finalRoot` not present in `_layerWindows[pub.anchorLayer]` | Covering bundle not yet on-chain at the given anchor layer, or the proof was built against a stale/mis-selected anchor. Wait for the bundle daemon to submit + confirm the covering bundle, then retry — or fix the anchor selection upstream. A proof whose dry-run passed earlier and now reverts here has lost its anchor to eviction — [Case 3e](#case-3e--anchor-eviction-deadline----anchor-layer-runway-is-finite). |
 | `InvalidNumLayers(uint256 numLayers)` | `pub.anchorLayer` outside `1..=MAX_LAYER_HASHES` | Wrong anchor layer supplied. `MAX_LAYER_HASHES = 10` is a compile-time constant in `AckiNackiBridge.sol:65`; check the witness picked a layer inside that range. |
-| `WithdrawTreasuryShortfall(uint256,uint256)` = `0xbb651fce` | `pub.amount > treasuryBalance` (AckiNackiBridge.sol:1188) | Crypto path already passed; only the payout leg is blocked. Seed the treasury via `deposit()` — see [Case 3d](#case-3d--withdrawtreasuryshortfall--bridge-treasury-empty). |
+| `WithdrawTreasuryShortfall(uint256,uint256)` = `0xbb651fce` | `pub.amount > treasuryBalance` (`_payFromTreasury`) | Crypto path already passed; only the payout leg is blocked. Seed the treasury via `deposit()` — see [Case 3d](#case-3d--withdrawtreasuryshortfall--bridge-treasury-empty). |
 
 **Dry-run trace (any revert):**
 
@@ -875,32 +905,10 @@ same proof against the warm cache.
 **Symptom.** `test_deploy_and_withdraw_only.py` fails during
 `mintAndSend` step with `exit_code=209` (or similar TVM signature error).
 
-**Root cause pattern.** Bundled `python/contracts/USDCBridge.shellnet.keys.json`
-public key ≠ on-chain `getOwnerPubkey`. 
-
-**Check + fix.**
-
-```bash
-cd crates/bridge-prover-libraries
-
-# 1. Compare local key vs on-chain
-LOCAL_PUB=$(jq -r '.public' python/contracts/USDCBridge.shellnet.keys.json)
-# On-chain (via tvm-cli or GQL — see python/helper for helpers)
-python3 -c "
-from python.helper.tonos_helper import get_owner_pubkey  # actual util path
-print(get_owner_pubkey(
-  address='0:<USDCBridge_addr>',
-  gql='https://shellnet.ackinacki.org/graphql',
-))"
-
-# 2. If they differ, overlay from acki-nacki config
-cp ../../../acki-nacki/config/USDCBridge.keys.json \
-   python/contracts/USDCBridge.shellnet.keys.json
-```
-
-If neither key matches — the shellnet operator rotated USDCBridge
-ownership. Ask Sehor for the current keypair. This is not a bridge bug;
-the USDCBridge is external state.
+Have the shellnet owner compare the signing public key with `eccBridge.getOwnerPubkey()`
+on the owner's machine and run the test mint there with `USDC_BRIDGE_KEY_PATH` set
+to a private file outside the checkout. The repository tracks `python/contracts/USDCBridge*.keys.json`
+as test fixtures. Treat those keys as public and rotate any owner that still uses one.
 
 ---
 
@@ -915,38 +923,29 @@ seed followed by a larger burn is the other.
 grown by users bridging IN (`deposit()`), and payouts on the AN→ETH leg
 draw from that pool. Shellnet demos usually burn on the AN side without a
 prior ETH→AN deposit — so the treasury never funds itself organically.
-`AckiNackiBridge.sol:1188` enforces `pub.amount > treasuryBalance` →
-revert; there is no admin bypass and no auto-supply from AAVE (the AAVE
-integration is a yield sink for surplus, not a payout source).
+`_payFromTreasury` checks the amount owed before pulling USDC from AAVE.
+Withdrawing from AAVE cannot increase the amount owed.
 
-**Fix — fund the wallet from Circle's Sepolia faucet, then deposit.**
-`DeployShellnetE2EBridge.s.sol` wires the bridge against Circle
-canonical Sepolia USDC (`0x1c7D…7238`) — the same contract Circle's
-public faucet at <https://faucet.circle.com> dispenses. The retired
-Pruvendo mock (`0x94a9D9…5e4C8`) with permissionless `mint(…)` no
-longer applies. Circle's FiatToken has a minter allowlist, so
-self-`mint` via `cast send` reverts with `FiatToken: caller is not a
-minter`.
+**Fund the wallet and deposit USDC.** On Arbitrum Sepolia,
+`DeployShellnetE2EBridge.s.sol` uses the AAVE market's USDC from
+`ArbitrumSepoliaAave.sol`. Select Arbitrum Sepolia at <https://faucet.circle.com>.
 
 ```bash
 cd crates/bridge-prover-libraries
 # BRIDGE_CONFIG_DIR must already be exported (./L1_config or ./L2_config)
 set -a && source "$BRIDGE_CONFIG_DIR/env" && set +a
 
-# Confirm which USDC the fresh deploy wired (defends against future
-# USDC rotations — the address below assumes the current pin):
+cast chain-id --rpc-url "$RPC_URL"  # 421614
 cast call $BRIDGE_ADDRESS 'usdc()(address)' --rpc-url $RPC_URL
-# expect: 0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238
+# expect: 0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d
 
-export USDC=0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238   # Circle canonical Sepolia USDC
+export USDC=0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d   # Arbitrum Sepolia USDC
 export WALLET=$(cast wallet address --private-key $RELAYER_PRIVATE_KEY)
 export AMOUNT=1000000    # cover at least one burn (1.000000 USDC)
 : "${AN_RECIPIENT:?set AN_RECIPIENT to a 0x-prefixed 32-byte AN account ID you control}"
 
 # 1. Fund $WALLET from Circle's faucet.
-#    Open https://faucet.circle.com, pick "Ethereum Sepolia",
-#    paste $WALLET, request USDC (10 per call, throttled per addr/IP;
-#    repeat for larger AMOUNT budgets).
+#    Select Arbitrum Sepolia, paste $WALLET and request USDC.
 cast call $USDC 'balanceOf(address)(uint256)' $WALLET --rpc-url $RPC_URL   # should show ≥ $AMOUNT
 
 # TWO contracts, TWO methods — only step 3 touches the bridge:
@@ -1265,9 +1264,7 @@ crates/bridge-prover-libraries/
 ├── proofs/
 │   └── proof_event_<seq>.json       ← aggregated SHPLONK calldata + PI (env-gated by --prover-out-dir)
 ├── python/
-│   ├── test_deploy_and_withdraw_only.py    ← AN-side burn orchestrator (only external step)
-│   └── contracts/
-│       └── USDCBridge.shellnet.keys.json   ← USDCBridge owner keypair (must match live chain)
+│   └── test_deploy_and_withdraw_only.py    ← run owner steps on the owner's machine
 └── logs/
     └── withdraw_<label>_<ts>.log    ← `relayer withdraw-e2e` stdout+stderr
 ```
@@ -1277,8 +1274,7 @@ crates/bridge-prover-libraries/
 - `work_dir/`, `proofs/` — safe to prune between demos. Proof
   regeneration is deterministic; only cost is CPU (~3 min per proof with
   warm cache on the CI prover host).
-- `python/contracts/USDCBridge.shellnet.keys.json` — **NEVER** commit
-  changes upstream; keys are shellnet-operator state, not repo state.
+- Keep shellnet owner keys on the owner's machine and out of the checkout.
 
 
 

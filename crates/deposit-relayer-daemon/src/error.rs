@@ -9,6 +9,9 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum RelayerError {
+    #[error("{role} is the {owner}, use an unprivileged sender")]
+    OwnerKey { role: &'static str, owner: String },
+
     /// No `Deposit` event for this `deposit_id` is visible on Ethereum yet
     /// (not emitted, or not buried under enough confirmations). Recoverable:
     /// the relayer waits and retries.

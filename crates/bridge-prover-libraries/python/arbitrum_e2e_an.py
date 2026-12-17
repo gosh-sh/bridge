@@ -13,9 +13,9 @@ logs go to stderr.
                             setTrustedL1Bridge(421614, bridge, true) and setEvmBridge(421614,
                             bridge), and with the run's NACKL token setBridgeToken(421614, it, 1):
                             TRUSTED=true|false, EVM_BRIDGE (0x-hex), NACKL_REGISTERED read back
-  lightclient               deployLightClient(owner pubkey, 11155111, 0, 0): the Sepolia light
+  lightclient               deployLightClient(light-client owner pubkey, 11155111, 0, 0): the Sepolia light
                             client, its committee unset (lc-bootstrap sets it once); LC (as
-                            dapp::account), LC_L1, LC_OWNER and OWNER_PUBKEY read back
+                            dapp::account), LC_L1, LC_OWNER and the owner key path LC_KEYS
   lc <dapp::account>        the light client's state: LC_FINALIZED_SLOT, LC_UPDATES, LC_COMMITTEE,
                             LC_PERIOD, LC_OWNER_ROTATION, LC_GLOAS_SLOT, LC_GLOAS_SET
   disable-owner-anchors <chain>
@@ -25,6 +25,7 @@ logs go to stderr.
                             MSIG, MSIG_ACCOUNT, MSIG_KEYS (the keys file). A run that needs a
                             second one names it (lower-case letters and digits); the default
                             name is e2e
+  sender-keys               generate a non-owner sender for the AN daemons
   relayer-wallet            deploy the wallet the deposit relayer finalizes from when an external
                             message cannot carry a deposit: an UpdateCustodianMultisigWallet_v2
                             of one custodian, from the files the relayer's own tests use:
@@ -53,6 +54,7 @@ import contextlib
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 
@@ -100,6 +102,14 @@ def setup(tracer):
     os.makedirs(WORK_DIR, exist_ok=True)
     materialize_usdc_bridge_key_from_node_config(tracer, PROVER_DIR, USDC_BRIDGE_KEYS)
     validate_usdc_bridge_key(tracer, USDC_BRIDGE_KEYS, overridden=False)
+
+
+def fresh_keys(name):
+    # The shared CLI logger echoes genphrase output, including its seed.
+    path = os.path.join(WORK_DIR, name)
+    subprocess.run([common.tvm_cli(), "-j", "genphrase", "--dump", path],
+                   stdout=subprocess.DEVNULL, check=True, umask=0o077)
+    return path
 
 
 def owner_call(method, params):
@@ -221,6 +231,9 @@ def main():
             # A multisig lives in its own dapp: keep the address the helper returns.
             ext = address if "::" in address else common.to_dapp_address(address)
             answer = [f"MSIG={ext}", f"MSIG_ACCOUNT={ext.split('::')[1]}", f"MSIG_KEYS={keys}"]
+        elif cmd == "sender-keys" and not args:
+            keys = fresh_keys("relayer_sender.keys.json")
+            answer = [f"SENDER_KEYS={keys}"]
         elif cmd == "relayer-wallet" and not args:
             gql = be.GqlClient(GRAPHQL_URL)
             keys = os.path.join(WORK_DIR, "relayer_wallet.keys.json")
@@ -270,15 +283,26 @@ def main():
             locked_to = getter("getNacklLockedTo", {"chainId": str(ARB_SEPOLIA), "evmBridge": str(int(args[0], 16))})
             answer = [f"LOCKED={uint(cfg.get('outstanding'))}", f"LOCKED_TO={uint(locked_to.get('value0'))}"]
         elif cmd == "lightclient" and not args:
-            with open(USDC_BRIDGE_KEYS) as f:
-                pubkey = json.load(f)["public"]
-            owner_call("deployLightClient", {"pubkey": "0x" + pubkey, "l1ChainId": str(SEPOLIA),
-                                             "bootstrapCommittee": "0", "bootstrapPeriod": "0"})
-            got = until(lambda: deployed(getter("getLightClient", {"l1ChainId": str(SEPOLIA)}).get("value0"))) or ""
+            def current_client():
+                return deployed(getter("getLightClient", {"l1ChainId": str(SEPOLIA)}).get("value0"))
+
+            # A retry may follow a successful deployment with a lost response.
+            # The address is deterministic and the owner cannot be reinitialized.
+            keys = os.path.join(WORK_DIR, "lc_owner.keys.json")
+            got = current_client()
+            if not os.path.isfile(keys):
+                if got:
+                    raise RuntimeError(f"missing owner key for deployed light client {got}")
+                fresh_keys("lc_owner.keys.json")
+            pubkey = common.read_public_key(keys)
+            if not got:
+                owner_call("deployLightClient", {"pubkey": "0x" + pubkey, "l1ChainId": str(SEPOLIA),
+                                                 "bootstrapCommittee": "0", "bootstrapPeriod": "0"})
+                got = until(current_client)
             target = common.to_dapp_address(got) if got else ""
             cfg = (until(lambda: lc_getter(target, "getConfig")) if target else None) or {}
             answer = [f"LC={target}", f"LC_L1={uint(cfg.get('l1ChainId'))}",
-                      f"LC_OWNER={uint(cfg.get('ownerPubkey')):064x}", f"OWNER_PUBKEY={pubkey}"]
+                      f"LC_OWNER={uint(cfg.get('ownerPubkey')):064x}", f"LC_KEYS={keys}"]
         elif cmd == "lc" and len(args) == 1:
             head, committee = lc_getter(args[0], "getHead"), lc_getter(args[0], "getCommitteeState")
             gloas = lc_getter(args[0], "getGloasForkSlot")

@@ -130,10 +130,7 @@ impl LightClient {
     }
 
     pub fn is_live(&self, h: &[u8; 32]) -> bool {
-        match self.proven.get(h) {
-            Some(&s) if s != 0 && self.within_window(s) => true,
-            _ => false,
-        }
+        matches!(self.proven.get(h), Some(&s) if s != 0 && self.within_window(s))
     }
 
     fn evict_expired(&mut self) {

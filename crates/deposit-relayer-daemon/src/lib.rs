@@ -54,6 +54,7 @@ pub mod measuring;
 pub mod metrics;
 pub mod redact;
 pub mod relayer;
+pub mod sender;
 pub mod source;
 pub mod state;
 pub mod submitter;

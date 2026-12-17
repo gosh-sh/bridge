@@ -375,6 +375,7 @@ mod end_to_end {
     };
 
     struct Chain {
+        pending_owner: Address,
         latest: u64,
         pending: u64,
         /// `eth_estimateGas` answers with a revert, as for a proof whose
@@ -400,6 +401,7 @@ mod end_to_end {
 
     fn chain(latest: u64, replies: Vec<Reply>) -> Arc<Mutex<Chain>> {
         Arc::new(Mutex::new(Chain {
+            pending_owner: Address::ZERO,
             latest,
             pending: latest,
             estimate_reverts: false,
@@ -422,6 +424,16 @@ mod end_to_end {
             match request["method"].as_str()? {
                 "eth_chainId" => ok(json!("0xaa36a7")),
                 "eth_blockNumber" => ok(json!("0x10")),
+                "eth_call" => {
+                    let tx = &request["params"][0];
+                    assert_eq!(request["params"][1], "0x10");
+                    let address = match tx["input"].as_str().or_else(|| tx["data"].as_str()) {
+                        Some("0x8da5cb5b") => Address::repeat_byte(1),
+                        Some("0xe30c3978") => chain.pending_owner,
+                        _ => panic!("unexpected getter {request}"),
+                    };
+                    ok(json!(address.into_word()))
+                },
                 "eth_getTransactionCount" => {
                     let count = if request["params"][1] == "pending" {
                         chain.pending
@@ -521,6 +533,25 @@ mod end_to_end {
             } => reason,
             other => panic!("{other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_new_pending_owner_cannot_send_the_next_transaction() {
+        let chain = chain(421, vec![Reply::Refused]);
+        let bridge = bridge(chain.clone(), 0x49).await;
+        let signer: PrivateKeySigner = format!("0x{}", hex::encode([0x49; 32])).parse().unwrap();
+        bridge.check_relayer_sender(signer.address()).await.unwrap();
+        chain.lock().unwrap().pending_owner = signer.address();
+        let error = bridge
+            .submit_withdraw(&Bytes::from(vec![0u8; 4]), &inputs())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, crate::RelayerError::OwnerKey { sender, .. } if sender == signer.address())
+        );
+        let wrapped = anyhow::Error::new(error).context("withdrawByProof");
+        assert!(crate::RelayerError::is_owner_key(&wrapped));
+        assert!(chain.lock().unwrap().sent.is_empty());
     }
 
     /// The shellnet failure: the send of 421 was lost. alloy's cached

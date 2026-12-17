@@ -12,6 +12,12 @@ use crate::types::ShapeError;
 
 #[derive(Debug, Error)]
 pub enum RelayerError {
+    #[error("sender {sender} is the {role}, use a dedicated relayer EOA")]
+    OwnerKey {
+        sender: alloy::primitives::Address,
+        role: &'static str,
+    },
+
     /// The configured BlockSource doesn't have data for this seqno yet.
     /// Recoverable: the relayer waits and retries.
     #[error("block source has no data yet for seqNo={0}")]
@@ -94,6 +100,12 @@ impl From<acki_nacki_interface::AckiNackiError> for RelayerError {
 }
 
 impl RelayerError {
+    /// Withdrawal scans add context to contract errors before the daemon sees
+    /// them.
+    pub fn is_owner_key(error: &anyhow::Error) -> bool {
+        matches!(error.downcast_ref::<Self>(), Some(Self::OwnerKey { .. }))
+    }
+
     pub fn other(msg: impl Into<String>) -> Self {
         Self::Other(msg.into())
     }

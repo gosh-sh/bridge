@@ -721,6 +721,14 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
                     .wallet_wait(event, reason, NO_VERDICT_WAIT_SECS)
                     .map(ControlFlow::Break);
             }
+            // The first local run and durable write can outlast an owner
+            // change. Release the unsent reservation on any failed check.
+            if let Some(check) = &self.sender_check {
+                if let Err(error) = check.verify().await {
+                    self.cancel_reservation(id)?;
+                    return Err(error);
+                }
+            }
             let fresh = match flow::sign_checked(io, witness, msg.value).await {
                 Ok(Prepared::Ready(fresh)) => fresh,
                 Ok(stopped) => {

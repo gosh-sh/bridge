@@ -7,7 +7,7 @@
 # ECC[3] via USDCBridge.mintAndSend. Prints two eval-able env lines on
 # stdout so the caller can do:
 #
-#   eval "$(scripts/deploy_msig_and_mint.sh)"
+#   exports=$(USDC_BRIDGE_KEY_PATH=/private/path/to/bridge-owner.keys.json scripts/deploy_msig_and_mint.sh) && eval "$exports"
 #   scripts/local_smoke.sh   # WITHDRAW_FROM + WITHDRAW_FROM_KEYS now set
 #
 # Everything else (tvm-cli output, tracer logs) goes to stderr, so the
@@ -19,8 +19,8 @@
 # Env vars honored:
 #   BRIDGE_CONFIG           profile file (default: config/bridge_config
 #                           symlink → bridge_config.shellnet). Supplies
-#                           NETWORK, BRIDGE_GQL_ENDPOINT,
-#                           USDC_BRIDGE_KEY_PATH.
+#                           NETWORK and BRIDGE_GQL_ENDPOINT.
+#   USDC_BRIDGE_KEY_PATH    private owner key on shellnet, local profile default on devnet.
 #   BRIDGE_WORK_DIR         override where the multisig keys.json +
 #                           deployx artifacts land (default: ./work_dir
 #                           under the CLI crate root).

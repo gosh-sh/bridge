@@ -10,8 +10,7 @@ EnvironmentFile=/home/ubuntu/bridge-e2e/config/eth-light-client-relayer.env
 Environment=PATH=/home/ubuntu/bridge-e2e/bin:/usr/bin:/bin
 # Live loop (no --dry-run / --mock-prove / --no-rotate). Binary must be
 # built with `--features live-submit`. Shadow: add those flags here.
-# No owner flip unless --flip-owner is added; read
-# scripts/ursus/flip_deposit_to_light_client.md before adding it.
+# Use a dedicated AN sender key. Run bridge-owner on a separate machine.
 # Rotate is on by default: the three rotate stages run on this host, up to
 # ~50 GB RSS while a ~25 GB step prove may run beside them (~75 GB at peak),
 # and need tvm-sdk#284 (v3.1.0.an) on the nodes.

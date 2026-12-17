@@ -25,9 +25,8 @@ pub enum SubmitOutcome {
     Pending {
         reason: String,
     },
-    /// The call never reached the chain — the endpoint was unreachable, the
-    /// request timed out. Nothing was sent and nothing was paid for, so a
-    /// caller that budgets paid attempts must not count this.
+    /// Transport failure. The call may already have reached the chain,
+    /// so ancestry submissions count it against the paid budget.
     NotSent {
         reason: String,
     },
@@ -83,40 +82,9 @@ pub trait AnSubmitter: Send + Sync {
 
     async fn re_push_anchor(&self, block_hash: [u8; 32]) -> Result<SubmitOutcome, RelayerError>;
 
-    /// Owner flip: take the chain id from the light client's own `getConfig`,
-    /// check the bridge's `getLightClient(l1ChainId)` against
-    /// `AN_LIGHT_CLIENT`, then `disableOwnerAnchorsOn(chainId)` (USDCBridge)
-    /// unless `isOwnerAnchorsEnabled(chainId)` is already false, then
-    /// `disableOwnerRotation` (EthBeaconLightClient). Rejected without a
-    /// USDCBridge client. Idempotent. Gloas is a setting
-    /// (`setGloasForkSlot`), not a flip precondition.
-    async fn flip_owner(&self) -> Result<SubmitOutcome, RelayerError>;
-
-    /// Owner `setCommitteeCommitment(commitment, period)`: the
-    /// weak-subjectivity bootstrap of a fresh contract and the manual
-    /// committee hop while `submitRotate` is off (`--no-rotate`). Only works
-    /// before `disableOwnerRotation`. `commitment` is the 32-byte LE field
-    /// element exactly as it appears in the step public inputs (word 5).
-    async fn set_committee_commitment(
-        &self,
-        commitment: [u8; 32],
-        period: u64,
-    ) -> Result<SubmitOutcome, RelayerError>;
-
-    /// Owner `setGloasForkSlot(slot)`. Required after deploy / after
-    /// `updateCode` with an empty user cell; until it runs, every
-    /// `submitUpdate` / `submitRotate` reverts 256. Mainnet has to be pinned
-    /// again once Gloas is scheduled.
-    async fn set_gloas_fork_slot(&self, slot: u64) -> Result<SubmitOutcome, RelayerError>;
-
     /// `(gloasForkSlot, isSet)` from `getGloasForkSlot`. The daemon proves
     /// against this value, not the beacon spec's `GLOAS_FORK_EPOCH`.
     async fn get_gloas_fork_slot(&self) -> Result<(u64, bool), RelayerError>;
-
-    /// `_committeePeriod` from `getCommitteeState`. After a manual
-    /// `submit-rotate` the daemon reads this so the next tick submits a
-    /// step instead of staying in `RotateRequired`.
-    async fn get_committee_period(&self) -> Result<u64, RelayerError>;
 
     /// `currentCommittee` and `committeePeriod` from `getCommitteeState`:
     /// what a rotate proof is checked against before it is sent.
@@ -171,10 +139,9 @@ struct MockInner {
     reject_ancestry: bool,
     not_send_ancestry: bool,
     error_ancestry: bool,
+    /// What every send returns instead of reaching the chain.
+    send_error: Option<fn() -> RelayerError>,
     ancestry_attempts: u32,
-    reject_flip: bool,
-    owner_anchors_enabled: bool,
-    owner_rotation_enabled: bool,
     re_push_count: u32,
     ancestry_count: u32,
     /// A state file to read when `re_push_anchor` is called, and what it held.
@@ -194,7 +161,7 @@ struct MockInner {
     committee_period_read_fails: bool,
     refuse_signed_before: Option<(u64, i32)>,
     previous_dropped: bool,
-    gateway_error: bool,
+    update_error: Option<&'static str>,
     /// Answer every `submitUpdate` the way a node did whose answer got lost:
     /// an update that lands comes back as "Unknown error", and a resend the
     /// contract refuses as stale comes back with no exit code.
@@ -204,6 +171,12 @@ struct MockInner {
     /// and every accepted step sets the current committee to its own, as
     /// the contract's would be.
     follow_steps: bool,
+}
+
+impl MockInner {
+    fn check_send(&self) -> Result<(), RelayerError> {
+        self.send_error.map_or(Ok(()), |error| Err(error()))
+    }
 }
 
 impl MockAnSubmitter {
@@ -224,10 +197,8 @@ impl MockAnSubmitter {
                 reject_ancestry: false,
                 not_send_ancestry: false,
                 error_ancestry: false,
+                send_error: None,
                 ancestry_attempts: 0,
-                reject_flip: false,
-                owner_anchors_enabled: true,
-                owner_rotation_enabled: true,
                 re_push_count: 0,
                 ancestry_count: 0,
                 watch_state: None,
@@ -241,7 +212,7 @@ impl MockAnSubmitter {
                 committee_period_read_fails: false,
                 refuse_signed_before: None,
                 previous_dropped: false,
-                gateway_error: false,
+                update_error: None,
                 lose_update_answers: false,
                 update_submits: 0,
                 follow_steps: false,
@@ -286,7 +257,7 @@ impl MockAnSubmitter {
     }
 
     /// `getGloasForkSlot` errors from the `n`-th call on (1-based). A tick
-    /// reads it once to pin the proof and once more before the owner flip.
+    /// reads it before proving.
     pub fn fail_gloas_gets_from(&self, n: u32) {
         self.inner.lock().expect("poisoned").gloas_get_fails_from = Some(n);
     }
@@ -307,7 +278,7 @@ impl MockAnSubmitter {
         self.inner.lock().expect("poisoned").previous_dropped = true;
     }
 
-    /// `get_committee_period` errors, as a node that does not answer.
+    /// `get_committee_state` errors, as a node that does not answer.
     pub fn fail_committee_period_reads(&self) {
         self.inner
             .lock()
@@ -327,7 +298,11 @@ impl MockAnSubmitter {
     /// Answer every `submitUpdate` as a gateway that fails before the chain
     /// runs the call: an HTTP 500 with no exit code.
     pub fn set_gateway_error(&self, on: bool) {
-        self.inner.lock().expect("poisoned").gateway_error = on;
+        self.set_update_error(on.then_some("HTTP status 500 Internal Server Error"));
+    }
+
+    pub(crate) fn set_update_error(&self, error: Option<&'static str>) {
+        self.inner.lock().expect("poisoned").update_error = error;
     }
 
     /// See `MockInner::lose_update_answers`.
@@ -362,7 +337,11 @@ impl MockAnSubmitter {
             .clone()
     }
 
-    /// Refuse only `submitAncestry`, so an update still lands.
+    #[cfg(test)]
+    pub(crate) fn fail_sends(&self, error: Option<fn() -> RelayerError>) {
+        self.inner.lock().expect("poisoned").send_error = error;
+    }
+
     /// Fail the `submitAncestry` call itself, the way a transport error does
     /// after the message has already gone out.
     pub fn error_ancestry(&self) {
@@ -401,18 +380,6 @@ impl MockAnSubmitter {
         s
     }
 
-    /// Accepts everything except `flip_owner`, which it rejects until
-    /// [`Self::accept_flip`].
-    pub fn rejecting_flip() -> Self {
-        let s = Self::accepting();
-        s.inner.lock().unwrap().reject_flip = true;
-        s
-    }
-
-    pub fn accept_flip(&self) {
-        self.inner.lock().unwrap().reject_flip = false;
-    }
-
     pub fn head_slot(&self) -> Option<u64> {
         self.inner.lock().unwrap().head_slot
     }
@@ -427,14 +394,6 @@ impl MockAnSubmitter {
 
     pub fn is_proven(&self, h: &[u8; 32]) -> bool {
         self.inner.lock().unwrap().proven.contains(h)
-    }
-
-    pub fn owner_rotation_enabled(&self) -> bool {
-        self.inner.lock().unwrap().owner_rotation_enabled
-    }
-
-    pub fn owner_anchors_enabled(&self) -> bool {
-        self.inner.lock().unwrap().owner_anchors_enabled
     }
 
     pub fn re_push_count(&self) -> u32 {
@@ -475,11 +434,10 @@ impl AnSubmitter for MockAnSubmitter {
 
     async fn submit_update(&self, bundle: &StepProofBundle) -> Result<SubmitOutcome, RelayerError> {
         let mut inner = self.inner.lock().expect("poisoned");
+        inner.check_send()?;
         inner.update_submits += 1;
-        if inner.gateway_error {
-            return Ok(SubmitOutcome::Rejected {
-                reason: "submitUpdate failed: HTTP status 500 Internal Server Error".into(),
-            });
+        if let Some(msg) = inner.update_error {
+            return Ok(classify_call_error("submitUpdate", msg));
         }
         let refused_without_code = SubmitOutcome::Rejected {
             reason: "submitUpdate failed: Transaction failed: Failed to execute the message. \
@@ -543,6 +501,7 @@ impl AnSubmitter for MockAnSubmitter {
         bundle: &RotateProofBundle,
     ) -> Result<SubmitOutcome, RelayerError> {
         let mut inner = self.inner.lock().expect("poisoned");
+        inner.check_send()?;
         inner.rotate_submits += 1;
         if let Some(scripted) = inner.rotate_script.pop_front() {
             return Ok(scripted);
@@ -575,6 +534,7 @@ impl AnSubmitter for MockAnSubmitter {
     ) -> Result<SubmitOutcome, RelayerError> {
         let (_, newer) = crate::header_rlp::link_headers(header_rlps)?;
         let mut inner = self.inner.lock().expect("poisoned");
+        inner.check_send()?;
         inner.ancestry_attempts += 1;
         if inner.error_ancestry {
             return Err(RelayerError::other(
@@ -610,6 +570,7 @@ impl AnSubmitter for MockAnSubmitter {
 
     async fn re_push_anchor(&self, block_hash: [u8; 32]) -> Result<SubmitOutcome, RelayerError> {
         let mut inner = self.inner.lock().expect("poisoned");
+        inner.check_send()?;
         if let Some(path) = inner.watch_state.clone() {
             inner.state_at_re_push = std::fs::read_to_string(&path).ok();
         }
@@ -629,34 +590,6 @@ impl AnSubmitter for MockAnSubmitter {
         })
     }
 
-    async fn flip_owner(&self) -> Result<SubmitOutcome, RelayerError> {
-        let mut inner = self.inner.lock().expect("poisoned");
-        if inner.reject || inner.reject_flip {
-            return Ok(SubmitOutcome::Rejected {
-                reason: "flip-owner rejected".into(),
-            });
-        }
-        inner.owner_anchors_enabled = false;
-        inner.owner_rotation_enabled = false;
-        Ok(SubmitOutcome::Accepted {
-            tx_hash: None,
-        })
-    }
-
-    async fn set_gloas_fork_slot(&self, slot: u64) -> Result<SubmitOutcome, RelayerError> {
-        let mut inner = self.inner.lock().expect("poisoned");
-        if inner.reject {
-            return Ok(SubmitOutcome::Rejected {
-                reason: "setGloasForkSlot rejected".into(),
-            });
-        }
-        inner.gloas_fork_slot = slot;
-        inner.gloas_fork_slot_set = true;
-        Ok(SubmitOutcome::Accepted {
-            tx_hash: None,
-        })
-    }
-
     async fn get_gloas_fork_slot(&self) -> Result<(u64, bool), RelayerError> {
         let mut inner = self.inner.lock().expect("poisoned");
         inner.gloas_gets += 1;
@@ -671,16 +604,6 @@ impl AnSubmitter for MockAnSubmitter {
         Ok((inner.gloas_fork_slot, inner.gloas_fork_slot_set))
     }
 
-    async fn get_committee_period(&self) -> Result<u64, RelayerError> {
-        let inner = self.inner.lock().expect("poisoned");
-        if inner.committee_period_read_fails {
-            return Err(RelayerError::AckiNacki(
-                "getCommitteeState: transport error".into(),
-            ));
-        }
-        Ok(inner.period.unwrap_or(0))
-    }
-
     async fn get_committee_state(&self) -> Result<CommitteeState, RelayerError> {
         let inner = self.inner.lock().expect("poisoned");
         if inner.committee_period_read_fails {
@@ -693,6 +616,7 @@ impl AnSubmitter for MockAnSubmitter {
             current_committee: inner.current_committee,
             period,
             holds_previous: period > 0 && !inner.previous_dropped,
+            owner_rotation_enabled: Some(false),
         })
     }
 
@@ -706,34 +630,142 @@ impl AnSubmitter for MockAnSubmitter {
     ) -> Result<bool, RelayerError> {
         Ok(self.is_proven(&block_hash))
     }
-
-    async fn set_committee_commitment(
-        &self,
-        commitment: [u8; 32],
-        period: u64,
-    ) -> Result<SubmitOutcome, RelayerError> {
-        let mut inner = self.inner.lock().expect("poisoned");
-        if inner.reject {
-            return Ok(SubmitOutcome::Rejected {
-                reason: "setCommitteeCommitment rejected".into(),
-            });
-        }
-        if !inner.owner_rotation_enabled {
-            return Ok(SubmitOutcome::Rejected {
-                reason: "ERR_OWNER_ROTATION_DISABLED".into(),
-            });
-        }
-        inner.period = Some(period);
-        inner.current_committee = commitment;
-        Ok(SubmitOutcome::Accepted {
-            tx_hash: None,
-        })
-    }
 }
 
 #[cfg(test)]
 mod set_committee_tests {
+    use std::sync::Arc;
+
+    use acki_nacki_interface::MockAckiNacki;
+
     use super::*;
+
+    fn mock_submitter(output: serde_json::Value) -> AnInterfaceSubmitter<MockAckiNacki> {
+        let client = Arc::new(MockAckiNacki::new());
+        client.set_getter_response(output);
+        AnInterfaceSubmitter {
+            client,
+            sender: [3; 32],
+            bridge: Arc::new(MockAckiNacki::new()),
+            bridge_address: String::new(),
+            config: AnSubmitConfig {
+                from: format!("{0}::{0}", "33".repeat(32)),
+                light_client: format!("{0}::{0}", "22".repeat(32)),
+                confirm_timeout_secs: 1,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn call_on_distinguishes_local_expiry_from_a_missing_confirmation() {
+        use acki_nacki_interface::AckiNackiError;
+
+        let submitter = mock_submitter(json!({}));
+        let config = &submitter.config;
+        let client = submitter.client.as_ref();
+        let call = || config.call_on(client, &config.light_client, "submitRotate", json!({}));
+        client.fail_next_call(AckiNackiError::ExpiredBeforeSend);
+        assert!(matches!(call().await, Err(RelayerError::ExpiredBeforeSend)));
+        client.fail_next_call(AckiNackiError::TransactionNotFound("lost reply".into()));
+        assert!(matches!(
+            call().await.unwrap(),
+            SubmitOutcome::Pending { reason } if reason.contains("submitRotate") && reason.contains("lost reply")
+        ));
+    }
+
+    #[tokio::test]
+    async fn missing_owner_rotation_flag_is_unknown() {
+        let output = json!({"committeePeriod":"1", "currentCommittee":"2","prevCommittee":"0"});
+        assert_eq!(
+            mock_submitter(output)
+                .get_committee_state()
+                .await
+                .unwrap()
+                .owner_rotation_enabled,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn daemon_rejects_either_owner_before_sending() {
+        let mut client = mock_submitter(
+            json!({"usdcBridge":format!("0:{}", "1a".repeat(32)), "ownerPubkey":"1"}),
+        );
+        let bridge = format!("{}::{}", "22".repeat(32), "1a".repeat(32));
+        client
+            .bridge
+            .set_getter(&bridge, "getOwnerPubkey", json!({}), json!({"value0":"2"}));
+        client.sender = [0; 32];
+        for id in ["1", "11155111", "560048"] {
+            client.bridge.set_getter(
+                &bridge,
+                "getLightClient",
+                json!({"l1ChainId":id}),
+                json!({"value0":""}),
+            );
+        }
+        for (sender, allowed) in [(1, false), (2, false), (3, true)] {
+            client.sender[31] = sender;
+            assert_eq!(client.check_sender().await.is_ok(), allowed);
+        }
+        let other = "44".repeat(32);
+        client.bridge.set_getter(
+            &bridge,
+            "getLightClient",
+            json!({"l1ChainId":"560048"}),
+            json!({"value0":format!("0:{other}")}),
+        );
+        client.client.set_getter(
+            &format!("{}::{other}", "22".repeat(32)),
+            "getConfig",
+            json!({}),
+            json!({"ownerPubkey":"3"}),
+        );
+        assert!(matches!(
+            client.re_push_anchor([0; 32]).await,
+            Err(RelayerError::OwnerKey(name)) if name.contains(&format!("chain 560048 ({}::{other})", "22".repeat(32)))
+        ));
+        client
+            .bridge
+            .set_getter(&bridge, "getOwnerPubkey", json!({}), json!({"value0":"3"}));
+        assert!(matches!(
+            client.re_push_anchor([0; 32]).await,
+            Err(RelayerError::OwnerKey(name)) if name.starts_with("eccBridge owner")
+        ));
+        assert_eq!(client.client.transaction_count(), 0);
+        let mut shadow = mock_submitter(
+            json!({"usdcBridge":format!("0:{}", "00".repeat(32)), "ownerPubkey":"1"}),
+        );
+        assert!(shadow.check_sender().await.unwrap().is_none());
+        shadow.bridge_address = bridge;
+        assert!(shadow.check_sender().await.is_err());
+        assert!(matches!(
+            shadow
+                .submit_ancestry(&crate::header_rlp::dummy_linked_chain(4))
+                .await,
+            Err(RelayerError::SenderCheck(_))
+        ));
+        assert_eq!(shadow.client.transaction_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn trust_getter_preserves_ethereum_hash_byte_order_and_rejects_partial_output() {
+        let hash: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let output = json!({
+            "ethereumPeriod": "1500", "committeePeriod": "1499", "reAnchorsApplied": "1",
+            "active": "true", "checkpointReady": true,
+            "finalizedSlot": "12288000", "executionBlockHash": format!("0x{}", hex::encode(hash)),
+        });
+        let s = mock_submitter(output.clone());
+        let state = s.get_trust_state().await.unwrap().unwrap();
+        assert_eq!(state.execution_block_hash, hash);
+        assert_eq!(state.ethereum_period, 1500);
+        assert!(state.active && state.checkpoint_ready);
+        let mut partial = output;
+        partial.as_object_mut().unwrap().remove("active");
+        let s = mock_submitter(partial);
+        assert!(s.get_trust_state().await.is_err());
+    }
 
     #[test]
     fn same_tvm_account_accepts_workchain_and_extended_forms() {
@@ -810,21 +842,6 @@ mod set_committee_tests {
         );
         assert_ne!(anchor_key_hex(&hash), format!("0x{}", hex::encode(hash)));
     }
-
-    #[tokio::test]
-    async fn mock_set_committee_refused_after_flip() {
-        let mock = MockAnSubmitter::accepting();
-        mock.set_gloas_fork(1, true);
-        assert!(matches!(
-            mock.set_committee_commitment([1; 32], 7).await.unwrap(),
-            SubmitOutcome::Accepted { .. }
-        ));
-        mock.flip_owner().await.unwrap();
-        assert!(matches!(
-            mock.set_committee_commitment([1; 32], 8).await.unwrap(),
-            SubmitOutcome::Rejected { .. }
-        ));
-    }
 }
 
 #[cfg(test)]
@@ -862,23 +879,6 @@ mod ancestry_submit_tests {
             },
             other => panic!("{other:?}"),
         }
-    }
-
-    #[tokio::test]
-    async fn mock_flip_owner_drops_owner_writers() {
-        let mock = MockAnSubmitter::accepting();
-        mock.set_gloas_fork(1, true);
-        assert!(mock.owner_rotation_enabled());
-        match mock.flip_owner().await.unwrap() {
-            SubmitOutcome::Accepted {
-                ..
-            } => {},
-            other => panic!("{other:?}"),
-        }
-        assert!(!mock.owner_anchors_enabled());
-        assert!(!mock.owner_rotation_enabled());
-        mock.flip_owner().await.unwrap();
-        assert!(!mock.owner_rotation_enabled());
     }
 
     #[tokio::test]
@@ -960,7 +960,6 @@ pub struct AnSubmitConfig {
     pub from: String,
     pub light_client: String,
     pub confirm_timeout_secs: u64,
-    pub usdc_bridge: Option<String>,
 }
 
 pub fn build_submit_params(proof: &[u8], public_inputs: &[u8]) -> serde_json::Value {
@@ -972,29 +971,111 @@ pub fn build_submit_params(proof: &[u8], public_inputs: &[u8]) -> serde_json::Va
 
 pub struct AnInterfaceSubmitter<C: IAckiNacki> {
     client: std::sync::Arc<C>,
-    usdc: Option<(String, std::sync::Arc<C>)>,
+    bridge: std::sync::Arc<C>,
+    bridge_address: String,
+    sender: [u8; 32],
     config: AnSubmitConfig,
 }
 
 impl<C: IAckiNacki> AnInterfaceSubmitter<C> {
-    pub fn new(client: std::sync::Arc<C>, config: AnSubmitConfig) -> Self {
-        Self {
-            client,
-            usdc: None,
-            config,
+    #[cfg(feature = "live-submit")]
+    pub async fn connect(
+        an: &crate::AnConfig,
+        keys: tvm_client::crypto::KeyPair,
+        connect: impl Fn(acki_nacki_interface::TvmClientConfig) -> acki_nacki_interface::Result<C>,
+    ) -> anyhow::Result<Self> {
+        use std::sync::Arc;
+
+        use acki_nacki_interface::TvmClientConfig;
+
+        use crate::abi::{bridge_abi, light_client_abi};
+        let public_key = keys
+            .decode()
+            .map_err(|_| anyhow::anyhow!("invalid AN_KEYS_PATH key pair"))?
+            .verifying_key()
+            .to_bytes();
+        let client = |abi| {
+            connect(TvmClientConfig {
+                graphql_endpoints: vec![an.graphql_url.clone()],
+                keys: keys.clone(),
+                bridge_abi: abi,
+            })
+            .map(Arc::new)
+        };
+        let submitter = Self {
+            client: client(light_client_abi())?,
+            config: an.to_submit_config(),
+            bridge: client(bridge_abi())?,
+            bridge_address: an.usdc_bridge.clone(),
+            sender: public_key,
+        };
+        if submitter.check_sender().await?.is_none() {
+            tracing::warn!(
+                "shadow light client with no usdcBridge, only the light-client owner was checked"
+            );
         }
+        Ok(submitter)
     }
 
-    pub fn with_usdc(mut self, address: String, client: std::sync::Arc<C>) -> Self {
-        self.usdc = Some((address, client));
-        self
-    }
-
-    pub async fn re_anchor_checkpoint(
+    fn sink_address(
         &self,
-        params: serde_json::Value,
-    ) -> Result<SubmitOutcome, RelayerError> {
-        self.call("reAnchorCheckpoint", params).await
+        config: &serde_json::Value,
+    ) -> Result<Option<ExtendedAddress>, RelayerError> {
+        let address = config
+            .get("usdcBridge")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| RelayerError::other("getConfig: missing usdcBridge"))?;
+        if is_zero_tvm_account(address) {
+            return Ok(None);
+        }
+        let configured = ExtendedAddress::parse(&self.bridge_address).ok();
+        let light_client = ExtendedAddress::parse(&self.config.light_client)?;
+        let dapp = configured
+            .as_ref()
+            .filter(|configured| same_tvm_account(address, configured.account_id()))
+            .map_or_else(|| light_client.dapp_id(), ExtendedAddress::dapp_id);
+        let address = ExtendedAddress::from_legacy(address, Some(dapp))?;
+        Ok(Some(address))
+    }
+
+    /// Check the signing key against both on-chain owners before starting
+    /// any prover. Resolve the bridge from the light client, even when the
+    /// daemon has no explicit AN_USDC_BRIDGE.
+    async fn check_sender(&self) -> Result<Option<ExtendedAddress>, RelayerError> {
+        let config = check_light_client_sender(
+            self.client.as_ref(),
+            &self.config.light_client,
+            None,
+            self.sender,
+        )
+        .await?;
+        let sink = self.sink_address(&config)?;
+        if let Some(address) = &sink {
+            check_bridge_sender(self.bridge.as_ref(), address, self.sender).await?;
+            for (chain, other) in acki_nacki_interface::bridge::registered_light_clients(
+                self.bridge.as_ref(),
+                address,
+                None,
+            )
+            .await?
+            {
+                let other = other.to_string();
+                if other != self.config.light_client {
+                    check_light_client_sender(
+                        self.client.as_ref(),
+                        &other,
+                        Some(chain),
+                        self.sender,
+                    )
+                    .await?;
+                }
+            }
+        } else if !self.bridge_address.is_empty() {
+            return Err(RelayerError::other(
+                "getConfig returned a zero usdcBridge despite AN_USDC_BRIDGE",
+            ));
+        }
+        Ok(sink)
     }
 
     async fn call(
@@ -1002,18 +1083,56 @@ impl<C: IAckiNacki> AnInterfaceSubmitter<C> {
         function: &str,
         params: serde_json::Value,
     ) -> Result<SubmitOutcome, RelayerError> {
-        self.call_on(&self.client, &self.config.light_client, function, params)
+        self.check_sender()
+            .await
+            .map_err(RelayerError::sender_check)?;
+        self.config
+            .call_on(
+                self.client.as_ref(),
+                &self.config.light_client,
+                function,
+                params,
+            )
             .await
     }
+}
 
-    async fn call_on(
+#[cfg(feature = "live-submit")]
+pub enum OwnerFunction {
+    ReAnchorCheckpoint,
+    SetGloasForkSlot,
+    SetCommitteeCommitment,
+    DisableOwnerAnchorsOn,
+    DisableOwnerRotation,
+}
+
+impl AnSubmitConfig {
+    #[cfg(feature = "live-submit")]
+    pub async fn call_owner<C: IAckiNacki>(
+        &self,
+        client: &C,
+        to: &str,
+        operation: OwnerFunction,
+        params: serde_json::Value,
+    ) -> Result<SubmitOutcome, RelayerError> {
+        let function = match operation {
+            OwnerFunction::ReAnchorCheckpoint => "reAnchorCheckpoint",
+            OwnerFunction::SetGloasForkSlot => "setGloasForkSlot",
+            OwnerFunction::SetCommitteeCommitment => "setCommitteeCommitment",
+            OwnerFunction::DisableOwnerAnchorsOn => "disableOwnerAnchorsOn",
+            OwnerFunction::DisableOwnerRotation => "disableOwnerRotation",
+        };
+        self.call_on(client, to, function, params).await
+    }
+
+    async fn call_on<C: IAckiNacki>(
         &self,
         client: &C,
         to: &str,
         function: &str,
         params: serde_json::Value,
     ) -> Result<SubmitOutcome, RelayerError> {
-        let from = ExtendedAddress::parse(&self.config.from).map_err(RelayerError::from)?;
+        let from = ExtendedAddress::parse(&self.from).map_err(RelayerError::from)?;
         let to = ExtendedAddress::parse(to).map_err(RelayerError::from)?;
         let call = ContractCallRequest {
             from,
@@ -1023,11 +1142,25 @@ impl<C: IAckiNacki> AnInterfaceSubmitter<C> {
         };
         let sent = match client.call_contract(call).await {
             Ok(hash) => hash,
+            Err(e @ acki_nacki_interface::AckiNackiError::ExpiredBeforeSend) => {
+                return Err(e.into())
+            },
+            Err(e @ acki_nacki_interface::AckiNackiError::TransactionNotFound(_)) => {
+                return Ok(SubmitOutcome::Pending {
+                    reason: format!("{function}: {e}"),
+                })
+            },
             Err(e) => return Ok(classify_call_error(function, &e.to_string())),
         };
         let receipt = client
-            .wait_for_confirmation(&sent, self.config.confirm_timeout_secs)
-            .await?;
+            .wait_for_confirmation(&sent, self.confirm_timeout_secs)
+            .await
+            .map_err(|e| {
+                RelayerError::AckiNacki(format!(
+                    "{function} tx {} confirmation failed: {e}",
+                    hex::encode(sent)
+                ))
+            })?;
         match receipt.status {
             TransactionStatus::Confirmed | TransactionStatus::Included => {
                 Ok(SubmitOutcome::Accepted {
@@ -1037,13 +1170,18 @@ impl<C: IAckiNacki> AnInterfaceSubmitter<C> {
             TransactionStatus::Reverted | TransactionStatus::Failed => {
                 Ok(SubmitOutcome::Rejected {
                     reason: format!(
-                        "{function} status={:?} exit_code={:?}",
-                        receipt.status, receipt.exit_code
+                        "{function} tx {} status={:?} exit_code={:?}",
+                        hex::encode(sent),
+                        receipt.status,
+                        receipt.exit_code
                     ),
                 })
             },
             TransactionStatus::Pending => Ok(SubmitOutcome::Pending {
-                reason: format!("{function} still pending after timeout"),
+                reason: format!(
+                    "{function} tx {} still pending after timeout",
+                    hex::encode(sent)
+                ),
             }),
         }
     }
@@ -1135,9 +1273,6 @@ impl<C: IAckiNacki> AnSubmitter for AnInterfaceSubmitter<C> {
     }
 
     async fn checkpoint_at_sink(&self, hash: [u8; 32]) -> Result<Option<bool>, RelayerError> {
-        let Some((configured, client)) = &self.usdc else {
-            return Ok(None);
-        };
         let config = self
             .client
             .run_getter(&self.config.light_client, "getConfig", json!({}))
@@ -1145,21 +1280,11 @@ impl<C: IAckiNacki> AnSubmitter for AnInterfaceSubmitter<C> {
         let chain = config
             .get("l1ChainId")
             .ok_or_else(|| RelayerError::other("getConfig: missing l1ChainId"))?;
-        let address = config
-            .get("usdcBridge")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| RelayerError::other("getConfig: missing usdcBridge"))?;
-        if is_zero_tvm_account(address) {
+        let Some(address) = self.sink_address(&config)? else {
             return Ok(Some(true));
-        }
-        let configured = ExtendedAddress::parse(configured).ok();
-        let light_client = ExtendedAddress::parse(&self.config.light_client)?;
-        let dapp = configured
-            .as_ref()
-            .filter(|configured| same_tvm_account(address, configured.account_id()))
-            .map_or_else(|| light_client.dapp_id(), ExtendedAddress::dapp_id);
-        let address = ExtendedAddress::from_legacy(address, Some(dapp))?;
-        let output = client
+        };
+        let output = self
+            .bridge
             .run_getter(
                 &address.to_string(),
                 "isAcceptedBlockHash",
@@ -1179,123 +1304,6 @@ impl<C: IAckiNacki> AnSubmitter for AnInterfaceSubmitter<C> {
         .await
     }
 
-    async fn flip_owner(&self) -> Result<SubmitOutcome, RelayerError> {
-        // `disableOwnerRotation` alone would report a flip while the owner
-        // still admits anchors, so both contracts are required.
-        let Some((usdc_addr, usdc_client)) = &self.usdc else {
-            return Ok(SubmitOutcome::Rejected {
-                reason: "flip-owner needs USDCBridge (AN_USDC_BRIDGE)".into(),
-            });
-        };
-        let expected =
-            ExtendedAddress::parse(&self.config.light_client).map_err(RelayerError::from)?;
-        // A failed read is retried on the next accepted update like any other
-        // refusal; it must not abort the tick before `rePushAnchor`.
-        // The bridge keeps one light client per source chain, so every read
-        // here is keyed by the chain this client follows rather than by
-        // `getAnchorConfig`, which names only the one deployed last.
-        let lc_cfg = match self
-            .client
-            .run_getter(&self.config.light_client, "getConfig", json!({}))
-            .await
-        {
-            Ok(cfg) => cfg,
-            Err(e) => {
-                return Ok(SubmitOutcome::Rejected {
-                    reason: format!("light client getConfig failed: {e}"),
-                })
-            },
-        };
-        let Some(chain_id) = lc_cfg
-            .get("l1ChainId")
-            .and_then(|v| v.as_str())
-            .map(String::from)
-        else {
-            return Ok(SubmitOutcome::Rejected {
-                reason: format!("light client getConfig answered {lc_cfg}"),
-            });
-        };
-        let cfg = match usdc_client
-            .run_getter(
-                usdc_addr,
-                "getLightClient",
-                json!({ "l1ChainId": chain_id }),
-            )
-            .await
-        {
-            Ok(cfg) => cfg,
-            Err(e) => {
-                return Ok(SubmitOutcome::Rejected {
-                    reason: format!("getLightClient failed: {e}"),
-                })
-            },
-        };
-        let on_chain = cfg.get("value0").and_then(|v| v.as_str()).unwrap_or("");
-        if is_zero_tvm_account(on_chain) || !same_tvm_account(on_chain, expected.account_id()) {
-            return Ok(SubmitOutcome::Rejected {
-                reason: format!(
-                    "getLightClient({chain_id})={on_chain} != AN_LIGHT_CLIENT {}",
-                    expected.workchain_address()
-                ),
-            });
-        }
-        // The flip does not revert a second call, so the getter is the only
-        // "already flipped" signal; anything but an explicit `false` sends the
-        // call. Every other chain's owner writer stays on.
-        let already_off = match usdc_client
-            .run_getter(
-                usdc_addr,
-                "isOwnerAnchorsEnabled",
-                json!({ "chainId": chain_id }),
-            )
-            .await
-        {
-            Ok(v) => v.get("value0").and_then(|v| v.as_bool()) == Some(false),
-            Err(e) => {
-                return Ok(SubmitOutcome::Rejected {
-                    reason: format!("isOwnerAnchorsEnabled failed: {e}"),
-                })
-            },
-        };
-        if !already_off {
-            match self
-                .call_on(
-                    usdc_client.as_ref(),
-                    usdc_addr,
-                    "disableOwnerAnchorsOn",
-                    json!({ "chainId": chain_id }),
-                )
-                .await?
-            {
-                SubmitOutcome::Accepted {
-                    ..
-                } => {},
-                other => return Ok(other),
-            }
-        }
-        self.call("disableOwnerRotation", json!({})).await
-    }
-
-    async fn set_committee_commitment(
-        &self,
-        commitment: [u8; 32],
-        period: u64,
-    ) -> Result<SubmitOutcome, RelayerError> {
-        self.call(
-            "setCommitteeCommitment",
-            json!({
-                "committeeCommitment": le_word_to_uint256_hex(&commitment),
-                "period": period,
-            }),
-        )
-        .await
-    }
-
-    async fn set_gloas_fork_slot(&self, slot: u64) -> Result<SubmitOutcome, RelayerError> {
-        self.call("setGloasForkSlot", json!({ "gloasForkSlot": slot }))
-            .await
-    }
-
     async fn get_gloas_fork_slot(&self) -> Result<(u64, bool), RelayerError> {
         let v = self
             .client
@@ -1307,16 +1315,6 @@ impl<C: IAckiNacki> AnSubmitter for AnInterfaceSubmitter<C> {
         let is_set = json_bool(v.get("isSet"))
             .ok_or_else(|| RelayerError::other("getGloasForkSlot: missing isSet"))?;
         Ok((slot, is_set))
-    }
-
-    async fn get_committee_period(&self) -> Result<u64, RelayerError> {
-        let v = self
-            .client
-            .run_getter(&self.config.light_client, "getCommitteeState", json!({}))
-            .await
-            .map_err(RelayerError::from)?;
-        json_u64(v.get("committeePeriod"))
-            .ok_or_else(|| RelayerError::other("getCommitteeState: missing committeePeriod"))
     }
 
     async fn get_committee_state(&self) -> Result<CommitteeState, RelayerError> {
@@ -1335,6 +1333,7 @@ impl<C: IAckiNacki> AnSubmitter for AnInterfaceSubmitter<C> {
             current_committee,
             period,
             holds_previous: prev_committee != [0; 32],
+            owner_rotation_enabled: json_bool(v.get("ownerRotationEnabled")),
         })
     }
 
@@ -1364,6 +1363,35 @@ impl<C: IAckiNacki> AnSubmitter for AnInterfaceSubmitter<C> {
         json_bool(v.get("value0"))
             .ok_or_else(|| RelayerError::other("isProvenExecutionBlockHash: missing value0"))
     }
+}
+
+pub(crate) async fn check_light_client_sender<C: IAckiNacki>(
+    client: &C,
+    address: &str,
+    chain: Option<u64>,
+    sender: [u8; 32],
+) -> Result<serde_json::Value, RelayerError> {
+    let owner = acki_nacki_interface::bridge::light_client_owner(client, address, chain).await?;
+    if sender == owner.key {
+        return Err(RelayerError::OwnerKey(format!(
+            "EthBeaconLightClient owner key {}",
+            owner.location
+        )));
+    }
+    Ok(owner.config)
+}
+
+pub(crate) async fn check_bridge_sender<C: IAckiNacki>(
+    bridge: &C,
+    address: &ExtendedAddress,
+    sender: [u8; 32],
+) -> Result<(), RelayerError> {
+    if sender == acki_nacki_interface::bridge::bridge_owner(bridge, address).await? {
+        return Err(RelayerError::OwnerKey(format!(
+            "eccBridge owner key at {address}"
+        )));
+    }
+    Ok(())
 }
 
 fn json_u64(v: Option<&serde_json::Value>) -> Option<u64> {
@@ -1398,7 +1426,7 @@ fn json_bool(v: Option<&serde_json::Value>) -> Option<bool> {
 
 /// Compare a TVM `address` getter (`0:<hex>` / `0x<hex>` / `dapp::account`)
 /// with the 64-hex account id from `AN_LIGHT_CLIENT`.
-fn same_tvm_account(on_chain: &str, expected_account_id: &str) -> bool {
+pub fn same_tvm_account(on_chain: &str, expected_account_id: &str) -> bool {
     let got = tvm_account_hex(on_chain);
     let exp = tvm_account_hex(expected_account_id);
     match (got, exp) {
@@ -1408,7 +1436,7 @@ fn same_tvm_account(on_chain: &str, expected_account_id: &str) -> bool {
 }
 
 /// `getAnchorConfig` returns the zero address until `setLightClientCode` runs.
-fn is_zero_tvm_account(on_chain: &str) -> bool {
+pub fn is_zero_tvm_account(on_chain: &str) -> bool {
     tvm_account_hex(on_chain).is_some_and(|h| h.bytes().all(|b| b == b'0'))
 }
 
@@ -1453,13 +1481,16 @@ pub(crate) fn parsed_exit_code(msg: &str) -> Option<i32> {
     None
 }
 
+/// An action can abort after successful computation. The transaction failed,
+/// but a zero compute exit code gives no reason to discard the proof.
+pub(crate) fn proof_refusal_code(msg: &str) -> Option<i32> {
+    parsed_exit_code(msg).filter(|&code| code != 0)
+}
+
 fn classify_call_error(function: &str, msg: &str) -> SubmitOutcome {
-    // An exit code means the chain ran the call, so the outcome is a refusal
-    // and never a transport failure. It is parsed out of `exit_code=N`, not
-    // matched as a substring: the message carries the account address and
-    // timestamps, and a `244` anywhere in those would have turned any refusal
-    // into "already on head" — recording a head the chain never took, which
-    // then costs the span behind it its anchors as well.
+    // A reported abort is a failed attempt even with compute exit zero.
+    // Parse the exit code field explicitly. A `244` in an account address
+    // or timestamp could otherwise mark a checkpoint as already on chain.
     if parsed_exit_code(msg).is_some() {
         return SubmitOutcome::Rejected {
             reason: format!("{function} failed: {msg}"),
@@ -1470,10 +1501,9 @@ fn classify_call_error(function: &str, msg: &str) -> SubmitOutcome {
             reason: format!("{function} failed: {msg}; exit_code=244"),
         };
     }
-    // No exit code: the chain did not execute the call. Transport failures and
-    // an expired message are free retries — a caller budgeting paid attempts
-    // must not spend one here. Matched on words rather than on bare status
-    // numbers, for the same reason as above.
+    // Transport failures can arrive after broadcast. Keep step and rotate
+    // proofs for retry, but charge ancestry attempts unless the SDK explicitly
+    // refused to send. Match on words to avoid numbers inside addresses.
     let not_sent = [
         "Connection",
         "connect",
@@ -1540,9 +1570,9 @@ mod classify_tests {
         ));
     }
 
-    /// SDK 507. The chain never ran it, so it must not cost a paid attempt.
+    /// Legacy text without a receipt. Ancestry still charges an attempt.
     #[test]
-    fn an_expired_message_was_never_sent() {
+    fn legacy_expiry_text_allows_a_retry() {
         let msg = "Message expired. Contract was not executed on chain.";
         assert!(matches!(
             classify_call_error("submitAncestry", msg),
@@ -1557,507 +1587,5 @@ mod classify_tests {
             classify_call_error("submitAncestry", msg),
             SubmitOutcome::Rejected { .. }
         ));
-    }
-}
-
-#[cfg(test)]
-mod flip_owner_tests {
-    use std::{
-        collections::HashMap,
-        sync::{Arc, Mutex},
-    };
-
-    use acki_nacki_interface::{
-        AckiNackiError, AckiNackiTransaction, TransactionReceipt, TransactionStatus,
-    };
-    use serde_json::{json, Value};
-
-    use super::*;
-
-    fn lc() -> String {
-        "22".repeat(32)
-    }
-
-    fn bridge() -> String {
-        "1a".repeat(32)
-    }
-
-    fn extended(account: &str) -> String {
-        format!("{account}::{account}")
-    }
-
-    #[derive(Clone)]
-    enum Reply {
-        Err(String),
-        Reverted(i32),
-        Pending,
-    }
-
-    /// Records `(account_id, function)` for every getter and call, in order,
-    /// in one log shared by the light-client and the bridge client. Each
-    /// client stands for one contract's ABI; a call it is asked to send to
-    /// the other contract is logged as `"<function> via <account> client"`.
-    struct RecordingClient {
-        serves: String,
-        calls: Arc<Mutex<Vec<(String, String)>>>,
-        getter: std::result::Result<Value, String>,
-        getters: HashMap<&'static str, std::result::Result<Value, String>>,
-        replies: HashMap<&'static str, Reply>,
-        sent: Mutex<HashMap<[u8; 32], String>>,
-    }
-
-    impl RecordingClient {
-        fn new(getter: std::result::Result<Value, String>) -> Self {
-            Self {
-                serves: String::new(),
-                calls: Arc::new(Mutex::new(Vec::new())),
-                getter,
-                getters: HashMap::new(),
-                replies: HashMap::new(),
-                sent: Mutex::new(HashMap::new()),
-            }
-        }
-
-        fn reply(mut self, function: &'static str, reply: Reply) -> Self {
-            self.replies.insert(function, reply);
-            self
-        }
-
-        /// Answer one getter by name; others fall back to the single script.
-        fn getter(
-            mut self,
-            function: &'static str,
-            out: std::result::Result<Value, String>,
-        ) -> Self {
-            self.getters.insert(function, out);
-            self
-        }
-
-        /// A client for `account`'s contract sharing this one's log and script.
-        fn serving(&self, account: String) -> Self {
-            Self {
-                serves: account,
-                calls: self.calls.clone(),
-                getter: self.getter.clone(),
-                getters: self.getters.clone(),
-                replies: self.replies.clone(),
-                sent: Mutex::new(HashMap::new()),
-            }
-        }
-
-        /// The ABIs built into the daemon: a call this mock accepts but the
-        /// built-in ABI cannot encode would fail only against a live chain,
-        /// which is how a missing `getConfig` reached review.
-        fn in_abi(account: &str, function: &str) -> bool {
-            const LC: &str = crate::abi::LIGHT_CLIENT_ABI_JSON;
-            const BRIDGE: &str = crate::abi::BRIDGE_ABI_JSON;
-            // Everything that is not the bridge is a light client: tests
-            // use other accounts for it, including the zero one.
-            let abi = if account == bridge() { BRIDGE } else { LC };
-            serde_json::from_str::<Value>(abi).unwrap()["functions"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|f| f["name"] == function)
-        }
-
-        fn record(&self, account: &str, function: &str) -> usize {
-            assert!(
-                Self::in_abi(account, function),
-                "{function} is missing from the trimmed ABI of {account}"
-            );
-            let entry = if account == self.serves {
-                function.to_string()
-            } else {
-                format!("{function} via {} client", self.serves)
-            };
-            let mut calls = self.calls.lock().unwrap();
-            calls.push((account.to_string(), entry));
-            calls.len()
-        }
-
-        fn calls(&self) -> Vec<(String, String)> {
-            self.calls.lock().unwrap().clone()
-        }
-    }
-
-    #[async_trait]
-    impl IAckiNacki for RecordingClient {
-        async fn send_transaction(
-            &self,
-            _tx: AckiNackiTransaction,
-        ) -> acki_nacki_interface::Result<[u8; 32]> {
-            unimplemented!("flip_owner does not send raw transactions")
-        }
-
-        async fn call_contract(
-            &self,
-            call: ContractCallRequest,
-        ) -> acki_nacki_interface::Result<[u8; 32]> {
-            let function = call.function.clone();
-            let n = self.record(call.to.account_id(), &function);
-            if let Some(Reply::Err(msg)) = self.replies.get(function.as_str()) {
-                return Err(AckiNackiError::ContractError(msg.clone()));
-            }
-            let hash = [n as u8; 32];
-            self.sent.lock().unwrap().insert(hash, function);
-            Ok(hash)
-        }
-
-        async fn get_transaction_status(
-            &self,
-            _tx_hash: &[u8; 32],
-        ) -> acki_nacki_interface::Result<TransactionStatus> {
-            unimplemented!()
-        }
-
-        async fn get_transaction_receipt(
-            &self,
-            _tx_hash: &[u8; 32],
-        ) -> acki_nacki_interface::Result<TransactionReceipt> {
-            unimplemented!()
-        }
-
-        async fn wait_for_confirmation(
-            &self,
-            tx_hash: &[u8; 32],
-            _timeout_secs: u64,
-        ) -> acki_nacki_interface::Result<TransactionReceipt> {
-            let function = self.sent.lock().unwrap()[tx_hash].clone();
-            let (status, exit_code) = match self.replies.get(function.as_str()) {
-                Some(Reply::Reverted(code)) => (TransactionStatus::Reverted, Some(*code)),
-                Some(Reply::Pending) => (TransactionStatus::Pending, None),
-                _ => (TransactionStatus::Confirmed, Some(0)),
-            };
-            let mut receipt = TransactionReceipt::new(*tx_hash, status, None, 0, Vec::new());
-            receipt.exit_code = exit_code;
-            Ok(receipt)
-        }
-
-        async fn get_block_number(&self) -> acki_nacki_interface::Result<u64> {
-            unimplemented!()
-        }
-
-        async fn get_balance(&self, _address: &str) -> acki_nacki_interface::Result<u64> {
-            unimplemented!()
-        }
-
-        async fn run_getter(
-            &self,
-            to: &str,
-            function: &str,
-            _params: Value,
-        ) -> acki_nacki_interface::Result<Value> {
-            self.record(ExtendedAddress::parse(to).unwrap().account_id(), function);
-            self.getters
-                .get(function)
-                .cloned()
-                .unwrap_or_else(|| self.getter.clone())
-                .map_err(AckiNackiError::NetworkError)
-        }
-    }
-
-    fn submitter(
-        script: RecordingClient,
-        with_usdc: bool,
-    ) -> (AnInterfaceSubmitter<RecordingClient>, Arc<RecordingClient>) {
-        submitter_for(script, with_usdc, lc())
-    }
-
-    /// `light_client` is `AN_LIGHT_CLIENT`'s account. The returned client is
-    /// the light-client one; its log also holds the bridge client's calls.
-    fn submitter_for(
-        script: RecordingClient,
-        with_usdc: bool,
-        light_client: String,
-    ) -> (AnInterfaceSubmitter<RecordingClient>, Arc<RecordingClient>) {
-        let lc_client = Arc::new(script.serving(light_client.clone()));
-        let s = AnInterfaceSubmitter::new(lc_client.clone(), AnSubmitConfig {
-            from: extended(&"33".repeat(32)),
-            light_client: extended(&light_client),
-            confirm_timeout_secs: 1,
-            usdc_bridge: with_usdc.then(|| extended(&bridge())),
-        });
-        let s = if with_usdc {
-            s.with_usdc(extended(&bridge()), Arc::new(script.serving(bridge())))
-        } else {
-            s
-        };
-        (s, lc_client)
-    }
-
-    #[tokio::test]
-    async fn trust_getter_preserves_ethereum_hash_byte_order_and_rejects_partial_output() {
-        let hash: [u8; 32] = std::array::from_fn(|i| i as u8);
-        let output = json!({
-            "ethereumPeriod": "1500", "committeePeriod": "1499", "reAnchorsApplied": "1",
-            "active": "true", "checkpointReady": true,
-            "finalizedSlot": "12288000", "executionBlockHash": format!("0x{}", hex::encode(hash)),
-        });
-        let (s, _) = submitter(RecordingClient::new(Ok(output.clone())), false);
-        let state = s.get_trust_state().await.unwrap().unwrap();
-        assert_eq!(state.execution_block_hash, hash);
-        assert_eq!(state.ethereum_period, 1500);
-        assert!(state.active && state.checkpoint_ready);
-        let mut partial = output;
-        partial.as_object_mut().unwrap().remove("active");
-        let (s, _) = submitter(RecordingClient::new(Ok(partial)), false);
-        assert!(s.get_trust_state().await.is_err());
-    }
-
-    /// Sepolia, as the light client reports it from `getConfig`.
-    const CHAIN: &str = "0xaa36a7";
-
-    fn lc_config(chain_id: &str) -> Value {
-        json!({
-            "l1ChainId": chain_id,
-            "usdcBridge": format!("0:{}", bridge()),
-            "ownerPubkey": "0x1",
-        })
-    }
-
-    /// The bridge's per-chain getters: which client serves `CHAIN`, and
-    /// whether the owner may still write there.
-    fn script(client_of_chain: &str, owner_anchors_enabled: bool) -> RecordingClient {
-        RecordingClient::new(Ok(json!({})))
-            .getter(
-                "getGloasForkSlot",
-                Ok(json!({ "gloasForkSlot": 11_296_768u64, "isSet": true })),
-            )
-            .getter("getConfig", Ok(lc_config(CHAIN)))
-            .getter(
-                "getLightClient",
-                Ok(json!({ "value0": format!("0:{client_of_chain}") })),
-            )
-            .getter(
-                "isOwnerAnchorsEnabled",
-                Ok(json!({ "value0": owner_anchors_enabled })),
-            )
-    }
-
-    fn call(account: String, function: &str) -> (String, String) {
-        (account, function.to_string())
-    }
-
-    #[tokio::test]
-    async fn flips_bridge_anchors_then_light_client_rotation() {
-        let (s, client) = submitter(script(&lc(), true), true);
-        assert!(matches!(
-            s.flip_owner().await.unwrap(),
-            SubmitOutcome::Accepted { .. }
-        ));
-        assert_eq!(client.calls(), vec![
-            call(lc(), "getConfig"),
-            call(bridge(), "getLightClient"),
-            call(bridge(), "isOwnerAnchorsEnabled"),
-            call(bridge(), "disableOwnerAnchorsOn"),
-            call(lc(), "disableOwnerRotation"),
-        ]);
-    }
-
-    /// A client deployed for another chain afterwards moves
-    /// `getAnchorConfig`, which this path must not consult: the flip follows
-    /// the chain this relayer's own client reports.
-    #[tokio::test]
-    async fn a_later_client_on_another_chain_does_not_block_this_one() {
-        let other = "44".repeat(32);
-        let s = script(&lc(), true).getter(
-            "getAnchorConfig",
-            Ok(json!({ "lightClient": format!("0:{other}"), "ownerAnchorsEnabled": true })),
-        );
-        let (s, client) = submitter(s, true);
-        assert!(matches!(
-            s.flip_owner().await.unwrap(),
-            SubmitOutcome::Accepted { .. }
-        ));
-        assert!(
-            !client
-                .calls()
-                .iter()
-                .any(|(_, f)| f.starts_with("getAnchorConfig")),
-            "{:?}",
-            client.calls()
-        );
-    }
-
-    #[tokio::test]
-    async fn another_light_client_on_the_bridge_sends_nothing() {
-        let other = "44".repeat(32);
-        let (s, client) = submitter(script(&other, true), true);
-        match s.flip_owner().await.unwrap() {
-            SubmitOutcome::Rejected {
-                reason,
-            } => {
-                assert!(reason.contains(&other), "{reason}");
-                assert!(reason.contains(&lc()), "{reason}");
-            },
-            other => panic!("{other:?}"),
-        }
-        assert_eq!(client.calls(), vec![
-            call(lc(), "getConfig"),
-            call(bridge(), "getLightClient"),
-        ]);
-    }
-
-    #[tokio::test]
-    async fn no_client_deployed_for_the_chain_sends_nothing() {
-        // `AN_LIGHT_CLIENT` is zero too, so only the zero check can refuse.
-        let zero = "00".repeat(32);
-        let (s, client) = submitter_for(script(&zero, true), true, zero.clone());
-        assert!(matches!(
-            s.flip_owner().await.unwrap(),
-            SubmitOutcome::Rejected { .. }
-        ));
-        assert_eq!(client.calls(), vec![
-            call(zero.clone(), "getConfig"),
-            call(bridge(), "getLightClient"),
-        ]);
-    }
-
-    #[tokio::test]
-    async fn malformed_getter_output_sends_nothing() {
-        let (s, client) = submitter(
-            script(&lc(), true).getter("getLightClient", Ok(json!({ "nope": 1 }))),
-            true,
-        );
-        assert!(matches!(
-            s.flip_owner().await.unwrap(),
-            SubmitOutcome::Rejected { .. }
-        ));
-        assert_eq!(client.calls(), vec![
-            call(lc(), "getConfig"),
-            call(bridge(), "getLightClient"),
-        ]);
-    }
-
-    #[tokio::test]
-    async fn a_light_client_without_a_chain_id_sends_nothing() {
-        let (s, client) = submitter(
-            script(&lc(), true).getter("getConfig", Ok(json!({ "usdcBridge": "0:1" }))),
-            true,
-        );
-        assert!(matches!(
-            s.flip_owner().await.unwrap(),
-            SubmitOutcome::Rejected { .. }
-        ));
-        assert_eq!(client.calls(), vec![call(lc(), "getConfig"),]);
-    }
-
-    #[tokio::test]
-    async fn owner_anchors_already_off_goes_straight_to_rotation() {
-        let (s, client) = submitter(script(&lc(), false), true);
-        assert!(matches!(
-            s.flip_owner().await.unwrap(),
-            SubmitOutcome::Accepted { .. }
-        ));
-        assert_eq!(client.calls(), vec![
-            call(lc(), "getConfig"),
-            call(bridge(), "getLightClient"),
-            call(bridge(), "isOwnerAnchorsEnabled"),
-            call(lc(), "disableOwnerRotation"),
-        ]);
-    }
-
-    #[tokio::test]
-    async fn missing_owner_anchors_flag_still_disables_them() {
-        let (s, client) = submitter(
-            script(&lc(), true).getter("isOwnerAnchorsEnabled", Ok(json!({ "nope": 1 }))),
-            true,
-        );
-        assert!(matches!(
-            s.flip_owner().await.unwrap(),
-            SubmitOutcome::Accepted { .. }
-        ));
-        assert_eq!(client.calls()[3], call(bridge(), "disableOwnerAnchorsOn"));
-    }
-
-    /// The error text carries addresses and message ids, so a code that
-    /// appears in it by chance must not read as "already disabled".
-    #[tokio::test]
-    async fn failed_disable_stops_before_rotation_whatever_its_text() {
-        let text = format!(
-            "contract call aborted (exit_code=209) account=0:{}225 OWNER_ANCHORS_DISABLED",
-            "ab".repeat(30)
-        );
-        let client = script(&lc(), true).reply("disableOwnerAnchorsOn", Reply::Err(text));
-        let (s, client) = submitter(client, true);
-        assert!(matches!(
-            s.flip_owner().await.unwrap(),
-            SubmitOutcome::Rejected { .. }
-        ));
-        assert_eq!(client.calls(), vec![
-            call(lc(), "getConfig"),
-            call(bridge(), "getLightClient"),
-            call(bridge(), "isOwnerAnchorsEnabled"),
-            call(bridge(), "disableOwnerAnchorsOn"),
-        ]);
-    }
-
-    #[tokio::test]
-    async fn reverted_or_pending_disable_stops_before_rotation() {
-        for reply in [Reply::Reverted(225), Reply::Pending] {
-            let client = script(&lc(), true).reply("disableOwnerAnchorsOn", reply);
-            let (s, client) = submitter(client, true);
-            let out = s.flip_owner().await.unwrap();
-            assert!(
-                matches!(
-                    out,
-                    SubmitOutcome::Rejected { .. } | SubmitOutcome::Pending { .. }
-                ),
-                "{out:?}"
-            );
-            assert_eq!(client.calls().len(), 4, "{:?}", client.calls());
-        }
-    }
-
-    #[tokio::test]
-    async fn getter_failure_is_a_rejection_not_an_error() {
-        let (s, client) = submitter(
-            script(&lc(), true).getter("getLightClient", Err("empty boc".into())),
-            true,
-        );
-        match s.flip_owner().await.unwrap() {
-            SubmitOutcome::Rejected {
-                reason,
-            } => assert!(reason.contains("getLightClient"), "{reason}"),
-            other => panic!("{other:?}"),
-        }
-        assert_eq!(client.calls(), vec![
-            call(lc(), "getConfig"),
-            call(bridge(), "getLightClient"),
-        ]);
-    }
-
-    #[tokio::test]
-    async fn unscheduled_gloas_still_flips() {
-        let (s, client) = submitter(
-            script(&lc(), true).getter(
-                "getGloasForkSlot",
-                Ok(json!({
-                    "gloasForkSlot": crate::types::GLOAS_NOT_SCHEDULED.to_string(),
-                    "isSet": true
-                })),
-            ),
-            true,
-        );
-        assert!(matches!(
-            s.flip_owner().await.unwrap(),
-            SubmitOutcome::Accepted { .. }
-        ));
-        assert!(
-            !client.calls().iter().any(|(_, f)| f == "getGloasForkSlot"),
-            "{:?}",
-            client.calls()
-        );
-    }
-
-    #[tokio::test]
-    async fn without_the_bridge_client_nothing_is_sent() {
-        let (s, client) = submitter(script(&lc(), true), false);
-        assert!(matches!(
-            s.flip_owner().await.unwrap(),
-            SubmitOutcome::Rejected { .. }
-        ));
-        assert!(client.calls().is_empty());
     }
 }

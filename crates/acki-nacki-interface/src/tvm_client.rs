@@ -15,8 +15,12 @@ use tvm_client::{
     abi::{encode_message, Abi, CallSet, FunctionHeader, ParamsOfEncodeMessage, Signer},
     account::{get_account, ParamsOfGetAccount},
     crypto::KeyPair,
+    error::ClientResult,
     net::{query, NetworkConfig, ParamsOfQuery},
-    processing::{process_message, ParamsOfProcessMessage},
+    processing::{
+        send_message, wait_for_transaction, ParamsOfSendMessage, ParamsOfWaitForTransaction,
+        ResultOfProcessMessage, ResultOfSendMessage,
+    },
     tvm::{run_tvm, ParamsOfRunTvm},
     ClientConfig, ClientContext,
 };
@@ -63,9 +67,9 @@ pub struct TvmAckiNacki {
     context: Arc<ClientContext>,
     bridge_abi: Abi,
     keys: KeyPair,
-    /// Receipts captured at `process_message` time, keyed by tx hash.
+    /// Receipts captured at `wait_for_transaction` time, keyed by tx hash.
     ///
-    /// `process_message` already produces and confirms the transaction and
+    /// `wait_for_transaction` already produces and confirms the transaction and
     /// returns it in full, so this is the authoritative outcome. Caching it
     /// lets `wait_for_confirmation` answer without a second GraphQL round-trip
     /// — which matters because the legacy `query_collection` collection
@@ -132,15 +136,22 @@ impl IAckiNacki for TvmAckiNacki {
     }
 
     async fn call_contract(&self, call: ContractCallRequest) -> Result<TxHash> {
-        let encode_params = self.call_encode_params(&call)?;
-        let process_params = ParamsOfProcessMessage {
-            message_encode_params: encode_params,
-            send_events: false,
-            dapp_id: call.to.dapp_id().to_owned(),
-        };
-        let result = process_message(self.context.clone(), process_params, |_| async {})
-            .await
-            .map_err(format_tvm_client_error)?;
+        // Sign exactly once per caller check. The SDK's process_message can
+        // sign a fresh message on expiry. Keep send_message's routing retries
+        // for the original bytes and leave a new signature to the caller.
+        let message = self.encode_call(&call).await?;
+        let result = send_and_wait(
+            ParamsOfSendMessage {
+                message,
+                abi: Some(self.bridge_abi.clone()),
+                thread_id: None,
+                send_events: false,
+                dapp_id: call.to.dapp_id().to_owned(),
+            },
+            |params| send_message(self.context.clone(), params, |_| async {}),
+            |params| wait_for_transaction(self.context.clone(), params, |_| async {}),
+        )
+        .await?;
 
         let (status, exit_code, aborted) = classify_tx_json(&result.transaction);
         if !matches!(
@@ -159,7 +170,7 @@ impl IAckiNacki for TvmAckiNacki {
             .or_else(|| result.transaction.get("hash").and_then(|v| v.as_str()));
         let hash = parse_tx_hash(tx_id)?;
 
-        // Cache the authoritative receipt from `process_message` so
+        // Cache the authoritative receipt from `wait_for_transaction` so
         // `wait_for_confirmation` resolves without a second (deprecated /
         // laggy) GraphQL query.
         let gas_used = result
@@ -190,7 +201,7 @@ impl IAckiNacki for TvmAckiNacki {
     }
 
     async fn get_transaction_receipt(&self, tx_hash: &TxHash) -> Result<TransactionReceipt> {
-        // Prefer the receipt captured at `process_message` time — it is the
+        // Prefer the receipt captured at `wait_for_transaction` time — it is the
         // authoritative outcome and needs no network round-trip.
         if let Ok(cache) = self.receipts.lock() {
             if let Some(receipt) = cache.get(tx_hash) {
@@ -201,7 +212,7 @@ impl IAckiNacki for TvmAckiNacki {
         // Query via the modern `blockchain { transaction(hash:) }` API. The
         // legacy `query_collection("transactions", …)` collection endpoint is
         // disabled on current AN networks (shellnet returns "Deprecated API is
-        // disabled") — even though `process_message`, which already produced
+        // disabled") — even though `wait_for_transaction`, which already produced
         // and confirmed this tx, succeeds. Re-querying the deprecated
         // collection here made a fully-successful `finalizeDeposit`
         // report as a network error. The blockchain API is what
@@ -583,7 +594,7 @@ impl TvmAckiNacki {
 
 /// Classify a tvm-sdk transaction JSON into status + compute exit code.
 ///
-/// Prefers `compute.exit_code` (canonical process_message / GraphQL shape);
+/// Prefers `compute.exit_code` (canonical transaction / GraphQL shape);
 /// falls back to a top-level `exit_code` for older fixtures.
 pub fn classify_tx_json(tx: &Value) -> (TransactionStatus, Option<i32>, bool) {
     let aborted = tx.get("aborted").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -616,6 +627,165 @@ pub fn parse_exit_code_from_message(msg: &str) -> Option<i32> {
         }
     }
     None
+}
+
+fn replay_or_expiry(exit: i64) -> bool {
+    use tvm_client::tvm::StdContractError;
+    exit == StdContractError::ReplayProtection as i64
+        || exit == StdContractError::ExtMessageExpired as i64
+}
+
+/// Relayers parse exit codes from error strings. A node or transport
+/// diagnostic must never look like a receipt, even when it quotes one.
+fn sdk_diagnostic(error: &tvm_client::error::ClientError) -> String {
+    fn excerpt(text: &str, limit: usize) -> String {
+        let mut chars = text.chars();
+        let mut line: String = chars
+            .by_ref()
+            .take(limit)
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        if chars.next().is_some() {
+            line.push('…');
+        }
+        line.replace("exit_code", "exit code")
+            .replace("STALE_UPDATE", "stale update")
+    }
+
+    let node = crate::node_error::node_code(error.data())
+        .map(|code| format!(", node {}", excerpt(code, 64)))
+        .unwrap_or_default();
+    format!(
+        "SDK {}{node}: {}",
+        error.code(),
+        excerpt(error.message(), 200)
+    )
+}
+
+/// A broadcast and its confirmation must refer to the same signed bytes.
+/// Only the send phase can establish that the message never left the client.
+async fn send_and_wait(
+    params: ParamsOfSendMessage,
+    send: impl AsyncFnOnce(ParamsOfSendMessage) -> ClientResult<ResultOfSendMessage>,
+    wait: impl AsyncFnOnce(ParamsOfWaitForTransaction) -> ClientResult<ResultOfProcessMessage>,
+) -> Result<ResultOfProcessMessage> {
+    let message = params.message.clone();
+    let abi = params.abi.clone();
+    let sent = send(params).await.map_err(|error| {
+        use tvm_client::processing::ErrorCode;
+
+        let code = error.code();
+        // Even a queue overflow or duplicate can carry an exit_code. Only
+        // a TVM error establishes a refusal. A replay or expiry on a routing
+        // retry says nothing about the first delivery.
+        let refused = crate::node_error::node_code(error.data()) == Some("TVM_ERROR")
+            && crate::node_error::node_exit_code(error.data())
+                .is_some_and(|exit| exit != 0 && !replay_or_expiry(exit));
+        if code == ErrorCode::MessageAlreadyExpired as u32 {
+            AckiNackiError::ExpiredBeforeSend
+        } else if refused
+            || [
+                ErrorCode::MessageHasNotDestinationAddress as u32,
+                ErrorCode::InvalidMessageBoc as u32,
+                ErrorCode::InvalidThread as u32,
+                ErrorCode::DappIdRequired as u32,
+            ]
+            .contains(&code)
+        {
+            format_tvm_client_error(error)
+        } else {
+            // The node may have accepted the message before its reply was lost.
+            AckiNackiError::TransactionNotFound(format!(
+                "broadcast unconfirmed ({}, outcome unknown)",
+                sdk_diagnostic(&error)
+            ))
+        }
+    })?;
+    let replay = sent
+        .exit_code
+        .is_some_and(|code| replay_or_expiry(i64::from(code)));
+    let Some(tx_hash) = sent.tx_hash.filter(|hash| !hash.is_empty()) else {
+        if (sent.aborted == Some(true) || sent.exit_code.is_some_and(|code| code != 0)) && !replay {
+            return Err(AckiNackiError::TransactionFailed(format!(
+                "contract call aborted (exit_code={:?})",
+                sent.exit_code
+            )));
+        }
+        return Err(AckiNackiError::TransactionNotFound(format!(
+            "confirmation unavailable for message {} (no transaction hash, outcome unknown)",
+            sent.message_hash.as_deref().unwrap_or("unknown")
+        )));
+    };
+    let confirmed = wait(ParamsOfWaitForTransaction {
+        message,
+        abi,
+        send_events: false,
+        shard_block_id: String::new(),
+        sending_endpoints: Some(Vec::new()),
+        tx_hash: Some(tx_hash.clone()),
+    })
+    .await
+    .map_err(|error| {
+        use tvm_client::{processing::ErrorCode as WaitError, tvm::ErrorCode};
+
+        // A failed poll is not a failed transaction. Preserve actual execution
+        // failures from the SDK, but never parse an exit code from transport text.
+        let code = error.code();
+        let execution_error = [
+            ErrorCode::TransactionAborted as u32,
+            ErrorCode::ActionPhaseFailed as u32,
+            ErrorCode::ContractExecutionError as u32,
+        ]
+        .contains(&code);
+        if replay
+            || (execution_error
+                && error.data()["exit_code"]
+                    .as_i64()
+                    .is_some_and(replay_or_expiry))
+        {
+            AckiNackiError::TransactionNotFound(format!(
+                "replay or expiry for transaction {tx_hash} (first delivery unknown, {})",
+                sdk_diagnostic(&error)
+            ))
+        } else if sent.aborted == Some(true) {
+            // The producer already reported an abort. A failed SDK lookup
+            // for extra details cannot undo it, even with compute exit zero.
+            AckiNackiError::TransactionFailed(format!(
+                "transaction {tx_hash} aborted (exit_code={:?}), confirmation failed ({})",
+                sent.exit_code,
+                sdk_diagnostic(&error)
+            ))
+        } else if execution_error {
+            format_tvm_client_error(error)
+        } else if [
+            WaitError::MessageExpired as u32,
+            WaitError::TransactionWaitTimeout as u32,
+        ]
+        .contains(&code)
+        {
+            // The SDK simulates a timed-out message locally and can put that
+            // exit code in both the text and the JSON. Neither is a receipt.
+            let id = error.data()["message_id"].as_str().unwrap_or("unknown");
+            AckiNackiError::TransactionNotFound(format!(
+                "confirmation timeout for message {id} ({}, outcome unknown)",
+                sdk_diagnostic(&error)
+            ))
+        } else {
+            AckiNackiError::TransactionNotFound(format!(
+                "confirmation unavailable for transaction {tx_hash} ({}, outcome unknown)",
+                sdk_diagnostic(&error)
+            ))
+        }
+    })?;
+    if classify_tx_json(&confirmed.transaction)
+        .1
+        .is_some_and(|exit| replay_or_expiry(i64::from(exit)))
+    {
+        return Err(AckiNackiError::TransactionNotFound(format!(
+            "replay or expiry for transaction {tx_hash} (first delivery unknown)"
+        )));
+    }
+    Ok(confirmed)
 }
 
 fn format_tvm_client_error(e: tvm_client::error::ClientError) -> AckiNackiError {
@@ -670,20 +840,19 @@ fn format_tvm_client_error(e: tvm_client::error::ClientError) -> AckiNackiError 
 }
 
 fn parse_tx_hash(id: Option<&str>) -> Result<TxHash> {
-    let id = id.ok_or_else(|| {
-        AckiNackiError::TransactionFailed("process_message returned no transaction id".to_string())
-    })?;
-    let bytes = hex::decode(id.trim_start_matches("0x"))
-        .map_err(|e| AckiNackiError::SerializationError(e.to_string()))?;
-    if bytes.len() != 32 {
-        // tvm may return shorter ids on some networks — left-pad.
-        let mut hash = [0u8; 32];
-        let start = 32usize.saturating_sub(bytes.len());
-        hash[start..].copy_from_slice(&bytes);
-        return Ok(hash);
+    let unavailable = || {
+        AckiNackiError::TransactionNotFound(
+            "confirmation has no valid transaction id (outcome unknown)".into(),
+        )
+    };
+    let id = id.ok_or_else(unavailable)?.trim_start_matches("0x");
+    if id.is_empty() || id.len() > 64 {
+        return Err(unavailable());
     }
+    // Some nodes omit leading zero bytes.
+    let bytes = hex::decode(id).map_err(|_| unavailable())?;
     let mut hash = [0u8; 32];
-    hash.copy_from_slice(&bytes);
+    hash[32 - bytes.len()..].copy_from_slice(&bytes);
     Ok(hash)
 }
 
@@ -692,6 +861,277 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[tokio::test]
+    async fn local_expiry_skips_confirmation() {
+        let result = send_and_wait(
+            ParamsOfSendMessage::default(),
+            |_| async {
+                Err(tvm_client::error::ClientError::new(
+                    501,
+                    "expired",
+                    json!({}),
+                ))
+            },
+            |_| async { panic!("no message was sent") },
+        )
+        .await;
+        assert!(matches!(result, Err(AckiNackiError::ExpiredBeforeSend)));
+    }
+
+    #[tokio::test]
+    async fn a_lost_send_reply_is_distinct_from_a_node_refusal() {
+        let node = |kind, exit| {
+            json!({"node_error":{"extensions":{
+                "code":kind, "details":{"exit_code":exit}
+            }}})
+        };
+        for (code, data, refused) in [
+            (11, json!({}), false),
+            (623, json!({"exit_code": 224}), false),
+            (505, node("QUEUE_OVERFLOW", 0), false),
+            (621, node("DUPLICATE_MESSAGE", 0), false),
+            (621, node("INTERNAL_ERROR", 2), false),
+            (621, node("TVM_ERROR", 0), false),
+            (621, node("TVM_ERROR", 52), false),
+            (621, node("TVM_ERROR", 57), false),
+            (621, node("TVM_ERROR", 224), true),
+        ] {
+            let error = send_and_wait(
+                ParamsOfSendMessage::default(),
+                |_| async move {
+                    Err(tvm_client::error::ClientError::new(
+                        code,
+                        "send failed",
+                        data,
+                    ))
+                },
+                |_| async { panic!("no transaction hash to poll") },
+            )
+            .await
+            .unwrap_err();
+            if refused {
+                assert!(matches!(error, AckiNackiError::TransactionFailed(_)));
+                assert!(error.to_string().contains("exit_code=224"));
+            } else {
+                assert!(matches!(error, AckiNackiError::TransactionNotFound(_)));
+                assert!(!error.to_string().contains("exit_code"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_outcomes_preserve_bounded_diagnostics_without_faking_an_exit_code() {
+        for broadcast in [true, false] {
+            let failure = || {
+                tvm_client::error::ClientError::new(
+                    621,
+                    format!(
+                        "queue full\nexit_code=259 local_exit_code=Some(262) \"exit_code\":224 \
+                         STALE_UPDATE {}end",
+                        "\u{754c}".repeat(300)
+                    ),
+                    json!({"node_error":{"extensions":{"code":"QUEUE_OVERFLOW"}}}),
+                )
+            };
+            let result = send_and_wait(
+                ParamsOfSendMessage::default(),
+                |_| async {
+                    if broadcast {
+                        Err(failure())
+                    } else {
+                        Ok(ResultOfSendMessage {
+                            tx_hash: Some("abc".into()),
+                            ..Default::default()
+                        })
+                    }
+                },
+                |_| async { Err(failure()) },
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(result, AckiNackiError::TransactionNotFound(_)));
+            let msg = result.to_string();
+            assert!(
+                msg.contains("SDK 621")
+                    && msg.contains("QUEUE_OVERFLOW")
+                    && msg.contains("queue full")
+            );
+            assert!(msg.contains('…') && !msg.contains("end") && !msg.contains('\n'));
+            assert!(!msg.contains("exit_code") && !msg.contains("STALE_UPDATE"));
+            assert_eq!(parse_exit_code_from_message(&msg), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_lookup_cannot_hide_a_reported_action_abort() {
+        for (exit, failed) in [
+            (None, true),
+            (Some(0), true),
+            (Some(52), false),
+            (Some(57), false),
+        ] {
+            for code in [601, 508] {
+                let result = send_and_wait(
+                    ParamsOfSendMessage::default(),
+                    |_| async {
+                        Ok(ResultOfSendMessage {
+                            aborted: Some(true),
+                            exit_code: exit,
+                            tx_hash: Some("abc".into()),
+                            ..Default::default()
+                        })
+                    },
+                    |p: ParamsOfWaitForTransaction| async move {
+                        assert_eq!(p.tx_hash.as_deref(), Some("abc"));
+                        Err(tvm_client::error::ClientError::new(
+                            code,
+                            "unknown account field, exit_code=51",
+                            json!({}),
+                        ))
+                    },
+                )
+                .await
+                .unwrap_err();
+                if failed {
+                    assert!(matches!(result, AckiNackiError::TransactionFailed(_)));
+                    assert_eq!(parse_exit_code_from_message(&result.to_string()), exit);
+                } else {
+                    assert!(matches!(result, AckiNackiError::TransactionNotFound(_)));
+                }
+                let msg = result.to_string();
+                assert!(msg.contains("abc") && msg.contains("unknown account field"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replay_does_not_establish_the_first_delivery_failed() {
+        for exit in [52, 57] {
+            for hash in [None, Some("abc".to_string())] {
+                let result = send_and_wait(
+                    ParamsOfSendMessage::default(),
+                    |_| async move {
+                        Ok(ResultOfSendMessage {
+                            aborted: Some(true),
+                            exit_code: Some(exit),
+                            tx_hash: hash,
+                            ..Default::default()
+                        })
+                    },
+                    |_| async {
+                        Err(tvm_client::error::ClientError::new(
+                            414,
+                            "failed",
+                            json!({"exit_code": exit}),
+                        ))
+                    },
+                )
+                .await;
+                assert!(matches!(
+                    result,
+                    Err(AckiNackiError::TransactionNotFound(_))
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_broadcast_without_a_hash_cannot_be_confirmed() {
+        let result = send_and_wait(
+            ParamsOfSendMessage::default(),
+            |_| async { Ok(ResultOfSendMessage::default()) },
+            |_| async { panic!("no transaction hash to poll") },
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(AckiNackiError::TransactionNotFound(_))
+        ));
+        for id in [
+            None,
+            Some(""),
+            Some("0x"),
+            Some("broken"),
+            Some(&"aa".repeat(33)),
+        ] {
+            assert!(matches!(
+                parse_tx_hash(id),
+                Err(AckiNackiError::TransactionNotFound(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn distinguish_failed_polls_from_failed_execution() {
+        for code in [601, 414] {
+            let error = send_and_wait(
+                ParamsOfSendMessage::default(),
+                |_| async {
+                    Ok(ResultOfSendMessage {
+                        tx_hash: Some("abc".into()),
+                        ..Default::default()
+                    })
+                },
+                |_| async {
+                    Err(tvm_client::error::ClientError::new(
+                        code,
+                        "failed",
+                        json!({"exit_code": 224}),
+                    ))
+                },
+            )
+            .await
+            .unwrap_err();
+            if code == 414 {
+                assert!(matches!(error, AckiNackiError::TransactionFailed(_)));
+                assert!(error.to_string().contains("exit_code=224"));
+            } else {
+                assert!(matches!(error, AckiNackiError::TransactionNotFound(_)));
+                assert!(!error.to_string().contains("exit_code"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_timeout_never_reports_a_simulated_contract_refusal() {
+        for code in [507, 508] {
+            for exit in [259, 262] {
+                let error = tvm_client::error::ClientError::new(
+                    code,
+                    format!("Possible reason: exit_code={exit}"),
+                    json!({
+                        "message_id": "abc",
+                        "local_error": { "data": { "exit_code": exit } }
+                    }),
+                );
+                let error = send_and_wait(
+                    ParamsOfSendMessage {
+                        message: "signed".into(),
+                        ..Default::default()
+                    },
+                    |params: ParamsOfSendMessage| async move {
+                        assert_eq!(params.message, "signed");
+                        Ok(ResultOfSendMessage {
+                            tx_hash: Some("hash".into()),
+                            ..Default::default()
+                        })
+                    },
+                    |params: ParamsOfWaitForTransaction| async move {
+                        assert_eq!(params.message, "signed");
+                        assert_eq!(params.tx_hash.as_deref(), Some("hash"));
+                        Err(error)
+                    },
+                )
+                .await
+                .unwrap_err();
+                assert!(matches!(error, AckiNackiError::TransactionNotFound(_)));
+                let msg = error.to_string();
+                assert!(msg.contains("abc") && msg.contains(&code.to_string()));
+                assert!(!msg.contains("exit_code"));
+            }
+        }
+    }
 
     #[test]
     fn classify_success() {

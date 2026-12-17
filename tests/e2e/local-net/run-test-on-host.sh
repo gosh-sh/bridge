@@ -23,7 +23,7 @@
 #   NETWORK_ENDPOINT http endpoint of nginx0 (default http://127.0.0.1:80)
 #   API_WAIT_SECS    how long to wait for that endpoint to serve the zerostate bridge
 #                    account before the test starts (default 600; see the wait below)
-#   TVM_CLI_VERSION  tvmlabs/tvm-sdk release the test runs with (default v3.0.4-rc.an);
+#   TVM_CLI_VERSION  tvmlabs/tvm-sdk release the test runs with (default v3.1.2.an);
 #                    the host's own tvm-cli is used when `tvm-cli version` reports that
 #                    version, otherwise the release is fetched into WORK_ROOT/bin
 #   TVM_CLI_SHA256   sha256 of that release's x86_64 tarball (checked when fetched)
@@ -36,8 +36,8 @@ ACKI_DIR=${ACKI_DIR:?ACKI_DIR is required}
 REPO=${BRIDGE_REPO:-https://github.com/gosh-sh/bridge.git}
 WORK_ROOT=${WORK_ROOT:-$HOME/bridge-e2e}
 ENDPOINT=${NETWORK_ENDPOINT:-http://127.0.0.1:80}
-TVM_CLI_VERSION=${TVM_CLI_VERSION:-v3.0.4-rc.an}
-TVM_CLI_SHA256=${TVM_CLI_SHA256:-d5c0427237a4ccf06e7ec352ecda31c51f2be6f44bb680a36b5d8375db355cd0}
+TVM_CLI_VERSION=${TVM_CLI_VERSION:-v3.1.2.an}
+TVM_CLI_SHA256=${TVM_CLI_SHA256:-13f9e75cad16dadf8a46cb792fbca22583668b6f1faedc8cbcdb948d9612e2f2}
 case "$PIPELINE_ID" in *[[:space:]]*) echo "FATAL: PIPELINE_ID must not contain whitespace"; exit 64 ;; esac
 
 # Same guard/lease paths as host-lease.sh -- both must agree on where the
@@ -69,8 +69,8 @@ rm -rf "$WORK_ROOT/work_dir" "$WORK_ROOT/lease-lost"; mkdir -p "$WORK_ROOT/work_
 # tvm-cli: the test must speak the pinned version. The host's own binary is used
 # when it reports that version; otherwise the release is fetched (sha256-checked)
 # into WORK_ROOT/bin, which goes first on PATH. `tvm-cli version` prints
-# "tvm-cli 3.0.4" for v3.0.4-rc.an: the pre-release suffix is not part of it.
-want=${TVM_CLI_VERSION#v}; want=${want%%-*}
+# "tvm-cli 3.1.2" for v3.1.2.an. Compare the numeric version only.
+want=${TVM_CLI_VERSION#v}; want=${want%.an}; want=${want%%-*}
 have_host=$(tvm-cli version 2>/dev/null | awk 'NR==1 && $1=="tvm-cli"{print $2}' || true)
 have_local=$("$WORK_ROOT/bin/tvm-cli" version 2>/dev/null | awk 'NR==1 && $1=="tvm-cli"{print $2}' || true)
 if [ "$have_host" = "$want" ]; then

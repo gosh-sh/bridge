@@ -407,6 +407,7 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
                         deposit_id,
                     })
                 },
+                Err(e) if matches!(e, RelayerError::OwnerKey { .. }) => return Err(e),
                 Err(e) => {
                     if let Some(m) = &metrics {
                         m.tick_errors_total.fetch_add(1, Ordering::Relaxed);

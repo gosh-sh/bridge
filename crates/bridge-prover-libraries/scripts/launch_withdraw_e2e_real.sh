@@ -29,6 +29,9 @@ if [ ! -f L1_config/env ]; then
   exit 1
 fi
 set -a && source L1_config/env && set +a
+source scripts/withdraw_shellnet.sh
+check_shellnet_owner_key
+: "${RPC_URL:?required for payout}" "${BRIDGE_ADDRESS:?required for payout}" "${RELAYER_PRIVATE_KEY:?required for payout}"
 
 # aggregate-proof runs in its own directory, so --snark-dir
 # must be an ABSOLUTE path (a relative "work_dir/..." would resolve against
@@ -37,7 +40,7 @@ set -a && source L1_config/env && set +a
 SNARK_DIR_ABS=$(python3 -c "import os,sys; print(os.path.abspath('L1_config/work_dir/shplonk-snark'))")
 
 echo "==> Step 1/3  launch withdraw-e2e REAL SUBMIT (baseline snapshot before burn)"
-nohup ./target/release/relayer withdraw-e2e \
+nohup env -u USDC_BRIDGE_KEY_PATH ./target/release/relayer withdraw-e2e \
   --gql-endpoint "$BRIDGE_GQL_ENDPOINT" \
   --prover-state-path L1_config/state/prover_state.json \
   --window-size 128 \
@@ -73,13 +76,7 @@ fi
 echo "    baseline snapshot OK; withdraw-e2e now polling"
 
 echo "==> Step 3/3  fire burn (python)"
-MODE=shellnet python3 python/test_deploy_and_withdraw_only.py 2>&1 | tee "$BURN_LOG"
-BURN_STATUS=${PIPESTATUS[0]}
-if [ "$BURN_STATUS" -ne 0 ]; then
-  echo "!!! burn script exited $BURN_STATUS; withdraw-e2e still running (PID=$WITHDRAW_PID)"
-  echo "!!! kill it manually if you want to abort: kill $WITHDRAW_PID"
-  exit "$BURN_STATUS"
-fi
+burn_or_stop_withdraw "$WITHDRAW_PID" "$BURN_LOG"
 
 echo "==> All launched.  withdraw-e2e PID=$WITHDRAW_PID"
 echo "    Follow it with:  tail -f $WITHDRAW_LOG"

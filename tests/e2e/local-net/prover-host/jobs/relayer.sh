@@ -5,13 +5,12 @@
 # daemon-withdraw-live finds every burn on the zerostate bridge that names the run's bridge,
 # proves it (Circuit 4) and sends withdrawByProof. In compose they are two containers; here
 # they share this job's container, which the prover host gives the prover memory limit.
-# Input: the deployer's private key; each daemon signs with a key derived from it, relayer
-# and withdraw (fund.sh gives both gas). Runs until the runner stops the run.
+# Input: the two derived sender keys, one per line, relayer then withdraw (fund.sh gives both gas). Runs until the runner stops the run.
 . /src/tests/e2e/local-net/prover-host/jobs/common.sh
 load genesis.env; load evm.env
-deployer=$(tr -d '[:space:]' </run/input)
-export RELAYER_PRIVATE_KEY; RELAYER_PRIVATE_KEY=$(derive_key "$deployer" relayer)
-export WITHDRAW_PRIVATE_KEY; WITHDRAW_PRIVATE_KEY=$(derive_key "$deployer" withdraw)
+export RELAYER_PRIVATE_KEY WITHDRAW_PRIVATE_KEY
+RELAYER_PRIVATE_KEY=$(sed -n 1p /run/input)
+WITHDRAW_PRIVATE_KEY=$(sed -n 2p /run/input)
 export RPC_URL=$ARB_RPC RPC_FAILOVER_URLS= BRIDGE_GQL_ENDPOINT=$GQL
 export BRIDGE_BOOTSTRAP_SEQNO=$GENESIS_SEED_SEQNO BRIDGE_ANCHOR_LEVEL=2
 export BRIDGE_PARAMS_DIR=/params BRIDGE_PK_CACHE_DIR=/params/pk_cache

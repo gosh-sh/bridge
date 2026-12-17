@@ -540,6 +540,9 @@ mod sol_bindings {
         #[sol(rpc)]
         #[allow(missing_docs)]
         contract AckiNackiBridge {
+            function owner() external view returns (address);
+            function pendingOwner() external view returns (address);
+
             function verifyBlock(
                 uint8 finType,
                 bytes calldata attestationProof,
@@ -729,6 +732,9 @@ pub struct TokenPayoutInfo {
     pub liabilities: U256,
 }
 
+/// A call ready to send and the nonce planned for it.
+type PreparedCall<'a, P, C, N> = (alloy::contract::SolCallBuilder<&'a P, C, N>, Option<u64>);
+
 /// Production bridge client — wraps `sol!`-generated bindings.
 ///
 /// Generic over any alloy [`Provider`] (a wallet-filled provider in
@@ -774,6 +780,46 @@ where
         }
     }
 
+    /// Check at startup and again under the send lock. A transfer may have
+    /// nominated the signer while the relayer was proving.
+    pub async fn check_relayer_sender(&self, sender: Address) -> Result<(), RelayerError> {
+        // acceptOwnership changes both fields in a single transaction.
+        let at = alloy::eips::BlockId::from(
+            self.contract()
+                .provider()
+                .get_block_number()
+                .await
+                .map_err(|e| RelayerError::other(e.to_string()))?,
+        );
+        let owner = self
+            .contract()
+            .owner()
+            .block(at)
+            .call()
+            .await
+            .map_err(|e| RelayerError::other(format!("cannot read bridge owner: {e}")))?;
+        if owner == sender {
+            return Err(RelayerError::OwnerKey {
+                sender,
+                role: "bridge owner",
+            });
+        }
+        let pending = self
+            .contract()
+            .pendingOwner()
+            .block(at)
+            .call()
+            .await
+            .map_err(|e| RelayerError::other(format!("cannot read pending bridge owner: {e}")))?;
+        if pending == sender {
+            return Err(RelayerError::OwnerKey {
+                sender,
+                role: "pending bridge owner",
+            });
+        }
+        Ok(())
+    }
+
     /// Sends from `sender`, the address of the provider's signer, with the
     /// nonce and fees [`crate::nonce`] plans: read from the chain before
     /// every transaction, replacing our own transaction while it waits
@@ -810,27 +856,37 @@ where
     /// [`crate::nonce`] plans, remembered before the send. With the gas and
     /// fees set, `send()` estimates nothing more and only broadcasts.
     /// Without a sender `call` comes back as it is, for the provider's
-    /// fillers, and no nonce. `Err` is the text of the failed estimate or
-    /// plan, the same a failed `send()` reports.
+    /// fillers, and no nonce. The inner `Err` is the text of the failed check,
+    /// estimate or plan, the same a failed `send()` reports. The outer one is
+    /// an owner key, which stops the daemon before it can sign.
     async fn prepare_send<'a, C: SolCall>(
         &'a self,
         call: alloy::contract::SolCallBuilder<&'a P, C, N>,
-    ) -> Result<(alloy::contract::SolCallBuilder<&'a P, C, N>, Option<u64>), String> {
+    ) -> Result<Result<PreparedCall<'a, P, C, N>, String>, RelayerError> {
         let Some(sender) = self.sender else {
-            return Ok((call, None));
+            return Ok(Ok((call, None)));
         };
+        match self.check_relayer_sender(sender).await {
+            Err(e) if matches!(e, RelayerError::OwnerKey { .. }) => return Err(e),
+            Err(e) => return Ok(Err(e.to_string())),
+            Ok(()) => {},
+        }
         let call = call.from(sender);
-        let gas = call.estimate_gas().await.map_err(|e| e.to_string())?;
-        let plan = crate::nonce::plan_transaction(self.contract.provider(), sender)
-            .await
-            .map_err(|e| e.to_string())?;
+        let gas = match call.estimate_gas().await {
+            Ok(gas) => gas,
+            Err(e) => return Ok(Err(e.to_string())),
+        };
+        let plan = match crate::nonce::plan_transaction(self.contract.provider(), sender).await {
+            Ok(plan) => plan,
+            Err(e) => return Ok(Err(e.to_string())),
+        };
         crate::nonce::remember(sender, &plan);
         let call = call
             .gas(gas)
             .nonce(plan.nonce)
             .max_fee_per_gas(plan.max_fee_per_gas)
             .max_priority_fee_per_gas(plan.max_priority_fee_per_gas);
-        Ok((call, Some(plan.nonce)))
+        Ok(Ok((call, Some(plan.nonce))))
     }
 
     /// The receipt of a transaction just sent, for at most `timeout` when
@@ -1039,7 +1095,7 @@ where
             }
         };
         let _sending = self.send_lock.lock().await;
-        let (call, nonce) = match self.prepare_send(call).await {
+        let (call, nonce) = match self.prepare_send(call).await? {
             Ok(prepared) => prepared,
             Err(e) => return Ok(send_failed(&e)),
         };
@@ -1152,7 +1208,7 @@ where
             B256::from(update.sibling_h8_15),
         );
         let _sending = self.send_lock.lock().await;
-        let (call, nonce) = match self.prepare_send(call).await {
+        let (call, nonce) = match self.prepare_send(call).await? {
             Ok(prepared) => prepared,
             Err(e) => {
                 return Ok(BkSetUpdateSubmitOutcome::Reverted {
@@ -1946,7 +2002,7 @@ where
         const RECEIPT_TIMEOUT: Duration = Duration::from_secs(180);
 
         let _sending = self.send_lock.lock().await;
-        let (call, nonce) = match self.prepare_send(call).await {
+        let (call, nonce) = match self.prepare_send(call).await? {
             Ok(prepared) => prepared,
             Err(e) => {
                 return Ok(SubmitOutcome::Reverted {

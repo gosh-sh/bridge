@@ -1114,6 +1114,65 @@ async fn a_message_too_close_to_its_expiry_is_resigned_before_it_is_sent() {
 }
 
 #[tokio::test]
+async fn a_new_wallet_owner_cannot_sign_a_replacement_and_releases_the_reservation() {
+    use acki_nacki_interface::{ExtendedAddress, MockAckiNacki};
+    use serde_json::json;
+
+    let mut event = deposit(0, WALLET_LOG);
+    event.source_chain_id = deposit_chain_ids::CHAIN_ID_SEPOLIA;
+    let stand = Stand::with_deposits([event.clone()]);
+    let io = Arc::new(FakeWalletIo::new(WALLET_A));
+    io.answer_sign(Ok(signed(&event, &message_id(1), NOW + 10)));
+    let bridge = ExtendedAddress::from_legacy(&"11".repeat(32), None).unwrap();
+    let client = Arc::new(MockAckiNacki::new());
+    client.set_getter(
+        &bridge.to_string(),
+        "getOwnerPubkey",
+        json!({}),
+        json!({"value0":"1"}),
+    );
+    for id in acki_nacki_interface::bridge::BEACON_CHAIN_IDS {
+        client.set_getter(
+            &bridge.to_string(),
+            "getLightClient",
+            json!({"l1ChainId":id.to_string()}),
+            json!({"value0":""}),
+        );
+    }
+    let wallet = "ab".repeat(32);
+    let check = crate::sender::SenderCheck::start(
+        client.clone(),
+        bridge.clone(),
+        event.source_chain_id,
+        None,
+        Some(&wallet),
+    )
+    .await
+    .unwrap();
+    let observed = io.clone();
+    let mut r = stand
+        .sending(&io, CAP)
+        .with_sender_check(check)
+        .with_clock(move || {
+            // Ownership changes between the initial signature and the expiry check.
+            if !observed.args("sign").is_empty() {
+                client.set_getter(
+                    &bridge.to_string(),
+                    "getOwnerPubkey",
+                    json!({}),
+                    json!({"value0":format!("0x{wallet}")}),
+                );
+            }
+            NOW
+        });
+    assert!(matches!(r.tick().await, Err(RelayerError::OwnerKey { .. })));
+    assert_eq!(io.args("sign").len(), 1);
+    assert!(io.sent_message_ids().is_empty());
+    assert!(stand.on_disk().open_wallet_attempt(0).is_none());
+    assert_eq!(stand.on_disk().wallet_sends_last_day(NOW), 0);
+}
+
+#[tokio::test]
 async fn a_sent_message_is_never_resigned() {
     let d = deposit(0, WALLET_LOG);
     let stand = Stand::with_deposits([d.clone()]);

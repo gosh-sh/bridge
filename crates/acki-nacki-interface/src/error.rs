@@ -12,6 +12,10 @@ pub type Result<T> = std::result::Result<T, AckiNackiError>;
 /// `Display` rendering.
 #[derive(Error, Debug)]
 pub enum AckiNackiError {
+    /// The SDK rejected the message locally, before any broadcast.
+    #[error("message expired before broadcast")]
+    ExpiredBeforeSend,
+
     /// Transaction failed
     #[error("Transaction failed: {0}")]
     TransactionFailed(String),

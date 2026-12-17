@@ -26,8 +26,14 @@ between adjacent checkpoints only with `--submit-ancestry` (default off).
 `arbitrum-anchors` sends the span for the epoch each Arbitrum assertion
 landed in, which is all the Arbitrum path needs; its own `--metrics-addr`
 (`ARBITRUM_ANCHORS_METRICS_ADDR`) serves `arbitrum_anchors_*`
-(`src/arbitrum_metrics.rs`). The light client keeps a
-proven hash 14 days. One-shot:
+(`src/arbitrum_metrics.rs`).
+
+Both daemons limit retries of a stalled `submitAncestry` batch to three potentially
+paid attempts. Each attempt signs once. A confirmation timeout counts because the
+light client may already have paid for execution. A failed sender check or an expiry
+before broadcast costs no attempt. After three lost confirmations, check the block
+hash on chain before retrying manually. The light client keeps a proven hash for
+14 days. To submit a span manually, run
 `eth-lc-relayer submit-ancestry --checkpoint-hash <newer> --older-anchor-hash
 <older>`. `ancestry-one` only reports whether a block sits on a checkpoint's
 parent chain, which is necessary for a span to carry it, not sufficient.
@@ -38,14 +44,16 @@ background (`export_shard_snark`, `export_step_snark`, `rotate_tree_n8`;
 and sends `submitRotate` when the bundle passes its checks against the
 contract (`docs/eth-light-client.md` §3.3). It may prepare the next committee early, but
 only the current committee and the previous one within its two-hour grace may sign.
-`--no-rotate` turns automatic rotation off; `--owner-hop` is the trusted owner fallback.
-The daemon requires `getTrustState` in the deployed ABI, stops proof work when trust expires,
-and retains pending checkpoints. Recovery: stop it, independently verify a fresh finalized
-checkpoint and its current committee, run `re-anchor-checkpoint --checkpoint <verified.json>
---state-dir <same-state>` with the owner's AN options, then restart. The JSON tuple, hash byte
+With `--no-rotate`, arrange a manual rotation every sync period (about 27 hours)
+unless another relayer submits the proof. Submit the rotation proof before the boundary
+when possible. If only the previous committee is installed, the daemon keeps its queue
+and reports `RotateRequired`. The previous committee remains valid for the first two hours
+of the new period. During that window, submit the proof or, if owner rotation is enabled,
+use `bridge-owner set-committee`. Once trust expires, proving stops until the owner
+installs a verified checkpoint with `bridge-owner re-anchor-checkpoint`. The JSON tuple, hash byte
 order, age checks and required independent verification are in `docs/eth-light-client.md`
-§Recovery and historical block authentication. This command does not verify the tuple's
-canonicality itself. Old blocks are filled only by ancestry from an authorized checkpoint;
+§Recovery and historical block authentication. The owner must verify the tuple against
+the canonical chain before running `bridge-owner re-anchor-checkpoint`. Old blocks are filled only by ancestry from an authorized checkpoint;
 standalone late step proofs are refused. Rejected late checkpoints do not exclude newer steps
 from the same signing period.
 The nodes need tvm-sdk#284's decider (tvm-sdk `v3.1.0.an`).
@@ -61,6 +69,49 @@ them from `ETH_LC_RELAYER_{STATE,WORK,LOG}_DIR`, `arbitrum-anchors` from
 stages write their proving keys to `<prover-dir>/rotate-keys/` (about 40 GB)
 on the first rotate after a binary upgrade. Nothing goes to the system temp
 directory or `$HOME`. The contract ABIs are built in; no `*_ABI_PATH` is read.
+
+## Owner operations
+
+Keep owner keys on a separate machine. Build there from this crate with
+`cargo build --release --locked --features live-submit --bin bridge-owner`.
+The commands use `AN_GRAPHQL_URL`, `AN_LIGHT_CLIENT`, `AN_SENDER` and the light-client
+owner's `AN_KEYS_PATH`. The equivalent flags are `--an-graphql-url`, `--an-light-client`,
+`--an-sender` and `--an-keys-path`. Set these in the owner's environment only.
+Use a fresh sender key. The daemon, `submit-one`, `submit-rotate` and
+`submit-ancestry` check the selected light client's `getConfig().ownerPubkey`.
+With a connected bridge they also check `getOwnerPubkey()` and every client
+returned by `getLightClient` for Ethereum mainnet (1), Sepolia (11155111) and
+Hoodi (560048). `arbitrum-anchors` checks the same bridge and registered clients
+plus the L2 parent. A shadow client without a bridge checks only its own owner
+and logs a warning. A zero bridge with `AN_USDC_BRIDGE` set stops daemon startup.
+
+Both daemons check at startup and again before sending, including clients
+deployed since startup. A matching owner key stops the daemon. A failed read
+or zero owner key blocks submission. During operation the daemon retries the
+check and keeps the completed step proof in memory for the next tick.
+If the SDK rejects an already expired message before sending (501), both
+daemons retry after checking the sender again. This costs no ancestry attempt.
+A timeout waiting for the transaction (including 507) can follow an executed
+call and counts against the paid ancestry budget.
+If the transaction aborts in the action phase with compute exit code 0, the
+daemon retries `submitUpdate` or `submitRotate` with the same proof while it
+is still current. The aborted transaction does not advance the committee.
+For a failed deployment see [light client recovery](../../docker/README.md#recover-an-incomplete-light-client-deployment).
+
+- Run `bridge-owner set-gloas-fork-slot --slot <slot>` after deployment.
+- To bootstrap, or to advance a still-active committee with owner rotation enabled, independently
+  check the signing committee and period before running `bridge-owner set-committee --bundle-dir <bundle>`.
+  Supply `--period <signing-period>` for attestations in the last epoch. The CLI trusts the input.
+- For expired trust, run `bridge-owner re-anchor-checkpoint --checkpoint <verified.json>`.
+  Neither command takes `--state-dir`. The daemon reads the change from the chain and resumes
+  with its existing queue. Check on-chain state before retrying an unconfirmed transaction.
+- Before `bridge-owner flip-owner`, read the [restrictions](../../scripts/ursus/flip_deposit_to_light_client.md).
+  Pass `--an-usdc-bridge` (`AN_USDC_BRIDGE`) and, for a different bridge owner,
+  `--an-bridge-keys-path` (`AN_BRIDGE_KEYS_PATH`). Otherwise both calls use `AN_KEYS_PATH`.
+  Before disabling anchors, the CLI checks the bridge signing key against `getOwnerPubkey()`.
+  The two changes are separate transactions. If the first succeeds and the second is
+  unconfirmed, check `getCommitteeState().ownerRotationEnabled`. If still enabled, rerun
+  `flip-owner`. It skips already disabled anchors and finishes the light-client step.
 
 ## How it runs
 
@@ -103,7 +154,7 @@ eth-lc-relayer prove-one --beacon-url … \
 
 # 5. Pin the Gloas fork slot (after deploy, and again on mainnet once Gloas
 #    is scheduled; Sepolia 11296768, mainnet max until then)
-eth-lc-relayer set-gloas-fork-slot --slot 11296768 …
+bridge-owner set-gloas-fork-slot --slot 11296768 …
 
 # 6. Submit step / rotate
 eth-lc-relayer submit-one --bundle-dir ./bundle …
@@ -121,8 +172,8 @@ eth-lc-relayer submit-ancestry --eth-rpc-url … --checkpoint-hash 0x… \
   --an-graphql-url … --an-keys-path … \
   --an-light-client 'dapp::account' --an-sender 'dapp::account'
 
-# 9. One-shot owner flip (the daemon does it only with --flip-owner)
-eth-lc-relayer flip-owner --an-usdc-bridge 'dapp::account' …
+# 9. On the owner machine only, if the flip is intended
+bridge-owner flip-owner --an-usdc-bridge 'dapp::account' …
 
 # 10. Bridge on an Arbitrum chain: anchor the blocks that hold deposits through
 #     ArbitrumBlockVerifier.proveBlock (live-submit), next to deposit-relayer
@@ -153,19 +204,11 @@ leaves that period's rotate alone and says so in the log. A `submitRotate`
 whose outcome stays unknown is sent again on every tick until it lands or the
 contract moves past it. Once the cause
 is fixed, remove `<work-dir>/rotate-<P>/` and restart the daemon to prove
-period P again. `--owner-hop` takes the period at the boundary only after five
-such sends; once the contract refuses the hop (`disableOwnerRotation`),
-the daemon stops hopping and waits for the rotate. Take `--owner-hop` off when
-the owner rotation is disabled.
-`--flip-owner` opts in to the owner flip after the first accepted update. It is
-**off** by default: after it, L1 deposits outside checkpoint blocks have no
-anchor writer; L2s keep the owner path
-(`scripts/ursus/flip_deposit_to_light_client.md`). It needs
-`AN_USDC_BRIDGE`. Relayer keys must be the owner pubkey.
-Pin the Gloas slot with `set-gloas-fork-slot` before proving (`256` until it
+period P again.
+Pin the Gloas slot with `bridge-owner set-gloas-fork-slot` before proving (`256` until it
 is set). A later published date is the same call, including after the flip.
 `gloas-slot-user-cell --slot <n>` prints an `updateCode` user cell that
 carries the slot (`docs/eth-light-client.md` §4.5).
 
 Standalone crate (own `Cargo.lock`). Tests:
-`cd crates/eth-light-client-relayer && cargo test`.
+`cd crates/eth-light-client-relayer && cargo test --locked --features live-submit` includes the owner CLI tests.

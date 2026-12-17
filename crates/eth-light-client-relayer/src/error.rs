@@ -4,6 +4,15 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum RelayerError {
+    #[error("AN_KEYS_PATH is the {0}; use an unprivileged sender key")]
+    OwnerKey(String),
+
+    #[error("sender check failed: {0}")]
+    SenderCheck(String),
+
+    #[error("message expired before broadcast")]
+    ExpiredBeforeSend,
+
     #[error("beacon source error: {0}")]
     Beacon(String),
 
@@ -32,11 +41,29 @@ pub enum RelayerError {
 
 impl From<acki_nacki_interface::AckiNackiError> for RelayerError {
     fn from(e: acki_nacki_interface::AckiNackiError) -> Self {
-        Self::AckiNacki(e.to_string())
+        match e {
+            acki_nacki_interface::AckiNackiError::ExpiredBeforeSend => Self::ExpiredBeforeSend,
+            other => Self::AckiNacki(other.to_string()),
+        }
     }
 }
 
 impl RelayerError {
+    pub(crate) fn sender_check(self) -> Self {
+        match self {
+            Self::OwnerKey(_) => self,
+            other => Self::SenderCheck(other.to_string()),
+        }
+    }
+
+    /// Retrying starts with a fresh sender check and costs no paid attempt.
+    pub(crate) fn not_broadcast(&self) -> bool {
+        matches!(
+            self,
+            Self::OwnerKey(_) | Self::SenderCheck(_) | Self::ExpiredBeforeSend
+        )
+    }
+
     pub fn other(msg: impl Into<String>) -> Self {
         Self::Other(msg.into())
     }

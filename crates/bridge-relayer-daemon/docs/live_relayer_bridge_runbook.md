@@ -1,21 +1,19 @@
-# Live relayer runbook — shellnet → Sepolia (L2 anchoring)
+# Live relayer runbook — shellnet to Arbitrum Sepolia (L2 anchoring)
 
-> **`deploy_bridge_bundle.sh` is gone.** The bridge is deployed on Arbitrum Sepolia (421614)
-> only, against the AAVE market there, with `DeployShellnetE2EBridge`;
-> [`tests/e2e/local-net/prover-host/jobs/deploy.sh`](../../../tests/e2e/local-net/prover-host/jobs/deploy.sh)
-> is the worked example, fed by `compute_bridge_anchors`. The Sepolia steps below that name
-> the script describe bridges already deployed and no longer apply to a new one.
+New deployments use Arbitrum Sepolia (421614) and its Aave market.
+[The local-network deployment job](../../../tests/e2e/local-net/prover-host/jobs/deploy.sh)
+shows how to pass the anchors to `DeployShellnetE2EBridge`.
 
 How to deploy, run and recover `relayer daemon-live`, the AN→ETH relayer that
 proves Acki Nacki shellnet state and posts it to an `AckiNackiBridge` on
-Sepolia. Withdrawals (`withdrawByProof`, Circuit 4) are paid by `relayer
+Arbitrum Sepolia. Withdrawals (`withdrawByProof`, Circuit 4) are paid by `relayer
 daemon-withdraw-live`, a process of its own with its own key (compose service
 `withdraw-live`), and covered by the withdraw runbook. For a long-running
 server use the
 [Docker Compose kit](../../../docker/README.md); the commands below are
 the direct-CLI equivalent, for development and recovery.
 
-Run every command from `crates/bridge-prover-libraries/` in **bash**: the env
+Unless stated otherwise, run commands from `crates/bridge-prover-libraries/` in **bash**: the env
 files find each other through `BASH_SOURCE`, and under zsh
 `source L2_config/env` silently loads nothing.
 
@@ -82,8 +80,7 @@ cargo build --release --locked -p bridge-relayer-daemon --bin relayer
 ( cd ../bridge-evm-aggregator && cargo build --release --locked --bin aggregate-proof )
 ```
 
-`scripts/deploy_bridge_bundle.sh` builds and runs `compute_bridge_anchors`
-itself.
+Build `compute_bridge_anchors` with `cargo build --release --locked -p bridge-prover-lib --bin compute_bridge_anchors`.
 
 ### SRS
 
@@ -110,18 +107,17 @@ itself; K=21 and K=22 come from their own ceremony files.
   Fallback key (~3–5 min). Keep at least 20 GB free: a key write that runs
   out of space leaves a truncated `.pk` that breaks every later proof
   ([details](daemon_live_performance.md)).
-- Wallet: a dedicated Sepolia EOA (`cast wallet new`; never reuse a key that
-  holds real funds), funded from a faucet without a mainnet-balance gate —
-  https://sepolia-faucet.pk910.de/ (proof of work) or
-  https://cloud.google.com/application/web3/faucet/ethereum/sepolia.
+- Fund a dedicated relayer EOA with ETH on Arbitrum Sepolia. Keep the
+  deployer, bridge owner and withdrawal payer separate from it.
   Put its key into the untracked `crates/bridge-prover-libraries/.env` as
   `RELAYER_PRIVATE_KEY=0x…`: `shellnet.common` takes it from there, carries
   no key of its own, and warns when none is set. Never share the key: the
   relayer replaces whatever transaction waits at its account's next nonce,
   so two daemons on one key replace each other's transactions.
-- A deploy reserves ~0.6 ETH at the script's 2 gwei gas price (the actual
-  cost is lower); each `verifyBlock` or `applyBkSetUpdate` costs
-  ~0.001–0.003 ETH.
+- Check the deployer's gas estimate in a Forge simulation before broadcast.
+  The relayer checks `owner()` and `pendingOwner()` again before each send.
+  If either matches its signer, it exits. Correct the ownership or install
+  a dedicated signer before restarting.
 
 ### GraphQL
 
@@ -134,7 +130,7 @@ contract does not query it. [§3.2](#32-check-graphql) checks a server.
 
 ### Environment
 
-`L2_config/env` is written by the deploy script and sources `shellnet.common`
+Edit `L2_config/env` as in §3.3. It sources `shellnet.common`
 (RPC and GraphQL endpoints, paths, and the keys in `.env`). Every launch also needs:
 
 | Variable | Value | Why |
@@ -150,13 +146,11 @@ Ethereum endpoint may take before the next endpoint is tried).
 
 **Ethereum RPC.** `RPC_URL` is the primary endpoint and `RPC_FAILOVER_URLS`
 (comma-separated, also `--rpc-failover-urls`) the fallbacks, tried in order.
-`shellnet.common` builds both: Infura first, then Alchemy, the EF DevOps
-endpoint, publicnode and Tenderly's public gateway. The Infura and Alchemy
-URLs carry API keys, which come from the untracked
-`crates/bridge-prover-libraries/.env` (`INFURA_API_KEY=…`,
-`ALCHEMY_API_KEY=…`; `.gitignore` covers it). Never put a key into
-`shellnet.common`: it is tracked and `.gitleaks.toml` does not scan it. An
-endpoint whose key is not set is left out.
+The tracked `shellnet.common` points at an older deployment on Ethereum
+Sepolia. Override both settings **after** sourcing it in your local
+`L2_config/env`. Use Arbitrum Sepolia URLs only, and set `RPC_FAILOVER_URLS=`
+if there are no fallbacks. Keep provider credentials outside the checkout.
+Confirm that `cast chain-id --rpc-url "$RPC_URL"` prints `421614`.
 
 - At start the relayer asks every endpoint for its chain id. It refuses to
   start when two disagree or none answers; one that does not answer stays in
@@ -256,48 +250,63 @@ curl -s "$GQL" -H 'Content-Type: application/json' \
 
 ### 3.3 Deploy
 
-```bash
-set -a; source L2_config/env; set +a          # your key (.env) and endpoints
-CONFIRM_NEW_BRIDGE_DEPLOY=DEPLOY_NEW_CONTRACTS LEVEL=2 \
-PRIVATE_KEY="$RELAYER_PRIVATE_KEY" \
-WITHDRAW_ACC_FR=<AN bridge account field element> \
-PREDECESSOR_BRIDGE=<the Sepolia bridge whose treasury this one takes over, or the zero address> \
-BRIDGE_SEED_SEQNO="$S" \
-  ./scripts/deploy_bridge_bundle.sh 2>&1 | tee "logs/deploy_L2_$(date -u +%Y%m%dT%H%M%SZ).log"
-```
+Run these steps from the repository root on the owner's machine. Keep the
+deployment `PRIVATE_KEY` off the relayer host.
 
-- `PREDECESSOR_BRIDGE` has no default in this script. Name the Sepolia bridge
-  for the same `WITHDRAW_ACC_FR` whose treasury this one should take over with
-  `migrateTreasury`, or the zero address. It need not be paused and does not
+1. Compute the level-2 anchors at the boundary `S` from §3.1. Use the same
+   GraphQL endpoint as the daemon.
+
+   ```bash
+   (cd crates/bridge-prover-libraries &&
+     cargo run --release --locked -p bridge-prover-lib --bin compute_bridge_anchors -- \
+       --endpoint "$GQL" --level 2 --seed-seqno "$S")
+   ```
+
+   Review and export the printed `GENESIS_BK_SET_COMMITMENT`,
+   `GENESIS_PREV_MAX_LEVEL_LAYER_HASH`, `GENESIS_LAST_BK_SET_UPDATE_SEQNO`,
+   `BUNDLE_STRIDE` and `GENESIS_SEED_SEQNO`. Check that the seed equals `S`.
+
+2. Set the [deployment inputs](../../../docs/aave-yield.md#deploy-inputs-that-cannot-be-changed-later)
+   and an Arbitrum Sepolia `RPC_URL` (chain ID 421614). Verify `WITHDRAW_ACC_FR` against the AN bridge.
+   It is fixed for the life of the EVM bridge. To check a previous deployment,
+   use `cast call <old bridge> 'bridgeWithdrawalAccFr()(uint256)'`.
+
+   ```bash
+   export GENESIS_LAST_SEEN_BLOCK_SEQNO="$GENESIS_SEED_SEQNO"
+   (cd contracts/ethereum &&
+     forge script script/DeployShellnetE2EBridge.s.sol:DeployShellnetE2EBridge \
+       --rpc-url "$RPC_URL" --broadcast --slow)
+   ```
+
+   Each broadcast deploys new contracts. After a timeout or partial broadcast,
+   inspect `contracts/ethereum/broadcast/DeployShellnetE2EBridge.s.sol/421614/run-latest.json`
+   and the deployer's latest and pending nonces before retrying.
+   If a separate deployer signed, complete `transferOwnership` and
+   `acceptOwnership` immediately. Verify that neither `owner()` nor
+   `pendingOwner()` is the funded `daemon-live` EOA.
+
+3. With the relayer stopped, archive the previous `L2_config/state/*.json`
+   outside its state directory. On the relayer host edit the local
+   `crates/bridge-prover-libraries/L2_config/env` after the `source` line.
+   Set `RPC_URL` and `RPC_FAILOVER_URLS` for chain 421614, `BRIDGE_ADDRESS` to
+   the new `AckiNackiBridge` address, `BRIDGE_BOOTSTRAP_SEQNO` to the numeric
+   value of `S`, `BRIDGE_ANCHOR_LEVEL=2` and `GENESIS_LAST_BK_SET_UPDATE_SEQNO`
+   to the value from step 1. Keep these deployment settings local.
+
+- `DeployShellnetE2EBridge` defaults `PREDECESSOR_BRIDGE` to the zero address.
+  To use `migrateTreasury`, name the previous bridge on the same chain
+  with the same `WITHDRAW_ACC_FR`. It need not be paused and does not
   protect against replay: each withdrawal proof names the one EVM bridge that
-  may pay it, the one `eccBridge.getEvmBridge(11155111)` returned when it
+  may pay it, the one `eccBridge.getEvmBridge(421614)` returned when it
   was burnt. The cutover is in `docs/aave-yield.md`, "Replacing a bridge on
   the same chain".
 - Once the bridge is deployed, the owner of `eccBridge` on Acki Nacki
-  calls `setTrustedL1Bridge(11155111, <new bridge>, true)` and
-  `setEvmBridge(11155111, <new bridge>)`. Until `getEvmBridge(11155111)`
+  calls `setTrustedL1Bridge(421614, <new bridge>, true)` and
+  `setEvmBridge(421614, <new bridge>)`. Until `getEvmBridge(421614)`
   returns the new address, `ackinacki-bridge withdraw --bridge-address <new
   bridge>` stops before the burn, and the relayer has nothing to pay: every
   burn names the bridge `getEvmBridge` returned at the time. When a bridge
-  already serves 11155111, follow the cutover above instead.
-
-- `BRIDGE_SEED_SEQNO` pins the seed to S; without it the script picks the
-  newest boundary at deploy time.
-- `WITHDRAW_ACC_FR` is fixed for the life of the bridge. Reuse the previous
-  bridge's value: `cast call <old bridge> 'bridgeWithdrawalAccFr()(uint256)'`.
-  A dummy value only suits a `verifyBlock`-only smoke test.
-- The script runs `compute_bridge_anchors`, which derives the constructor
-  arguments: `GENESIS_BK_SET_COMMITMENT` (the Poseidon commitment of the BK
-  set at S, built from GraphQL and checked against block S),
-  `GENESIS_LAST_BK_SET_UPDATE_SEQNO` (the last
-  rotation at or below S — the contract's rotation counter starts there),
-  `GENESIS_PREV_MAX_LEVEL_LAYER_HASH` (block S's layer-2 hash) and the seed.
-  It then deploys the bundle with forge (14 transactions), rewrites
-  `L2_config/env` (new `BRIDGE_ADDRESS`, `BRIDGE_BOOTSTRAP_SEQNO=S`) and archives `L2_config/state/*.json`.
-- **Not idempotent**: every run deploys new contracts. After a timeout or a
-  partial broadcast, inspect
-  `contracts/ethereum/broadcast/DeployShellnetE2EBridge.s.sol/11155111/run-latest.json`
-  and the account's `latest`/`pending` nonces before retrying.
+  already serves 421614, follow the cutover above instead.
 
 ### 3.4 Check the new contract
 
@@ -312,8 +321,8 @@ c 'expectedPrevAnchor(uint8)(uint256)' 2        # = GENESIS_PREV_MAX_LEVEL_LAYER
 c 'bundleStride()(uint64)'                      # = 16384
 ```
 
-The `GENESIS_*` values are printed at the top of the deploy log. Any mismatch:
-do not start the daemon.
+Compare with the `GENESIS_*` values from `compute_bridge_anchors` in §3.3.
+Start the daemon only if every value matches.
 
 ### 3.5 Start the daemon
 
@@ -323,10 +332,8 @@ set -a; source "$BRIDGE_CONFIG_DIR/env"; set +a
 export BRIDGE_STATE_DIR="$BRIDGE_CONFIG_DIR/state" \
        BRIDGE_PK_CACHE_DIR=./params/pk_cache \
        BRIDGE_DUMP_SUBMISSIONS_DIR=./submissions
-# run the environment check from §2, then make sure nothing from an
-# earlier bridge is left behind (the deploy script already archived state/*.json):
-[ -e "$BRIDGE_STATE_DIR/relayer-state.json" ] && \
-  mv "$BRIDGE_STATE_DIR/relayer-state.json" "$BRIDGE_STATE_DIR/relayer-state.pre_$(date +%s).json"
+# Run the environment check from §2. For a fresh deployment, first
+# archive the previous bridge's state outside this directory as in §3.3.
 mkdir -p "$BRIDGE_STATE_DIR" work logs submissions
 # the cursor (relayer-state.json) lives in $BRIDGE_STATE_DIR beside the prover state;
 # --work-dir holds the proof scratch files, --log-dir the daily log and prover transcripts
@@ -349,9 +356,9 @@ INFO bridge_prover_lib::live_driver: live_driver: bootstrap seed applied — seq
 - `C` is `GENESIS_LAST_BK_SET_UPDATE_SEQNO`, and `prover_state` must be
   `./L2_config/state`.
 - `K` is the commitment `GENESIS_BK_SET_COMMITMENT` names, but printed as
-  its 32 bytes in little-endian order without `0x`, while the deploy log
+  its 32 bytes in little-endian order without `0x`, while `compute_bridge_anchors`
   prints `GENESIS_BK_SET_COMMITMENT` big-endian with `0x`: the two strings
-  differ. To compare, reverse the bytes of the deploy log's value:
+  differ. To compare, reverse the bytes of the value from §3.3:
   `echo "${GENESIS_BK_SET_COMMITMENT#0x}" | fold -w2 | tac | tr -d '\n'`.
 - A contract deployed with another BK set stops here, with exit status 1:
   `the BK set built from GraphQL at height … has commitment …, but the
@@ -600,7 +607,7 @@ on `BRIDGE_ADDRESS`.
 crates/bridge-prover-libraries/
 ├── shellnet.common              shared development env (RPC, GraphQL, paths; keys from .env)
 ├── L2_config/
-│   ├── env                      written by the deploy script
+│   ├── env                      local deployment settings from §3.3
 │   └── state/                   BRIDGE_STATE_DIR: the one state directory
 │       ├── relayer-state.json   relayer cursors, attempt counters, last on-chain snapshot
 │       ├── prover_state.json    prover snapshot — the resume point

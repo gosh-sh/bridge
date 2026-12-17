@@ -378,6 +378,15 @@ impl<C: IAckiNacki> AnInterfaceSubmitter<C> {
 
         let sent = match self.client.call_contract(call).await {
             Ok(hash) => hash,
+            // Neither a local expiry nor a missing confirmation is evidence
+            // of a refusal. Leave the retry budget intact and check the voucher.
+            Err(
+                e @ (AckiNackiError::ExpiredBeforeSend | AckiNackiError::TransactionNotFound(_)),
+            ) => {
+                return Ok(SubmitOutcome::Pending {
+                    reason: e.to_string(),
+                });
+            },
             Err(e) => return Ok(classify_call_error(&e.to_string())),
         };
         let receipt = self
@@ -1297,6 +1306,28 @@ mod tests {
         ) -> acki_nacki_interface::Result<String> {
             self.encoded.lock().unwrap().push(call.clone());
             Ok("A".repeat(call.params.to_string().len()))
+        }
+    }
+
+    #[tokio::test]
+    async fn expiry_and_unknown_confirmation_leave_the_deposit_pending() {
+        for error in [
+            AckiNackiError::ExpiredBeforeSend,
+            AckiNackiError::TransactionNotFound("confirmation timeout (outcome unknown)".into()),
+        ] {
+            let reason = error.to_string();
+            let client = Arc::new(acki_nacki_interface::MockAckiNacki::new());
+            client.fail_next_call(error);
+            let dapp = "1a".repeat(32);
+            let sub = AnInterfaceSubmitter::new(client, AnSubmitConfig {
+                from: format!("{dapp}::{}", "ff".repeat(32)),
+                token_bridge: format!("{dapp}::{dapp}"),
+                confirm_timeout_secs: 1,
+            });
+            let outcome = sub.submit_witness(&witness(&event(5))).await.unwrap();
+            assert!(
+                matches!(outcome, SubmitOutcome::Pending { reason: actual } if actual == reason)
+            );
         }
     }
 

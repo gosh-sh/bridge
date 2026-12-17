@@ -184,6 +184,13 @@ Public method failures are surfaced as [`DriverError`](bridge-prover-lib/src/liv
 
 ## KZG SRS provisioning (Hermez PPoT)
 
+The two `keys::common::tests::load_srs_downsizes_*` tests require a genuine
+`kzg_bn254_17.srs` fixture. Set `BRIDGE_TEST_SRS_DIR` to an external directory
+containing that file when running the full suite. An explicitly configured
+directory is required to contain the fixture; the tests do not fall back to
+another directory when it is missing. This setting affects test fixture
+lookup only; production SRS loading and ceremony validation are unchanged.
+
 The four circuits use the community-audited **Hermez Perpetual Powers of Tau** ceremony as their KZG trust root. The runtime SRS loader in `bridge_prover_lib::keys::common::assert_hermez_ceremony` rejects anything whose `s_g2` head is not `928fafb3d0cc…` — that includes the legacy Acki Nacki chain-ceremony blobs (`c6028acf…`) and any synthetic `gen_srs` trapdoor. Before your first run on a fresh checkout, materialize the four SRS files under `params/` with the in-tree provisioning binary:
 
 ```bash

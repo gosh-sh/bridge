@@ -192,28 +192,22 @@ async fn main() -> anyhow::Result<()> {
     // as `storedLastBkUpdateSeq`. Starts from the persisted v4 field so a
     // restart resumes from the last verified bk-update without re-applying.
     let mut last_seen_bk_update_seqno: u32 = state.stored_last_bk_set_update_seq_no as u32;
-    // Two-slot BK-set mirror.
+    // Mirror of the contract's retired BK sets.
     //
-    // Sergey's `AckiNackiBridge.sol` carries `storedBkSetCommitment` +
-    // `storedPrevBkSetCommitment` and picks between them via
-    // `_expectedBkSetFor(seqNo)`: OLD when `seqNo <= storedLastBkSetUpdateSeqNo`,
-    // NEW otherwise. The mirror below lets the daemon apply the same
-    // selector when checking `bundle.bk_set_poseidon_hash` — otherwise a
-    // bundle for an OLD-signed block ≤ N verifying with the NEW
-    // commitment would be silently accepted by the daemon even though
-    // the contract would refuse it.
+    // `AckiNackiBridge.sol` keeps every set a rotation replaced, with the
+    // rotation block, and `_expectedBkSetFor(seqNo)` picks the set that
+    // signed `seqNo`. The mirror below lets the daemon apply the same rule
+    // when checking `bundle.bk_set_poseidon_hash` — otherwise a bundle for a
+    // block below a rotation verifying with the wrong commitment would be
+    // silently accepted by the daemon even though the contract would refuse
+    // it.
     //
-    // Not persisted in `BridgeState` on purpose: the parallel work on
-    // `feature/extra-public-inputs-layer-id-and-event-id` mutates that
-    // struct; keeping the mirror local avoids a schema collision. Cost
-    // of resetting to zero on restart: any bundle for a block seqno ≤
-    // last_seen_bk_update_seqno arriving before the next rotation
-    // regressively verifies against a `[0u8; 32]` sentinel and fails.
-    // Under the honest-AN threat model that only happens during the
-    // stride window right after a bk-update apply; a restart mid-window
-    // must resync via a fresh bk-update replay before the OLD-set
-    // window ends.
-    let mut stored_prev_bk_set_commitment: [u8; 32] = [0u8; 32];
+    // Not persisted in `BridgeState`, to keep its schema. After a restart the
+    // mirror knows only the rotations applied since: a bundle for a block at
+    // or below `retired_known_from` is refused, as the contract's set for it
+    // is unknown here (`expected_bk_set_for`).
+    let mut retired_bk_sets: Vec<([u8; 32], u64)> = Vec::new();
+    let retired_known_from = state.stored_last_bk_set_update_seq_no;
     // Event-proof seqno tracker. Independent from `last_seen_seqno` because
     // `bridge-event-prove` writes `proof_event_NNNNNN.json` with its own
     // counter (typically 0..N per orchestrator run). Not persisted across
@@ -299,7 +293,7 @@ async fn main() -> anyhow::Result<()> {
                 &key_manager,
                 &mut state,
                 &mut last_seen_bk_update_seqno,
-                &mut stored_prev_bk_set_commitment,
+                &mut retired_bk_sets,
                 &state_file,
             );
             continue;
@@ -377,17 +371,15 @@ async fn main() -> anyhow::Result<()> {
                 }
             };
 
-            // V3 (two-slot selector): bind `bk_set_hash_fr` to the commitment
-            // the on-chain contract would pick for this block's seq_no. The
-            // Solidity `_expectedBkSetFor(seqNo)` returns:
-            //   - `storedPrevBkSetCommitment` when seqNo ≤ storedLastBkSetUpdateSeqNo (OLD window)
-            //   - `storedBkSetCommitment` otherwise (NEW window)
-            // Without this check, a bundle for an OLD-signed key block ≤ N
-            // arriving after the daemon rotates the primary slot would be
-            // silently accepted here (Circuit 1 verifies against whatever Fr
-            // the caller supplies as public input), even though the contract
-            // would refuse it. The mirror at `stored_prev_bk_set_commitment`
-            // above is populated by `process_bk_update_bundle` via V2.
+            // Bind `bk_set_hash_fr` to the commitment the on-chain contract
+            // would pick for this block's seq_no (`_expectedBkSetFor`): the
+            // retired set whose rotation block is the first at or above it,
+            // or the current set above the newest rotation. Without this
+            // check, a bundle for a block below a rotation arriving after the
+            // daemon rotated would be silently accepted here (Circuit 1
+            // verifies against whatever Fr the caller supplies as public
+            // input), even though the contract would refuse it. The mirror
+            // `retired_bk_sets` above is filled by `process_bk_update_bundle`.
             //
             // Decoding the request hex to `[u8; 32]` matches how
             // `process_bk_update_bundle` compares `l2 vs stored_bk_set_commitment`
@@ -410,10 +402,23 @@ async fn main() -> anyhow::Result<()> {
                     continue;
                 }
             };
-            let expected_bk_set = if (next_seqno as u64) <= state.stored_last_bk_set_update_seq_no {
-                stored_prev_bk_set_commitment
-            } else {
-                state.stored_bk_set_commitment
+            let Some(expected_bk_set) = expected_bk_set_for(
+                &retired_bk_sets,
+                state.stored_bk_set_commitment,
+                retired_known_from,
+                next_seqno as u64,
+            ) else {
+                let msg = format!(
+                    "the BK set that signed block {next_seqno} was replaced at or before rotation \
+                     {retired_known_from}, before this daemon started; it keeps no copy of it"
+                );
+                error!("block {}: {}", next_seqno, msg);
+                write_failure(next_seqno, &msg);
+                stats.total_proofs += 1;
+                stats.both_failed += 1;
+                stats.failures.push((next_seqno, msg));
+                last_seen_seqno = next_seqno;
+                continue;
             };
             if bk_set_hash_bytes != expected_bk_set {
                 let msg = format!(
@@ -773,6 +778,24 @@ fn write_bk_update_failure(seq_no: u32, error: &str) {
     }
 }
 
+/// The commitment `AckiNackiBridge` requires for `seq_no`, from the sets this
+/// daemon saw retired since it started. `None` for a block at or below
+/// `known_from`, the newest rotation applied before the start: the set that
+/// signed it was replaced then, and the daemon keeps no copy.
+fn expected_bk_set_for(
+    retired: &[([u8; 32], u64)],
+    current: [u8; 32],
+    known_from: u64,
+    seq_no: u64,
+) -> Option<[u8; 32]> {
+    if known_from != 0 && seq_no <= known_from {
+        return None;
+    }
+    Some(bridge_prover_lib::bk_set_history::expected_bk_set(
+        retired, current, seq_no,
+    ))
+}
+
 /// Verify and (on success) apply one bk-update bundle. Mirrors the future
 /// Solidity entry point shape — three checks, all-or-nothing apply, state
 /// touches only the commitment + the bk-update cursor.
@@ -781,7 +804,7 @@ fn process_bk_update_bundle(
     key_manager: &KeyManager,
     state: &mut BridgeState,
     last_seen_bk_update_seqno: &mut u32,
-    stored_prev_bk_set_commitment: &mut [u8; 32],
+    retired_bk_sets: &mut Vec<([u8; 32], u64)>,
     state_file: &str,
 ) {
     info!("found bk-update bundle for seq_no={}", seq_no);
@@ -913,12 +936,10 @@ fn process_bk_update_bundle(
 
     let verify_ok = attestation_verified && merkle_verified && monotonicity_ok;
     if verify_ok {
-        // V2 (two-slot mirror): snapshot the OLD commitment BEFORE
-        // rotating. Matches `AckiNackiBridge.applyBkSetUpdate` which does
-        // `storedPrevBkSetCommitment = storedBkSetCommitment` immediately
-        // before overwriting the primary slot. The selector at bundle-verify
-        // time (V3) reads back from this snapshot for blocks whose seq_no
-        // is ≤ the just-applied rotation seq_no.
+        // Snapshot the outgoing commitment BEFORE rotating. Matches
+        // `AckiNackiBridge.applyBkSetUpdate`, which retires the current set
+        // with the rotation block before overwriting it. The selector at
+        // bundle-verify time reads it back for the blocks it signed.
         let prev_snapshot = state.stored_bk_set_commitment;
         if let Err(e) = state.apply_bk_set_update(l2, l3, req.block_seq_no as u64) {
             // apply_bk_set_update re-checks the preconditions; if it
@@ -940,15 +961,15 @@ fn process_bk_update_bundle(
         // Rotation succeeded — publish the snapshot to the local mirror.
         // Done AFTER `apply_bk_set_update` succeeds so a rejected apply
         // (racing precondition failure) leaves the mirror untouched.
-        *stored_prev_bk_set_commitment = prev_snapshot;
+        retired_bk_sets.push((prev_snapshot, req.block_seq_no as u64));
         if let Err(e) = state.save(state_file) {
             error!("bk-update {}: state save failed: {}", seq_no, e);
         } else {
             info!(
-                "bk-update {}: APPLIED — stored_bk_set_commitment now {}, stored_prev_bk_set_commitment now {}, stored_last_bk_set_update_seq_no={}",
+                "bk-update {}: APPLIED — stored_bk_set_commitment now {}, retired {}, stored_last_bk_set_update_seq_no={}",
                 seq_no,
                 hex::encode(state.stored_bk_set_commitment),
-                hex::encode(*stored_prev_bk_set_commitment),
+                hex::encode(prev_snapshot),
                 state.stored_last_bk_set_update_seq_no,
             );
         }

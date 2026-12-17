@@ -112,6 +112,14 @@ pub trait AnSubmitter: Send + Sync {
     fn account_watches(&self) -> Vec<&AccountWatch> {
         Vec::new()
     }
+
+    /// Run the sender check, which reads every account the submitter needs,
+    /// and if it passes forget every failed read on record: after a round
+    /// that leaves one there, since the rounds may not read that account
+    /// again.
+    async fn recheck_accounts(&self) -> Result<(), RelayerError> {
+        Ok(())
+    }
 }
 
 /// Step PI word (32-byte little-endian BN254 scalar) → `uint256` argument
@@ -861,6 +869,79 @@ mod set_committee_tests {
         );
     }
 
+    /// A daemon over `submitter` with nothing to prove or send, whose state
+    /// file is in `dir`.
+    fn idle_relayer(
+        submitter: std::sync::Arc<AnInterfaceSubmitter<MockAckiNacki>>,
+        dir: &std::path::Path,
+    ) -> crate::Relayer<
+        crate::InMemoryBeaconSource,
+        crate::MockProofGenerator,
+        AnInterfaceSubmitter<MockAckiNacki>,
+    > {
+        let mut cfg = crate::RelayerConfig::new(dir.join("state.json"));
+        cfg.enable_rotate = false;
+        crate::Relayer::new(
+            cfg,
+            std::sync::Arc::new(crate::InMemoryBeaconSource::new(vec![])),
+            std::sync::Arc::new(crate::MockProofGenerator::new()),
+            submitter,
+        )
+        .unwrap()
+    }
+
+    /// A light client the bridge registers was missing at one check and is
+    /// there now. Nothing reads it again before the next send, so the round
+    /// after the failure checks once more and forgets the failure: no alarm,
+    /// and no stop when a send an hour later meets a single miss. While it
+    /// stays missing after that, the rounds' checks find it so, and the
+    /// daemon stops.
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_daemon_rechecks_an_account_it_failed_to_read() {
+        use std::sync::Arc;
+
+        use acki_nacki_interface::account_watch::{self, ABSENT_AT_LEAST, ABSENT_FOR_BLOCKS};
+
+        let (submitter, _, other) = checked_submitter();
+        let client = submitter.client.clone();
+        let submitter = Arc::new(submitter);
+        let dir = tempfile::tempdir().unwrap();
+        let mut relayer = idle_relayer(submitter.clone(), dir.path());
+        client.set_account_error(&other, missing_at(100));
+        assert!(submitter.re_push_anchor([0; 32]).await.is_err());
+        client.set_account_error(&other, None);
+        let _ = relayer.work().await;
+        assert_eq!(
+            account_watch::unreadable_since(submitter.account_watches()),
+            None
+        );
+        tokio::time::advance(ABSENT_AT_LEAST * 12).await;
+        let mut height = 100 + 10 * ABSENT_FOR_BLOCKS;
+        client.set_account_error(&other, missing_at(height));
+        assert!(submitter.re_push_anchor([0; 32]).await.is_err());
+        assert!(
+            !relayer.work().await.is_err_and(|e| e.stops_daemon()),
+            "a miss an hour old was kept"
+        );
+        let stopped = loop {
+            height += ABSENT_FOR_BLOCKS / 2;
+            tokio::time::advance(ABSENT_AT_LEAST / 2).await;
+            client.set_account_error(&other, missing_at(height));
+            match relayer.work().await {
+                Err(e) if e.stops_daemon() => break e,
+                _ => assert!(
+                    height < 100 + 14 * ABSENT_FOR_BLOCKS,
+                    "never taken for gone"
+                ),
+            }
+        };
+        assert!(
+            matches!(&stopped, RelayerError::AccountGone(why) if why.contains(&other)),
+            "{stopped}"
+        );
+        assert_eq!(client.transaction_count(), 0);
+    }
+
     /// The daemon stops on its own light client missing from its thread's
     /// finalized state once the thread has moved on without it for a while,
     /// though every round fails on the light client's getters before any
@@ -874,17 +955,8 @@ mod set_committee_tests {
         let (submitter, _, _) = checked_submitter();
         let own = submitter.config.light_client.clone();
         let client = submitter.client.clone();
-        let submitter = Arc::new(submitter);
         let dir = tempfile::tempdir().unwrap();
-        let mut cfg = crate::RelayerConfig::new(dir.path().join("state.json"));
-        cfg.enable_rotate = false;
-        let mut relayer = crate::Relayer::new(
-            cfg,
-            Arc::new(crate::InMemoryBeaconSource::new(vec![])),
-            Arc::new(crate::MockProofGenerator::new()),
-            submitter,
-        )
-        .unwrap();
+        let mut relayer = idle_relayer(Arc::new(submitter), dir.path());
         let mut height = 100;
         for _ in 0..3 {
             client.set_account_error(&own, missing_at(height));
@@ -1596,6 +1668,14 @@ impl<C: IAckiNacki> AnSubmitter for AnInterfaceSubmitter<C> {
             .into_iter()
             .flatten()
             .collect()
+    }
+
+    async fn recheck_accounts(&self) -> Result<(), RelayerError> {
+        self.check_sender().await?;
+        for watch in self.account_watches() {
+            watch.clear();
+        }
+        Ok(())
     }
 }
 

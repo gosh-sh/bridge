@@ -56,7 +56,7 @@ use alloy::{
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 #[cfg(feature = "live-submit")]
 use tvm_client::crypto::KeyPair;
 
@@ -491,6 +491,12 @@ pub trait AnchorTarget: Send + Sync {
     fn account_watches(&self) -> Vec<&acki_nacki_interface::account_watch::AccountWatch> {
         Vec::new()
     }
+    /// Run the sender check, which reads every account a send needs, and if
+    /// it passes forget every failed read on record: after a round that
+    /// leaves one there, since the rounds may not read that account again.
+    async fn recheck_accounts(&self) -> Result<(), RelayerError> {
+        Ok(())
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -568,6 +574,13 @@ pub async fn tick<V: ArbitrumView + ?Sized, T: AnchorTarget + ?Sized>(
     prom::record_tick(&report, ended.is_ok(), state);
     // Whatever the round did with a failed read, an account Acki Nacki has
     // stayed without while its thread moved on stops the relayer.
+    if acki_nacki_interface::account_watch::unreadable_since(an.account_watches()).is_some() {
+        match an.recheck_accounts().await {
+            Err(e) if e.stops_daemon() => return Err(e),
+            Err(e) => debug!(error = %e, "an account the relayer needs is still unreadable"),
+            Ok(()) => {},
+        }
+    }
     let watches = an.account_watches();
     prom::set_account_unreadable_since(acki_nacki_interface::account_watch::unreadable_since(
         watches.iter().copied(),
@@ -1774,6 +1787,14 @@ impl<C: IAckiNacki> AnchorTarget for TvmAnchorTarget<C> {
         .collect()
     }
 
+    async fn recheck_accounts(&self) -> Result<(), RelayerError> {
+        self.signing_target().await?;
+        for watch in self.account_watches() {
+            watch.clear();
+        }
+        Ok(())
+    }
+
     async fn is_accepted(&self, chain_id: u64, block_hash: B256) -> Result<bool, RelayerError> {
         let out = self
             .bridge
@@ -2361,6 +2382,67 @@ mod tests {
             );
             assert_eq!(client.transaction_count(), 0);
         }
+    }
+
+    /// A light client the bridge registers could not be read at start and can
+    /// now. No deposit waits, so no round reads it: the round after the
+    /// failure checks once more and forgets it. While it stays missing, those
+    /// checks find it so, and a round stops the relayer.
+    #[cfg(feature = "live-submit")]
+    #[tokio::test(start_paused = true)]
+    async fn idle_anchor_rounds_recheck_an_account_they_failed_to_read() {
+        use acki_nacki_interface::{
+            account_watch::{self, ABSENT_AT_LEAST, ABSENT_FOR_BLOCKS},
+            MockAccountError, MockAckiNacki,
+        };
+        let lc = format!("{}::{}", "1a".repeat(32), "22".repeat(32));
+        let idle = || {
+            let chain = one_deposit();
+            chain.lock().unwrap().deposits.clear();
+            chain
+        };
+        let client = MockAckiNacki::new();
+        client.set_account_error(&lc, Some(MockAccountError::Unavailable));
+        let (target, _) = mock_anchor_target(&client).await;
+        client.set_account_error(&lc, None);
+        let chain = idle();
+        let mut state = AnchorState::default();
+        tick(ARB, &chain, &target, &mut state, &cfg())
+            .await
+            .unwrap();
+        assert_eq!(
+            account_watch::unreadable_since(target.account_watches()),
+            None
+        );
+
+        let client = MockAckiNacki::new();
+        let missing = |height| {
+            Some(MockAccountError::NotFound {
+                thread_id: "00ab".into(),
+                height,
+            })
+        };
+        client.set_account_error(&lc, missing(100));
+        let (target, _) = mock_anchor_target(&client).await;
+        let chain = idle();
+        let mut state = AnchorState::default();
+        let mut height = 100;
+        let stopped = loop {
+            match tick(ARB, &chain, &target, &mut state, &cfg()).await {
+                Err(e) if e.stops_daemon() => break e,
+                result => {
+                    result.unwrap();
+                },
+            }
+            assert!(height < 100 + 4 * ABSENT_FOR_BLOCKS, "never taken for gone");
+            height += ABSENT_FOR_BLOCKS / 2;
+            tokio::time::advance(ABSENT_AT_LEAST / 2).await;
+            client.set_account_error(&lc, missing(height));
+        };
+        assert!(
+            matches!(&stopped, RelayerError::AccountGone(why) if why.contains(&lc)),
+            "{stopped}"
+        );
     }
 
     /// `arbitrum-anchors` does not stop at start on a bridge missing from its

@@ -11,7 +11,7 @@ use std::{
 };
 
 use acki_nacki_interface::account_watch;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::{
     error::RelayerError,
@@ -395,6 +395,13 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
     pub async fn work(&mut self) -> Result<TickOutcome, RelayerError> {
         let outcome = self.round().await;
         self.publish_gauges();
+        if account_watch::unreadable_since(self.submitter.account_watches()).is_some() {
+            match self.submitter.recheck_accounts().await {
+                Err(e) if e.stops_daemon() => return Err(e),
+                Err(e) => debug!(error = %e, "an account the relayer needs is still unreadable"),
+                Ok(()) => {},
+            }
+        }
         let watches = self.submitter.account_watches();
         prom::set_account_unreadable_since(account_watch::unreadable_since(
             watches.iter().copied(),

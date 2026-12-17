@@ -46,6 +46,9 @@ pub trait BkSetHistory {
     /// Height of the newest rotation at or below `height`, `None` when there
     /// is none.
     async fn last_update_at_or_below(&self, height: u64) -> anyhow::Result<Option<u64>>;
+    /// Height of the oldest rotation at or above `height`, `None` when the
+    /// server knows none.
+    async fn first_update_at_or_above(&self, height: u64) -> anyhow::Result<Option<u64>>;
 }
 
 impl BkSetHistory for GqlClient {
@@ -103,6 +106,24 @@ impl BkSetHistory for GqlClient {
     async fn last_update_at_or_below(&self, height: u64) -> anyhow::Result<Option<u64>> {
         self.query_last_bk_set_update_at_or_below(DEFAULT_THREAD_ID_HEX, height)
             .await
+    }
+
+    async fn first_update_at_or_above(&self, height: u64) -> anyhow::Result<Option<u64>> {
+        // Oldest first: one row is the answer.
+        let (page, _) = self
+            .query_bk_set_updates_range(DEFAULT_THREAD_ID_HEX, Some(height), None, 1, None)
+            .await?;
+        let Some(row) = page.first() else {
+            return Ok(None);
+        };
+        match row.height {
+            Some(h) if h >= height => Ok(Some(h)),
+            other => Err(anyhow::Error::new(MalformedResponseError {
+                what: format!(
+                    "bkSetUpdates from height {height} returned a row at height {other:?}"
+                ),
+            })),
+        }
     }
 }
 
@@ -341,7 +362,7 @@ pub fn seed_target(seed: u64) -> BkTarget {
 pub fn bk_target(last_seen: u64, last_bk_update: u64, stride: u64) -> BkTarget {
     let held = last_bk_update != 0
         && stride != 0
-        && (last_seen / stride + 1).saturating_mul(stride) <= last_bk_update;
+        && crate::next_bundle_boundary(last_seen, stride) <= last_bk_update;
     if held {
         BkTarget {
             height: last_bk_update - 1,
@@ -361,6 +382,14 @@ pub fn bk_target(last_seen: u64, last_bk_update: u64, stride: u64) -> BkTarget {
             check: FinalCheck::L3Of(last_bk_update),
         }
     }
+}
+
+/// The set that signs `seq_no`, by the rule of `AckiNackiBridge`: `retired`
+/// holds the replaced sets in order, each with its rotation block, the last
+/// block it signed. Above the last rotation the `current` set signs.
+pub fn expected_bk_set<T: Copy>(retired: &[(T, u64)], current: T, seq_no: u64) -> T {
+    let i = retired.partition_point(|(_, last)| *last < seq_no);
+    retired.get(i).map_or(current, |(set, _)| *set)
 }
 
 /// The set at a bridge seed together with the newest rotation at or below it.

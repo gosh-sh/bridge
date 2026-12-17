@@ -183,6 +183,10 @@ pub struct EthBridgeContractState {
     /// on-chain rotation. Startup uses it to recognise the hold window
     /// (local still on the outgoing set, chain already on the new one).
     pub prev_bk_set_commitment: [u8; 32],
+    /// LE mirror of `expectedBkSetCommitment(B)` for the next bundle boundary
+    /// `B` above `last_seen_block_seq_no`: the set that signs the next
+    /// bundle. `None` when the state was read without the bundle stride.
+    pub next_bundle_bk_set_commitment: Option<[u8; 32]>,
     /// LE mirror of the contract's `immutable storedPrevMaxLevelLayerHash`
     /// (constructor-set from `genesisPrevMaxLevelLayerHash`, never mutated).
     /// Used by `startup_decide` as a bridge-identity check. Not read by

@@ -791,7 +791,7 @@ impl LiveProverDriver {
         // Rotation-hold guard.
         //
         // On-chain `applyBkSetUpdate(N)` may land before `verifyBlock`
-        // covers N (that's what `storedPrevBkSetCommitment` buys). But
+        // covers N (the contract keeps every replaced set). But
         // this driver still holds ONE pubkey table at a time
         // (`prover_bk_set`). Circuit 1 witness gen for the next key
         // block requires whichever set signed that block:
@@ -1318,8 +1318,8 @@ fn ack_delta(
     // Structural guard on the two-slot BK-set model.
     //
     // The rotation on-chain (`applyBkSetUpdate(N)`) may land BEFORE
-    // `verifyBlock` has caught up to N — that's the whole point of
-    // `storedPrevBkSetCommitment`. But the prover-side
+    // `verifyBlock` has caught up to N — the contract keeps every replaced
+    // set for that. But the prover-side
     // rotation (this call) must NOT land while any OLD-signed key
     // block ≤ N still needs bundling: rotating `prover_bk_set` +
     // `bk_set_commitment_fr` to NEW discards the OLD pubkey table

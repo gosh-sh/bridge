@@ -190,6 +190,10 @@ containing that file when running the full suite. An explicitly configured
 directory is required to contain the fixture; the tests do not fall back to
 another directory when it is missing. This setting affects test fixture
 lookup only; production SRS loading and ceremony validation are unchanged.
+The Circuit 2 keygen integration test uses the same directory for ceremony
+inputs and generated key caches. Provision a Hermez SRS of degree at least
+20 (a degree-21 parent is sufficient) in addition to the degree-17 fixture;
+the production loader derives the required smaller degrees.
 
 The four circuits use the community-audited **Hermez Perpetual Powers of Tau** ceremony as their KZG trust root. The runtime SRS loader in `bridge_prover_lib::keys::common::assert_hermez_ceremony` rejects anything whose `s_g2` head is not `928fafb3d0cc…` — that includes the legacy Acki Nacki chain-ceremony blobs (`c6028acf…`) and any synthetic `gen_srs` trapdoor. Before your first run on a fresh checkout, materialize the four SRS files under `params/` with the in-tree provisioning binary:
 

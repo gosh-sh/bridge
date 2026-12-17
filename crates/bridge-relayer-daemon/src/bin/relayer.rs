@@ -2155,11 +2155,7 @@ async fn run_bridge_daemon(
                 warn!(seq_no, %reason, "daemon-bridge: applyBkSetUpdate reverted; backing off");
                 had_transient = true;
             },
-            Err(
-                e @ RelayerError::OwnerKey {
-                    ..
-                },
-            ) => return Err(e.into()),
+            Err(e) if matches!(e, RelayerError::OwnerKey { .. }) => return Err(e.into()),
             Err(e) => {
                 // `RelayerError::Stuck` means the same seqNo has been
                 // rejected past the abort threshold — retrying is what

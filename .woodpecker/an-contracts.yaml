@@ -53,6 +53,12 @@ steps:
     depends_on: [ ]
     commands:
       - python3 scripts/check_place_manifest.py
+  shellnet-owner-key:
+    # The offline tests run the Bash launchers with a fake relayer.
+    image: python:3
+    depends_on: [ ]
+    commands:
+      - python3 scripts/test_shellnet_owner_key.py
   relayer-abis:
     image: python:3-alpine
     depends_on: [ ]

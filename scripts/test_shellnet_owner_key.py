@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 CRATES = Path(__file__).resolve().parents[1] / "crates"
 PROVER = CRATES / "bridge-prover-libraries"
@@ -112,6 +112,46 @@ class ShellnetOwnerKey(unittest.TestCase):
                 self.assertEqual(result.returncode, 78, result.stderr)
                 with self.assertRaises(ProcessLookupError):
                     os.kill(int(running.read_text()), 0)
+
+    def test_relayer_startup_refusal_prevents_the_burn(self):
+        key = self.root / "private.keys.json"
+        key.write_text(json.dumps({"public": "ab" * 32, "secret": "cd" * 32}))
+        self.env["USDC_BRIDGE_KEY_PATH"] = str(key)
+        self.executable("target/release/relayer", """
+            echo $$ > running
+            echo 'signer is the bridge owner' >&2
+            exit 1
+        """)
+        self.driver.write_text("from pathlib import Path\nPath('burn-started').touch()\n")
+        for script in self.launchers:
+            with self.subTest(script=script):
+                (self.root / "running").write_text("")
+                result = self.invoke(script)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("signer is the bridge owner", result.stdout)
+                self.assertFalse((self.root / "burn-started").exists())
+
+    def test_local_drivers_never_replace_an_explicit_owner_key(self):
+        key = self.root / "private.keys.json"
+        key.write_text("operator key")
+        (self.root / "config").mkdir()
+        (self.root / "config/USDCBridge.keys.json").write_text("devnet key")
+        for driver, entry in [
+            ("test_deploy_and_withdraw_only.py", "prepare_withdrawal"),
+            ("generate_withdrawals_with_live_event_proving.py", "main"),
+        ]:
+            with self.subTest(driver=driver), patch.object(sys, "path", list(sys.path)), \
+                    patch.dict(os.environ, MODE="local", USDC_BRIDGE_KEY_PATH=str(key),
+                               ACKI_NACKI_ROOT=str(self.root), WORK_DIR=str(self.root)):
+                run = runpy.run_path(str(PROVER / "python" / driver))[entry]
+                # Stop at validation, just after the real local key copy would run.
+                validate = Mock(side_effect=RuntimeError("reached validation"))
+                with patch.dict(run.__globals__, common=Mock(), time=Mock(), be=Mock(),
+                                validate_usdc_bridge_key=validate), \
+                        self.assertRaisesRegex(RuntimeError, "reached validation"):
+                    run()
+                self.assertEqual(validate.call_args.args[1], str(key))
+                self.assertEqual(key.read_text(), "operator key")
 
     def test_unknown_burn_outcome_leaves_the_relayer_running(self):
         key = self.root / "private.keys.json"

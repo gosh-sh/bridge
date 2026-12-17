@@ -31,7 +31,7 @@
 //! | `eth_lc_relayer_rotate_running` | gauge | | 1 while a rotate is being proven in the background, else 0 |
 //! | `eth_lc_relayer_owed_spans` | gauge | | Spans of blocks still owed to `submitAncestry` (state file `owed_spans`) |
 //! | `eth_lc_relayer_ancestry_spans_total` | counter | `outcome` | Owed spans that left the queue: `closed` (sent, or nothing lay between the two checkpoints), `given_up` (their blocks need the owner's `setAcceptedBlockHash`) |
-//! | `eth_lc_relayer_sender_check_failures` | gauge | | Checks of the sender key before a send that failed since the last one that passed: an account the check reads is missing, the node cannot read its state now, or the read failed. Nothing is signed while it is above 0; a long series is also logged as an error |
+//! | `eth_lc_relayer_account_unreadable_since_timestamp_seconds` | gauge | | Unix time since which an account the daemon reads (its light client, the bridge, a light client the bridge registers) has not been readable: missing from its thread's finalized state, a state the node cannot read now, or no answer; 0 while every account read last answered. Nothing that needs the account is signed meanwhile; after 10 minutes it is also logged as an error, every 10 minutes |
 //! | `eth_lc_relayer_build_info` | gauge | `version` | Always 1; the crate version |
 //! | `eth_lc_relayer_start_timestamp_seconds` | gauge | | Unix time the daemon started |
 
@@ -61,7 +61,8 @@ pub const ROTATE_PROOF_DURATION_SECONDS: &str = "eth_lc_relayer_rotate_proof_dur
 pub const ROTATE_RUNNING: &str = "eth_lc_relayer_rotate_running";
 pub const OWED_SPANS: &str = "eth_lc_relayer_owed_spans";
 pub const ANCESTRY_SPANS_TOTAL: &str = "eth_lc_relayer_ancestry_spans_total";
-pub const SENDER_CHECK_FAILURES: &str = "eth_lc_relayer_sender_check_failures";
+pub const ACCOUNT_UNREADABLE_SINCE: &str =
+    "eth_lc_relayer_account_unreadable_since_timestamp_seconds";
 pub const BUILD_INFO: &str = "eth_lc_relayer_build_info";
 pub const START_TIMESTAMP_SECONDS: &str = "eth_lc_relayer_start_timestamp_seconds";
 
@@ -159,8 +160,9 @@ pub fn describe() {
         "Owed spans that left the queue (label `outcome`: closed, given_up)."
     );
     describe_gauge!(
-        SENDER_CHECK_FAILURES,
-        "Checks of the sender key before a send that failed since the last one that passed."
+        ACCOUNT_UNREADABLE_SINCE,
+        Unit::Seconds,
+        "Unix time since which an account the daemon reads has not been readable; 0 when none."
     );
     describe_gauge!(
         BUILD_INFO,
@@ -277,9 +279,9 @@ pub fn record_tick(outcome: &'static str, success: bool) {
     }
 }
 
-/// Checks of the sender key that failed since the last one that passed.
-pub fn set_sender_check_failures(failures: u64) {
-    gauge!(SENDER_CHECK_FAILURES).set(failures as f64);
+/// When the oldest account the daemon reads became unreadable, if one is.
+pub fn set_account_unreadable_since(since: Option<SystemTime>) {
+    gauge!(ACCOUNT_UNREADABLE_SINCE).set(acki_nacki_interface::account_watch::unix_seconds(since));
 }
 
 /// One more failed attempt at the front checkpoint, at `stage`.

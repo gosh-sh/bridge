@@ -4,8 +4,8 @@
 use std::{collections::HashSet, sync::Mutex};
 
 use acki_nacki_interface::{
-    account_watch::{AccountWatch, Verdict},
-    AckiNackiError, ContractCallRequest, ExtendedAddress, IAckiNacki, TransactionStatus,
+    account_watch::AccountWatch, AckiNackiError, ContractCallRequest, ExtendedAddress, IAckiNacki,
+    TransactionStatus,
 };
 use async_trait::async_trait;
 use serde_json::json;
@@ -107,6 +107,11 @@ pub trait AnSubmitter: Send + Sync {
         &self,
         block_hash: [u8; 32],
     ) -> Result<bool, RelayerError>;
+
+    /// The records of the accounts the submitter's clients could not read.
+    fn account_watches(&self) -> Vec<&AccountWatch> {
+        Vec::new()
+    }
 }
 
 /// Step PI word (32-byte little-endian BN254 scalar) → `uint256` argument
@@ -679,7 +684,6 @@ mod set_committee_tests {
                 light_client: format!("{0}::{0}", "22".repeat(32)),
                 confirm_timeout_secs: 1,
             },
-            watch: AccountWatch::new(),
         }
     }
 
@@ -816,16 +820,11 @@ mod set_committee_tests {
         })
     }
 
-    /// A missing account is checked again before the next send, and stops
-    /// the daemon only once its thread has moved on by
-    /// `ABSENT_FOR_BLOCKS` blocks without it: whether it is the configured
-    /// light client, the bridge or another light client the bridge
-    /// registered. The messages name the chain, the address, the thread and
-    /// the height.
+    /// A missing account fails the sender check before every send, which
+    /// names the chain, the address, the thread and the height, and signs
+    /// nothing; the client records it.
     #[tokio::test]
-    async fn a_missing_account_is_retried_until_its_thread_moves_on() {
-        use acki_nacki_interface::account_watch::ABSENT_FOR_BLOCKS;
-
+    async fn a_missing_account_fails_the_check_and_is_recorded() {
         let (submitter, bridge, other) = checked_submitter();
         let own = submitter.config.light_client.clone();
         for (client, address, name) in [
@@ -840,23 +839,15 @@ mod set_committee_tests {
             client.set_account_error(address, missing_at(100));
             let retried = submitter.re_push_anchor([0; 32]).await;
             assert!(
-                matches!(&retried, Err(RelayerError::SenderCheck(why))
-                    if why.contains(&format!("{name} does not exist in thread 00ab at height 100"))),
+                matches!(&retried, Err(e @ RelayerError::SenderCheck(why))
+                    if !e.stops_daemon()
+                        && why.contains(&format!("{name} does not exist in thread 00ab at height 100"))),
                 "{retried:?}"
             );
-            client.set_account_error(address, missing_at(100 + ABSENT_FOR_BLOCKS - 1));
-            assert!(matches!(
-                submitter.re_push_anchor([0; 32]).await,
-                Err(RelayerError::SenderCheck(_))
-            ));
-            client.set_account_error(address, missing_at(100 + ABSENT_FOR_BLOCKS));
-            let stopped = submitter.re_push_anchor([0; 32]).await;
-            assert!(
-                matches!(&stopped, Err(e @ RelayerError::AccountGone(why))
-                    if e.stops_daemon() && why.contains(&name)
-                        && why.contains("moved from height 100 to 1100")),
-                "{stopped:?}"
-            );
+            assert!(acki_nacki_interface::account_watch::unreadable_since(
+                submitter.account_watches()
+            )
+            .is_some());
             client.set_account_error(address, None);
         }
         assert_eq!(submitter.client.transaction_count(), 0);
@@ -864,16 +855,61 @@ mod set_committee_tests {
             submitter.re_push_anchor([0; 32]).await,
             Ok(SubmitOutcome::Accepted { .. })
         ));
-        assert_eq!(submitter.watch.failures_in_row(), 0);
+        assert_eq!(
+            acki_nacki_interface::account_watch::unreadable_since(submitter.account_watches()),
+            None
+        );
+    }
+
+    /// The daemon stops on its own light client missing from its thread's
+    /// finalized state once the thread has moved on without it for a while,
+    /// though every round fails on the light client's getters before any
+    /// sender check; until then each round is retried.
+    #[tokio::test(start_paused = true)]
+    async fn the_daemon_stops_once_its_light_client_stays_missing() {
+        use std::sync::Arc;
+
+        use acki_nacki_interface::account_watch::{ABSENT_AT_LEAST, ABSENT_FOR_BLOCKS};
+
+        let (submitter, _, _) = checked_submitter();
+        let own = submitter.config.light_client.clone();
+        let client = submitter.client.clone();
+        let submitter = Arc::new(submitter);
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::RelayerConfig::new(dir.path().join("state.json"));
+        cfg.enable_rotate = false;
+        let mut relayer = crate::Relayer::new(
+            cfg,
+            Arc::new(crate::InMemoryBeaconSource::new(vec![])),
+            Arc::new(crate::MockProofGenerator::new()),
+            submitter,
+        )
+        .unwrap();
+        let mut height = 100;
+        for _ in 0..3 {
+            client.set_account_error(&own, missing_at(height));
+            let error = relayer.work().await.unwrap_err();
+            assert!(!error.stops_daemon(), "{error}");
+            height += ABSENT_FOR_BLOCKS;
+            tokio::time::advance(ABSENT_AT_LEAST / 4).await;
+        }
+        tokio::time::advance(ABSENT_AT_LEAST).await;
+        client.set_account_error(&own, missing_at(height));
+        let stopped = relayer.work().await.unwrap_err();
+        assert!(
+            matches!(&stopped, e @ RelayerError::AccountGone(why)
+                if e.stops_daemon() && why.contains(&own) && why.contains("moved from height 100")),
+            "{stopped}"
+        );
     }
 
     /// A state the node cannot read now, or a read that tells nothing about
     /// the account (a BK of an earlier release answers every failure with a
-    /// bare 404), is retried before every send for as long as it lasts, and
-    /// the daemon does not stop on it.
-    #[tokio::test]
+    /// bare 404), fails the sender check for as long as it lasts, and never
+    /// takes the account for gone.
+    #[tokio::test(start_paused = true)]
     async fn an_unreadable_state_is_retried_without_end() {
-        use acki_nacki_interface::MockAccountError;
+        use acki_nacki_interface::{account_watch, MockAccountError};
 
         let (submitter, bridge, other) = checked_submitter();
         for (client, address, error) in [
@@ -891,15 +927,20 @@ mod set_committee_tests {
                     submitter.re_push_anchor([0; 32]).await,
                     Err(RelayerError::SenderCheck(_))
                 ));
+                tokio::time::advance(account_watch::ABSENT_FOR).await;
             }
-            assert_eq!(submitter.watch.failures_in_row(), 30);
+            assert_eq!(account_watch::first_gone(submitter.account_watches()), None);
+            assert!(account_watch::unreadable_since(submitter.account_watches()).is_some());
             assert_eq!(submitter.client.transaction_count(), 0);
             client.set_account_error(address, None);
             assert!(matches!(
                 submitter.re_push_anchor([0; 32]).await,
                 Ok(SubmitOutcome::Accepted { .. })
             ));
-            assert_eq!(submitter.watch.failures_in_row(), 0);
+            assert_eq!(
+                account_watch::unreadable_since(submitter.account_watches()),
+                None
+            );
             // The mock files every call under one hash.
             submitter.client.clear_transactions();
         }
@@ -1136,9 +1177,6 @@ pub struct AnInterfaceSubmitter<C: IAckiNacki> {
     bridge_address: String,
     sender: [u8; 32],
     config: AnSubmitConfig,
-    /// The accounts the sender check found missing, and its failures in a
-    /// row.
-    watch: AccountWatch,
 }
 
 /// What a sender check that fails when the submitter connects does.
@@ -1185,9 +1223,8 @@ impl<C: IAckiNacki> AnInterfaceSubmitter<C> {
             bridge: client(bridge_abi())?,
             bridge_address: an.usdc_bridge.clone(),
             sender: public_key,
-            watch: AccountWatch::new(),
         };
-        match submitter.checked_sender().await {
+        match submitter.check_sender().await {
             Ok(Some(_)) => {},
             Ok(None) => tracing::warn!(
                 "shadow light client with no usdcBridge, only the light-client owner was checked"
@@ -1267,20 +1304,12 @@ impl<C: IAckiNacki> AnInterfaceSubmitter<C> {
         Ok(sink)
     }
 
-    /// [`Self::check_sender`], settled with the accounts it found missing
-    /// before.
-    async fn checked_sender(&self) -> Result<Option<ExtendedAddress>, RelayerError> {
-        let result = settle_check(&self.watch, self.check_sender().await);
-        crate::metrics::set_sender_check_failures(self.watch.failures_in_row());
-        result
-    }
-
     async fn call(
         &self,
         function: &str,
         params: serde_json::Value,
     ) -> Result<SubmitOutcome, RelayerError> {
-        self.checked_sender()
+        self.check_sender()
             .await
             .map_err(RelayerError::sender_check)?;
         self.config
@@ -1561,31 +1590,13 @@ impl<C: IAckiNacki> AnSubmitter for AnInterfaceSubmitter<C> {
         json_bool(v.get("value0"))
             .ok_or_else(|| RelayerError::other("isProvenExecutionBlockHash: missing value0"))
     }
-}
 
-/// Settle a sender check's `result` with `watch`: a check that passed
-/// clears it, and a failure on an account that has stayed missing while its
-/// thread moved on becomes [`RelayerError::AccountGone`]. Any other failure
-/// is returned as it is, to be retried; an owner key is not counted.
-pub(crate) fn settle_check<T>(
-    watch: &AccountWatch,
-    result: Result<T, RelayerError>,
-) -> Result<T, RelayerError> {
-    match &result {
-        Ok(_) => watch.passed(),
-        Err(e) if e.stops_daemon() => {},
-        Err(e) => {
-            let account = match e {
-                RelayerError::An(e) => Some(e),
-                _ => None,
-            };
-            if let Verdict::Gone(why) = watch.failed(account) {
-                tracing::error!(%why, "an account the sender check reads is gone; stopping");
-                return Err(RelayerError::AccountGone(why));
-            }
-        },
+    fn account_watches(&self) -> Vec<&AccountWatch> {
+        [self.client.account_watch(), self.bridge.account_watch()]
+            .into_iter()
+            .flatten()
+            .collect()
     }
-    result
 }
 
 pub(crate) async fn check_light_client_sender<C: IAckiNacki>(

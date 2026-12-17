@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use acki_nacki_interface::account_watch;
 use tracing::{error, info, warn};
 
 use crate::{
@@ -388,10 +389,20 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
     /// One round of everything but watching the beacon node: settle the
     /// spans owed, drive the rotate, prove and send the oldest queued
     /// checkpoint. The gauges of what the daemon holds follow the round,
-    /// however it ended.
+    /// however it ended. An account the submitter read that has stayed
+    /// missing while its thread moved on ends the round with
+    /// [`RelayerError::AccountGone`], whatever the round itself did.
     pub async fn work(&mut self) -> Result<TickOutcome, RelayerError> {
         let outcome = self.round().await;
         self.publish_gauges();
+        let watches = self.submitter.account_watches();
+        prom::set_account_unreadable_since(account_watch::unreadable_since(
+            watches.iter().copied(),
+        ));
+        if let Some(why) = account_watch::first_gone(watches) {
+            error!(%why, "an account the relayer needs is gone; stopping");
+            return Err(RelayerError::AccountGone(why));
+        }
         outcome
     }
 

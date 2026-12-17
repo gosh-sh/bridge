@@ -17,12 +17,12 @@ import "./mocks/MockERC20.sol";
 import { MockAaveLib } from "./helpers/MockAaveLib.sol";
 
 /// @title AckiNackiBridgeApplyBkSetUpdateOrderingTest
-/// @notice After `applyBkSetUpdate(N)`, `verifyBlock` accepts the previous
-///         BK-set for `blockSeqNo <= N`. The first rotation may land
-///         before the layer cursor covers N (off-boundary rotations have
-///         no bundle at N). A further rotation is blocked while the next
-///         bundle boundary after `storedLastSeenBlockSeqNo` is at or below
-///         the previous N — only one outgoing set is stored.
+/// @notice After `applyBkSetUpdate(N)`, `verifyBlock` accepts for
+///         `blockSeqNo <= N` the set that signed that block. The bridge
+///         keeps every retired set, so rotations may land any number of
+///         bundles ahead of the layer cursor. `verifyBlock` refuses a block
+///         with fewer layers than a bundle boundary carries at
+///         `bundleStride`.
 ///
 /// @dev The pre-existing `AckiNackiBridgeApplyBkSetUpdate.t.sol` covers the
 ///      other rotation invariants (canonicity, Merkle fold, monotonicity, ...).
@@ -160,70 +160,8 @@ contract AckiNackiBridgeApplyBkSetUpdateOrderingTest is Test {
     }
 
     // -----------------------------------------------------------------
-    // Case 4 — adversarial spam
+    // Case 4 — rotations ahead of the layer cursor
     // -----------------------------------------------------------------
-
-    /// @notice A second rotation while the layer cursor is still behind the
-    ///         first N reverts and leaves the first rotation in place. With
-    ///         `bundleStride == 1` the "next owed boundary" is
-    ///         `storedLastSeenBlockSeqNo + 1`, so a fresh cursor at `0`
-    ///         reports `nextOwedBoundary == 1` against `storedLastBkSetUpdateSeqNo == N`.
-    function test_applyBkSetUpdate_secondRotation_revertsUntilPreviousCovered() public {
-        uint256 root = _merkleRoot(L2, L3);
-        _applyPrimary(root, N, L2, L3);
-
-        uint256 l4 = 0xC0DE;
-        uint256 root2 = _merkleRoot(L3, l4);
-        vm.expectRevert(
-            abi.encodeWithSelector(
-                AckiNackiBridge.PrevSlotStillOwedForBundle.selector, N, uint64(1)
-            )
-        );
-        _applyPrimary(root2, N + 3, L3, l4);
-
-        assertEq(bridge.storedBkSetCommitment(), L3, "first rotation kept");
-        assertEq(bridge.storedPrevBkSetCommitment(), L2);
-        assertEq(bridge.storedLastBkSetUpdateSeqNo(), N);
-
-        _primeLayerCursor(N, L2);
-        _applyPrimary(root2, N + 3, L3, l4);
-        assertEq(bridge.storedBkSetCommitment(), l4);
-        assertEq(bridge.storedPrevBkSetCommitment(), L3);
-        assertEq(bridge.storedLastBkSetUpdateSeqNo(), N + 3);
-    }
-
-    /// @notice Lower edge of the second-rotation guard: cursor = N1 − 1
-    ///         still reverts. With `bundleStride == 1` the next owed
-    ///         boundary from `last_seen = N − 1` is `N`, which is exactly
-    ///         `storedLastBkSetUpdateSeqNo` and therefore still trips the
-    ///         `<=` check. The first field is the previous N, the second
-    ///         is that owed boundary.
-    function test_applyBkSetUpdate_secondRotation_revertsAtCursorN1MinusOne() public {
-        _applyPrimary(_merkleRoot(L2, L3), N, L2, L3);
-        _primeLayerCursor(N - 1, L2);
-        assertEq(bridge.storedLastSeenBlockSeqNo(), N - 1);
-        assertEq(bridge.storedLastBkSetUpdateSeqNo(), N);
-
-        uint256 l4 = 0xC0DE;
-        uint256 root2 = _merkleRoot(L3, l4);
-        vm.expectRevert(
-            abi.encodeWithSelector(
-                AckiNackiBridge.PrevSlotStillOwedForBundle.selector, uint64(N), uint64(N)
-            )
-        );
-        bridge.applyBkSetUpdate(
-            AckiNackiBridge.FinalizationType.Primary,
-            hex"00",
-            root2,
-            N + 3,
-            0,
-            L3,
-            l4,
-            SIB_H01,
-            SIB_H4_7,
-            SIB_H8_15
-        );
-    }
 
     /// @notice Fallback path forwards a non-zero baked `lastSeen`.
     function test_applyBkSetUpdate_fallback_forwardsBakedLastSeen() public {
@@ -251,15 +189,10 @@ contract AckiNackiBridgeApplyBkSetUpdateOrderingTest is Test {
     // -----------------------------------------------------------------
     //
     // The default `bundleStride == 1` suite above exercises the degenerate
-    // case where every seqno is a bundle boundary. Shellnet rotates in
+    // case where every block is a bundle boundary. Shellnet rotates in
     // bursts of several key-blocks within one bundle window (`W² = 16384`
-    // seq_nos under L2). These tests stand up a fresh bridge with a
-    // production-ish stride and verify that:
-    //  * the gate looks only at the previous N: once a rotation is applied
-    //    at or past the next owed boundary, the following one reverts with
-    //    `PrevSlotStillOwedForBundle`;
-    //  * the block lifts once the cursor reaches the last boundary at or
-    //    below that N (`_primeLayerCursor` stands in for `verifyBlock`).
+    // under L2). These tests stand up a fresh bridge with a production
+    // stride, where a bundle boundary carries at least two layers.
 
     uint64 internal constant STRIDE = 16384;
 
@@ -286,18 +219,15 @@ contract AckiNackiBridgeApplyBkSetUpdateOrderingTest is Test {
         );
     }
 
-    /// @notice Two rotations in one bundle window, both past the next owed
-    ///         boundary: the second applies once the cursor reaches that
-    ///         boundary (`_primeLayerCursor(STRIDE)` stands in for
-    ///         `verifyBlock`). Mirrors the shellnet 2026-10-08 burst that
-    ///         previously deadlocked.
+    /// @notice Two rotations in one bundle window, with the boundary below
+    ///         them verified in between.
     function test_applyBkSetUpdate_sameBundleWindow_appliesBackToBack() public {
         _rebuildBridgeWithStride(STRIDE);
         uint64 n1 = STRIDE + 10;
         uint64 n2 = n1 + 3;
 
         _applyPrimary(_merkleRoot(L2, L3), n1, L2, L3);
-        _primeLayerCursor(STRIDE, L2);
+        _verifyN(STRIDE, L2, 2);
         assertEq(bridge.storedLastSeenBlockSeqNo(), STRIDE);
 
         uint256 l4 = 0xC0DE;
@@ -327,7 +257,8 @@ contract AckiNackiBridgeApplyBkSetUpdateOrderingTest is Test {
     }
 
     /// @notice With the verifier triple wired, a zero `bundleStride` is
-    ///         refused at construction: the gate would divide by it.
+    ///         refused at construction: `verifyBlock` would take a block of
+    ///         any order.
     function test_constructor_zeroBundleStride_revertsInvalidBundleStride() public {
         MockBlockHeaderOracle oracle = new MockBlockHeaderOracle();
         MockERC20 usdc = new MockERC20("Mock USDC", "mUSDC", 6);
@@ -353,40 +284,6 @@ contract AckiNackiBridgeApplyBkSetUpdateOrderingTest is Test {
         );
     }
 
-    /// @notice A rotation crossing an unverified bundle boundary is
-    ///         deferred with `PrevSlotStillOwedForBundle`. After
-    ///         `verifyBlock` covers that boundary, the apply proceeds.
-    function test_applyBkSetUpdate_crossBoundary_defersThenApplies() public {
-        _rebuildBridgeWithStride(STRIDE);
-        uint64 n1 = STRIDE + 10;
-        uint64 n2 = 3 * STRIDE + 5;
-
-        _applyPrimary(_merkleRoot(L2, L3), n1, L2, L3);
-        assertEq(bridge.storedLastSeenBlockSeqNo(), 0);
-
-        uint256 l4 = 0xC0DE;
-        uint256 root2 = _merkleRoot(L3, l4);
-
-        // Still owes verifyBlock(STRIDE): nextOwedBoundary = STRIDE,
-        // n1 > STRIDE, so STRIDE <= n1 trips the gate.
-        vm.expectRevert(
-            abi.encodeWithSelector(
-                AckiNackiBridge.PrevSlotStillOwedForBundle.selector, n1, uint64(STRIDE)
-            )
-        );
-        _applyPrimary(root2, n2, L3, l4);
-
-        // verifyBlock(2*STRIDE) is past N1 so `_expectedBkSetFor` resolves
-        // to the current (post-rotation) commitment L3.
-        _primeLayerCursor(2 * STRIDE, L3);
-        assertEq(bridge.storedLastSeenBlockSeqNo(), 2 * STRIDE);
-
-        _applyPrimary(root2, n2, L3, l4);
-        assertEq(bridge.storedBkSetCommitment(), l4);
-        assertEq(bridge.storedPrevBkSetCommitment(), L3);
-        assertEq(bridge.storedLastBkSetUpdateSeqNo(), n2);
-    }
-
     // -----------------------------------------------------------------
     // Case 5 — `_expectedBkSetFor` negatives
     // -----------------------------------------------------------------
@@ -410,6 +307,149 @@ contract AckiNackiBridgeApplyBkSetUpdateOrderingTest is Test {
             abi.encodeWithSelector(AckiNackiBridge.BkSetCommitmentMismatch.selector, L3, L2)
         );
         _verify(N, L3, anchor);
+    }
+
+    // -----------------------------------------------------------------
+    // Case 6 — every retired set stays
+    // -----------------------------------------------------------------
+
+    /// @notice seq_no runs 18 ahead of height: the true boundary at height
+    ///         `STRIDE` has seq_no `STRIDE + 18`. Two rotations land between
+    ///         `STRIDE` and it, then that bundle arrives signed by the set
+    ///         after the second rotation. A bridge that kept one outgoing set
+    ///         and gated rotations on `blockSeqNo / bundleStride` refused the
+    ///         second rotation and then the bundle.
+    function test_divergedCounters_twoRotationsBeforeTheBoundary() public {
+        _rebuildBridgeWithStride(STRIDE);
+        uint256 l4 = 0xC0DE;
+        _applyPrimary(_merkleRoot(L2, L3), STRIDE + 3, L2, L3);
+        _applyPrimary(_merkleRoot(L3, l4), STRIDE + 6, L3, l4);
+        assertEq(bridge.storedLastBkSetUpdateSeqNo(), STRIDE + 6);
+
+        _verifyN(STRIDE + 18, l4, 2);
+        assertEq(bridge.storedLastSeenBlockSeqNo(), STRIDE + 18);
+    }
+
+    /// @notice Three rotations ahead of the layer cursor. Each block takes
+    ///         the set that signed it: the one whose rotation block is the
+    ///         first at or above it, or the current one above the last.
+    function test_eachBlockNeedsItsOwnSet() public {
+        _rebuildBridgeWithStride(STRIDE);
+        uint256 l4 = 0xC0DE;
+        uint256 l5 = 0xD00D;
+        assertEq(bridge.storedPrevBkSetCommitment(), 0, "no rotation yet");
+        assertEq(bridge.expectedBkSetCommitment(1), L2, "genesis set before any rotation");
+
+        _applyPrimary(_merkleRoot(L2, L3), 100, L2, L3);
+        _applyPrimary(_merkleRoot(L3, l4), 200, L3, l4);
+        _applyPrimary(_merkleRoot(l4, l5), 300, l4, l5);
+
+        assertEq(bridge.expectedBkSetCommitment(1), L2);
+        assertEq(bridge.expectedBkSetCommitment(100), L2);
+        assertEq(bridge.expectedBkSetCommitment(101), L3);
+        assertEq(bridge.expectedBkSetCommitment(200), L3);
+        assertEq(bridge.expectedBkSetCommitment(201), l4);
+        assertEq(bridge.expectedBkSetCommitment(300), l4);
+        assertEq(bridge.expectedBkSetCommitment(301), l5);
+        assertEq(bridge.storedPrevBkSetCommitment(), l4, "the set the latest rotation replaced");
+
+        _verifyN(150, L3, 2);
+        _verifyN(250, l4, 2);
+        _verifyN(400, l5, 2);
+        assertEq(bridge.storedLastSeenBlockSeqNo(), 400);
+    }
+
+    /// @notice Nine rotations: the search lands on the right set on both
+    ///         sides of every rotation block, with an odd and an even number
+    ///         of entries.
+    function test_expectedBkSetCommitment_manyRetiredSets() public {
+        uint256 current = L2;
+        for (uint64 i = 1; i <= 9; i++) {
+            uint256 next = 0x10000 + i;
+            _applyPrimary(_merkleRoot(current, next), i * 10, current, next);
+            current = next;
+            for (uint64 j = 1; j <= i; j++) {
+                uint256 signer = j == 1 ? L2 : 0x10000 + j - 1;
+                assertEq(bridge.expectedBkSetCommitment(j * 10 - 9), signer, "first block");
+                assertEq(bridge.expectedBkSetCommitment(j * 10), signer, "rotation block");
+            }
+            assertEq(bridge.expectedBkSetCommitment(i * 10 + 1), current, "above the last");
+        }
+    }
+
+    /// @notice A block below a rotation is refused with a set that did not
+    ///         sign it: an older retired set or the current one.
+    function test_verifyBlock_wrongRetiredSet_reverts() public {
+        _rebuildBridgeWithStride(STRIDE);
+        uint256 l4 = 0xC0DE;
+        uint256 l5 = 0xD00D;
+        _applyPrimary(_merkleRoot(L2, L3), 100, L2, L3);
+        _applyPrimary(_merkleRoot(L3, l4), 200, L3, l4);
+        _applyPrimary(_merkleRoot(l4, l5), 300, l4, l5);
+
+        (uint256[10] memory layers, uint256 anchor) = _twoLayerBlock(150);
+        vm.expectRevert(
+            abi.encodeWithSelector(AckiNackiBridge.BkSetCommitmentMismatch.selector, L2, L3)
+        );
+        _submit(150, L2, 2, layers, anchor);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(AckiNackiBridge.BkSetCommitmentMismatch.selector, l5, L3)
+        );
+        _submit(150, l5, 2, layers, anchor);
+
+        assertEq(bridge.storedLastSeenBlockSeqNo(), 0, "nothing accepted");
+        _submit(150, L3, 2, layers, anchor);
+        assertEq(bridge.storedLastSeenBlockSeqNo(), 150);
+    }
+
+    // -----------------------------------------------------------------
+    // Case 7 — `verifyBlock` only at bundle boundaries
+    // -----------------------------------------------------------------
+
+    /// @notice At stride 16384 a one-layer block lies between two bundle
+    ///         boundaries and is refused after the bridge has a cursor.
+    function test_verifyBlock_betweenBoundaries_reverts() public {
+        _rebuildBridgeWithStride(STRIDE);
+        _verifyN(STRIDE, L2, 2);
+
+        uint256[10] memory layers;
+        layers[0] = 1;
+        uint256 anchor = bridge.expectedPrevAnchor(1);
+        vm.expectRevert(
+            abi.encodeWithSelector(AckiNackiBridge.NotBundleBoundary.selector, uint8(1))
+        );
+        _submit(STRIDE + 128, L2, 1, layers, anchor);
+        assertEq(bridge.storedLastSeenBlockSeqNo(), STRIDE, "cursor unchanged");
+
+        _verifyN(2 * STRIDE, L2, 2);
+        assertEq(bridge.storedLastSeenBlockSeqNo(), 2 * STRIDE);
+    }
+
+    /// @notice The first block after deployment obeys the same rule: one
+    ///         layer is refused, two and three are accepted.
+    function test_verifyBlock_firstBlock_betweenBoundaries_reverts() public {
+        _rebuildBridgeWithStride(STRIDE);
+        uint256[10] memory layers;
+        layers[0] = 1;
+        uint256 anchor = bridge.expectedPrevAnchor(1);
+        vm.expectRevert(
+            abi.encodeWithSelector(AckiNackiBridge.NotBundleBoundary.selector, uint8(1))
+        );
+        _submit(128, L2, 1, layers, anchor);
+        _assertPristine();
+
+        _verifyN(STRIDE, L2, 2);
+        _verifyN(2 * STRIDE, L2, 3);
+        assertEq(bridge.storedLastSeenBlockSeqNo(), 2 * STRIDE);
+    }
+
+    /// @notice At a level-1 stride (1024) every key block with one layer is
+    ///         a bundle boundary candidate: the rule refuses nothing.
+    function test_verifyBlock_levelOneStride_acceptsOneLayer() public {
+        _rebuildBridgeWithStride(1024);
+        _verifyN(1024, L2, 1);
+        assertEq(bridge.storedLastSeenBlockSeqNo(), 1024);
     }
 
     // -----------------------------------------------------------------
@@ -446,6 +486,48 @@ contract AckiNackiBridgeApplyBkSetUpdateOrderingTest is Test {
             1,
             layers,
             prevAnchor
+        );
+    }
+
+    /// @dev Verify a block at `target` carrying `nl` layers, against the
+    ///      anchor the bridge expects.
+    function _verifyN(uint64 target, uint256 bkSet, uint8 nl) internal {
+        uint256[10] memory layers;
+        for (uint256 i = 0; i < nl; i++) {
+            layers[i] = uint256(target) * 10 + i + 1;
+        }
+        _submit(target, bkSet, nl, layers, bridge.expectedPrevAnchor(nl));
+    }
+
+    /// @dev Layers and anchor of a two-layer block at `target`, read before
+    ///      `vm.expectRevert` so that the cheatcode applies to `verifyBlock`.
+    function _twoLayerBlock(uint64 target)
+        internal
+        view
+        returns (uint256[10] memory layers, uint256 anchor)
+    {
+        layers[0] = uint256(target) * 10 + 1;
+        layers[1] = uint256(target) * 10 + 2;
+        anchor = bridge.expectedPrevAnchor(2);
+    }
+
+    function _submit(
+        uint64 target,
+        uint256 bkSet,
+        uint8 nl,
+        uint256[10] memory layers,
+        uint256 anchor
+    ) internal {
+        bridge.verifyBlock(
+            AckiNackiBridge.FinalizationType.Primary,
+            hex"00",
+            hex"00",
+            1,
+            bkSet,
+            target,
+            nl,
+            layers,
+            anchor
         );
     }
 

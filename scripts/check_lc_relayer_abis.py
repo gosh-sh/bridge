@@ -31,6 +31,7 @@ REPO = pathlib.Path(__file__).resolve().parents[1]
 ABI_RS = REPO / "crates/eth-light-client-relayer/src/abi.rs"
 DEPOSIT_RS = REPO / "crates/deposit-relayer-daemon/src/sender.rs"
 BRIDGE_RS = REPO / "crates/acki-nacki-interface/src/bridge.rs"
+CHAIN_IDS_RS = REPO / "crates/deposit-chain-ids/src/lib.rs"
 EXCHANGE = REPO / "contracts/an/exchange"
 
 # (built-in ABI, the compiled ABI it must agree with or None when it is the
@@ -203,10 +204,22 @@ def check_beacon_chains() -> list[str]:
     return []
 
 
+def check_deposit_l2s() -> list[str]:
+    """The host key audit asks the bridge for the parent of every L2 in deposit-chain-ids."""
+    ids = dict(re.findall(r"\bconst CHAIN_ID_(\w+): u64 = ([\d_]+);", source(CHAIN_IDS_RS)))
+    ids.pop("SEPOLIA", None)
+    host = re.search(r"\bDEPOSIT_L2S\s*=\s*\(([\d_,\s]+)\)", source(REPO / "docker/check-an-keys.py"))
+    if not ids or not host:
+        return ["cannot compare DEPOSIT_L2S with deposit-chain-ids"]
+    expected, actual = sorted(map(int, ids.values())), sorted(map(int, re.findall(r"[\d_]+", host[1])))
+    return [] if actual == expected else [f"DEPOSIT_L2S {actual} must match deposit-chain-ids {expected}"]
+
+
 def main() -> int:
     errors = [e for abi, compiled, called in BUILT_IN for e in check(abi, compiled, called)]
     errors.extend(check_sender_abis())
     errors.extend(check_beacon_chains())
+    errors.extend(check_deposit_l2s())
     included = included_files()
     expected = {abi.resolve() for abi, _, _ in BUILT_IN}
     for missing in sorted(expected - included):
@@ -218,7 +231,7 @@ def main() -> int:
     if errors:
         return 1
     print(f"{len(BUILT_IN)} built-in relayer ABIs hold every function the relayer calls")
-    print("All four sender ABIs exclude owner calls and the beacon chain IDs agree")
+    print("All four sender ABIs exclude owner calls and the chain ID lists agree")
     return 0
 
 

@@ -48,10 +48,6 @@ impl AnConfig {
             && !self.sender.is_empty()
     }
 
-    pub fn is_usdc_ready(&self) -> bool {
-        !self.usdc_bridge.is_empty()
-    }
-
     pub fn to_submit_config(&self) -> AnSubmitConfig {
         AnSubmitConfig {
             from: self.sender.clone(),

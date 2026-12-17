@@ -1080,6 +1080,26 @@ async fn live_submitter<C: acki_nacki_interface::IAckiNacki>(
     AnInterfaceSubmitter::connect(an, sender_keys(&an.keys_path)?, connect).await
 }
 
+#[cfg(feature = "live-submit")]
+async fn one_shot_submitter(
+    graphql_url: String,
+    keys_path: String,
+    light_client: String,
+    sender: String,
+) -> anyhow::Result<AnInterfaceSubmitter<TvmAckiNacki>> {
+    live_submitter(
+        &AnConfig {
+            graphql_url,
+            keys_path,
+            light_client,
+            sender,
+            ..AnConfig::default()
+        },
+        TvmAckiNacki::connect,
+    )
+    .await
+}
+
 #[cfg(not(feature = "live-submit"))]
 async fn submit_one(
     _bundle_dir: PathBuf,
@@ -1100,17 +1120,8 @@ async fn submit_one(
     an_sender: String,
 ) -> anyhow::Result<()> {
     let bundle = StepProofBundle::from_dir(&bundle_dir)?;
-    let submitter = live_submitter(
-        &AnConfig {
-            graphql_url: an_graphql_url,
-            keys_path: an_keys_path,
-            light_client: an_light_client,
-            sender: an_sender,
-            ..AnConfig::default()
-        },
-        TvmAckiNacki::connect,
-    )
-    .await?;
+    let submitter =
+        one_shot_submitter(an_graphql_url, an_keys_path, an_light_client, an_sender).await?;
     match submitter.submit_update(&bundle).await? {
         eth_light_client_relayer::SubmitOutcome::Accepted {
             tx_hash,
@@ -1144,17 +1155,8 @@ async fn submit_rotate(
     an_sender: String,
 ) -> anyhow::Result<()> {
     let bundle = RotateProofBundle::from_dir(&bundle_dir)?;
-    let submitter = live_submitter(
-        &AnConfig {
-            graphql_url: an_graphql_url,
-            keys_path: an_keys_path,
-            light_client: an_light_client,
-            sender: an_sender,
-            ..AnConfig::default()
-        },
-        TvmAckiNacki::connect,
-    )
-    .await?;
+    let submitter =
+        one_shot_submitter(an_graphql_url, an_keys_path, an_light_client, an_sender).await?;
     // Check and lock the state directory before sending.
     prepare_dir("state", &state_dir).map_err(|e| anyhow::anyhow!(e))?;
     let state = state_dir.join(STATE_FILE_NAME);
@@ -1244,17 +1246,8 @@ async fn submit_ancestry_cmd(
                  adjacent with nothing between them"
             )
         })?;
-    let submitter = live_submitter(
-        &AnConfig {
-            graphql_url: an_graphql_url,
-            keys_path: an_keys_path,
-            light_client: an_light_client,
-            sender: an_sender,
-            ..AnConfig::default()
-        },
-        TvmAckiNacki::connect,
-    )
-    .await?;
+    let submitter =
+        one_shot_submitter(an_graphql_url, an_keys_path, an_light_client, an_sender).await?;
     match submitter.submit_ancestry(&headers).await? {
         eth_light_client_relayer::SubmitOutcome::Accepted {
             tx_hash,

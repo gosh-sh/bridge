@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use acki_nacki_interface::{
-    bridge::{light_client_owner, owner_pubkey, registered_light_clients},
+    bridge::{bridge_owner, light_client_owner, registered_light_clients},
     ExtendedAddress, IAckiNacki,
 };
 use alloy::primitives::U256;
@@ -111,12 +111,8 @@ impl SenderCheck {
     }
 
     pub(crate) async fn verify(&self) -> Result<(), RelayerError> {
-        let output = self
-            .client
-            .run_getter(&self.bridge.to_string(), "getOwnerPubkey", json!({}))
-            .await?;
         self.reject_owner(
-            owner_pubkey(&output["value0"], "eccBridge")?,
+            bridge_owner(self.client.as_ref(), &self.bridge).await?,
             format!("eccBridge owner key at {}", self.bridge),
         )?;
         // The receipt does not authenticate the witness's chain ID.

@@ -8,7 +8,7 @@ pub const BEACON_CHAIN_IDS: [u64; 3] = [1, 11_155_111, 560_048];
 
 /// TVM uint256 getters use decimal or hexadecimal strings. The public
 /// bytes in the signing key use big-endian order.
-pub fn owner_pubkey(value: &Value, contract: &str) -> Result<[u8; 32]> {
+fn owner_pubkey(value: &Value, contract: &str) -> Result<[u8; 32]> {
     let owner = value
         .as_str()
         .and_then(|v| v.parse::<U256>().ok())
@@ -21,6 +21,13 @@ pub fn owner_pubkey(value: &Value, contract: &str) -> Result<[u8; 32]> {
         )));
     }
     Ok(owner.to_be_bytes())
+}
+
+pub async fn bridge_owner(client: &dyn IAckiNacki, bridge: &ExtendedAddress) -> Result<[u8; 32]> {
+    let output = client
+        .run_getter(&bridge.to_string(), "getOwnerPubkey", json!({}))
+        .await?;
+    owner_pubkey(&output["value0"], "eccBridge")
 }
 
 pub struct LightClientOwner {

@@ -3,6 +3,11 @@
 
 use serde_json::Value;
 
+/// The node's error code, such as `TVM_ERROR` or `QUEUE_OVERFLOW`.
+pub(crate) fn node_code(data: &Value) -> Option<&str> {
+    data.pointer("/node_error/extensions/code")?.as_str()
+}
+
 /// The compute-phase exit code the node reported for a message it refused
 /// before accepting it. The SDK files the node's answer under
 /// `node_error.extensions.details` (`send_message_server_error`); the code is

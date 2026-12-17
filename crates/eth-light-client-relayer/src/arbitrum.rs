@@ -1544,36 +1544,6 @@ fn abi_uint(v: &serde_json::Value) -> Option<u128> {
 }
 
 #[cfg(feature = "live-submit")]
-async fn discover_light_client<C: IAckiNacki>(
-    bridge: &C,
-    bridge_address: &ExtendedAddress,
-    parent_chain_id: u64,
-    light_client: &C,
-    sender: [u8; 32],
-) -> Result<Option<ExtendedAddress>, RelayerError> {
-    let mut parent = None;
-    for (chain, address) in acki_nacki_interface::bridge::registered_light_clients(
-        bridge,
-        bridge_address,
-        Some(parent_chain_id),
-    )
-    .await?
-    {
-        crate::submitter::check_light_client_sender(
-            light_client,
-            &address.to_string(),
-            Some(chain),
-            sender,
-        )
-        .await?;
-        if chain == parent_chain_id {
-            parent = Some(address);
-        }
-    }
-    Ok(parent)
-}
-
-#[cfg(feature = "live-submit")]
 impl<C: IAckiNacki> TvmAnchorTarget<C> {
     /// Connects, and finds the verifier the bridge recorded for `chain`
     /// (`getL2Verifier`). Refuses a chain without one, or one recorded for
@@ -1661,16 +1631,7 @@ impl<C: IAckiNacki> TvmAnchorTarget<C> {
             sender,
             parent_chain_id: chain.parent_chain_id,
         };
-        if discover_light_client(
-            &target.bridge,
-            &target.bridge_address,
-            target.parent_chain_id,
-            &target.light_client,
-            target.sender,
-        )
-        .await?
-        .is_none()
-        {
+        if target.discover_light_client().await?.is_none() {
             warn!(
                 "the bridge has no light client for parent chain {} yet: until it has, no \
                  submitAncestry is sent and the assertions' blocks need the owner's \
@@ -1692,17 +1653,35 @@ impl<C: IAckiNacki> TvmAnchorTarget<C> {
         .await?)
     }
 
+    /// Checks the sender against every registered light client's owner and
+    /// returns the parent chain's client.
+    async fn discover_light_client(&self) -> Result<Option<ExtendedAddress>, RelayerError> {
+        let mut parent = None;
+        for (chain, address) in acki_nacki_interface::bridge::registered_light_clients(
+            &self.bridge,
+            &self.bridge_address,
+            Some(self.parent_chain_id),
+        )
+        .await?
+        {
+            crate::submitter::check_light_client_sender(
+                &self.light_client,
+                &address.to_string(),
+                Some(chain),
+                self.sender,
+            )
+            .await?;
+            if chain == self.parent_chain_id {
+                parent = Some(address);
+            }
+        }
+        Ok(parent)
+    }
+
     async fn signing_target(&self) -> Result<Option<ExtendedAddress>, RelayerError> {
         crate::submitter::check_bridge_sender(&self.bridge, &self.bridge_address, self.sender)
             .await?;
-        discover_light_client(
-            &self.bridge,
-            &self.bridge_address,
-            self.parent_chain_id,
-            &self.light_client,
-            self.sender,
-        )
-        .await
+        self.discover_light_client().await
     }
 }
 
@@ -1782,7 +1761,7 @@ impl<C: IAckiNacki> AnchorTarget for TvmAnchorTarget<C> {
     }
 
     async fn retry_proven_parent_delivery(&self, hash: B256) -> Result<bool, RelayerError> {
-        let Some(address) = self.signing_target().await? else {
+        let Some(address) = self.light_client_address().await? else {
             return Ok(false);
         };
         let key = crate::submitter::anchor_key_hex(&hash.0);
@@ -1797,6 +1776,10 @@ impl<C: IAckiNacki> AnchorTarget for TvmAnchorTarget<C> {
         let proven = matches!(out.get("value0"), Some(serde_json::Value::Bool(true)))
             || out.get("value0").and_then(serde_json::Value::as_str) == Some("true");
         if proven {
+            // Only a delivery is signed, so only it needs the owner checks.
+            let Some(address) = self.signing_target().await? else {
+                return Ok(false);
+            };
             self.light_client
                 .call_contract(ContractCallRequest {
                     from: address.clone(),

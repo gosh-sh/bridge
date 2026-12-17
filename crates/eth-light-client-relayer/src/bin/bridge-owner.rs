@@ -293,6 +293,13 @@ impl<C: IAckiNacki> Owner<C> {
     }
 }
 
+/// A failed precondition: nothing was signed.
+fn rejected(reason: impl Into<String>) -> Result<SubmitOutcome, RelayerError> {
+    Ok(SubmitOutcome::Rejected {
+        reason: reason.into(),
+    })
+}
+
 struct Flip<C> {
     owner: Owner<C>,
     bridge: Arc<C>,
@@ -316,20 +323,14 @@ impl<C: IAckiNacki> Flip<C> {
             .await
         {
             Ok(cfg) => cfg,
-            Err(e) => {
-                return Ok(SubmitOutcome::Rejected {
-                    reason: format!("light client getConfig failed: {e}"),
-                })
-            },
+            Err(e) => return rejected(format!("light client getConfig failed: {e}")),
         };
         let Some(chain_id) = lc_cfg
             .get("l1ChainId")
             .and_then(|v| v.as_str())
             .map(String::from)
         else {
-            return Ok(SubmitOutcome::Rejected {
-                reason: format!("light client getConfig answered {lc_cfg}"),
-            });
+            return rejected(format!("light client getConfig answered {lc_cfg}"));
         };
         let cfg = match usdc_client
             .run_getter(
@@ -340,37 +341,27 @@ impl<C: IAckiNacki> Flip<C> {
             .await
         {
             Ok(cfg) => cfg,
-            Err(e) => {
-                return Ok(SubmitOutcome::Rejected {
-                    reason: format!("getLightClient failed: {e}"),
-                })
-            },
+            Err(e) => return rejected(format!("getLightClient failed: {e}")),
         };
         let on_chain = cfg.get("value0").and_then(|v| v.as_str()).unwrap_or("");
         if is_zero_tvm_account(on_chain) || !same_tvm_account(on_chain, expected.account_id()) {
-            return Ok(SubmitOutcome::Rejected {
-                reason: format!(
-                    "getLightClient({chain_id})={on_chain} != AN_LIGHT_CLIENT {}",
-                    expected.workchain_address()
-                ),
-            });
+            return rejected(format!(
+                "getLightClient({chain_id})={on_chain} != AN_LIGHT_CLIENT {}",
+                expected.workchain_address()
+            ));
         }
         // The bridge and light client take separate transactions. Check the
         // second transaction's owner and bootstrap requirements before the first.
         let uint = |v: &serde_json::Value| v.as_str().and_then(|s| s.parse::<U256>().ok());
         if uint(&lc_cfg["ownerPubkey"]) != Some(owner.public_key) {
-            return Ok(SubmitOutcome::Rejected {
-                reason: "AN_KEYS_PATH must hold the light-client owner key".into(),
-            });
+            return rejected("AN_KEYS_PATH must hold the light-client owner key");
         }
         let committee = owner
             .client
             .run_getter(&owner.config.light_client, "getCommitteeState", json!({}))
             .await?;
         if uint(&committee["currentCommittee"]).is_none_or(|value| value.is_zero()) {
-            return Ok(SubmitOutcome::Rejected {
-                reason: "flip-owner requires a bootstrapped committee".into(),
-            });
+            return rejected("flip-owner requires a bootstrapped committee");
         }
         // The flip does not revert a second call, so the getter is the only
         // "already flipped" signal; anything but an explicit `false` sends the
@@ -384,11 +375,7 @@ impl<C: IAckiNacki> Flip<C> {
             .await
         {
             Ok(v) => v.get("value0").and_then(|v| v.as_bool()) == Some(false),
-            Err(e) => {
-                return Ok(SubmitOutcome::Rejected {
-                    reason: format!("isOwnerAnchorsEnabled failed: {e}"),
-                })
-            },
+            Err(e) => return rejected(format!("isOwnerAnchorsEnabled failed: {e}")),
         };
         let anchors = if already_off {
             format!("eccBridge owner anchors already disabled on chain {chain_id}")
@@ -397,11 +384,10 @@ impl<C: IAckiNacki> Flip<C> {
                 .run_getter(usdc_addr, "getOwnerPubkey", json!({}))
                 .await?;
             if uint(&key["value0"]) != Some(self.bridge_key) {
-                return Ok(SubmitOutcome::Rejected {
-                    reason: "expected the eccBridge owner key in AN_BRIDGE_KEYS_PATH (defaults to \
-                             AN_KEYS_PATH)"
-                        .into(),
-                });
+                return rejected(
+                    "expected the eccBridge owner key in AN_BRIDGE_KEYS_PATH (defaults to \
+                     AN_KEYS_PATH)",
+                );
             }
             match owner
                 .config

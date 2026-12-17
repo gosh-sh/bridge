@@ -1241,7 +1241,6 @@ mod tests {
     struct EncodingClient {
         inner: acki_nacki_interface::MockAckiNacki,
         encoded: Mutex<Vec<ContractCallRequest>>,
-        call_error: Mutex<Option<AckiNackiError>>,
     }
 
     #[async_trait]
@@ -1257,9 +1256,6 @@ mod tests {
             &self,
             call: ContractCallRequest,
         ) -> acki_nacki_interface::Result<TxHash> {
-            if let Some(error) = self.call_error.lock().unwrap().take() {
-                return Err(error);
-            }
             self.inner.call_contract(call).await
         }
 
@@ -1320,11 +1316,8 @@ mod tests {
             AckiNackiError::TransactionNotFound("confirmation timeout (outcome unknown)".into()),
         ] {
             let reason = error.to_string();
-            let client = Arc::new(EncodingClient {
-                inner: acki_nacki_interface::MockAckiNacki::new(),
-                encoded: Mutex::new(Vec::new()),
-                call_error: Mutex::new(Some(error)),
-            });
+            let client = Arc::new(acki_nacki_interface::MockAckiNacki::new());
+            client.fail_next_call(error);
             let dapp = "1a".repeat(32);
             let sub = AnInterfaceSubmitter::new(client, AnSubmitConfig {
                 from: format!("{dapp}::{}", "ff".repeat(32)),
@@ -1343,7 +1336,6 @@ mod tests {
         let client = Arc::new(EncodingClient {
             inner: acki_nacki_interface::MockAckiNacki::new(),
             encoded: Mutex::new(Vec::new()),
-            call_error: Mutex::new(None),
         });
         let dapp = "1a".repeat(32);
         let sub = AnInterfaceSubmitter::new(client.clone(), AnSubmitConfig {

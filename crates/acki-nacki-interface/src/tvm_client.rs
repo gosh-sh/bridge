@@ -652,10 +652,7 @@ fn sdk_diagnostic(error: &tvm_client::error::ClientError) -> String {
             .replace("STALE_UPDATE", "stale update")
     }
 
-    let node = error
-        .data()
-        .pointer("/node_error/extensions/code")
-        .and_then(Value::as_str)
+    let node = crate::node_error::node_code(error.data())
         .map(|code| format!(", node {}", excerpt(code, 64)))
         .unwrap_or_default();
     format!(
@@ -678,23 +675,22 @@ async fn send_and_wait(
         use tvm_client::processing::ErrorCode;
 
         let code = error.code();
-        let node_code = error
-            .data()
-            .pointer("/node_error/extensions/code")
-            .and_then(Value::as_str);
         // Even a queue overflow or duplicate can carry an exit_code. Only
         // a TVM error establishes a refusal. A replay or expiry on a routing
         // retry says nothing about the first delivery.
-        let refused = node_code == Some("TVM_ERROR")
+        let refused = crate::node_error::node_code(error.data()) == Some("TVM_ERROR")
             && crate::node_error::node_exit_code(error.data())
                 .is_some_and(|exit| exit != 0 && !replay_or_expiry(exit));
         if code == ErrorCode::MessageAlreadyExpired as u32 {
             AckiNackiError::ExpiredBeforeSend
         } else if refused
-            || code == ErrorCode::MessageHasNotDestinationAddress as u32
-            || code == ErrorCode::InvalidMessageBoc as u32
-            || code == ErrorCode::InvalidThread as u32
-            || code == ErrorCode::DappIdRequired as u32
+            || [
+                ErrorCode::MessageHasNotDestinationAddress as u32,
+                ErrorCode::InvalidMessageBoc as u32,
+                ErrorCode::InvalidThread as u32,
+                ErrorCode::DappIdRequired as u32,
+            ]
+            .contains(&code)
         {
             format_tvm_client_error(error)
         } else {
@@ -730,14 +726,17 @@ async fn send_and_wait(
     })
     .await
     .map_err(|error| {
-        use tvm_client::tvm::ErrorCode;
+        use tvm_client::{processing::ErrorCode as WaitError, tvm::ErrorCode};
 
         // A failed poll is not a failed transaction. Preserve actual execution
         // failures from the SDK, but never parse an exit code from transport text.
         let code = error.code();
-        let execution_error = code == ErrorCode::TransactionAborted as u32
-            || code == ErrorCode::ActionPhaseFailed as u32
-            || code == ErrorCode::ContractExecutionError as u32;
+        let execution_error = [
+            ErrorCode::TransactionAborted as u32,
+            ErrorCode::ActionPhaseFailed as u32,
+            ErrorCode::ContractExecutionError as u32,
+        ]
+        .contains(&code);
         if replay
             || (execution_error
                 && error.data()["exit_code"]
@@ -756,11 +755,21 @@ async fn send_and_wait(
                 sent.exit_code,
                 sdk_diagnostic(&error)
             ))
-        } else if execution_error
-            || code == tvm_client::processing::ErrorCode::MessageExpired as u32
-            || code == tvm_client::processing::ErrorCode::TransactionWaitTimeout as u32
-        {
+        } else if execution_error {
             format_tvm_client_error(error)
+        } else if [
+            WaitError::MessageExpired as u32,
+            WaitError::TransactionWaitTimeout as u32,
+        ]
+        .contains(&code)
+        {
+            // The SDK simulates a timed-out message locally and can put that
+            // exit code in both the text and the JSON. Neither is a receipt.
+            let id = error.data()["message_id"].as_str().unwrap_or("unknown");
+            AckiNackiError::TransactionNotFound(format!(
+                "confirmation timeout for message {id} ({}, outcome unknown)",
+                sdk_diagnostic(&error)
+            ))
         } else {
             AckiNackiError::TransactionNotFound(format!(
                 "confirmation unavailable for transaction {tx_hash} ({}, outcome unknown)",
@@ -780,20 +789,6 @@ async fn send_and_wait(
 }
 
 fn format_tvm_client_error(e: tvm_client::error::ClientError) -> AckiNackiError {
-    use tvm_client::processing::ErrorCode;
-
-    // On a wait timeout the SDK simulates the message locally and can put
-    // that exit code in both the text and the JSON. Neither is a receipt.
-    // Keep diagnostic text separate from the exit codes callers parse.
-    if e.code() == ErrorCode::MessageExpired as u32
-        || e.code() == ErrorCode::TransactionWaitTimeout as u32
-    {
-        let id = e.data()["message_id"].as_str().unwrap_or("unknown");
-        return AckiNackiError::TransactionNotFound(format!(
-            "confirmation timeout for message {id} ({}, outcome unknown)",
-            sdk_diagnostic(&e)
-        ));
-    }
     let mut msg = e.message().to_string();
     let data = e.data();
     if let Some(code) = data.get("exit_code").and_then(|v| v.as_i64()) {

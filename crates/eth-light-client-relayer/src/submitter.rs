@@ -86,13 +86,6 @@ pub trait AnSubmitter: Send + Sync {
     /// against this value, not the beacon spec's `GLOAS_FORK_EPOCH`.
     async fn get_gloas_fork_slot(&self) -> Result<(u64, bool), RelayerError>;
 
-    /// `_committeePeriod` from `getCommitteeState`. After a manual
-    /// `submit-rotate` the daemon reads this so the next tick submits a
-    /// step instead of staying in `RotateRequired`.
-    async fn get_committee_period(&self) -> Result<u64, RelayerError> {
-        Ok(self.get_committee_state().await?.period)
-    }
-
     /// `currentCommittee` and `committeePeriod` from `getCommitteeState`:
     /// what a rotate proof is checked against before it is sent.
     async fn get_committee_state(&self) -> Result<CommitteeState, RelayerError>;
@@ -146,9 +139,8 @@ struct MockInner {
     reject_ancestry: bool,
     not_send_ancestry: bool,
     error_ancestry: bool,
-    sender_check_fails: bool,
-    expire_ancestry: bool,
-    owner_key: bool,
+    /// What every send returns instead of reaching the chain.
+    send_error: Option<fn() -> RelayerError>,
     ancestry_attempts: u32,
     re_push_count: u32,
     ancestry_count: u32,
@@ -182,14 +174,8 @@ struct MockInner {
 }
 
 impl MockInner {
-    fn check_sender(&self) -> Result<(), RelayerError> {
-        if self.owner_key {
-            return Err(RelayerError::OwnerKey("eccBridge owner key".into()));
-        }
-        if self.sender_check_fails {
-            return Err(RelayerError::SenderCheck("getConfig unavailable".into()));
-        }
-        Ok(())
+    fn check_send(&self) -> Result<(), RelayerError> {
+        self.send_error.map_or(Ok(()), |error| Err(error()))
     }
 }
 
@@ -211,9 +197,7 @@ impl MockAnSubmitter {
                 reject_ancestry: false,
                 not_send_ancestry: false,
                 error_ancestry: false,
-                sender_check_fails: false,
-                expire_ancestry: false,
-                owner_key: false,
+                send_error: None,
                 ancestry_attempts: 0,
                 re_push_count: 0,
                 ancestry_count: 0,
@@ -294,7 +278,7 @@ impl MockAnSubmitter {
         self.inner.lock().expect("poisoned").previous_dropped = true;
     }
 
-    /// `get_committee_period` errors, as a node that does not answer.
+    /// `get_committee_state` errors, as a node that does not answer.
     pub fn fail_committee_period_reads(&self) {
         self.inner
             .lock()
@@ -354,18 +338,8 @@ impl MockAnSubmitter {
     }
 
     #[cfg(test)]
-    pub(crate) fn fail_sender_check(&self, fail: bool) {
-        self.inner.lock().expect("poisoned").sender_check_fails = fail;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn expire_ancestry(&self, expire: bool) {
-        self.inner.lock().expect("poisoned").expire_ancestry = expire;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_owner_key(&self) {
-        self.inner.lock().expect("poisoned").owner_key = true;
+    pub(crate) fn fail_sends(&self, error: Option<fn() -> RelayerError>) {
+        self.inner.lock().expect("poisoned").send_error = error;
     }
 
     /// Fail the `submitAncestry` call itself, the way a transport error does
@@ -460,7 +434,7 @@ impl AnSubmitter for MockAnSubmitter {
 
     async fn submit_update(&self, bundle: &StepProofBundle) -> Result<SubmitOutcome, RelayerError> {
         let mut inner = self.inner.lock().expect("poisoned");
-        inner.check_sender()?;
+        inner.check_send()?;
         inner.update_submits += 1;
         if let Some(msg) = inner.update_error {
             return Ok(classify_call_error("submitUpdate", msg));
@@ -527,7 +501,7 @@ impl AnSubmitter for MockAnSubmitter {
         bundle: &RotateProofBundle,
     ) -> Result<SubmitOutcome, RelayerError> {
         let mut inner = self.inner.lock().expect("poisoned");
-        inner.check_sender()?;
+        inner.check_send()?;
         inner.rotate_submits += 1;
         if let Some(scripted) = inner.rotate_script.pop_front() {
             return Ok(scripted);
@@ -560,10 +534,7 @@ impl AnSubmitter for MockAnSubmitter {
     ) -> Result<SubmitOutcome, RelayerError> {
         let (_, newer) = crate::header_rlp::link_headers(header_rlps)?;
         let mut inner = self.inner.lock().expect("poisoned");
-        inner.check_sender()?;
-        if inner.expire_ancestry {
-            return Err(acki_nacki_interface::AckiNackiError::ExpiredBeforeSend.into());
-        }
+        inner.check_send()?;
         inner.ancestry_attempts += 1;
         if inner.error_ancestry {
             return Err(RelayerError::other(
@@ -599,7 +570,7 @@ impl AnSubmitter for MockAnSubmitter {
 
     async fn re_push_anchor(&self, block_hash: [u8; 32]) -> Result<SubmitOutcome, RelayerError> {
         let mut inner = self.inner.lock().expect("poisoned");
-        inner.check_sender()?;
+        inner.check_send()?;
         if let Some(path) = inner.watch_state.clone() {
             inner.state_at_re_push = std::fs::read_to_string(&path).ok();
         }
@@ -1049,7 +1020,6 @@ impl<C: IAckiNacki> AnInterfaceSubmitter<C> {
     fn sink_address(
         &self,
         config: &serde_json::Value,
-        configured: &str,
     ) -> Result<Option<ExtendedAddress>, RelayerError> {
         let address = config
             .get("usdcBridge")
@@ -1058,7 +1028,7 @@ impl<C: IAckiNacki> AnInterfaceSubmitter<C> {
         if is_zero_tvm_account(address) {
             return Ok(None);
         }
-        let configured = ExtendedAddress::parse(configured).ok();
+        let configured = ExtendedAddress::parse(&self.bridge_address).ok();
         let light_client = ExtendedAddress::parse(&self.config.light_client)?;
         let dapp = configured
             .as_ref()
@@ -1079,7 +1049,7 @@ impl<C: IAckiNacki> AnInterfaceSubmitter<C> {
             self.sender,
         )
         .await?;
-        let sink = self.sink_address(&config, &self.bridge_address)?;
+        let sink = self.sink_address(&config)?;
         if let Some(address) = &sink {
             check_bridge_sender(self.bridge.as_ref(), address, self.sender).await?;
             for (chain, other) in acki_nacki_interface::bridge::registered_light_clients(
@@ -1303,8 +1273,6 @@ impl<C: IAckiNacki> AnSubmitter for AnInterfaceSubmitter<C> {
     }
 
     async fn checkpoint_at_sink(&self, hash: [u8; 32]) -> Result<Option<bool>, RelayerError> {
-        let configured = &self.bridge_address;
-        let client = &self.bridge;
         let config = self
             .client
             .run_getter(&self.config.light_client, "getConfig", json!({}))
@@ -1312,10 +1280,11 @@ impl<C: IAckiNacki> AnSubmitter for AnInterfaceSubmitter<C> {
         let chain = config
             .get("l1ChainId")
             .ok_or_else(|| RelayerError::other("getConfig: missing l1ChainId"))?;
-        let Some(address) = self.sink_address(&config, configured)? else {
+        let Some(address) = self.sink_address(&config)? else {
             return Ok(Some(true));
         };
-        let output = client
+        let output = self
+            .bridge
             .run_getter(
                 &address.to_string(),
                 "isAcceptedBlockHash",
@@ -1417,10 +1386,7 @@ pub(crate) async fn check_bridge_sender<C: IAckiNacki>(
     address: &ExtendedAddress,
     sender: [u8; 32],
 ) -> Result<(), RelayerError> {
-    let output = bridge
-        .run_getter(&address.to_string(), "getOwnerPubkey", json!({}))
-        .await?;
-    if sender == acki_nacki_interface::bridge::owner_pubkey(&output["value0"], "eccBridge")? {
+    if sender == acki_nacki_interface::bridge::bridge_owner(bridge, address).await? {
         return Err(RelayerError::OwnerKey(format!(
             "eccBridge owner key at {address}"
         )));

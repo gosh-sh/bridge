@@ -1086,20 +1086,12 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
             },
             // The proof went out and its fate is unknown: the chain may have
             // run the rotation after the wait gave up. The proof is kept and
-            // sent again; the checks before it see a landed rotation.
+            // sent again; the checks before it see a landed rotation. A
+            // transport failure is no promise that the message never landed.
             SubmitOutcome::Pending {
                 reason,
-            } => {
-                self.mark_rotate_in_flight(to_period)?;
-                self.note_unconfirmed_rotate(from_period, &reason);
-                Ok(TickOutcome::AnPending {
-                    reason,
-                })
-            },
-            // A timeout is classified here too: `call_contract` broadcasts and
-            // waits in one call, so "nothing was paid for" is a billing
-            // statement and not a promise that the message never landed.
-            SubmitOutcome::NotSent {
+            }
+            | SubmitOutcome::NotSent {
                 reason,
             } => {
                 self.mark_rotate_in_flight(to_period)?;
@@ -1718,17 +1710,12 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                     reason,
                 })
             },
+            // The outcome is unknown. The next tick reads the head, then
+            // sends the same proof again if it is still needed.
             SubmitOutcome::Pending {
                 reason,
-            } => {
-                self.keep_proof(slot, bundle);
-                self.step_failed(slot, Stage::Submit, &reason);
-                Ok(TickOutcome::AnPending {
-                    reason,
-                })
-            },
-            // Nothing reached the chain, so the next tick simply tries again.
-            SubmitOutcome::NotSent {
+            }
+            | SubmitOutcome::NotSent {
                 reason,
             } => {
                 self.keep_proof(slot, bundle);
@@ -2213,6 +2200,10 @@ mod tests {
         u
     }
 
+    fn sender_check_error() -> RelayerError {
+        RelayerError::SenderCheck("getConfig unavailable".into())
+    }
+
     #[tokio::test]
     async fn network_guard_pins_then_refuses_other_network() {
         let mut r = make_relayer(
@@ -2559,7 +2550,7 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(r.state().last_committee_period, Some(2));
-        assert_eq!(rig.submitter.get_committee_period().await.unwrap(), 2);
+        assert_eq!(rig.submitter.get_committee_state().await.unwrap().period, 2);
         assert_eq!(rig.submitter.current_committee(), [0xD1; 32]);
         assert!(
             !rig.work.join("rotate-1").exists(),
@@ -3369,11 +3360,11 @@ mod tests {
         r.tick().await.unwrap();
         r.tick().await.unwrap();
         r.wait_for_rotate().await;
-        rig.submitter.fail_sender_check(true);
+        rig.submitter.fail_sends(Some(sender_check_error));
         assert!(matches!(r.tick().await, Err(RelayerError::SenderCheck(_))));
         assert_eq!(r.state().rotate_in_flight_period, None);
         assert_eq!(rig.submitter.rotate_submits(), 0);
-        rig.submitter.fail_sender_check(false);
+        rig.submitter.fail_sends(None);
         assert!(matches!(r.tick().await.unwrap(), TickOutcome::Rotated {
             period: 2,
             ..
@@ -4156,7 +4147,7 @@ mod tests {
         let (mut r, mock, _) = span_relayer(true);
         r.tick().await.unwrap();
         r.tick().await.unwrap();
-        mock.fail_sender_check(true);
+        mock.fail_sends(Some(sender_check_error));
         for _ in 0..=MAX_SPAN_ATTEMPTS {
             let front = r.state.owed_spans[0].clone();
             assert!(!r.cover_span_call(front, Some(128)).await.unwrap());
@@ -4164,15 +4155,14 @@ mod tests {
             assert!(r.state.ancestry_delivery_checks.is_empty());
         }
         assert_eq!(mock.ancestry_attempts(), 0);
-        mock.fail_sender_check(false);
-        mock.expire_ancestry(true);
+        mock.fail_sends(Some(|| RelayerError::ExpiredBeforeSend));
         for _ in 0..=MAX_SPAN_ATTEMPTS {
             let front = r.state.owed_spans[0].clone();
             assert!(!r.cover_span_call(front, Some(128)).await.unwrap());
             assert_eq!(r.state.owed_spans[0].paid_attempts, 0);
             assert!(r.state.ancestry_delivery_checks.is_empty());
         }
-        mock.expire_ancestry(false);
+        mock.fail_sends(None);
         r.tick().await.unwrap();
         assert_eq!(mock.ancestry_count(), 1);
         assert!(r.state.owed_spans.is_empty());
@@ -4779,11 +4769,11 @@ mod tests {
             prover.clone(),
             dir.path().join("state.json"),
         );
-        mock.fail_sender_check(true);
+        mock.fail_sends(Some(sender_check_error));
         assert!(matches!(r.tick().await, Err(RelayerError::SenderCheck(_))));
         assert_eq!(mock.update_submits(), 0);
         assert_eq!(prover.started(), 1);
-        mock.fail_sender_check(false);
+        mock.fail_sends(None);
         assert!(matches!(
             r.tick().await.unwrap(),
             TickOutcome::SubmittedUpdate {
@@ -4803,7 +4793,9 @@ mod tests {
             GatedProver::open(),
             dir.path().join("state.json"),
         );
-        mock.set_owner_key();
+        mock.fail_sends(Some(|| {
+            RelayerError::OwnerKey("eccBridge owner key".into())
+        }));
         r.watcher().poll().await.unwrap();
         let result = tokio::time::timeout(
             Duration::from_secs(3),
@@ -4824,7 +4816,9 @@ mod tests {
         let (mut r, mock, _) = span_relayer(true);
         r.tick().await.unwrap();
         r.tick().await.unwrap();
-        mock.set_owner_key();
+        mock.fail_sends(Some(|| {
+            RelayerError::OwnerKey("eccBridge owner key".into())
+        }));
         assert!(matches!(r.work().await, Err(RelayerError::OwnerKey(_))));
         assert_eq!(r.state.owed_spans[0].paid_attempts, 0);
         assert_eq!(mock.ancestry_attempts(), 0);

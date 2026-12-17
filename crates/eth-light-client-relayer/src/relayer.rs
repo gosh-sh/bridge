@@ -1020,6 +1020,7 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
             }),
             SubmitOutcome::Rejected {
                 reason,
+                exit_code,
             } => {
                 // A rotation whose own attempt went out and was never
                 // confirmed is refused on the retry, because the committee it
@@ -1032,7 +1033,9 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                 // without an attempt on record the same codes mean the chain
                 // sits on a committee this daemon cannot rotate from, which is
                 // an operator's business.
-                let code = crate::submitter::proof_refusal_code(&reason);
+                // An action can abort after a successful computation: a zero
+                // compute exit code is no reason to discard the proof.
+                let code = exit_code.filter(|&code| code != 0);
                 if self.state.rotate_in_flight_period == Some(to_period)
                     && matches!(code, Some(242) | Some(253))
                 {
@@ -1360,7 +1363,7 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
 
     async fn retry_checkpoint_pushes(&mut self) -> Result<(), RelayerError> {
         match self.deliver_checkpoints().await {
-            Err(e @ RelayerError::OwnerKey(_)) => return Err(e),
+            Err(e) if e.stops_daemon() => return Err(e),
             Err(error) => warn!(%error, "could not reconcile checkpoint delivery"),
             Ok(()) => {},
         }
@@ -1658,8 +1661,9 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
             // Keep it after an action abort or a gateway failure.
             SubmitOutcome::Rejected {
                 reason,
+                exit_code,
             } => {
-                let code = crate::submitter::proof_refusal_code(&reason);
+                let code = exit_code.filter(|&code| code != 0);
                 if code.is_none() {
                     self.keep_proof(slot, bundle);
                 }
@@ -1819,7 +1823,7 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
             Ok(other) => {
                 warn!(?other, "rePushAnchor did not accept");
             },
-            Err(e @ RelayerError::OwnerKey(_)) => return Err(e),
+            Err(e) if e.stops_daemon() => return Err(e),
             Err(e) => {
                 warn!(error = %e, "rePushAnchor failed");
             },
@@ -1991,7 +1995,7 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                         warn!(%error, "could not clear delivery checks for unsent ancestry");
                     }
                 }
-                if matches!(e, RelayerError::OwnerKey(_)) {
+                if e.stops_daemon() {
                     return Err(e);
                 }
                 warn!(error = %e, "submitAncestry skipped before broadcast, retaining the span");
@@ -2008,8 +2012,9 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
             // failure is different and stays free — nothing of it reaches the
             // chain, which is what `retry_front_fetch` is for.
             Ok(SubmitOutcome::Rejected {
-                reason,
-            }) if crate::submitter::parsed_exit_code(&reason) == Some(262) => {
+                exit_code: Some(262),
+                ..
+            }) => {
                 if let Ok(Some(trust)) = self.submitter.get_trust_state().await {
                     if trust.checkpoint_ready
                         && trust.finalized_slot > front.older_slot.unwrap_or(0)
@@ -2029,8 +2034,9 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                 false
             },
             Ok(SubmitOutcome::Rejected {
-                reason,
-            }) if crate::submitter::parsed_exit_code(&reason) == Some(259) => false,
+                exit_code: Some(259),
+                ..
+            }) => false,
             Ok(other) => {
                 self.retry_front_paid(format!("{other:?}"));
                 false
@@ -3396,6 +3402,7 @@ mod tests {
             },
             SubmitOutcome::Rejected {
                 reason: "submitRotate failed: tvm error (account=0abc) (exit_code=242)".into(),
+                exit_code: Some(242),
             },
         ]);
         let r = &mut rig.relayer;
@@ -3438,6 +3445,7 @@ mod tests {
         );
         rig.submitter.script_rotate(vec![SubmitOutcome::Rejected {
             reason: "submitRotate failed: tvm error (account=0abc) (exit_code=242)".into(),
+            exit_code: Some(242),
         }]);
         let r = &mut rig.relayer;
         r.tick().await.unwrap();
@@ -3517,6 +3525,7 @@ mod tests {
         );
         rig.submitter.script_rotate(vec![SubmitOutcome::Rejected {
             reason: "submitRotate failed: transaction aborted (exit_code=Some(0))".into(),
+            exit_code: Some(0),
         }]);
         let r = &mut rig.relayer;
         r.tick().await.unwrap();
@@ -4742,7 +4751,7 @@ mod tests {
             prover.clone(),
             dir.path().join("state.json"),
         );
-        mock.set_update_error(Some("transaction aborted (exit_code=Some(0))"));
+        mock.set_update_error(Some(("transaction aborted (exit_code=Some(0))", Some(0))));
         assert!(matches!(
             r.tick().await.unwrap(),
             TickOutcome::AnRejected { .. }
@@ -4809,6 +4818,44 @@ mod tests {
         .expect("owner key must stop the daemon without backoff");
         assert!(matches!(result, Err(RelayerError::OwnerKey(_))));
         assert_eq!(mock.update_submits(), 0);
+    }
+
+    /// An account the sender check reads stayed missing: the daemon stops,
+    /// and the proof it had ready is sent after a restart, not proven again.
+    #[tokio::test]
+    async fn the_daemon_exits_on_a_gone_account_and_keeps_the_proof() {
+        let dir = tempdir().unwrap();
+        let prover = GatedProver::open();
+        let (mut r, _, mock) = gated_relayer(
+            vec![update(100, 96)],
+            prover.clone(),
+            dir.path().join("state.json"),
+        );
+        mock.fail_sends(Some(|| {
+            RelayerError::AccountGone("light client at 22::22 does not exist".into())
+        }));
+        r.watcher().poll().await.unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            r.run_until_shutdown(
+                crate::daemon::BackoffConfig::default(),
+                crate::daemon::RelayerMetrics::new(),
+                std::future::pending(),
+            ),
+        )
+        .await
+        .expect("a gone account must stop the daemon without backoff");
+        assert!(matches!(result, Err(RelayerError::AccountGone(_))));
+        assert_eq!(mock.update_submits(), 0);
+        mock.fail_sends(None);
+        assert!(matches!(
+            r.tick().await.unwrap(),
+            TickOutcome::SubmittedUpdate {
+                finalized_slot: 96,
+                ..
+            }
+        ));
+        assert_eq!(prover.started(), 1);
     }
 
     #[tokio::test]

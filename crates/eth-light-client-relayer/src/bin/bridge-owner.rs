@@ -297,6 +297,7 @@ impl<C: IAckiNacki> Owner<C> {
 fn rejected(reason: impl Into<String>) -> Result<SubmitOutcome, RelayerError> {
     Ok(SubmitOutcome::Rejected {
         reason: reason.into(),
+        exit_code: None,
     })
 }
 
@@ -799,7 +800,7 @@ mod tests {
         let (s, client) = submitter(script(&other, true));
         match s.flip_owner().await.unwrap() {
             SubmitOutcome::Rejected {
-                reason,
+                reason, ..
             } => {
                 assert!(reason.contains(&other), "{reason}");
                 assert!(reason.contains(&lc()), "{reason}");
@@ -927,7 +928,7 @@ mod tests {
             submitter(script(&lc(), true).getter("getLightClient", Err("empty boc".into())));
         match s.flip_owner().await.unwrap() {
             SubmitOutcome::Rejected {
-                reason,
+                reason, ..
             } => assert!(reason.contains("getLightClient"), "{reason}"),
             other => panic!("{other:?}"),
         }

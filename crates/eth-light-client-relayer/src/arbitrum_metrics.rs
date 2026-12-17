@@ -40,6 +40,7 @@
 //! | `arbitrum_anchors_deposit_cursor_block` | gauge | | Last Arbitrum block scanned for deposits (state file `deposit_cursor`) |
 //! | `arbitrum_anchors_arbitrum_head_block` | gauge | | The Arbitrum chain's head as last read |
 //! | `arbitrum_anchors_rpc_requests_total` | counter | `rpc`, `method`, `outcome` | JSON-RPC requests sent: `rpc` is `parent` (`--parent-rpc-url`), `arbitrum` (`--arbitrum-rpc-url`) or `proof` (`--arbitrum-proof-rpc-url`, or `--arbitrum-rpc-url` in its place); `method` is the JSON-RPC method; `outcome` is `ok`, `rpc_error` (the node answered with a JSON-RPC error, whatever the HTTP status: a reverted `eth_call`, state it no longer keeps, a rate limit sent as one) or `transport_error` (no JSON-RPC answer: a timeout, a refused connection, an HTTP error status with any other body) |
+//! | `arbitrum_anchors_sender_check_failures` | gauge | | Checks of the sender key before a `proveBlock` or a `submitAncestry` that failed since the last one that passed: an account the check reads is missing, the node cannot read its state now, or the read failed. Nothing is signed while it is above 0; a long series is also logged as an error |
 //! | `arbitrum_anchors_build_info` | gauge | `version` | Always 1; the crate version |
 //! | `arbitrum_anchors_start_timestamp_seconds` | gauge | | Unix time the relayer started |
 
@@ -82,6 +83,7 @@ pub const PARENT_HEAD_BLOCK: &str = "arbitrum_anchors_parent_head_block";
 pub const DEPOSIT_CURSOR_BLOCK: &str = "arbitrum_anchors_deposit_cursor_block";
 pub const ARBITRUM_HEAD_BLOCK: &str = "arbitrum_anchors_arbitrum_head_block";
 pub const RPC_REQUESTS_TOTAL: &str = "arbitrum_anchors_rpc_requests_total";
+pub const SENDER_CHECK_FAILURES: &str = "arbitrum_anchors_sender_check_failures";
 pub const BUILD_INFO: &str = "arbitrum_anchors_build_info";
 pub const START_TIMESTAMP_SECONDS: &str = "arbitrum_anchors_start_timestamp_seconds";
 
@@ -185,6 +187,10 @@ pub fn describe() {
          rpc_error, transport_error)."
     );
     describe_gauge!(
+        SENDER_CHECK_FAILURES,
+        "Checks of the sender key before a send that failed since the last one that passed."
+    );
+    describe_gauge!(
         BUILD_INFO,
         "Always 1; label `version` is the crate version."
     );
@@ -267,6 +273,11 @@ pub fn set_arbitrum_head(block: u64) {
 /// The parent chain's head as a round read it.
 pub fn set_parent_head(block: u64) {
     gauge!(PARENT_HEAD_BLOCK).set(block as f64);
+}
+
+/// Checks of the sender key that failed since the last one that passed.
+pub fn set_sender_check_failures(failures: u64) {
+    gauge!(SENDER_CHECK_FAILURES).set(failures as f64);
 }
 
 /// One deposit block given up as too old to prove.
@@ -370,7 +381,7 @@ mod tests {
         let (declared, documented) =
             declared_and_documented(include_str!("arbitrum_metrics.rs"), "arbitrum_anchors_");
         assert_eq!(declared, documented);
-        assert_eq!(declared.len(), 26);
+        assert_eq!(declared.len(), 27);
     }
 
     /// `init` puts every counter with labels known ahead in `/metrics` at

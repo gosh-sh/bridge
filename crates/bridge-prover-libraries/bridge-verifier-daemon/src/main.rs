@@ -1346,3 +1346,41 @@ fn write_event_failure(
         error!("event {}: failed to write failure result: {}", seq_no, e);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::expected_bk_set_for;
+
+    const S0: [u8; 32] = [0; 32];
+    const S1: [u8; 32] = [1; 32];
+    const S2: [u8; 32] = [2; 32];
+    const S3: [u8; 32] = [3; 32];
+
+    /// Three rotations seen since a fresh start: each block takes the set
+    /// that signed it, as the contract picks it.
+    #[test]
+    fn each_block_takes_the_set_that_signed_it() {
+        let retired = [(S0, 100), (S1, 200), (S2, 300)];
+        for (seq_no, want) in [(1, S0), (100, S0), (101, S1), (200, S1), (201, S2), (301, S3)] {
+            assert_eq!(
+                expected_bk_set_for(&retired, S3, 0, seq_no),
+                Some(want),
+                "seq_no {seq_no}"
+            );
+        }
+    }
+
+    /// After a restart the sets replaced before it are unknown: a block at
+    /// or below the newest rotation then is refused, not checked against the
+    /// current set. Rotations seen since still select as usual.
+    #[test]
+    fn a_restart_refuses_blocks_below_the_rotations_it_did_not_see() {
+        assert_eq!(expected_bk_set_for(&[], S1, 100, 50), None);
+        assert_eq!(expected_bk_set_for(&[], S1, 100, 100), None);
+        assert_eq!(expected_bk_set_for(&[], S1, 100, 101), Some(S1));
+        let retired = [(S1, 200)];
+        assert_eq!(expected_bk_set_for(&retired, S2, 100, 100), None);
+        assert_eq!(expected_bk_set_for(&retired, S2, 100, 150), Some(S1));
+        assert_eq!(expected_bk_set_for(&retired, S2, 100, 201), Some(S2));
+    }
+}

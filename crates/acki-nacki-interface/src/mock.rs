@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use tokio::time::{sleep, Duration};
 
 use crate::{
+    account_watch::AccountWatch,
     address::ExtendedAddress,
     error::{AckiNackiError, Result},
     traits::{IAckiNacki, TransactionSender},
@@ -84,6 +85,8 @@ pub struct MockAckiNacki {
     ext_out: Arc<Mutex<HashMap<String, Vec<ExtOutMessage>>>>,
     /// Accounts every `run_getter` of fails, keyed by address.
     account_errors: Arc<Mutex<HashMap<String, MockAccountError>>>,
+    /// Every `run_getter`, as it ended, by the account it read.
+    watch: Arc<AccountWatch>,
 }
 
 impl MockAckiNacki {
@@ -103,6 +106,7 @@ impl MockAckiNacki {
             deploys: Arc::new(Mutex::new(HashMap::new())),
             ext_out: Arc::new(Mutex::new(HashMap::new())),
             account_errors: Default::default(),
+            watch: Default::default(),
         }
     }
 
@@ -214,6 +218,31 @@ impl MockAckiNacki {
     }
 }
 
+impl MockAckiNacki {
+    fn getter_answer(
+        &self,
+        to: &str,
+        function: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        if let Some(error) = self.account_errors.lock().unwrap().get(to) {
+            return Err(error.error(to));
+        }
+        if let Some(output) = self.getter_responses.lock().unwrap().get(&(
+            to.into(),
+            function.into(),
+            params.to_string(),
+        )) {
+            return Ok(output.clone());
+        }
+        self.getter_response.lock().unwrap().clone().ok_or_else(|| {
+            AckiNackiError::NetworkError(format!(
+                "MockAckiNacki: no getter response set for {function}"
+            ))
+        })
+    }
+}
+
 impl Default for MockAckiNacki {
     fn default() -> Self {
         Self::new()
@@ -320,21 +349,16 @@ impl IAckiNacki for MockAckiNacki {
         function: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value> {
-        if let Some(error) = self.account_errors.lock().unwrap().get(to) {
-            return Err(error.error(to));
+        let answer = self.getter_answer(to, function, &params);
+        match &answer {
+            Ok(_) => self.watch.found(to),
+            Err(e) => self.watch.failed(to, e),
         }
-        if let Some(output) = self.getter_responses.lock().unwrap().get(&(
-            to.into(),
-            function.into(),
-            params.to_string(),
-        )) {
-            return Ok(output.clone());
-        }
-        self.getter_response.lock().unwrap().clone().ok_or_else(|| {
-            AckiNackiError::NetworkError(format!(
-                "MockAckiNacki: no getter response set for {function}"
-            ))
-        })
+        answer
+    }
+
+    fn account_watch(&self) -> Option<&AccountWatch> {
+        Some(&self.watch)
     }
 
     async fn get_internal_children(&self, tx_hash: &TxHash) -> Result<Vec<ChildTransaction>> {

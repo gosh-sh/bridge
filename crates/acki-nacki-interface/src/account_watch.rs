@@ -1,21 +1,28 @@
-//! What a relayer's sender check does when it cannot read an account.
+//! What a relayer makes of the accounts it reads with getters: the bridge,
+//! the light clients, a verifier. It cannot work without any of them.
 //!
 //! A BK answers from the finalized state of the thread the account lives in.
 //! Right after `deployLightClient` the bridge already names the new light
 //! client while the client's own thread may not have finalized its deploy,
 //! and block-manager does not ask other BKs about an account one of them
-//! reported missing. So one missing account is a reason to check again
+//! reported missing. So one missing account is a reason to read it again
 //! later; only an account that stays missing while its thread moves on is a
 //! reason to stop.
 //!
-//! Whatever the error, a check that fails signs nothing: the verdicts here
-//! only choose between checking again and stopping, and say why.
+//! The client records every read of an account here: one that answered
+//! clears what was recorded for the account, a failed one starts or extends
+//! its series. A relayer asks [`AccountWatch::gone`] after each round and
+//! stops on the answer. Whatever the error, a sender check that fails signs
+//! nothing: what is recorded here only chooses between reading again and
+//! stopping, and says why.
 
 use std::{
     collections::HashMap,
     sync::Mutex,
-    time::{Duration, Instant},
+    time::{Duration, SystemTime},
 };
+
+use tokio::time::Instant;
 
 use crate::AckiNackiError;
 
@@ -24,25 +31,21 @@ use crate::AckiNackiError;
 /// minutes at the node's default of 330 ms a block.
 pub const ABSENT_FOR_BLOCKS: u64 = 1_000;
 
+/// The least time between the first and the last read that found no account
+/// for the account to be taken for gone on heights. A lagging BK can report
+/// a height far behind the next one's.
+pub const ABSENT_AT_LEAST: Duration = Duration::from_secs(300);
+
 /// How long an account must stay missing to be taken for gone when the node
 /// reports no heights to compare: no thread or height, or another thread
 /// than at first.
 pub const ABSENT_FOR: Duration = Duration::from_secs(600);
 
-/// Failed checks in a row from which every [`LONG_SERIES`]-th one is logged
-/// as an error.
-pub const LONG_SERIES: u64 = 10;
+/// How long an account must stay unreadable before it is logged as an
+/// error, and how often after that.
+pub const LONG_SERIES: Duration = Duration::from_secs(600);
 
-/// What to do after a failed check.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Verdict {
-    /// Sign nothing now and check again later.
-    Retry,
-    /// The account is gone for good: stop, with this message.
-    Gone(String),
-}
-
-/// The accounts a check found missing, and the checks that failed in a row.
+/// The accounts whose last read failed.
 #[derive(Debug, Default)]
 pub struct AccountWatch {
     inner: Mutex<Inner>,
@@ -50,13 +53,29 @@ pub struct AccountWatch {
 
 #[derive(Debug, Default)]
 struct Inner {
-    missing: HashMap<String, Miss>,
-    failures: u64,
+    accounts: HashMap<String, Unreadable>,
+    last_alarm: Option<Instant>,
 }
 
-/// The first read that found an account missing.
+/// An account whose reads have failed since `since`.
 #[derive(Debug)]
-struct Miss {
+struct Unreadable {
+    since: Instant,
+    since_wall: SystemTime,
+    /// Set once a read found no account, and kept while the reads fail.
+    missing: Option<Missing>,
+}
+
+#[derive(Debug)]
+struct Missing {
+    first: Seen,
+    last: Seen,
+    /// The last `AccountNotFound`, as it reads.
+    error: String,
+}
+
+#[derive(Debug, Clone)]
+struct Seen {
     thread_id: Option<String>,
     height: Option<u64>,
     at: Instant,
@@ -67,78 +86,141 @@ impl AccountWatch {
         Self::default()
     }
 
-    /// A check passed: every account it read exists.
-    pub fn passed(&self) {
+    /// A read of `address` answered: whatever was recorded for it is
+    /// forgotten.
+    pub fn found(&self, address: &str) {
+        self.lock().accounts.remove(address);
+    }
+
+    /// A read of `address` failed with `error`. A missing account is
+    /// recorded with the thread and the height the node reported.
+    pub fn failed(&self, address: &str, error: &AckiNackiError) {
+        let now = Instant::now();
         let mut inner = self.lock();
-        inner.missing.clear();
-        inner.failures = 0;
-    }
-
-    /// A check failed with `error`, or with an error of the caller's own when
-    /// `None`: whether to check again or to stop.
-    pub fn failed(&self, error: Option<&AckiNackiError>) -> Verdict {
-        self.failed_at(error, Instant::now())
-    }
-
-    /// Checks that failed since the last one that passed.
-    pub fn failures_in_row(&self) -> u64 {
-        self.lock().failures
-    }
-
-    fn failed_at(&self, error: Option<&AckiNackiError>, now: Instant) -> Verdict {
-        let mut inner = self.lock();
-        inner.failures += 1;
-        let failures = inner.failures;
-        if failures >= LONG_SERIES && failures.is_multiple_of(LONG_SERIES) {
+        let account = inner
+            .accounts
+            .entry(address.to_owned())
+            .or_insert_with(|| Unreadable {
+                since: now,
+                since_wall: SystemTime::now(),
+                missing: None,
+            });
+        if let AckiNackiError::AccountNotFound {
+            thread_id,
+            height,
+            ..
+        } = error
+        {
+            let seen = Seen {
+                thread_id: thread_id.clone(),
+                height: *height,
+                at: now,
+            };
+            match &mut account.missing {
+                Some(missing) => {
+                    missing.last = seen;
+                    missing.error = error.to_string();
+                },
+                None => {
+                    account.missing = Some(Missing {
+                        first: seen.clone(),
+                        last: seen,
+                        error: error.to_string(),
+                    })
+                },
+            }
+        }
+        let since = account.since;
+        if now.duration_since(since) >= LONG_SERIES
+            && inner
+                .last_alarm
+                .is_none_or(|at| now.duration_since(at) >= LONG_SERIES)
+        {
+            inner.last_alarm = Some(now);
+            let minutes = now.duration_since(since).as_secs() / 60;
             tracing::error!(
-                failures,
-                error = error.map(ToString::to_string),
-                "the sender check has failed {failures} times in a row; nothing is signed until \
-                 it passes"
+                address,
+                %error,
+                minutes,
+                "an account the relayer needs has not been readable for {minutes} minutes"
             );
         }
-        let Some(
-            error @ AckiNackiError::AccountNotFound {
-                address,
-                thread_id,
-                height,
-                ..
-            },
-        ) = error
-        else {
-            return Verdict::Retry;
-        };
-        let first = inner.missing.entry(address.clone()).or_insert(Miss {
-            thread_id: thread_id.clone(),
-            height: *height,
-            at: now,
-        });
-        let moved = match (first.height, *height) {
-            // Heights count within one thread, and only a named one is known
-            // to be the same.
-            (Some(from), Some(to))
-                if first.thread_id.is_some() && first.thread_id == *thread_id =>
-            {
-                (to.saturating_sub(from) >= ABSENT_FOR_BLOCKS).then(|| {
-                    format!("has not appeared while its thread moved from height {from} to {to}")
-                })
-            },
-            _ => (now.duration_since(first.at) >= ABSENT_FOR).then(|| {
-                format!(
-                    "has not appeared for {} minutes",
-                    now.duration_since(first.at).as_secs() / 60
-                )
-            }),
-        };
-        match moved {
-            Some(why) => Verdict::Gone(format!("{error}, and {why}")),
-            None => Verdict::Retry,
-        }
+    }
+
+    /// An account that stayed missing while its thread moved on, with what
+    /// the node last said about it: the reason to stop.
+    pub fn gone(&self) -> Option<String> {
+        let inner = self.lock();
+        let mut gone = inner
+            .accounts
+            .values()
+            .filter_map(|account| account.missing.as_ref()?.gone())
+            .collect::<Vec<_>>();
+        gone.sort();
+        gone.into_iter().next()
+    }
+
+    /// When the oldest series of failed reads began, `None` while every
+    /// account's last read answered.
+    pub fn unreadable_since(&self) -> Option<SystemTime> {
+        self.lock()
+            .accounts
+            .values()
+            .map(|account| account.since_wall)
+            .min()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
+}
+
+impl Missing {
+    fn gone(&self) -> Option<String> {
+        let (first, last) = (&self.first, &self.last);
+        let elapsed = last.at.duration_since(first.at);
+        let minutes = elapsed.as_secs() / 60;
+        // Heights count within one thread, and only a named one is known to
+        // be the same.
+        let why = match (first.height, last.height) {
+            (Some(from), Some(to))
+                if first.thread_id.is_some() && first.thread_id == last.thread_id =>
+            {
+                (to.saturating_sub(from) >= ABSENT_FOR_BLOCKS && elapsed >= ABSENT_AT_LEAST).then(
+                    || {
+                        format!(
+                            "has not appeared while its thread moved from height {from} to {to} \
+                             over {minutes} minutes"
+                        )
+                    },
+                )?
+            },
+            _ => (elapsed >= ABSENT_FOR)
+                .then(|| format!("has not appeared for {minutes} minutes"))?,
+        };
+        Some(format!("{}, and {why}", self.error))
+    }
+}
+
+/// The first account any of `watches` takes for gone.
+pub fn first_gone<'a>(watches: impl IntoIterator<Item = &'a AccountWatch>) -> Option<String> {
+    watches.into_iter().find_map(AccountWatch::gone)
+}
+
+/// When the oldest series of failed reads in any of `watches` began.
+pub fn unreadable_since<'a>(
+    watches: impl IntoIterator<Item = &'a AccountWatch>,
+) -> Option<SystemTime> {
+    watches
+        .into_iter()
+        .filter_map(AccountWatch::unreadable_since)
+        .min()
+}
+
+/// When a series began, as a gauge takes it: Unix seconds, 0 for `None`.
+pub fn unix_seconds(at: Option<SystemTime>) -> f64 {
+    at.and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map_or(0.0, |d| d.as_secs_f64())
 }
 
 #[cfg(test)]
@@ -147,54 +229,75 @@ mod tests {
 
     fn missing(address: &str, thread: Option<&str>, height: Option<u64>) -> AckiNackiError {
         AckiNackiError::AccountNotFound {
-            account: format!("light client for chain 1 ({address})"),
+            account: format!("account {address}"),
             address: address.to_owned(),
             thread_id: thread.map(str::to_owned),
             height,
         }
     }
 
-    #[test]
-    fn a_missing_account_is_gone_once_its_thread_moved_on() {
+    fn unavailable(address: &str) -> AckiNackiError {
+        AckiNackiError::StateUnavailable {
+            account: format!("account {address}"),
+            address: address.to_owned(),
+            thread_id: None,
+            message: "HTTP 503".into(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_missing_account_is_gone_once_its_thread_moved_on_for_a_while() {
         let watch = AccountWatch::new();
-        let start = Instant::now();
         let at = |h| missing("a", Some("t"), Some(h));
-        assert_eq!(watch.failed_at(Some(&at(100)), start), Verdict::Retry);
+        watch.failed("a", &at(100));
+        tokio::time::advance(ABSENT_FOR * 2).await;
+        watch.failed("a", &at(100 + ABSENT_FOR_BLOCKS - 1));
         assert_eq!(
-            watch.failed_at(
-                Some(&at(100 + ABSENT_FOR_BLOCKS - 1)),
-                start + ABSENT_FOR * 2
-            ),
-            Verdict::Retry,
+            watch.gone(),
+            None,
             "heights decide while the thread reports them"
         );
-        let Verdict::Gone(message) = watch.failed_at(Some(&at(100 + ABSENT_FOR_BLOCKS)), start)
-        else {
-            panic!("an account missing for {ABSENT_FOR_BLOCKS} blocks is gone");
-        };
+        watch.failed("a", &at(100 + ABSENT_FOR_BLOCKS));
         assert_eq!(
-            message,
-            "light client for chain 1 (a) does not exist in thread t at height 1100, and has not \
-             appeared while its thread moved from height 100 to 1100"
+            watch.gone().unwrap(),
+            "account a does not exist in thread t at height 1100, and has not appeared while its \
+             thread moved from height 100 to 1100 over 20 minutes"
         );
     }
 
-    #[test]
-    fn a_found_account_starts_over() {
+    /// A BK lagging by a thousand blocks and a current one, asked one after
+    /// the other, do not stop the relayer.
+    #[tokio::test(start_paused = true)]
+    async fn heights_alone_take_no_account_for_gone() {
         let watch = AccountWatch::new();
-        let start = Instant::now();
         let at = |h| missing("a", Some("t"), Some(h));
-        watch.failed_at(Some(&at(100)), start);
-        watch.passed();
-        assert_eq!(watch.failures_in_row(), 0);
-        assert_eq!(
-            watch.failed_at(Some(&at(100 + ABSENT_FOR_BLOCKS)), start),
-            Verdict::Retry
-        );
+        watch.failed("a", &at(100));
+        watch.failed("a", &at(5_000));
+        assert_eq!(watch.gone(), None);
+        tokio::time::advance(ABSENT_AT_LEAST - Duration::from_secs(1)).await;
+        watch.failed("a", &at(5_001));
+        assert_eq!(watch.gone(), None);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        watch.failed("a", &at(5_002));
+        assert!(watch.gone().is_some());
     }
 
-    #[test]
-    fn without_comparable_heights_time_decides() {
+    /// An account read once in between starts over: its first miss is
+    /// forgotten whatever else fails.
+    #[tokio::test(start_paused = true)]
+    async fn a_found_account_starts_over() {
+        let watch = AccountWatch::new();
+        let at = |h| missing("a", Some("t"), Some(h));
+        watch.failed("a", &at(100));
+        watch.failed("b", &unavailable("b"));
+        tokio::time::advance(ABSENT_FOR * 2).await;
+        watch.found("a");
+        watch.failed("a", &at(100 + ABSENT_FOR_BLOCKS));
+        assert_eq!(watch.gone(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_comparable_heights_time_decides() {
         for (first, later) in [
             (
                 missing("a", Some("t"), None),
@@ -207,53 +310,48 @@ mod tests {
             ),
         ] {
             let watch = AccountWatch::new();
-            let start = Instant::now();
-            assert_eq!(watch.failed_at(Some(&first), start), Verdict::Retry);
-            assert_eq!(
-                watch.failed_at(Some(&later), start + ABSENT_FOR - Duration::from_secs(1)),
-                Verdict::Retry
-            );
-            assert!(matches!(
-                watch.failed_at(Some(&later), start + ABSENT_FOR),
-                Verdict::Gone(message) if message.ends_with("has not appeared for 10 minutes")
-            ));
+            watch.failed("a", &first);
+            tokio::time::advance(ABSENT_FOR - Duration::from_secs(1)).await;
+            watch.failed("a", &later);
+            assert_eq!(watch.gone(), None);
+            tokio::time::advance(Duration::from_secs(1)).await;
+            watch.failed("a", &later);
+            assert!(watch
+                .gone()
+                .is_some_and(|why| why.ends_with("has not appeared for 10 minutes")));
         }
     }
 
-    #[test]
-    fn each_account_has_its_own_first_miss() {
+    /// A state the node cannot read, or a failure that tells nothing about
+    /// the account, never makes it gone, however long it lasts; it shows in
+    /// when the series began.
+    #[tokio::test(start_paused = true)]
+    async fn other_failures_are_never_gone_and_show_since_when() {
         let watch = AccountWatch::new();
-        let start = Instant::now();
-        watch.failed_at(Some(&missing("a", Some("t"), Some(100))), start);
-        assert_eq!(
-            watch.failed_at(Some(&missing("b", Some("t"), Some(1_500))), start),
-            Verdict::Retry
-        );
-        assert!(matches!(
-            watch.failed_at(Some(&missing("a", Some("t"), Some(1_500))), start),
-            Verdict::Gone(_)
-        ));
+        assert_eq!(watch.unreadable_since(), None);
+        watch.failed("a", &unavailable("a"));
+        let since = watch.unreadable_since().unwrap();
+        for _ in 0..10 {
+            tokio::time::advance(ABSENT_FOR).await;
+            watch.failed("a", &unavailable("a"));
+            watch.failed("b", &AckiNackiError::NetworkError("404".into()));
+        }
+        assert_eq!(watch.gone(), None);
+        assert_eq!(watch.unreadable_since(), Some(since));
+        watch.found("a");
+        watch.found("b");
+        assert_eq!(watch.unreadable_since(), None);
+        assert_eq!(unix_seconds(None), 0.0);
     }
 
-    #[test]
-    fn other_failures_are_retried_and_counted() {
-        let watch = AccountWatch::new();
-        let unavailable = AckiNackiError::StateUnavailable {
-            account: "account a".into(),
-            address: "a".into(),
-            thread_id: None,
-            message: "HTTP 503".into(),
-        };
-        let later = Instant::now() + ABSENT_FOR * 10;
-        for error in [
-            Some(&unavailable),
-            Some(&AckiNackiError::NetworkError("404".into())),
-            None,
-        ] {
-            assert_eq!(watch.failed_at(error, later), Verdict::Retry);
-        }
-        assert_eq!(watch.failures_in_row(), 3);
-        watch.passed();
-        assert_eq!(watch.failures_in_row(), 0);
+    #[tokio::test(start_paused = true)]
+    async fn each_account_has_its_own_first_miss() {
+        let (a, b) = (AccountWatch::new(), AccountWatch::new());
+        a.failed("a", &missing("a", Some("t"), Some(100)));
+        tokio::time::advance(ABSENT_FOR).await;
+        b.failed("b", &missing("b", Some("t"), Some(1_500)));
+        a.failed("a", &missing("a", Some("t"), Some(1_500)));
+        assert_eq!(b.gone(), None);
+        assert!(first_gone([&b, &a]).is_some_and(|why| why.starts_with("account a ")));
     }
 }

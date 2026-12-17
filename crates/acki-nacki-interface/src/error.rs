@@ -138,6 +138,20 @@ impl AckiNackiError {
         )
     }
 
+    /// The address an [`AckiNackiError::AccountNotFound`] or
+    /// [`AckiNackiError::StateUnavailable`] is about.
+    pub fn account_address(&self) -> Option<&str> {
+        match self {
+            Self::AccountNotFound {
+                address, ..
+            }
+            | Self::StateUnavailable {
+                address, ..
+            } => Some(address),
+            _ => None,
+        }
+    }
+
     /// Name the account of an [`AckiNackiError::AccountNotFound`] or
     /// [`AckiNackiError::StateUnavailable`] the way the caller knows it, such
     /// as `light client for chain 1 (<address>)`. Other errors are returned

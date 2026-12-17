@@ -31,6 +31,7 @@ use crate::{
         last_deploy_strict, normalize_message_id, parse_account_state_at_index, parse_history_page,
         parse_index_time, parse_message, HistoryReader,
     },
+    account_watch::AccountWatch,
     address::ExtendedAddress,
     children::{
         last_deploy, parse_events, parse_events_strict, parse_ext_out_page,
@@ -77,6 +78,8 @@ pub struct TvmAckiNacki {
     /// endpoint is disabled on current AN networks and the blockchain-API
     /// fallback can lag the transaction by longer than the confirm timeout.
     receipts: Arc<Mutex<HashMap<TxHash, TransactionReceipt>>>,
+    /// Every read of an account for a getter, as it ended.
+    watch: AccountWatch,
 }
 
 impl TvmAckiNacki {
@@ -102,6 +105,7 @@ impl TvmAckiNacki {
             bridge_abi: config.bridge_abi,
             keys: config.keys,
             receipts: Arc::new(Mutex::new(HashMap::new())),
+            watch: AccountWatch::new(),
         })
     }
 
@@ -112,9 +116,16 @@ impl TvmAckiNacki {
         Ok(Abi::Json(json))
     }
 
-    /// [`read_account_boc`] over this client's connection.
+    /// [`read_account_boc`] over this client's connection, recorded in its
+    /// [`AccountWatch`].
     pub async fn fetch_account_boc(&self, addr: &ExtendedAddress) -> Result<String> {
-        read_account_boc(self.context.clone(), addr).await
+        let address = addr.to_string();
+        let read = read_account_boc(self.context.clone(), addr).await;
+        match &read {
+            Ok(_) => self.watch.found(&address),
+            Err(e) => self.watch.failed(&address, e),
+        }
+        read
     }
 }
 
@@ -299,14 +310,18 @@ impl IAckiNacki for TvmAckiNacki {
     async fn get_balance(&self, address: &str) -> Result<u64> {
         let addr = ExtendedAddress::parse(address)?;
         // Balance decoding is deployment-specific; return non-zero when account
-        // exists.
-        match self.fetch_account_boc(&addr).await {
+        // exists. Not recorded: an account without a balance may be missing.
+        match read_account_boc(self.context.clone(), &addr).await {
             Ok(_) => Ok(1),
             Err(AckiNackiError::AccountNotFound {
                 ..
             }) => Ok(0),
             Err(e) => Err(e),
         }
+    }
+
+    fn account_watch(&self) -> Option<&AccountWatch> {
+        Some(&self.watch)
     }
 
     async fn run_getter(&self, to: &str, function: &str, params: Value) -> Result<Value> {

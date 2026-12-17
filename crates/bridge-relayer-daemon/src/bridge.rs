@@ -2659,37 +2659,23 @@ mod tests {
         }
     }
 
-    /// The snapshot costs the same requests at any age of the bridge: the
-    /// head, its hash twice, five scalars and ten windows, and no log.
-    #[tokio::test]
-    async fn read_full_state_reads_no_logs() {
-        use alloy::providers::ProviderBuilder;
+    /// An HTTP JSON-RPC server on localhost that answers each request with
+    /// `answer(&request)` and records every request it got.
+    async fn fake_rpc<F>(answer: F) -> (String, Arc<Mutex<Vec<serde_json::Value>>>)
+    where
+        F: Fn(&serde_json::Value) -> serde_json::Value + Send + Sync + 'static,
+    {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let methods = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let seen = Arc::clone(&methods);
-        // One anchor, as `getLayerWindow` encodes it: 128 data words, 128
-        // height words, dataLen, writeCursor, lastHeight.
-        let window = {
-            let mut words = vec![U256::ZERO; 128 + 128 + 3];
-            words[0] = U256::from(7u64);
-            words[256] = U256::from(1u64);
-            words[257] = U256::from(1u64);
-            words[258] = U256::from(5u64);
-            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes::<32>()).collect();
-            format!("0x{}", alloy::primitives::hex::encode(bytes))
-        };
-        let window_selector = format!(
-            "0x{}",
-            alloy::primitives::hex::encode(AckiNackiBridge::getLayerWindowCall::SELECTOR)
-        );
+        let requests = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let seen = Arc::clone(&requests);
+        let answer = Arc::new(answer);
         tokio::spawn(async move {
             while let Ok((mut sock, _)) = listener.accept().await {
                 let seen = Arc::clone(&seen);
-                let window = window.clone();
-                let window_selector = window_selector.clone();
+                let answer = Arc::clone(&answer);
                 tokio::spawn(async move {
                     let mut buf = Vec::new();
                     loop {
@@ -2717,29 +2703,9 @@ mod tests {
                         }
                         let req: serde_json::Value = serde_json::from_str(&body[..len]).unwrap();
                         buf.clear();
-                        let method = req["method"].as_str().unwrap_or("").to_string();
-                        let result = match method.as_str() {
-                            "eth_blockNumber" => serde_json::json!("0x10"),
-                            "eth_getBlockByNumber" => serde_json::json!({
-                                "number": "0x10",
-                                "hash": format!("0x{}", "11".repeat(32)),
-                            }),
-                            "eth_call" => {
-                                let call = &req["params"][0];
-                                let input = call["input"]
-                                    .as_str()
-                                    .or_else(|| call["data"].as_str())
-                                    .unwrap_or("");
-                                if input.starts_with(&window_selector) {
-                                    serde_json::json!(window)
-                                } else {
-                                    serde_json::json!(format!("0x{}", "00".repeat(32)))
-                                }
-                            },
-                            _ => serde_json::Value::Null,
-                        };
-                        seen.lock().unwrap().push(method);
-                        let answer = serde_json::json!({
+                        let result = answer(&req);
+                        seen.lock().unwrap().push(req.clone());
+                        let reply = serde_json::json!({
                             "jsonrpc": "2.0",
                             "id": req["id"],
                             "result": result,
@@ -2747,8 +2713,8 @@ mod tests {
                         .to_string();
                         let response = format!(
                             "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: \
-                             {}\r\n\r\n{answer}",
-                            answer.len()
+                             {}\r\n\r\n{reply}",
+                            reply.len()
                         );
                         if sock.write_all(response.as_bytes()).await.is_err() {
                             return;
@@ -2757,6 +2723,61 @@ mod tests {
                 });
             }
         });
+        (url, requests)
+    }
+
+    /// The calldata of an `eth_call` request.
+    fn call_input(req: &serde_json::Value) -> String {
+        let call = &req["params"][0];
+        call["input"]
+            .as_str()
+            .or_else(|| call["data"].as_str())
+            .unwrap_or("")
+            .to_string()
+    }
+
+    fn selector_of<C: alloy::sol_types::SolCall>() -> String {
+        format!("0x{}", alloy::primitives::hex::encode(C::SELECTOR))
+    }
+
+    fn word(value: U256) -> serde_json::Value {
+        serde_json::json!(format!(
+            "0x{}",
+            alloy::primitives::hex::encode(value.to_be_bytes::<32>())
+        ))
+    }
+
+    /// The snapshot costs the same requests at any age of the bridge: the
+    /// head, its hash twice, five scalars and ten windows, and no log.
+    #[tokio::test]
+    async fn read_full_state_reads_no_logs() {
+        use alloy::providers::ProviderBuilder;
+
+        // One anchor, as `getLayerWindow` encodes it: 128 data words, 128
+        // height words, dataLen, writeCursor, lastHeight.
+        let window = {
+            let mut words = vec![U256::ZERO; 128 + 128 + 3];
+            words[0] = U256::from(7u64);
+            words[256] = U256::from(1u64);
+            words[257] = U256::from(1u64);
+            words[258] = U256::from(5u64);
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes::<32>()).collect();
+            format!("0x{}", alloy::primitives::hex::encode(bytes))
+        };
+        let window_selector = selector_of::<AckiNackiBridge::getLayerWindowCall>();
+        let (url, requests) = fake_rpc(move |req| match req["method"].as_str().unwrap_or("") {
+            "eth_blockNumber" => serde_json::json!("0x10"),
+            "eth_getBlockByNumber" => serde_json::json!({
+                "number": "0x10",
+                "hash": format!("0x{}", "11".repeat(32)),
+            }),
+            "eth_call" if call_input(req).starts_with(&window_selector) => {
+                serde_json::json!(window)
+            },
+            "eth_call" => word(U256::ZERO),
+            _ => serde_json::Value::Null,
+        })
+        .await;
 
         let provider = ProviderBuilder::new().connect_http(url.parse().unwrap());
         let state = EthBridgeClient::new(Address::repeat_byte(1), provider)
@@ -2767,10 +2788,151 @@ mod tests {
         assert_eq!(state.layer_windows[0].data_len, 1);
         assert_eq!(state.layer_windows[0].data[0][0], 7, "slots are LE");
         assert_eq!(state.layer_windows[0].heights[0], 0);
-        let methods = methods.lock().unwrap();
+        let methods: Vec<String> = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r["method"].as_str().unwrap_or("").to_string())
+            .collect();
         assert!(!methods.iter().any(|m| m == "eth_getLogs"), "{methods:?}");
         assert_eq!(methods.iter().filter(|m| *m == "eth_call").count(), 15);
         assert_eq!(methods.len(), 18, "{methods:?}");
+        assert_eq!(
+            state.next_bundle_bk_set_commitment, None,
+            "read without the stride"
+        );
+    }
+
+    /// A bridge at `last_seen` with its newest rotation at `last_bk`, current
+    /// set `CURRENT`. `expectedBkSetCommitment(b)` answers `PICK + b`, so a
+    /// test sees which block the client asked about.
+    const CURRENT: u64 = 0xC0;
+    const PICK: u64 = 0xE000_0000;
+
+    async fn snapshot_rpc(
+        last_seen: u64,
+        last_bk: u64,
+    ) -> (
+        EthBridgeClient<impl Provider + Clone>,
+        Arc<Mutex<Vec<serde_json::Value>>>,
+    ) {
+        use alloy::providers::ProviderBuilder;
+
+        let (url, requests) = fake_rpc(move |req| {
+            if req["method"] == "eth_blockNumber" {
+                return serde_json::json!("0x10");
+            }
+            let input = call_input(req);
+            let value = if input
+                .starts_with(&selector_of::<AckiNackiBridge::storedLastSeenBlockSeqNoCall>())
+            {
+                last_seen
+            } else if input.starts_with(&selector_of::<
+                AckiNackiBridge::storedLastBkSetUpdateSeqNoCall,
+            >()) {
+                last_bk
+            } else if input
+                .starts_with(&selector_of::<AckiNackiBridge::storedBkSetCommitmentCall>())
+            {
+                CURRENT
+            } else if input
+                .starts_with(&selector_of::<AckiNackiBridge::expectedBkSetCommitmentCall>())
+            {
+                let arg = U256::from_str_radix(&input[10..], 16).unwrap();
+                PICK + arg.to::<u64>()
+            } else {
+                0
+            };
+            word(U256::from(value))
+        })
+        .await;
+        let provider = ProviderBuilder::new().connect_http(url.parse().unwrap());
+        (
+            EthBridgeClient::new(Address::repeat_byte(1), provider),
+            requests,
+        )
+    }
+
+    /// The `expectedBkSetCommitment` calls a snapshot made: their argument and
+    /// block tag, and the block tags of every other call.
+    fn pick_calls(requests: &Mutex<Vec<serde_json::Value>>) -> (Vec<(u64, String)>, Vec<String>) {
+        let pick = selector_of::<AckiNackiBridge::expectedBkSetCommitmentCall>();
+        let mut picks = Vec::new();
+        let mut others = Vec::new();
+        for req in requests.lock().unwrap().iter() {
+            if req["method"] != "eth_call" {
+                continue;
+            }
+            let input = call_input(req);
+            let tag = req["params"][1].to_string();
+            if input.starts_with(&pick) {
+                let arg = U256::from_str_radix(&input[10..], 16).unwrap();
+                picks.push((arg.to::<u64>(), tag));
+            } else {
+                others.push(tag);
+            }
+        }
+        (picks, others)
+    }
+
+    /// In the hold window, the next bundle boundary at or below the newest
+    /// rotation, the snapshot takes the set of that boundary from
+    /// `expectedBkSetCommitment`, read at the same block as the other slots.
+    #[tokio::test]
+    async fn a_snapshot_in_the_hold_window_reads_the_set_of_the_next_bundle() {
+        for last_bk in [50_000, 32_768] {
+            let (client, requests) = snapshot_rpc(16_384, last_bk).await;
+            let state = client
+                .with_bundle_stride(16_384)
+                .read_state_pinned()
+                .await
+                .unwrap();
+            assert_eq!(
+                state.next_bundle_bk_set_commitment,
+                Some(U256::from(PICK + 32_768)),
+                "N = {last_bk}"
+            );
+            assert_eq!(state.bk_set_commitment, U256::from(CURRENT));
+            let (picks, others) = pick_calls(&requests);
+            assert_eq!(picks.len(), 1, "N = {last_bk}: {picks:?}");
+            assert_eq!(picks[0].0, 32_768);
+            assert!(
+                others.iter().all(|tag| *tag == picks[0].1),
+                "one block for every read: {picks:?} {others:?}"
+            );
+        }
+    }
+
+    /// Outside the hold window the current set signs the next bundle: no
+    /// extra read. Without the stride the field stays empty.
+    #[tokio::test]
+    async fn a_snapshot_outside_the_hold_window_takes_the_current_set() {
+        let (client, requests) = snapshot_rpc(16_384, 20_000).await;
+        let state = client
+            .with_bundle_stride(16_384)
+            .read_state_pinned()
+            .await
+            .unwrap();
+        assert_eq!(
+            state.next_bundle_bk_set_commitment,
+            Some(U256::from(CURRENT))
+        );
+        assert!(pick_calls(&requests).0.is_empty());
+
+        let (client, requests) = snapshot_rpc(16_384, 50_000).await;
+        let state = client.read_state().await.unwrap();
+        assert_eq!(state.next_bundle_bk_set_commitment, None);
+        assert!(pick_calls(&requests).0.is_empty());
+    }
+
+    /// `expected_bk_set` asks the bridge's own pick for that block.
+    #[tokio::test]
+    async fn expected_bk_set_asks_the_bridge_for_the_block() {
+        let (client, _) = snapshot_rpc(16_384, 50_000).await;
+        assert_eq!(
+            client.expected_bk_set(40_000).await.unwrap(),
+            U256::from(PICK + 40_000)
+        );
     }
 
     /// The text a public Sepolia RPC returned for the dry run of a withdrawal

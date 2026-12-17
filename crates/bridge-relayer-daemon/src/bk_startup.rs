@@ -1194,6 +1194,21 @@ mod tests {
             format!("{e:#}").contains("GraphQL shows none in 32768..=50000"),
             "{e:#}"
         );
+        // A rotation above N does not stand in for the missing ones: the set
+        // is not built at 59999.
+        let mut above_n = world();
+        above_n.rows.retain(|r| {
+            r.height
+                .is_some_and(|height| !(40000..=50000).contains(&height))
+        });
+        let e = contract_bk_fields(&chain, STRIDE, &above_n)
+            .await
+            .unwrap_err();
+        assert!(e.downcast_ref::<Inconsistent>().is_none(), "{e:#}");
+        assert!(
+            format!("{e:#}").contains("GraphQL shows none in 32768..=50000"),
+            "{e:#}"
+        );
 
         // Startup retries it within the budget instead of stopping at once.
         let dir = tempfile::tempdir().unwrap();

@@ -169,7 +169,7 @@ struct MockInner {
     committee_period_read_fails: bool,
     refuse_signed_before: Option<(u64, i32)>,
     previous_dropped: bool,
-    gateway_error: bool,
+    update_error: Option<&'static str>,
     /// Answer every `submitUpdate` the way a node did whose answer got lost:
     /// an update that lands comes back as "Unknown error", and a resend the
     /// contract refuses as stale comes back with no exit code.
@@ -228,7 +228,7 @@ impl MockAnSubmitter {
                 committee_period_read_fails: false,
                 refuse_signed_before: None,
                 previous_dropped: false,
-                gateway_error: false,
+                update_error: None,
                 lose_update_answers: false,
                 update_submits: 0,
                 follow_steps: false,
@@ -314,7 +314,11 @@ impl MockAnSubmitter {
     /// Answer every `submitUpdate` as a gateway that fails before the chain
     /// runs the call: an HTTP 500 with no exit code.
     pub fn set_gateway_error(&self, on: bool) {
-        self.inner.lock().expect("poisoned").gateway_error = on;
+        self.set_update_error(on.then_some("HTTP status 500 Internal Server Error"));
+    }
+
+    pub(crate) fn set_update_error(&self, error: Option<&'static str>) {
+        self.inner.lock().expect("poisoned").update_error = error;
     }
 
     /// See `MockInner::lose_update_answers`.
@@ -458,10 +462,8 @@ impl AnSubmitter for MockAnSubmitter {
         let mut inner = self.inner.lock().expect("poisoned");
         inner.check_sender()?;
         inner.update_submits += 1;
-        if inner.gateway_error {
-            return Ok(SubmitOutcome::Rejected {
-                reason: "submitUpdate failed: HTTP status 500 Internal Server Error".into(),
-            });
+        if let Some(msg) = inner.update_error {
+            return Ok(classify_call_error("submitUpdate", msg));
         }
         let refused_without_code = SubmitOutcome::Rejected {
             reason: "submitUpdate failed: Transaction failed: Failed to execute the message. \
@@ -1513,13 +1515,16 @@ pub(crate) fn parsed_exit_code(msg: &str) -> Option<i32> {
     None
 }
 
+/// An action can abort after successful computation. The transaction failed,
+/// but a zero compute exit code gives no reason to discard the proof.
+pub(crate) fn proof_refusal_code(msg: &str) -> Option<i32> {
+    parsed_exit_code(msg).filter(|&code| code != 0)
+}
+
 fn classify_call_error(function: &str, msg: &str) -> SubmitOutcome {
-    // An exit code means the chain ran the call, so the outcome is a refusal
-    // and never a transport failure. It is parsed out of `exit_code=N`, not
-    // matched as a substring: the message carries the account address and
-    // timestamps, and a `244` anywhere in those would have turned any refusal
-    // into "already on head" — recording a head the chain never took, which
-    // then costs the span behind it its anchors as well.
+    // A reported abort is a failed attempt even with compute exit zero.
+    // Parse the exit code field explicitly. A `244` in an account address
+    // or timestamp could otherwise mark a checkpoint as already on chain.
     if parsed_exit_code(msg).is_some() {
         return SubmitOutcome::Rejected {
             reason: format!("{function} failed: {msg}"),

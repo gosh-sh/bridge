@@ -1032,7 +1032,7 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                 // without an attempt on record the same codes mean the chain
                 // sits on a committee this daemon cannot rotate from, which is
                 // an operator's business.
-                let code = crate::submitter::parsed_exit_code(&reason);
+                let code = crate::submitter::proof_refusal_code(&reason);
                 if self.state.rotate_in_flight_period == Some(to_period)
                     && matches!(code, Some(242) | Some(253))
                 {
@@ -1053,7 +1053,6 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                         finalized_slot: self.state.last_finalized_slot.unwrap_or(0),
                     });
                 }
-                error!(from_period, to_period, %reason, "submitRotate refused");
                 // Anything but the contract's own refusal is sent again.
                 let Some(code) = code else {
                     self.note_unconfirmed_rotate(from_period, &reason);
@@ -1061,6 +1060,7 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                         reason,
                     });
                 };
+                error!(from_period, to_period, %reason, "submitRotate refused");
                 if let Some(rotate) = self.rotate.as_mut() {
                     rotate.note = Some(format!("submitRotate refused: {reason}"));
                     match code {
@@ -1662,15 +1662,12 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                     finalized_slot: update.finalized_slot,
                 })
             },
-            // An exit code: the contract ran the call and refused this proof,
-            // so the next send gets a new one, proven against what the
-            // contract holds then. No exit code: the call never ran (an HTTP
-            // 4xx or 5xx from the gateway, an answer that did not parse), and
-            // the same proof goes again.
+            // Only a nonzero compute exit code invalidates this proof.
+            // Keep it after an action abort or a gateway failure.
             SubmitOutcome::Rejected {
                 reason,
             } => {
-                let code = crate::submitter::parsed_exit_code(&reason);
+                let code = crate::submitter::proof_refusal_code(&reason);
                 if code.is_none() {
                     self.keep_proof(slot, bundle);
                 }
@@ -3517,6 +3514,35 @@ mod tests {
         assert_eq!(r.state().last_committee_period, Some(2));
     }
 
+    #[tokio::test]
+    async fn a_rotate_action_abort_retries_the_proof_without_marking_it_in_flight() {
+        let p = SLOTS_PER_SYNC_PERIOD;
+        let dir = tempdir().unwrap();
+        let runner = crate::rotate::MockRotateRunner::new([0xC0; 32]);
+        let mut rig = rotate_rig(
+            vec![update(p + 70, p + 64), update(p + 102, p + 96)],
+            runner,
+            dir.path(),
+        );
+        rig.submitter.script_rotate(vec![SubmitOutcome::Rejected {
+            reason: "submitRotate failed: transaction aborted (exit_code=Some(0))".into(),
+        }]);
+        let r = &mut rig.relayer;
+        r.tick().await.unwrap();
+        r.tick().await.unwrap();
+        r.wait_for_rotate().await;
+        r.tick().await.unwrap();
+        assert_eq!(rig.submitter.rotate_submits(), 1);
+        assert_eq!(r.state().last_committee_period, Some(1));
+        assert_eq!(r.state().rotate_in_flight_period, None);
+        assert!(matches!(r.tick().await.unwrap(), TickOutcome::Rotated {
+            period: 2,
+            ..
+        }));
+        assert_eq!(rig.submitter.rotate_submits(), 2);
+        assert_eq!(rig.runner.runs().len(), 3);
+    }
+
     /// Keep retrying the same proof across a node outage.
     #[tokio::test]
     async fn an_unconfirmed_rotate_is_kept_past_the_send_count() {
@@ -4715,6 +4741,33 @@ mod tests {
         let mock = Arc::new(MockAnSubmitter::accepting());
         let r = Relayer::new(cfg, source.clone(), prover, mock.clone()).unwrap();
         (r, source, mock)
+    }
+
+    #[tokio::test]
+    async fn a_step_action_abort_retries_the_completed_proof() {
+        let dir = tempdir().unwrap();
+        let prover = GatedProver::open();
+        let (mut r, _, mock) = gated_relayer(
+            vec![update(100, 96)],
+            prover.clone(),
+            dir.path().join("state.json"),
+        );
+        mock.set_update_error(Some("transaction aborted (exit_code=Some(0))"));
+        assert!(matches!(
+            r.tick().await.unwrap(),
+            TickOutcome::AnRejected { .. }
+        ));
+        assert_eq!(r.state().last_finalized_slot, None);
+        mock.set_update_error(None);
+        assert!(matches!(
+            r.tick().await.unwrap(),
+            TickOutcome::SubmittedUpdate {
+                finalized_slot: 96,
+                ..
+            }
+        ));
+        assert_eq!(mock.update_submits(), 2);
+        assert_eq!(prover.started(), 1);
     }
 
     #[tokio::test]

@@ -93,6 +93,9 @@ If the SDK rejects an already expired message before sending (501), both
 daemons retry after checking the sender again. This costs no ancestry attempt.
 A timeout waiting for the transaction (including 507) can follow an executed
 call and counts against the paid ancestry budget.
+If the transaction aborts in the action phase with compute exit code 0, the
+daemon retries `submitUpdate` or `submitRotate` with the same proof while it
+is still current. The aborted transaction does not advance the committee.
 For a failed deployment see [light client recovery](../../docker/README.md#recover-an-incomplete-light-client-deployment).
 
 - Run `bridge-owner set-gloas-fork-slot --slot <slot>` after deployment.

@@ -618,7 +618,7 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
                 })
             },
             SubmitOutcome::Rejected {
-                reason,
+                reason, ..
             } => self.an_rejected(&event, reason),
             SubmitOutcome::Pending {
                 reason,
@@ -2003,6 +2003,7 @@ mod tests {
         };
         let rejected = || SubmitOutcome::Rejected {
             reason: "anchor".into(),
+            exit_code: Some(224),
         };
         let script = vec![pending(), pending(), pending(), rejected(), rejected()];
         let cfg = RelayerConfig {

@@ -407,7 +407,7 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
                         deposit_id,
                     })
                 },
-                Err(e) if matches!(e, RelayerError::OwnerKey { .. }) => return Err(e),
+                Err(e) if e.stops_daemon() => return Err(e),
                 Err(e) => {
                     if let Some(m) = &metrics {
                         m.tick_errors_total.fetch_add(1, Ordering::Relaxed);
@@ -604,6 +604,86 @@ mod tests {
         assert_eq!(d, b.max);
         d = b.bump(d);
         assert_eq!(d, b.max);
+    }
+
+    /// A light client the bridge registers is missing from its thread's
+    /// finalized state: each tick signs nothing and tries again, and once the
+    /// thread has moved on by `ABSENT_FOR_BLOCKS` blocks without it the daemon
+    /// stops with what it read.
+    #[tokio::test(start_paused = true)]
+    async fn daemon_stops_once_a_missing_account_is_gone() {
+        use acki_nacki_interface::{
+            account_watch::ABSENT_FOR_BLOCKS, ExtendedAddress, MockAccountError, MockAckiNacki,
+        };
+        use serde_json::json;
+
+        use crate::sender::{SenderCheck, StartCheck};
+
+        let dir = tempdir().unwrap();
+        let source = Arc::new(InMemoryDepositSource::new());
+        source.insert(DepositEvent {
+            source_chain_id: 11_155_111,
+            ..deposit(0)
+        });
+        let submitter = Arc::new(MockAnSubmitter::accepting());
+        let client = Arc::new(MockAckiNacki::new());
+        let bridge = ExtendedAddress::from_legacy(&"11".repeat(32), None).unwrap();
+        let lc = format!("{}::{}", bridge.dapp_id(), "22".repeat(32));
+        client.set_getter(
+            &bridge.to_string(),
+            "getOwnerPubkey",
+            json!({}),
+            json!({"value0":"1"}),
+        );
+        for (id, value) in [
+            ("1", String::new()),
+            ("11155111", format!("0:{}", "22".repeat(32))),
+            ("560048", String::new()),
+        ] {
+            client.set_getter(
+                &bridge.to_string(),
+                "getLightClient",
+                json!({"l1ChainId":id}),
+                json!({"value0":value}),
+            );
+        }
+        let missing = |height| {
+            Some(MockAccountError::NotFound {
+                thread_id: "00ab".into(),
+                height,
+            })
+        };
+        client.set_account_error(&lc, missing(100));
+        let check = SenderCheck::start(
+            client.clone(),
+            bridge,
+            11_155_111,
+            Some([9; 32]),
+            None,
+            StartCheck::RetryBeforeSends,
+        )
+        .await
+        .unwrap();
+        let mut relayer = make_relayer(source, submitter.clone(), dir.path().join("state.json"))
+            .with_sender_check(check);
+        let error = relayer.tick().await.unwrap_err();
+        assert!(!error.stops_daemon(), "{error}");
+        assert!(
+            error.to_string().contains(&format!(
+                "light client for chain 11155111 ({lc}) does not exist in thread 00ab at height \
+                 100"
+            )),
+            "{error}"
+        );
+        client.set_account_error(&lc, missing(100 + ABSENT_FOR_BLOCKS));
+        let stopped = relayer
+            .run_until_shutdown(fast_backoff(), None, std::future::pending())
+            .await;
+        assert!(
+            matches!(&stopped, Err(RelayerError::AccountGone(why)) if why.contains(&lc)),
+            "{stopped:?}"
+        );
+        assert_eq!(submitter.finalized_count(), 0);
     }
 
     #[tokio::test(start_paused = true)]

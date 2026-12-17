@@ -12,6 +12,11 @@ pub enum RelayerError {
     #[error("{role} is the {owner}, use an unprivileged sender")]
     OwnerKey { role: &'static str, owner: String },
 
+    /// An account the sender check reads has stayed missing while its
+    /// thread moved on: the daemon stops, as it does for an owner key.
+    #[error("sender check failed for good: {0}")]
+    AccountGone(String),
+
     /// No `Deposit` event for this `deposit_id` is visible on Ethereum yet
     /// (not emitted, or not buried under enough confirmations). Recoverable:
     /// the relayer waits and retries.
@@ -73,6 +78,12 @@ pub enum RelayerError {
     #[error("acki-nacki interface error: {0}")]
     AckiNacki(String),
 
+    /// An Acki Nacki read that tells what happened to the account: it is
+    /// missing, or the node cannot read its state now. Recoverable, like
+    /// [`RelayerError::AckiNacki`]; the sender check counts on its kind.
+    #[error("acki-nacki interface error: {0}")]
+    An(acki_nacki_interface::AckiNackiError),
+
     /// An Ethereum RPC / log-decode failure. Recoverable.
     #[error("ethereum error: {0}")]
     Eth(String),
@@ -85,11 +96,19 @@ pub enum RelayerError {
 
 impl From<acki_nacki_interface::AckiNackiError> for RelayerError {
     fn from(e: acki_nacki_interface::AckiNackiError) -> Self {
+        if e.is_account_state() {
+            return Self::An(e);
+        }
         Self::AckiNacki(e.to_string())
     }
 }
 
 impl RelayerError {
+    /// The errors the daemon stops on instead of trying again.
+    pub fn stops_daemon(&self) -> bool {
+        matches!(self, Self::OwnerKey { .. } | Self::AccountGone(_))
+    }
+
     pub fn other(msg: impl Into<String>) -> Self {
         Self::Other(msg.into())
     }

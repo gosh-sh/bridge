@@ -31,6 +31,7 @@
 //! | `deposit_relayer_last_tick_timestamp_seconds` | gauge | | Unix time of the last completed tick |
 //! | `deposit_relayer_last_finalized_timestamp_seconds` | gauge | | Unix time of the last `finalized` / `already_finalized` outcome |
 //! | `deposit_relayer_scan_done_through_block` | gauge | | The log-scan cursor persisted in `state.json` (`scan_done_through_block`): no block up to it holds a deposit still to *discover*. Outstanding ids with a stored tx are retried from that, not from this cursor |
+//! | `deposit_relayer_sender_check_failures` | gauge | | Checks of the signing keys before a send that failed since the last one that passed: an account the check reads is missing, the node cannot read its state now, or the read failed. Nothing is signed while it is above 0; a long series is also logged as an error |
 //! | `deposit_relayer_build_info` | gauge | `version` | Always 1; the crate version |
 //! | `deposit_relayer_start_timestamp_seconds` | gauge | | Unix time the daemon started |
 
@@ -64,6 +65,7 @@ pub const LAST_TICK_TIMESTAMP_SECONDS: &str = "deposit_relayer_last_tick_timesta
 pub const LAST_FINALIZED_TIMESTAMP_SECONDS: &str =
     "deposit_relayer_last_finalized_timestamp_seconds";
 pub const SCAN_DONE_THROUGH_BLOCK: &str = "deposit_relayer_scan_done_through_block";
+pub const SENDER_CHECK_FAILURES: &str = "deposit_relayer_sender_check_failures";
 pub const BUILD_INFO: &str = "deposit_relayer_build_info";
 pub const START_TIMESTAMP_SECONDS: &str = "deposit_relayer_start_timestamp_seconds";
 
@@ -166,6 +168,10 @@ pub fn describe() {
         "Log-scan cursor persisted in state.json (scan_done_through_block)."
     );
     describe_gauge!(
+        SENDER_CHECK_FAILURES,
+        "Checks of the signing keys before a send that failed since the last one that passed."
+    );
+    describe_gauge!(
         BUILD_INFO,
         "Always 1; label `version` is the crate version."
     );
@@ -217,6 +223,11 @@ pub fn set_state_gauges(
 pub fn set_wallet_gauges(wallet_deposits: usize, open_attempts: usize) {
     gauge!(WALLET_DEPOSITS).set(wallet_deposits as f64);
     gauge!(WALLET_ATTEMPTS_OPEN).set(open_attempts as f64);
+}
+
+/// Checks of the signing keys that failed since the last one that passed.
+pub fn set_sender_check_failures(failures: u64) {
+    gauge!(SENDER_CHECK_FAILURES).set(failures as f64);
 }
 
 /// Count one message handed to the node from the operator's wallet.

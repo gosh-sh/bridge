@@ -1146,6 +1146,7 @@ async fn a_new_wallet_owner_cannot_sign_a_replacement_and_releases_the_reservati
         event.source_chain_id,
         None,
         Some(&wallet),
+        crate::sender::StartCheck::MustPass,
     )
     .await
     .unwrap();

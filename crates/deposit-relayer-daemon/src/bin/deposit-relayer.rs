@@ -48,7 +48,7 @@ use deposit_relayer_daemon::{
     bridge_abi, fetch_deposit_from_receipt, manual,
     measuring::MeasuringClient,
     prepare_dir, refuse_unrecognised_state, resolve_from_block,
-    sender::{deposit_client_abi, SenderCheck},
+    sender::{deposit_client_abi, SenderCheck, StartCheck},
     state::unix_now_secs,
     wallet::sdk::{SdkWalletIo, SdkWalletRead},
     AnConfig, AnInterfaceSubmitter, AnSubmitter, BackoffConfig, DeploymentIdentity, DepositSource,
@@ -637,6 +637,7 @@ async fn send_one<C: IAckiNacki + 'static>(
         witness.chain_id,
         sender,
         io.as_ref().map(SdkWalletIo::public_key),
+        StartCheck::MustPass,
     )
     .await?;
     if let Some(io) = &io {
@@ -935,6 +936,7 @@ async fn live_paid_path<C: IAckiNacki + 'static>(
         chain_id,
         Some(sender),
         io.as_ref().map(SdkWalletIo::public_key),
+        StartCheck::RetryBeforeSends,
     )
     .await?;
     let wallet = match io {

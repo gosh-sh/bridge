@@ -91,7 +91,7 @@ fn refusal_by_code(exit_code: Option<i32>, detail: &str) -> Refusal {
             reason,
         }) => Refusal::Waits(reason),
         Some(SubmitOutcome::Rejected {
-            reason,
+            reason, ..
         }) => Refusal::Failed(reason),
         Some(
             SubmitOutcome::AlreadyFinalized

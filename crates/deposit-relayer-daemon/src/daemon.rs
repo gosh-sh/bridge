@@ -613,7 +613,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn daemon_stops_once_a_missing_account_is_gone() {
         use acki_nacki_interface::{
-            account_watch::ABSENT_FOR_BLOCKS, ExtendedAddress, MockAccountError, MockAckiNacki,
+            account_watch::{ABSENT_AT_LEAST, ABSENT_FOR_BLOCKS},
+            ExtendedAddress, MockAccountError, MockAckiNacki,
         };
         use serde_json::json;
 
@@ -675,6 +676,7 @@ mod tests {
             )),
             "{error}"
         );
+        tokio::time::advance(ABSENT_AT_LEAST).await;
         client.set_account_error(&lc, missing(100 + ABSENT_FOR_BLOCKS));
         let stopped = relayer
             .run_until_shutdown(fast_backoff(), None, std::future::pending())
@@ -684,6 +686,85 @@ mod tests {
             "{stopped:?}"
         );
         assert_eq!(submitter.finalized_count(), 0);
+    }
+
+    /// The bridge missing from its thread's finalized state fails every tick
+    /// on the first read of it, the canonical-chain gate, before the sender
+    /// check: the daemon still stops once the thread has moved on without
+    /// it for a while.
+    #[tokio::test(start_paused = true)]
+    async fn daemon_stops_once_its_bridge_stays_missing() {
+        use acki_nacki_interface::{
+            account_watch::{ABSENT_AT_LEAST, ABSENT_FOR_BLOCKS},
+            ExtendedAddress, MockAccountError, MockAckiNacki,
+        };
+
+        use crate::{
+            sender::{SenderCheck, StartCheck},
+            submitter::{AnInterfaceSubmitter, AnSubmitConfig},
+        };
+
+        let dir = tempdir().unwrap();
+        let source = Arc::new(InMemoryDepositSource::new());
+        source.insert(DepositEvent {
+            source_chain_id: 11_155_111,
+            ..deposit(0)
+        });
+        let client = Arc::new(MockAckiNacki::new());
+        let bridge = ExtendedAddress::from_legacy(&"11".repeat(32), None).unwrap();
+        let missing = |height| {
+            Some(MockAccountError::NotFound {
+                thread_id: "00ab".into(),
+                height,
+            })
+        };
+        client.set_account_error(&bridge.to_string(), missing(100));
+        let check = SenderCheck::start(
+            client.clone(),
+            bridge.clone(),
+            11_155_111,
+            Some([9; 32]),
+            None,
+            StartCheck::RetryBeforeSends,
+        )
+        .await
+        .unwrap();
+        let submitter = Arc::new(AnInterfaceSubmitter::new(client.clone(), AnSubmitConfig {
+            from: format!("{0}::{0}", "33".repeat(32)),
+            token_bridge: bridge.to_string(),
+            confirm_timeout_secs: 1,
+        }));
+        let cfg = RelayerConfig {
+            state_path: dir.path().join("state.json"),
+            start_deposit_id: 0,
+            poll_interval: Duration::from_millis(0),
+            deployment: None,
+            force_state: false,
+            skip_after_attempts: None,
+            outstanding_backoff_secs: 0,
+            anchor_wait_warn_after_secs: 0,
+            scan_cursor: None,
+        };
+        let mut relayer = Relayer::new(cfg, source, Arc::new(MockWitnessBuilder::new()), submitter)
+            .unwrap()
+            .with_sender_check(check);
+        let mut height = 100;
+        let stopped = loop {
+            client.set_account_error(&bridge.to_string(), missing(height));
+            match relayer.tick().await {
+                Err(e) if e.stops_daemon() => break e,
+                Err(_) => {},
+                Ok(outcome) => panic!("a tick without the bridge went on: {outcome:?}"),
+            }
+            assert!(height < 100 + 4 * ABSENT_FOR_BLOCKS, "never taken for gone");
+            height += ABSENT_FOR_BLOCKS / 2;
+            tokio::time::advance(ABSENT_AT_LEAST / 2).await;
+        };
+        assert!(
+            matches!(&stopped, RelayerError::AccountGone(why) if why.contains(&bridge.to_string())),
+            "{stopped}"
+        );
+        assert_eq!(client.transaction_count(), 0);
     }
 
     #[tokio::test(start_paused = true)]

@@ -31,7 +31,7 @@
 //! | `deposit_relayer_last_tick_timestamp_seconds` | gauge | | Unix time of the last completed tick |
 //! | `deposit_relayer_last_finalized_timestamp_seconds` | gauge | | Unix time of the last `finalized` / `already_finalized` outcome |
 //! | `deposit_relayer_scan_done_through_block` | gauge | | The log-scan cursor persisted in `state.json` (`scan_done_through_block`): no block up to it holds a deposit still to *discover*. Outstanding ids with a stored tx are retried from that, not from this cursor |
-//! | `deposit_relayer_sender_check_failures` | gauge | | Checks of the signing keys before a send that failed since the last one that passed: an account the check reads is missing, the node cannot read its state now, or the read failed. Nothing is signed while it is above 0; a long series is also logged as an error |
+//! | `deposit_relayer_account_unreadable_since_timestamp_seconds` | gauge | | Unix time since which an account the daemon reads (the bridge, a light client the bridge registers) has not been readable: missing from its thread's finalized state, a state the node cannot read now, or no answer; 0 while every account read last answered. Nothing that needs the account is signed meanwhile; after 10 minutes it is also logged as an error, every 10 minutes |
 //! | `deposit_relayer_build_info` | gauge | `version` | Always 1; the crate version |
 //! | `deposit_relayer_start_timestamp_seconds` | gauge | | Unix time the daemon started |
 
@@ -65,7 +65,8 @@ pub const LAST_TICK_TIMESTAMP_SECONDS: &str = "deposit_relayer_last_tick_timesta
 pub const LAST_FINALIZED_TIMESTAMP_SECONDS: &str =
     "deposit_relayer_last_finalized_timestamp_seconds";
 pub const SCAN_DONE_THROUGH_BLOCK: &str = "deposit_relayer_scan_done_through_block";
-pub const SENDER_CHECK_FAILURES: &str = "deposit_relayer_sender_check_failures";
+pub const ACCOUNT_UNREADABLE_SINCE: &str =
+    "deposit_relayer_account_unreadable_since_timestamp_seconds";
 pub const BUILD_INFO: &str = "deposit_relayer_build_info";
 pub const START_TIMESTAMP_SECONDS: &str = "deposit_relayer_start_timestamp_seconds";
 
@@ -168,8 +169,9 @@ pub fn describe() {
         "Log-scan cursor persisted in state.json (scan_done_through_block)."
     );
     describe_gauge!(
-        SENDER_CHECK_FAILURES,
-        "Checks of the signing keys before a send that failed since the last one that passed."
+        ACCOUNT_UNREADABLE_SINCE,
+        Unit::Seconds,
+        "Unix time since which an account the daemon reads has not been readable; 0 when none."
     );
     describe_gauge!(
         BUILD_INFO,
@@ -225,9 +227,9 @@ pub fn set_wallet_gauges(wallet_deposits: usize, open_attempts: usize) {
     gauge!(WALLET_ATTEMPTS_OPEN).set(open_attempts as f64);
 }
 
-/// Checks of the signing keys that failed since the last one that passed.
-pub fn set_sender_check_failures(failures: u64) {
-    gauge!(SENDER_CHECK_FAILURES).set(failures as f64);
+/// When the oldest account the daemon reads became unreadable, if one is.
+pub fn set_account_unreadable_since(since: Option<std::time::SystemTime>) {
+    gauge!(ACCOUNT_UNREADABLE_SINCE).set(acki_nacki_interface::account_watch::unix_seconds(since));
 }
 
 /// Count one message handed to the node from the operator's wallet.

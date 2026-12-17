@@ -364,7 +364,23 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
     /// Alternate forward work with ready outstanding retries. When no new
     /// deposit is available, use that same tick for a retry instead of leaving
     /// the slot idle. Both queues get turns even under continuous arrivals.
+    ///
+    /// An account the sender check's client read that has stayed missing
+    /// while its thread moved on ends the tick with
+    /// [`RelayerError::AccountGone`], whatever the tick itself did.
     pub async fn tick(&mut self) -> Result<TickOutcome, RelayerError> {
+        let outcome = self.step().await;
+        if let Some(watch) = self.sender_check.as_ref().and_then(|c| c.account_watch()) {
+            prom::set_account_unreadable_since(watch.unreadable_since());
+            if let Some(why) = watch.gone() {
+                error!(%why, "an account the relayer needs is gone; stopping");
+                return Err(RelayerError::AccountGone(why));
+            }
+        }
+        outcome
+    }
+
+    async fn step(&mut self) -> Result<TickOutcome, RelayerError> {
         let now = self.now();
         let forward = self.state.next_target_at(self.config.start_deposit_id, now);
         if self.retry_outstanding_next {

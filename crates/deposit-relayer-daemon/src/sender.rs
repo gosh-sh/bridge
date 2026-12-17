@@ -3,16 +3,16 @@
 use std::sync::Arc;
 
 use acki_nacki_interface::{
-    account_watch::{AccountWatch, Verdict},
+    account_watch::AccountWatch,
     bridge::{bridge_owner, light_client_owner, registered_light_clients},
     ExtendedAddress, IAckiNacki,
 };
 use alloy::primitives::U256;
 use serde_json::{json, Value};
-use tracing::{error, warn};
+use tracing::warn;
 use tvm_client::abi::Abi;
 
-use crate::{metrics as prom, RelayerError};
+use crate::RelayerError;
 
 /// The same SDK client reads the bridge and its light client's configuration.
 /// Only add the getter to the bridge ABI, leaving its storage layout intact.
@@ -50,8 +50,6 @@ pub struct SenderCheck {
     chain_id: u64,
     sender: Option<[u8; 32]>,
     wallet: Option<[u8; 32]>,
-    /// The accounts the check found missing, and its failures in a row.
-    watch: AccountWatch,
 }
 
 /// What a check that fails at start does.
@@ -97,7 +95,6 @@ impl SenderCheck {
             chain_id,
             sender,
             wallet,
-            watch: AccountWatch::new(),
         };
         match check.verify().await {
             Ok(()) => {},
@@ -136,36 +133,14 @@ impl SenderCheck {
         Ok(())
     }
 
-    /// Check both signing roles against the owners of the bridge and of
-    /// every light client it registers. A failure signs nothing; one on an
-    /// account that has stayed missing while its thread moved on becomes
-    /// [`RelayerError::AccountGone`], which stops the daemon.
-    pub(crate) async fn verify(&self) -> Result<(), RelayerError> {
-        let result = match self.verify_once().await {
-            Ok(()) => {
-                self.watch.passed();
-                Ok(())
-            },
-            Err(e) if e.stops_daemon() => Err(e),
-            Err(e) => {
-                let account = match &e {
-                    RelayerError::An(account) => Some(account),
-                    _ => None,
-                };
-                match self.watch.failed(account) {
-                    Verdict::Retry => Err(e),
-                    Verdict::Gone(why) => {
-                        error!(%why, "an account the sender check reads is gone; stopping");
-                        Err(RelayerError::AccountGone(why))
-                    },
-                }
-            },
-        };
-        prom::set_sender_check_failures(self.watch.failures_in_row());
-        result
+    /// The record of the accounts the check's client could not read.
+    pub(crate) fn account_watch(&self) -> Option<&AccountWatch> {
+        self.client.account_watch()
     }
 
-    async fn verify_once(&self) -> Result<(), RelayerError> {
+    /// Check both signing roles against the owners of the bridge and of
+    /// every light client it registers. A failure signs nothing.
+    pub(crate) async fn verify(&self) -> Result<(), RelayerError> {
         self.reject_owner(
             bridge_owner(self.client.as_ref(), &self.bridge).await?,
             format!("eccBridge owner key at {}", self.bridge),
@@ -322,48 +297,41 @@ mod tests {
         assert!(start(&client, &bridge, StartCheck::MustPass).await.is_ok());
     }
 
-    /// A state the node cannot read now, or a read that tells nothing about
-    /// the account (a BK of an earlier release answers every failure with a
-    /// bare 404), is retried for as long as it lasts; a missing account until
-    /// its thread moves on.
+    /// Every failed check signs nothing and is retried: a missing account,
+    /// named with its thread and height, as well as a state the node cannot
+    /// read now or a read that tells nothing about the account (a BK of an
+    /// earlier release answers every failure with a bare 404). The client
+    /// records each read for the daemon to judge after the tick.
     #[tokio::test]
-    async fn the_check_stops_only_on_an_account_that_stays_missing() {
-        use acki_nacki_interface::{account_watch::ABSENT_FOR_BLOCKS, MockAccountError};
+    async fn a_failed_check_is_retried_and_recorded() {
+        use acki_nacki_interface::MockAccountError;
 
         let (client, bridge, lc) = sepolia_bridge();
         let check = start(&client, &bridge, StartCheck::MustPass).await.unwrap();
         for (address, error) in [
             (bridge.to_string(), MockAccountError::Unavailable),
             (lc.clone(), MockAccountError::Unknown),
+            (bridge.to_string(), MockAccountError::NotFound {
+                thread_id: "00ab".into(),
+                height: 100,
+            }),
         ] {
             client.set_account_error(&address, Some(error));
-            for _ in 0..30 {
-                assert!(!check.verify().await.unwrap_err().stops_daemon());
+            let failed = check.verify().await.unwrap_err();
+            assert!(!failed.stops_daemon(), "{failed}");
+            assert!(check.account_watch().unwrap().unreadable_since().is_some());
+            if address == bridge.to_string() && failed.to_string().contains("does not exist") {
+                assert!(
+                    failed.to_string().contains(&format!(
+                        "eccBridge at {bridge} does not exist in thread 00ab at height 100"
+                    )),
+                    "{failed}"
+                );
             }
             client.set_account_error(&address, None);
             check.verify().await.unwrap();
+            assert_eq!(check.account_watch().unwrap().unreadable_since(), None);
         }
-        let missing = |height| {
-            Some(MockAccountError::NotFound {
-                thread_id: "00ab".into(),
-                height,
-            })
-        };
-        client.set_account_error(&bridge.to_string(), missing(100));
-        let error = check.verify().await.unwrap_err();
-        assert!(
-            error.to_string().contains(&format!(
-                "eccBridge at {bridge} does not exist in thread 00ab at height 100"
-            )),
-            "{error}"
-        );
-        client.set_account_error(&bridge.to_string(), missing(100 + ABSENT_FOR_BLOCKS - 1));
-        assert!(!check.verify().await.unwrap_err().stops_daemon());
-        client.set_account_error(&bridge.to_string(), missing(100 + ABSENT_FOR_BLOCKS));
-        assert!(matches!(
-            check.verify().await,
-            Err(RelayerError::AccountGone(why)) if why.contains("moved from height 100 to 1100")
-        ));
     }
 
     #[tokio::test]

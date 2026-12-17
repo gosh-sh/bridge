@@ -38,7 +38,7 @@ use alloy::{
 };
 use bridge_event_witness::AnchorLayerMode;
 use bridge_relayer_daemon::{
-    check_chain_monotonicity_with_stride, classify_withdraw_revert, discover_event_proofs, eth_rpc,
+    check_chain_monotonicity, classify_withdraw_revert, discover_event_proofs, eth_rpc,
     require_executable, rpc_request_timeout_from_env, run_withdraw_e2e_once, BackoffConfig,
     BkSetUpdateSubmitOutcome, BkUpdateProofsSource, BkUpdateSource, BlockSource, BridgeClient,
     Circuit4ShplonkPipeline, DryRunOutcome, EmptyBkUpdateSource, EthBridgeClient,
@@ -122,9 +122,9 @@ enum Cmd {
         /// canned fixture).
         #[arg(long, default_value_t = 1)]
         max_ticks: usize,
-        /// Anchor level (1 or 2) of a bridge deployed before `bundleStride()`
-        /// existed. The stride is read from the bridge; this is the fallback,
-        /// and it must agree with the bridge when both are known.
+        /// Anchor level (1 or 2) the bridge is expected at. The stride is
+        /// read from the bridge's `bundleStride()`; when set, this only
+        /// checks that it agrees.
         #[arg(long, env = "BRIDGE_ANCHOR_LEVEL")]
         anchor_level: Option<u8>,
     },
@@ -162,9 +162,9 @@ enum Cmd {
         /// Backoff multiplier (next = min(current × multiplier, max)).
         #[arg(long, default_value_t = 2)]
         backoff_multiplier: u32,
-        /// Anchor level (1 or 2) of a bridge deployed before `bundleStride()`
-        /// existed. The stride is read from the bridge; this is the fallback,
-        /// and it must agree with the bridge when both are known.
+        /// Anchor level (1 or 2) the bridge is expected at. The stride is
+        /// read from the bridge's `bundleStride()`; when set, this only
+        /// checks that it agrees.
         #[arg(long, env = "BRIDGE_ANCHOR_LEVEL")]
         anchor_level: Option<u8>,
     },
@@ -371,9 +371,9 @@ enum Cmd {
         /// `verifyBlock` (there is no dry-run for the anchor advance).
         #[arg(long)]
         dry_run: bool,
-        /// Anchor level (1 or 2) of a bridge deployed before `bundleStride()`
-        /// existed. The stride is read from the bridge; this is the fallback,
-        /// and it must agree with the bridge when both are known.
+        /// Anchor level (1 or 2) the bridge is expected at. The stride is
+        /// read from the bridge's `bundleStride()`; when set, this only
+        /// checks that it agrees.
         #[arg(long, env = "BRIDGE_ANCHOR_LEVEL")]
         anchor_level: Option<u8>,
     },
@@ -1210,32 +1210,49 @@ async fn wallet_provider(
     Ok((provider, sender))
 }
 
+/// A bridge without `expectedBkSetCommitment` keeps one outgoing BK set, and
+/// this relayer no longer follows its rotation rule. Every command that
+/// submits to the bridge, or reads the set a block needs, calls this before
+/// anything else touches the bridge.
+async fn require_bk_set_history<P, N>(
+    bridge: &EthBridgeClient<P, N>,
+    bridge_address: Address,
+) -> anyhow::Result<()>
+where
+    P: Provider<N> + Clone + Send + Sync + 'static,
+    N: alloy::network::Network,
+{
+    bridge.expected_bk_set(0).await.map(|_| ()).map_err(|e| {
+        anyhow::anyhow!(
+            "bridge {bridge_address} does not answer expectedBkSetCommitment ({e}): it was \
+             deployed before the contract kept every BK set. Redeploy it (runbook §5.5). If the \
+             RPC failed, start again."
+        )
+    })
+}
+
 /// The bundle stride `smoke-fixture`, `daemon` and `daemon-bridge` run at:
-/// the bridge's own `bundleStride()`, or the stride of `--anchor-level` /
-/// `BRIDGE_ANCHOR_LEVEL` for a bridge deployed before that field. With neither
-/// the command does not start: Check B and the stall warning scale with the
-/// stride, and the L1 stride these commands used to assume halted them on an
-/// L2 bridge after one lost receipt.
+/// the bridge's own `bundleStride()`, checked against `--anchor-level` /
+/// `BRIDGE_ANCHOR_LEVEL` when that is set. A bridge without
+/// `expectedBkSetCommitment` is refused first. Check B and the stall warning
+/// scale with the stride.
 async fn submitting_stride<P, N>(
     bridge: &EthBridgeClient<P, N>,
     bridge_address: Address,
     anchor_level: Option<u8>,
 ) -> anyhow::Result<u64>
 where
-    P: Provider<N> + Clone,
+    P: Provider<N> + Clone + Send + Sync + 'static,
     N: alloy::network::Network,
 {
+    require_bk_set_history(bridge, bridge_address).await?;
     let configured = anchor_level
         .map(|level| bridge_prover_lib::AnchorMode::from_level(level).map(|mode| mode.stride()))
         .transpose()
         .map_err(|e| anyhow::anyhow!("invalid --anchor-level / BRIDGE_ANCHOR_LEVEL: {e}"))?;
     let chain = bridge.bundle_stride().await.map_err(|e| e.to_string());
-    let stride = bridge_relayer_daemon::stride_for_submitting(chain, configured).map_err(|e| {
-        anyhow::anyhow!(
-            "bridge {bridge_address}: {e}. Set --anchor-level / BRIDGE_ANCHOR_LEVEL (1 or 2) to \
-             the level of its anchors."
-        )
-    })?;
+    let stride = bridge_relayer_daemon::stride_for_submitting(chain, configured)
+        .map_err(|e| anyhow::anyhow!("bridge {bridge_address}: {e}"))?;
     info!(bundle_stride = stride, "bundle stride");
     Ok(stride)
 }
@@ -1253,13 +1270,14 @@ async fn smoke_fixture(
 ) -> anyhow::Result<()> {
     let (provider, sender) = wallet_provider(&rpc_url, &private_key, bridge_address).await?;
 
-    let bridge = Arc::new(EthBridgeClient::new(bridge_address, provider).with_sender(sender));
+    let bridge = EthBridgeClient::new(bridge_address, provider).with_sender(sender);
     let source = Arc::new(FixturesBlockSource::open(
         &fixtures_dir,
         verifiers_dir.as_deref(),
     )?);
 
     let stride = submitting_stride(&bridge, bridge_address, anchor_level).await?;
+    let bridge = Arc::new(bridge.with_bundle_stride(stride));
     let cfg = RelayerConfig::new(state_path, stride);
     let mut relayer = Relayer::new(cfg, source, Arc::new(EmptyBkUpdateSource), bridge)?;
 
@@ -1285,12 +1303,13 @@ async fn run_daemon(
 ) -> anyhow::Result<()> {
     let (provider, sender) = wallet_provider(&rpc_url, &private_key, bridge_address).await?;
 
-    let bridge = Arc::new(EthBridgeClient::new(bridge_address, provider).with_sender(sender));
+    let bridge = EthBridgeClient::new(bridge_address, provider).with_sender(sender);
     let source = Arc::new(FixturesBlockSource::open(
         &fixtures_dir,
         verifiers_dir.as_deref(),
     )?);
     let stride = submitting_stride(&bridge, bridge_address, anchor_level).await?;
+    let bridge = Arc::new(bridge.with_bundle_stride(stride));
     let cfg = RelayerConfig::new(state_path, stride);
     let mut relayer = Relayer::new(cfg, source, Arc::new(EmptyBkUpdateSource), bridge)?;
     let metrics = RelayerMetrics::new();
@@ -1357,6 +1376,7 @@ async fn verify_fixture(
     let bridge = EthBridgeClient::new(bridge_address, provider);
     let source = FixturesBlockSource::open(&fixtures_dir, verifiers_dir.as_deref())?;
 
+    require_bk_set_history(&bridge, bridge_address).await?;
     let on_chain = bridge.read_state().await?;
     // FixturesBlockSource holds exactly one block (seqNo = scenario's
     // seqNo). Trying both `last_seen + 1` and the fixture's own seqNo
@@ -1410,7 +1430,7 @@ async fn verify_fixture(
     let mut ok = true;
     let mut diagnostics: Vec<String> = Vec::new();
 
-    let expected_bk = on_chain.expected_bk_set_for(block.block_seq_no);
+    let expected_bk = bridge.expected_bk_set(block.block_seq_no).await?;
     if block.bk_set_commitment != expected_bk {
         ok = false;
         diagnostics.push(format!(
@@ -1534,6 +1554,9 @@ async fn submit_verify_block(
 
     let (provider, sender) = wallet_provider(&rpc_url, &private_key, bridge_address).await?;
     let bridge = EthBridgeClient::new(bridge_address, provider).with_sender(sender);
+    // The check after the receipt reads `expectedBkSetCommitment`: on an older
+    // bridge it would fail with the transaction already sent.
+    require_bk_set_history(&bridge, bridge_address).await?;
 
     match bridge.submit_block(&block).await? {
         bridge_relayer_daemon::SubmitOutcome::Verified {
@@ -1567,9 +1590,10 @@ async fn verify_prover_proof(
 
     let provider = read_provider(&rpc_url).await?;
     let bridge = EthBridgeClient::new(bridge_address, provider);
+    require_bk_set_history(&bridge, bridge_address).await?;
     let on_chain = bridge.read_state().await?;
 
-    let expected_bk = on_chain.expected_bk_set_for(block.block_seq_no);
+    let expected_bk = bridge.expected_bk_set(block.block_seq_no).await?;
     if block.bk_set_commitment != expected_bk {
         anyhow::bail!(
             "bk_set mismatch: proof={} expected={}",
@@ -2097,9 +2121,9 @@ async fn run_bridge_daemon(
 
     // Prover leg: cursor-driven `Relayer` over the partner proof bundles.
     let source = Arc::new(ProverProofsBlockSource::new(&proofs_dir));
-    let prover_bridge =
-        Arc::new(EthBridgeClient::new(bridge_address, provider.clone()).with_sender(sender));
+    let prover_bridge = EthBridgeClient::new(bridge_address, provider.clone()).with_sender(sender);
     let stride = submitting_stride(&prover_bridge, bridge_address, anchor_level).await?;
+    let prover_bridge = Arc::new(prover_bridge.with_bundle_stride(stride));
     let cfg = RelayerConfig::new(state_path, stride);
     let mut relayer = Relayer::new(cfg, source, Arc::new(EmptyBkUpdateSource), prover_bridge)?;
 
@@ -2557,6 +2581,35 @@ async fn run_daemon_live(
         let (provider, sender) = wallet_provider(&rpc_url, &private_key, bridge_address).await?;
         EthBridgeClient::new(bridge_address, provider).with_sender(sender)
     };
+    // A bridge that keeps one outgoing BK set follows a rotation rule this
+    // daemon does not, and the snapshot below needs the stride to read the
+    // set of the next bundle: both checks come before any read. The
+    // contract's `bundleStride` must be the stride this daemon proves at:
+    // `verifyBlock` refuses blocks of a lower order, a stall only a redeploy
+    // clears.
+    require_bk_set_history(&bridge_probe, bridge_address).await?;
+    let chain_stride = bridge_probe
+        .bundle_stride()
+        .await
+        .map_err(|e| e.to_string());
+    match bridge_relayer_daemon::check_stride_for_rotations(chain_stride, anchor_mode.stride()) {
+        Ok(()) => info!(
+            chain_stride = anchor_mode.stride(),
+            "startup: bridge bundleStride matches"
+        ),
+        Err(bridge_relayer_daemon::BundleStrideError::Mismatch {
+            bridge: chain_stride,
+            ..
+        }) => anyhow::bail!(
+            "bridge {bridge_address} has bundleStride={chain_stride}, but this daemon runs at L{} \
+             with stride {} (BRIDGE_ANCHOR_LEVEL / --anchor-level). Run the daemon at the level \
+             the bridge was deployed with, or redeploy.",
+            anchor_mode.level(),
+            anchor_mode.stride(),
+        ),
+        Err(e) => anyhow::bail!("bridge {bridge_address}: {e}. If the RPC failed, start again."),
+    }
+    let bridge_probe = bridge_probe.with_bundle_stride(anchor_mode.stride());
     let chain_full = bridge_probe
         .read_full_state()
         .await
@@ -2577,37 +2630,6 @@ async fn run_daemon_live(
             "L2 anchoring (shellnet operational default since Deploy #12); watch for layers=2 on \
              the first Circuit 2 bundle"
         );
-    }
-    // The contract's `bundleStride` must be the stride this daemon proves at:
-    // `applyBkSetUpdate` derives the owed bundle boundary from it, so a bridge
-    // deployed with another value refuses rotations this daemon expects to
-    // land, a stall only a redeploy clears. A bridge older than the field
-    // cannot answer and still applies the old rotation gate, which this daemon
-    // does not follow; it is refused too.
-    let chain_stride = bridge_probe
-        .bundle_stride()
-        .await
-        .map_err(|e| e.to_string());
-    match bridge_relayer_daemon::check_stride_for_rotations(chain_stride, anchor_mode.stride()) {
-        Ok(()) => info!(
-            chain_stride = anchor_mode.stride(),
-            "startup: bridge bundleStride matches"
-        ),
-        Err(bridge_relayer_daemon::BundleStrideError::Mismatch {
-            bridge: chain_stride,
-            ..
-        }) => anyhow::bail!(
-            "bridge {bridge_address} has bundleStride={chain_stride}, but this daemon runs at L{} \
-             with stride {} (BRIDGE_ANCHOR_LEVEL / --anchor-level). Run the daemon at the level \
-             the bridge was deployed with, or redeploy.",
-            anchor_mode.level(),
-            anchor_mode.stride(),
-        ),
-        Err(e) => anyhow::bail!(
-            "bridge {bridge_address}: {e}. A bridge from before bundleStride reverts the \
-             rotations daemon-live applies until the daemon aborts: redeploy it (runbook §5.5). \
-             If the RPC failed, start again."
-        ),
     }
     let decision = bridge_relayer_daemon::startup_decide(bridge_relayer_daemon::DecideInputs {
         local: &state,
@@ -2937,23 +2959,15 @@ where
     B: bridge_relayer_daemon::bridge::BridgeClient + 'static,
     D: std::future::Future<Output = ()>,
 {
-    let bundle_stride = cfg.bundle_stride;
     let mut relayer = Relayer::new(cfg, source, bk_update_source, bridge)?;
 
     // Startup audit: since the last snapshot the chain may only have moved
     // the way Check B allows between two ticks — a transaction of ours that
     // landed without its receipt being read, or a sibling relayer within the
-    // forward gap. A rewind, a jump, a rotation the contract could not have
-    // accepted or another contract needs an operator.
+    // forward gap. A rewind, a jump or another contract needs an operator.
     if let Some(remembered) = relayer.state().last_observed_on_chain.clone() {
         let actual = relayer.bridge().read_state_pinned().await?;
-        check_chain_monotonicity_with_stride(
-            &remembered,
-            &actual,
-            relayer.max_forward_gap(),
-            bundle_stride,
-        )
-        .map_err(|d| {
+        check_chain_monotonicity(&remembered, &actual, relayer.max_forward_gap()).map_err(|d| {
             anyhow::anyhow!(
                 "startup on-chain drift vs last_observed_on_chain: {d} — operator must reconcile"
             )

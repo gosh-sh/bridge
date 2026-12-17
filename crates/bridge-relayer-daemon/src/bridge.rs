@@ -80,11 +80,17 @@ const READ_FULL_STATE_RETRY_DELAY_MS: u64 = 6_000;
 pub struct BridgeOnChainState {
     pub last_seen_block_seq_no: u64,
     pub bk_set_commitment: U256,
-    /// Outgoing BK-set after `applyBkSetUpdate(N)`. `verifyBlock` accepts
-    /// this for `blockSeqNo <= last_bk_set_update_seq_no`. Zero until the
-    /// first rotation. `serde(default)` keeps old `state.json` readable.
+    /// `storedPrevBkSetCommitment`: the set the latest rotation replaced,
+    /// which signed the blocks up to and including that rotation's block.
+    /// Zero until the first rotation. `serde(default)` keeps old
+    /// `state.json` readable.
     #[serde(default)]
     pub prev_bk_set_commitment: U256,
+    /// `expectedBkSetCommitment(B)` for the next bundle boundary `B` above
+    /// `last_seen_block_seq_no`: the set that signs the next bundle. `None`
+    /// when the client reads without the bundle stride.
+    #[serde(default)]
+    pub next_bundle_bk_set_commitment: Option<U256>,
     /// Storage v2.0 (2026-08-04): mirrors the on-chain **immutable**
     /// `storedPrevMaxLevelLayerHash()` getter — a constant genesis seed
     /// set by the constructor, never mutated by `verifyBlock`. This
@@ -97,17 +103,6 @@ pub struct BridgeOnChainState {
     /// Highest seq_no applied via `applyBkSetUpdate` (0 if none yet).
     #[serde(default)]
     pub last_bk_set_update_seq_no: u64,
-}
-
-impl BridgeOnChainState {
-    /// Same rule as `AckiNackiBridge._expectedBkSetFor`.
-    pub fn expected_bk_set_for(&self, block_seq_no: u64) -> U256 {
-        if self.last_bk_set_update_seq_no != 0 && block_seq_no <= self.last_bk_set_update_seq_no {
-            self.prev_bk_set_commitment
-        } else {
-            self.bk_set_commitment
-        }
-    }
 }
 
 /// Width of the on-chain per-layer rolling window
@@ -177,6 +172,10 @@ pub trait BridgeClient: Send + Sync {
     /// genesis seed exposed via [`BridgeOnChainState`] — for the pre-submit
     /// drift check.
     async fn expected_prev_anchor(&self, num_layers: u8) -> Result<U256, RelayerError>;
+
+    /// The BK-set commitment `verifyBlock` requires for `block_seq_no`:
+    /// `expectedBkSetCommitment(blockSeqNo)`.
+    async fn expected_bk_set(&self, block_seq_no: u64) -> Result<U256, RelayerError>;
 }
 
 /// The subset of `EthBridgeClient` the withdraw-scan loop calls. Extracted
@@ -254,15 +253,13 @@ pub struct MockBridgeClient {
 struct MockBridgeInner {
     last_seen_block_seq_no: u64,
     bk_set_commitment: U256,
-    prev_bk_set_commitment: U256,
+    /// Mirrors `_retiredBkSets`: every replaced set with its rotation block.
+    retired: Vec<(U256, u64)>,
     last_bk_set_update_seq_no: u64,
-    /// Mirrors the on-chain `immutable bundleStride`. Consumed by the
-    /// bundle-aware `PrevSlotStillOwedForBundle` gate in
-    /// [`BridgeClient::submit_bk_set_update`]. Must be strictly positive
-    /// — the ordering suites that need a non-trivial window exercise it
-    /// explicitly; the default of `1` keeps every other suite's
-    /// consecutive-seqno semantics intact (each `verifyBlock` covers the
-    /// previous rotation).
+    /// Mirrors the on-chain `immutable bundleStride`: `submit_block` refuses
+    /// a block with fewer layers than a bundle boundary at this stride
+    /// carries (`NotBundleBoundary`), and the snapshot names the set of the
+    /// next bundle. The default of `1` refuses nothing.
     bundle_stride: u64,
     /// Storage v2.0 (2026-08-04): immutable genesis seed set by
     /// [`MockBridgeClient::with_genesis`]. Corresponds to the on-chain
@@ -283,9 +280,8 @@ struct MockBridgeInner {
 impl MockBridgeClient {
     /// Construct with the genesis anchors set by the bridge constructor.
     /// Uses `bundle_stride = 1` — matches the test-helper default in
-    /// `VerifyBlockConfigLib.with(...)`. Suites that need a non-trivial
-    /// window (ordering tests exercising `PrevSlotStillOwedForBundle`)
-    /// call [`MockBridgeClient::with_genesis_stride`].
+    /// `VerifyBlockConfigLib.with(...)`. Suites that need a production
+    /// stride call [`MockBridgeClient::with_genesis_stride`].
     pub fn with_genesis(
         bk_set_commitment: U256,
         prev_max_level_layer_hash: U256,
@@ -294,8 +290,8 @@ impl MockBridgeClient {
         Self::with_genesis_stride(bk_set_commitment, prev_max_level_layer_hash, 1, verifier)
     }
 
-    /// Construct with an explicit bundle stride. Only the bk-update
-    /// ordering suites need a non-trivial stride.
+    /// Construct with an explicit bundle stride. At 16384 a block needs two
+    /// layers.
     pub fn with_genesis_stride(
         bk_set_commitment: U256,
         prev_max_level_layer_hash: U256,
@@ -306,7 +302,7 @@ impl MockBridgeClient {
             inner: Mutex::new(MockBridgeInner {
                 last_seen_block_seq_no: 0,
                 bk_set_commitment,
-                prev_bk_set_commitment: U256::ZERO,
+                retired: Vec::new(),
                 last_bk_set_update_seq_no: 0,
                 bundle_stride,
                 genesis_prev_max_level_layer_hash: prev_max_level_layer_hash,
@@ -336,7 +332,8 @@ impl MockBridgeClient {
     /// as after a receipt that arrived late.
     pub fn land_rotation_for_test(&self, last_seen: u64, last_bk: u64, new_commitment: U256) {
         let mut inner = self.inner.lock().expect("poisoned lock");
-        inner.prev_bk_set_commitment = inner.bk_set_commitment;
+        let old = inner.bk_set_commitment;
+        inner.retired.push((old, last_bk));
         inner.bk_set_commitment = new_commitment;
         inner.last_bk_set_update_seq_no = last_bk;
         inner.last_seen_block_seq_no = last_seen;
@@ -344,6 +341,34 @@ impl MockBridgeClient {
 }
 
 impl MockBridgeInner {
+    /// Mirror `_expectedBkSetFor`.
+    fn expected_bk_set(&self, block_seq_no: u64) -> U256 {
+        bridge_prover_lib::bk_set_history::expected_bk_set(
+            &self.retired,
+            self.bk_set_commitment,
+            block_seq_no,
+        )
+    }
+
+    fn snapshot(&self) -> BridgeOnChainState {
+        let boundary = bridge_prover_lib::next_bundle_boundary(
+            self.last_seen_block_seq_no,
+            self.bundle_stride,
+        );
+        BridgeOnChainState {
+            last_seen_block_seq_no: self.last_seen_block_seq_no,
+            bk_set_commitment: self.bk_set_commitment,
+            prev_bk_set_commitment: self.retired.last().map_or(U256::ZERO, |(set, _)| *set),
+            next_bundle_bk_set_commitment: Some(self.expected_bk_set(boundary)),
+            // Storage v2.0: `prev_max_level_layer_hash` is the *immutable
+            // genesis seed* mirror of `storedPrevMaxLevelLayerHash()`.
+            // For the per-layer anchor query used by the pre-submit drift
+            // check, call [`BridgeClient::expected_prev_anchor`].
+            prev_max_level_layer_hash: self.genesis_prev_max_level_layer_hash,
+            last_bk_set_update_seq_no: self.last_bk_set_update_seq_no,
+        }
+    }
+
     /// Mirror the on-chain `expectedPrevAnchor(numLayers)`:
     /// `pick = min(numLayers, highestActiveLayer)`, return
     /// `latest_per_layer[pick - 1]` if `pick > 0`, else the immutable
@@ -361,23 +386,17 @@ impl MockBridgeInner {
 #[async_trait]
 impl BridgeClient for MockBridgeClient {
     async fn read_state(&self) -> Result<BridgeOnChainState, RelayerError> {
-        let inner = self.inner.lock().expect("poisoned lock");
-        Ok(BridgeOnChainState {
-            last_seen_block_seq_no: inner.last_seen_block_seq_no,
-            bk_set_commitment: inner.bk_set_commitment,
-            prev_bk_set_commitment: inner.prev_bk_set_commitment,
-            // Storage v2.0: `prev_max_level_layer_hash` is the *immutable
-            // genesis seed* mirror of `storedPrevMaxLevelLayerHash()`.
-            // For the per-layer anchor query used by the pre-submit drift
-            // check, call [`BridgeClient::expected_prev_anchor`].
-            prev_max_level_layer_hash: inner.genesis_prev_max_level_layer_hash,
-            last_bk_set_update_seq_no: inner.last_bk_set_update_seq_no,
-        })
+        Ok(self.inner.lock().expect("poisoned lock").snapshot())
     }
 
     async fn expected_prev_anchor(&self, num_layers: u8) -> Result<U256, RelayerError> {
         let inner = self.inner.lock().expect("poisoned lock");
         Ok(inner.expected_prev_anchor(num_layers))
+    }
+
+    async fn expected_bk_set(&self, block_seq_no: u64) -> Result<U256, RelayerError> {
+        let inner = self.inner.lock().expect("poisoned lock");
+        Ok(inner.expected_bk_set(block_seq_no))
     }
 
     async fn submit_block(&self, block: &AnBlockData) -> Result<SubmitOutcome, RelayerError> {
@@ -387,13 +406,15 @@ impl BridgeClient for MockBridgeClient {
 
         let mut inner = self.inner.lock().expect("poisoned lock");
 
-        let expected_bk = if inner.last_bk_set_update_seq_no != 0
-            && block.block_seq_no <= inner.last_bk_set_update_seq_no
-        {
-            inner.prev_bk_set_commitment
-        } else {
-            inner.bk_set_commitment
-        };
+        // `NotBundleBoundary`: layer L exists only at a height divisible by
+        // HISTORY_PROOF_WINDOW ** L.
+        let window = HISTORY_PROOF_WINDOW as u128;
+        if window.pow(u32::from(block.num_layers) + 1) <= u128::from(inner.bundle_stride) {
+            return Ok(SubmitOutcome::Reverted {
+                reason: format!("NotBundleBoundary(numLayers={})", block.num_layers),
+            });
+        }
+        let expected_bk = inner.expected_bk_set(block.block_seq_no);
         if block.bk_set_commitment != expected_bk {
             return Ok(SubmitOutcome::Reverted {
                 reason: format!(
@@ -441,25 +462,7 @@ impl BridgeClient for MockBridgeClient {
             inner.highest_active_layer = block.num_layers;
         }
         inner.accepted_log.push(block.clone());
-
-        let new_state = BridgeOnChainState {
-            last_seen_block_seq_no: inner.last_seen_block_seq_no,
-            bk_set_commitment: inner.bk_set_commitment,
-            prev_bk_set_commitment: inner.prev_bk_set_commitment,
-            prev_max_level_layer_hash: inner.genesis_prev_max_level_layer_hash,
-            last_bk_set_update_seq_no: inner.last_bk_set_update_seq_no,
-        };
-        // Same post-submit check as `EthBridgeClient`: the current
-        // commitment is the new set after `applyBkSetUpdate(N)`, so
-        // compare against `_expectedBkSetFor`.
-        if new_state.expected_bk_set_for(block.block_seq_no) != block.bk_set_commitment {
-            return Ok(SubmitOutcome::Reverted {
-                reason: format!(
-                    "post-submit drift: expected_bk_set_for({}) != submitted",
-                    block.block_seq_no
-                ),
-            });
-        }
+        let new_state = inner.snapshot();
 
         Ok(SubmitOutcome::Verified {
             new_state,
@@ -488,18 +491,6 @@ impl BridgeClient for MockBridgeClient {
                 ),
             });
         }
-        if inner.last_bk_set_update_seq_no != 0 {
-            let stride = inner.bundle_stride.max(1);
-            let next_owed_boundary = ((inner.last_seen_block_seq_no / stride) + 1) * stride;
-            if next_owed_boundary <= inner.last_bk_set_update_seq_no {
-                return Ok(BkSetUpdateSubmitOutcome::Reverted {
-                    reason: format!(
-                        "PrevSlotStillOwedForBundle(last_bk_set_update={}, next_owed_boundary={})",
-                        inner.last_bk_set_update_seq_no, next_owed_boundary
-                    ),
-                });
-            }
-        }
         if update.attestation_last_seen >= update.block_seq_no {
             return Ok(BkSetUpdateSubmitOutcome::Reverted {
                 reason: format!(
@@ -508,17 +499,12 @@ impl BridgeClient for MockBridgeClient {
                 ),
             });
         }
-        inner.prev_bk_set_commitment = inner.bk_set_commitment;
+        let old = inner.bk_set_commitment;
+        inner.retired.push((old, update.block_seq_no));
         inner.bk_set_commitment = update.new_commitment_l3;
         inner.last_bk_set_update_seq_no = update.block_seq_no;
         Ok(BkSetUpdateSubmitOutcome::Applied {
-            new_state: BridgeOnChainState {
-                last_seen_block_seq_no: inner.last_seen_block_seq_no,
-                bk_set_commitment: inner.bk_set_commitment,
-                prev_bk_set_commitment: inner.prev_bk_set_commitment,
-                prev_max_level_layer_hash: inner.genesis_prev_max_level_layer_hash,
-                last_bk_set_update_seq_no: inner.last_bk_set_update_seq_no,
-            },
+            new_state: inner.snapshot(),
             tx_hash: None,
         })
     }
@@ -572,7 +558,11 @@ mod sol_bindings {
             function storedBkSetCommitment() external view returns (uint256);
             function storedPrevBkSetCommitment() external view returns (uint256);
             function storedLastBkSetUpdateSeqNo() external view returns (uint64);
-            /// Prover bundle width the `applyBkSetUpdate` gate divides by.
+            /// The BK set `verifyBlock` requires for `blockSeqNo`. Missing on
+            /// a bridge that kept one outgoing set.
+            function expectedBkSetCommitment(uint64 blockSeqNo) external view returns (uint256);
+            /// Prover bundle width: the lowest order of block `verifyBlock`
+            /// accepts.
             function bundleStride() external view returns (uint64);
             /// Storage v2.0 (2026-08-04): immutable genesis seed. Retained
             /// so historical indexers reading the constructor value keep
@@ -750,6 +740,9 @@ pub struct EthBridgeClient<P: Provider<N>, N: Network = alloy::network::Ethereum
     /// ([`Self::with_withdraw_receipt_timeout`]); `None` waits until it
     /// comes.
     withdraw_receipt_timeout: Option<Duration>,
+    /// The bridge's bundle stride ([`Self::with_bundle_stride`]). With it a
+    /// snapshot carries the BK set of the next bundle.
+    bundle_stride: Option<u64>,
     /// [`RECEIPT_POLL_INTERVAL`] and [`REPLACED_AFTER`] outside tests.
     receipt_poll_every: Duration,
     replaced_after: Duration,
@@ -774,6 +767,7 @@ where
             address,
             sender: None,
             withdraw_receipt_timeout: None,
+            bundle_stride: None,
             receipt_poll_every: RECEIPT_POLL_INTERVAL,
             replaced_after: REPLACED_AFTER,
             send_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -1000,12 +994,12 @@ where
         self.address
     }
 
-    async fn fetch_prev_bk_set(&self) -> Result<U256, RelayerError> {
-        self.contract
-            .storedPrevBkSetCommitment()
-            .call()
-            .await
-            .map_err(map_contract_err)
+    /// Read [`BridgeOnChainState::next_bundle_bk_set_commitment`] with every
+    /// snapshot. Takes the stride the bridge reports in `bundleStride()`; the
+    /// relayers set it, the withdrawal clients do not need it.
+    pub fn with_bundle_stride(mut self, stride: u64) -> Self {
+        self.bundle_stride = Some(stride);
+        self
     }
 
     /// The contract's immutable `bundleStride`. Fails on a bridge deployed
@@ -1456,10 +1450,29 @@ where
             .call()
             .await
             .map_err(map_contract_err)?;
+        // Outside the hold window the next bundle is above the newest
+        // rotation and the current set signs it: no extra read.
+        let next_bundle_bk = match self.bundle_stride {
+            None => None,
+            Some(stride) => {
+                let boundary = bridge_prover_lib::next_bundle_boundary(last, stride);
+                Some(if boundary > last_bk {
+                    bk
+                } else {
+                    self.contract
+                        .expectedBkSetCommitment(boundary)
+                        .block(at)
+                        .call()
+                        .await
+                        .map_err(map_contract_err)?
+                })
+            },
+        };
         Ok(BridgeOnChainState {
             last_seen_block_seq_no: last,
             bk_set_commitment: bk,
             prev_bk_set_commitment: prev_bk,
+            next_bundle_bk_set_commitment: next_bundle_bk,
             prev_max_level_layer_hash: anchor,
             last_bk_set_update_seq_no: last_bk,
         })
@@ -1575,6 +1588,9 @@ where
             bk_set_commitment: scalars.bk_set_commitment.to_le_bytes::<32>(),
             last_bk_set_update_seq_no: scalars.last_bk_set_update_seq_no,
             prev_bk_set_commitment: scalars.prev_bk_set_commitment.to_le_bytes::<32>(),
+            next_bundle_bk_set_commitment: scalars
+                .next_bundle_bk_set_commitment
+                .map(|set| set.to_le_bytes::<32>()),
             genesis_prev_max_level_layer_hash: scalars
                 .prev_max_level_layer_hash
                 .to_le_bytes::<32>(),
@@ -1891,38 +1907,7 @@ where
     N: Network,
 {
     async fn read_state(&self) -> Result<BridgeOnChainState, RelayerError> {
-        let last = self
-            .contract
-            .storedLastSeenBlockSeqNo()
-            .call()
-            .await
-            .map_err(map_contract_err)?;
-        let bk = self
-            .contract
-            .storedBkSetCommitment()
-            .call()
-            .await
-            .map_err(map_contract_err)?;
-        let anchor = self
-            .contract
-            .storedPrevMaxLevelLayerHash()
-            .call()
-            .await
-            .map_err(map_contract_err)?;
-        let last_bk = self
-            .contract
-            .storedLastBkSetUpdateSeqNo()
-            .call()
-            .await
-            .map_err(map_contract_err)?;
-        let prev_bk = self.fetch_prev_bk_set().await?;
-        Ok(BridgeOnChainState {
-            last_seen_block_seq_no: last,
-            bk_set_commitment: bk,
-            prev_bk_set_commitment: prev_bk,
-            prev_max_level_layer_hash: anchor,
-            last_bk_set_update_seq_no: last_bk,
-        })
+        self.read_state_at(BlockId::latest()).await
     }
 
     async fn submit_block(&self, block: &AnBlockData) -> Result<SubmitOutcome, RelayerError> {
@@ -2080,11 +2065,17 @@ where
                 ),
             });
         }
-        let expected_bk = new_state.expected_bk_set_for(block.block_seq_no);
+        let expected_bk = self
+            .contract
+            .expectedBkSetCommitment(block.block_seq_no)
+            .block(at)
+            .call()
+            .await
+            .map_err(map_contract_err)?;
         if expected_bk != block.bk_set_commitment {
             return Ok(SubmitOutcome::Reverted {
                 reason: format!(
-                    "post-submit drift: expected_bk_set_for({})={} != submitted={}",
+                    "post-submit drift: expectedBkSetCommitment({})={} != submitted={}",
                     block.block_seq_no, expected_bk, block.bk_set_commitment
                 ),
             });
@@ -2137,6 +2128,14 @@ where
     async fn expected_prev_anchor(&self, num_layers: u8) -> Result<U256, RelayerError> {
         self.contract
             .expectedPrevAnchor(num_layers)
+            .call()
+            .await
+            .map_err(map_contract_err)
+    }
+
+    async fn expected_bk_set(&self, block_seq_no: u64) -> Result<U256, RelayerError> {
+        self.contract
+            .expectedBkSetCommitment(block_seq_no)
             .call()
             .await
             .map_err(map_contract_err)

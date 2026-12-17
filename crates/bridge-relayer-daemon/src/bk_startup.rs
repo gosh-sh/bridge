@@ -35,6 +35,7 @@ use bridge_prover_lib::{
     bk_set_replay::{commitment, BkTarget, FinalCheck},
     bridge_state::{BridgeState, EthBridgeContractState},
     live_driver::{SeedBk, SeedPolicy},
+    next_bundle_boundary,
     prover_bk_set::ProverBkSet,
 };
 use halo2_base::halo2_proofs::halo2curves::bls12_381::G1Affine;
@@ -58,22 +59,26 @@ pub struct ContractBk {
 
 /// BK fields of a mirror built from the contract (Resurrect, a resync of the
 /// BK fields, Cold): L is `storedLastSeenBlockSeqNo`, N
-/// `storedLastBkSetUpdateSeqNo`, and the target is `bk_target(L, N, stride)`.
+/// `storedLastBkSetUpdateSeqNo`, B the next bundle boundary above L.
 ///
-/// Outside the hold window the mirror takes `storedBkSetCommitment` and N. In
-/// the hold window the contract has applied N while bundles at or below N,
-/// signed by the outgoing set, are still owed. The mirror then takes
-/// `storedPrevBkSetCommitment` and, as its cursor, the newest rotation below
-/// N (0 when there is none), so that the driver takes N next as a rotation
-/// already applied.
+/// Outside the hold window (B above N) the mirror takes
+/// `storedBkSetCommitment` and N, and the target is `bk_target(L, N, stride)`.
+/// In the hold window the contract has applied N, and possibly more rotations
+/// at or above B, while bundle B is still owed. The mirror then takes the set
+/// that signs B, `expectedBkSetCommitment(B)`, and as its cursor the newest
+/// rotation below B (0 when there is none), so that the driver takes the
+/// rotations from there on one by one as rotations already applied. The set is
+/// built at the block before the first rotation at or above B and checked
+/// against that rotation's leaf [2]: the set it replaced.
 ///
-/// That cursor is looked up rather than set to N - 1. A later warm restart
-/// that has to rebuild the set would target `bk_target(L, N - 1)` =
-/// `{N - 2, L2Of(N - 1)}`, and an ordinary block N - 1 has no leaves in the
-/// store, so the build would wait for them forever. A real rotation below N
-/// is a rotation block, and its leaves are kept.
+/// The cursor is looked up rather than set to B - 1. A later warm restart that
+/// has to rebuild the set would target `bk_target(L, B - 1)`, and an ordinary
+/// block has no leaves in the store, so the build would wait for them forever.
+/// A real rotation below B is a rotation block, and its leaves are kept.
 ///
-/// Makes at most one query and does not retry it; [`startup_bk`] does.
+/// Makes at most two queries and does not retry them; [`startup_bk`] does. A
+/// server that does not show a rotation the contract has yet is retried, not
+/// an inconsistency.
 pub async fn contract_bk_fields<H: BkSetHistory>(
     chain: &EthBridgeContractState,
     stride: u64,
@@ -81,26 +86,32 @@ pub async fn contract_bk_fields<H: BkSetHistory>(
 ) -> anyhow::Result<ContractBk> {
     let last_seen = chain.last_seen_block_seq_no;
     let n = chain.last_bk_set_update_seq_no;
-    let target = bk_target(last_seen, n, stride);
-    // `bk_target` checks leaf [2] of N itself only in the hold window. Its
-    // other rows check `L2Of(L)` with L > N, `L3Of(N)`, or `L2Of(1)` with
-    // N = 0.
-    if target.check != FinalCheck::L2Of(n) {
+    let boundary = next_bundle_boundary(last_seen, stride);
+    if n == 0 || boundary > n {
         return Ok(ContractBk {
             commitment: chain.bk_set_commitment,
             last_bk_set_update_seq_no: n,
-            target,
+            target: bk_target(last_seen, n, stride),
         });
     }
-    if chain.prev_bk_set_commitment == [0u8; 32] {
+    let Some(commitment) = chain.next_bundle_bk_set_commitment else {
         return Err(Inconsistent(format!(
             "the contract is in the hold window of rotation {n} (last seen block {last_seen}), \
-             but its storedPrevBkSetCommitment is zero, which it is only before the first \
-             applyBkSetUpdate"
+             but its state was read without the BK set of bundle {boundary}"
         ))
         .into());
-    }
-    let below = n - 1;
+    };
+    // The rotation that ends the set of `boundary`: its block has leaves in
+    // the store, an ordinary block has none.
+    let first = h
+        .first_update_at_or_above(boundary)
+        .await
+        .with_context(|| format!("look up the first BK set update at or above {boundary}"))?
+        .filter(|&first| first <= n)
+        .with_context(|| {
+            format!("the contract applied rotation {n}, GraphQL shows none in {boundary}..={n} yet")
+        })?;
+    let below = boundary - 1;
     let cursor = h
         .last_update_at_or_below(below)
         .await
@@ -113,9 +124,12 @@ pub async fn contract_bk_fields<H: BkSetHistory>(
         .into());
     }
     Ok(ContractBk {
-        commitment: chain.prev_bk_set_commitment,
+        commitment,
         last_bk_set_update_seq_no: cursor,
-        target,
+        target: BkTarget {
+            height: first - 1,
+            check: FinalCheck::L2Of(first),
+        },
     })
 }
 

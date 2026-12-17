@@ -3,17 +3,16 @@
 //! [`Relayer::tick`] is the testable single-step entry point. It:
 //!
 //! 1. reads the on-chain anchors (+ Check B vs last observed);
-//! 2. **Phase 1** — applies a pending BK-set update (`applyBkSetUpdate`) unless
-//!    the previous one still owes an unverified bundle boundary (the contract's
-//!    bundle-aware `PrevSlotStillOwedForBundle` gate): rotations before the
-//!    next boundary, and the first one past it, may land ahead of the layer
-//!    cursor. The live prover is acked only once the next bundle target is
-//!    above N, so it keeps the outgoing set for blocks `<= N`.
+//! 2. **Phase 1** — applies a pending BK-set update (`applyBkSetUpdate`). The
+//!    contract keeps every replaced set, so a rotation may land any number of
+//!    bundles ahead of the layer cursor. The live prover is acked only once the
+//!    next bundle target is above N, so it keeps the outgoing set for blocks
+//!    `<= N`.
 //! 3. **Phase 2** — hands the prover the rotations the contract already has (N
 //!    and below: another relayer applied them, or this one stopped before the
 //!    ack) one by one, without proofs, as far as the bundle gate allows; then
-//!    fetches the next block and submits `verifyBlock` against
-//!    `_expectedBkSetFor` (outgoing set for `seqNo <= N`);
+//!    fetches the next block and submits `verifyBlock` with the set
+//!    `expectedBkSetCommitment(seqNo)` names;
 //! 4. on success — acks the live driver (if any) for the bundle and for the
 //!    rotations it lets through, runs Check A, persists state.
 //!
@@ -23,7 +22,7 @@
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use alloy::primitives::U256;
-use bridge_prover_lib::BUNDLE_STRIDE_L1;
+use bridge_prover_lib::{next_bundle_boundary, BUNDLE_STRIDE_L1};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, error, info, warn};
 
@@ -33,7 +32,7 @@ use crate::{
         SubmitOutcome,
     },
     error::RelayerError,
-    history_consistency::{check_chain_monotonicity_with_stride, check_history_consistency},
+    history_consistency::{check_chain_monotonicity, check_history_consistency},
     source::{AckOutcome, AppliedRotation, BkUpdateSource, BlockSource},
     state::RelayerState,
 };
@@ -80,9 +79,9 @@ pub struct RelayerConfig {
     #[serde(default = "default_max_attempts_abort")]
     pub max_attempts_abort: u32,
     /// The bridge's bundle stride: 1024 at L1, 16384 at L2. Check B's
-    /// forward bound, the rotation gate, the deferred ack and the stall
-    /// warning all scale with it, so it has no default; each command takes
-    /// it from the bridge or the anchor level (see
+    /// forward bound, the set the prover must hold, the deferred ack and the
+    /// stall warning all scale with it, so it has no default; each command
+    /// takes it from the bridge or the anchor level (see
     /// [`crate::bundle_stride`]).
     pub bundle_stride: u64,
 }
@@ -187,7 +186,7 @@ impl<S: BlockSource, U: BkUpdateSource, B: BridgeClient> Relayer<S, U, B> {
     /// seq_nos at L1, 65536 at L2). A sibling relayer, or our own
     /// `verifyBlock` whose receipt we never read, moves it one bundle at a
     /// time. The rotation cursor has no such bound (see
-    /// [`check_chain_monotonicity_with_stride`]).
+    /// [`check_chain_monotonicity`]).
     pub fn max_forward_gap(&self) -> u64 {
         MAX_FORWARD_GAP_BUNDLES * self.config.bundle_stride.max(1)
     }
@@ -228,25 +227,21 @@ impl<S: BlockSource, U: BkUpdateSource, B: BridgeClient> Relayer<S, U, B> {
     pub async fn tick(&mut self) -> Result<TickOutcome, RelayerError> {
         let on_chain = self.bridge.read_state_pinned().await?;
 
-        // Check B — chain monotonicity vs last observed snapshot, with the
-        // contract's own rotation gate and a forward-gap bound sized to the
-        // bundle stride. A `_rewound` drift against our remembered snapshot
-        // (populated by a receipt-pinned `read_state_at(receipt.block_number)`
-        // after our own last successful submit) is almost always
-        // read-after-write staleness on the load-balanced public RPC, so it is
-        // retried as `NotYetAvailable`. The reads are at `latest`, not at a
-        // finalized block, so a rewind can also be a reorg that dropped our
-        // transaction: one that lasts `max_rewind_wait` is reported as drift.
-        // Jumps / orphan commitments / contract-impossible rotations are
-        // reported at once — a stale backend serves an older snapshot, not a
+        // Check B — chain monotonicity vs last observed snapshot, with a
+        // forward-gap bound sized to the bundle stride. A `_rewound` drift against our
+        // remembered snapshot (populated by a receipt-pinned
+        // `read_state_at(receipt.block_number)` after our own last successful
+        // submit) is almost always read-after-write staleness on the
+        // load-balanced public RPC, so it is retried as `NotYetAvailable`. The
+        // reads are at `latest`, not at a finalized block, so a rewind can also
+        // be a reorg that dropped our transaction: one that lasts
+        // `max_rewind_wait` is reported as drift. Jumps and orphan commitments
+        // are reported at once — a stale backend serves an older snapshot, not a
         // different timeline.
         if let Some(remembered) = &self.state.last_observed_on_chain {
-            if let Err(drift) = check_chain_monotonicity_with_stride(
-                remembered,
-                &on_chain,
-                self.max_forward_gap(),
-                self.config.bundle_stride,
-            ) {
+            if let Err(drift) =
+                check_chain_monotonicity(remembered, &on_chain, self.max_forward_gap())
+            {
                 if drift.is_transient_rpc_lag() {
                     let since = *self
                         .rewound_since
@@ -287,34 +282,14 @@ impl<S: BlockSource, U: BkUpdateSource, B: BridgeClient> Relayer<S, U, B> {
             }
         }
 
-        // ── Phase 1: apply a rotation when overwriting
-        // `storedPrevBkSetCommitment` will not strand an unverified bundle
-        // boundary. The contract's `PrevSlotStillOwedForBundle` gate looks
-        // only at the previous N: it reverts while the next bundle boundary
-        // after the cursor is at or below that N. Rotations therefore apply
-        // back-to-back (AN emits bursts of rotations between bundles on
-        // shellnet) until one lands at or past that boundary; the next one
-        // waits until `verifyBlock` reaches the last boundary at or below
-        // it. No permanent stall: `verifyBlock` keeps advancing the cursor,
-        // so a waiting rotation is applied on a later tick.
+        // ── Phase 1: apply the next rotation as soon as the prover has its
+        // proof. The contract keeps every replaced set, so a rotation may
+        // land any number of bundles ahead of the layer cursor. The prover
+        // holds one set and proves the next rotation only after it has taken
+        // this one, so rotations still reach the contract one at a time.
         let bk_target = on_chain.last_bk_set_update_seq_no.saturating_add(1);
         if let Some(upd) = self.bk_update_source.fetch_bk_update(bk_target).await? {
-            let prev_slot_still_owed = on_chain.last_bk_set_update_seq_no != 0
-                && !Self::prover_rotation_may_ack(&on_chain, self.config.bundle_stride);
-            if prev_slot_still_owed {
-                let next = Self::next_bundle_boundary(
-                    on_chain.last_seen_block_seq_no,
-                    self.config.bundle_stride,
-                );
-                info!(
-                    rotation = upd.block_seq_no,
-                    last_bk = on_chain.last_bk_set_update_seq_no,
-                    last_seen = on_chain.last_seen_block_seq_no,
-                    next_owed_boundary = next,
-                    "deferring applyBkSetUpdate until verifyBlock covers the next owed bundle \
-                     boundary",
-                );
-            } else if upd.old_commitment_l2 != on_chain.bk_set_commitment {
+            if upd.old_commitment_l2 != on_chain.bk_set_commitment {
                 self.state.record_bk_update_attempt(upd.block_seq_no);
                 self.persist_state()?;
                 return Ok(TickOutcome::BkUpdateReverted {
@@ -468,7 +443,7 @@ impl<S: BlockSource, U: BkUpdateSource, B: BridgeClient> Relayer<S, U, B> {
                 ),
             });
         }
-        let expected_bk = on_chain.expected_bk_set_for(block.block_seq_no);
+        let expected_bk = self.bridge.expected_bk_set(block.block_seq_no).await?;
         if block.bk_set_commitment != expected_bk {
             self.state.record_attempt(target);
             self.persist_state()?;
@@ -552,30 +527,29 @@ impl<S: BlockSource, U: BkUpdateSource, B: BridgeClient> Relayer<S, U, B> {
         }
     }
 
-    /// Next thinned-bundle seq_no strictly after `last_seen`.
-    fn next_bundle_boundary(last_seen: u64, stride: u64) -> u64 {
-        let stride = stride.max(1);
-        ((last_seen / stride) + 1) * stride
-    }
-
     /// The live prover may rotate once the next bundle it would prove
     /// is signed by the new set (`seq > N`).
     fn prover_rotation_may_ack(on_chain: &BridgeOnChainState, stride: u64) -> bool {
         let n = on_chain.last_bk_set_update_seq_no;
-        n != 0 && Self::next_bundle_boundary(on_chain.last_seen_block_seq_no, stride) > n
+        n != 0 && next_bundle_boundary(on_chain.last_seen_block_seq_no, stride) > n
     }
 
-    /// BK-set the prover must still hold: current set before any
-    /// rotation and after the ack; outgoing set during the hold window.
-    fn expected_prover_bk(on_chain: &BridgeOnChainState, stride: u64) -> (U256, Option<u64>) {
+    /// BK set the prover must hold: the one that signs the next bundle. Its
+    /// rotation cursor is known from the contract only outside the hold
+    /// window; inside it the set comes from `expectedBkSetCommitment`, and
+    /// with several rotations ahead it is not the one N replaced.
+    fn expected_prover_bk(
+        on_chain: &BridgeOnChainState,
+        stride: u64,
+    ) -> Result<(U256, Option<u64>), RelayerError> {
         let n = on_chain.last_bk_set_update_seq_no;
-        if n == 0 {
-            (on_chain.bk_set_commitment, Some(0))
-        } else if !Self::prover_rotation_may_ack(on_chain, stride) {
-            (on_chain.prev_bk_set_commitment, None)
-        } else {
-            (on_chain.bk_set_commitment, Some(n))
+        if n == 0 || Self::prover_rotation_may_ack(on_chain, stride) {
+            return Ok((on_chain.bk_set_commitment, Some(n)));
         }
+        let held = on_chain.next_bundle_bk_set_commitment.ok_or_else(|| {
+            RelayerError::other("bridge state was read without the BK set of the next bundle")
+        })?;
+        Ok((held, None))
     }
 
     /// Whether the prover may take rotation `r`, already applied on the
@@ -591,7 +565,7 @@ impl<S: BlockSource, U: BkUpdateSource, B: BridgeClient> Relayer<S, U, B> {
         stride: u64,
     ) -> bool {
         match r.cmp(&on_chain.last_bk_set_update_seq_no) {
-            std::cmp::Ordering::Less => Self::next_bundle_boundary(local_last_seen, stride) > r,
+            std::cmp::Ordering::Less => next_bundle_boundary(local_last_seen, stride) > r,
             std::cmp::Ordering::Equal => Self::prover_rotation_may_ack(on_chain, stride),
             std::cmp::Ordering::Greater => false,
         }
@@ -736,7 +710,7 @@ impl<S: BlockSource, U: BkUpdateSource, B: BridgeClient> Relayer<S, U, B> {
         let Some(expected) = self.source.driver_snapshot().await else {
             return Ok(());
         };
-        let (want_bk, want_last_bk) = Self::expected_prover_bk(actual, self.config.bundle_stride);
+        let (want_bk, want_last_bk) = Self::expected_prover_bk(actual, self.config.bundle_stride)?;
         if let Err(drift) =
             check_history_consistency(&expected, actual, Some((want_bk, want_last_bk)))
         {

@@ -37,7 +37,7 @@ impl HistoryDrift {
     /// it only for a bounded time ([`crate::Relayer`] reports it as drift once
     /// it outlasts the lag window).
     ///
-    /// Jumps, orphan commitments and uncovered rotations are NOT transient
+    /// Jumps and orphan commitments are NOT transient
     /// and keep their fatal semantics — a stale backend serves an older
     /// snapshot, not a different timeline.
     pub fn is_transient_rpc_lag(&self) -> bool {
@@ -109,96 +109,8 @@ pub fn check_history_consistency(
     Ok(())
 }
 
-/// Check B — monotonicity / unexpected actor detection vs last remembered
-/// on-chain snapshot. Returns `Ok(())` when there is no prior memory.
-///
-/// Its last check predates the bundle-aware `applyBkSetUpdate` gate: it
-/// rejects a second rotation while the previous N is ahead of `last_seen`,
-/// which the contract allows whenever the next bundle boundary is above
-/// that N. The relayer uses [`check_chain_monotonicity_with_stride`].
-pub fn check_chain_monotonicity(
-    remembered: &BridgeOnChainState,
-    actual: &BridgeOnChainState,
-    // Max gap (in seq_no) either cursor may advance between the snapshot and
-    // a fresh read before we halt; the relayer's own check bounds only
-    // `last_seen`, by four bundles (`Relayer::max_forward_gap`).
-    max_forward_gap: u64,
-) -> Result<(), HistoryDrift> {
-    if actual.last_seen_block_seq_no < remembered.last_seen_block_seq_no {
-        return Err(drift(
-            "last_seen_block_seq_no_rewound",
-            remembered.last_seen_block_seq_no.to_string(),
-            actual.last_seen_block_seq_no.to_string(),
-        ));
-    }
-    let gap = actual
-        .last_seen_block_seq_no
-        .saturating_sub(remembered.last_seen_block_seq_no);
-    if gap > max_forward_gap {
-        return Err(drift(
-            "last_seen_block_seq_no_jumped",
-            format!(
-                "{} (gap≤{max_forward_gap})",
-                remembered.last_seen_block_seq_no
-            ),
-            format!("{} (gap={gap})", actual.last_seen_block_seq_no),
-        ));
-    }
-    if actual.bk_set_commitment != remembered.bk_set_commitment
-        && actual.last_bk_set_update_seq_no == remembered.last_bk_set_update_seq_no
-    {
-        return Err(drift(
-            "bk_set_commitment_without_update",
-            format!("{:#x}", remembered.bk_set_commitment),
-            format!("{:#x}", actual.bk_set_commitment),
-        ));
-    }
-    // Rotation cursor. First apply may lead `last_seen`; a second apply
-    // while that N is still uncovered is rejected here (the pre-bundle-aware
-    // rule — see the doc comment).
-    if actual.last_bk_set_update_seq_no < remembered.last_bk_set_update_seq_no {
-        return Err(drift(
-            "last_bk_set_update_seq_no_rewound",
-            remembered.last_bk_set_update_seq_no.to_string(),
-            actual.last_bk_set_update_seq_no.to_string(),
-        ));
-    }
-    let bk_gap = actual
-        .last_bk_set_update_seq_no
-        .saturating_sub(remembered.last_bk_set_update_seq_no);
-    if bk_gap > max_forward_gap {
-        return Err(drift(
-            "last_bk_set_update_seq_no_jumped",
-            format!(
-                "{} (gap≤{max_forward_gap})",
-                remembered.last_bk_set_update_seq_no
-            ),
-            format!("{} (gap={bk_gap})", actual.last_bk_set_update_seq_no),
-        ));
-    }
-    if actual.last_bk_set_update_seq_no > remembered.last_bk_set_update_seq_no
-        && remembered.last_bk_set_update_seq_no > actual.last_seen_block_seq_no
-    {
-        return Err(drift(
-            "last_bk_set_update_seq_no_uncovered",
-            format!(
-                "previous N={} still ahead of last_seen={}",
-                remembered.last_bk_set_update_seq_no, actual.last_seen_block_seq_no
-            ),
-            actual.last_bk_set_update_seq_no.to_string(),
-        ));
-    }
-    Ok(())
-}
-
-/// The bundle boundary `AckiNackiBridge.applyBkSetUpdate` treats as owed:
-/// the next multiple of `bundle_stride` strictly above `last_seen`.
-fn next_owed_boundary(last_seen: u64, bundle_stride: u64) -> u64 {
-    let stride = bundle_stride.max(1);
-    ((last_seen / stride) + 1) * stride
-}
-
-/// Check B as the relayer runs it, with the contract's own rotation gate.
+/// Check B — monotonicity / unexpected actor detection vs the last remembered
+/// on-chain snapshot.
 ///
 /// - `last_seen` never moves back (`_rewound`, transient on a lagging RPC) and
 ///   moves at most `max_forward_gap` between the snapshot and a fresh read
@@ -206,23 +118,13 @@ fn next_owed_boundary(last_seen: u64, bundle_stride: u64) -> u64 {
 ///   without its receipt leaves the snapshot one bundle behind.
 /// - The commitment changes only with a rotation.
 /// - The rotation cursor never moves back, and moves forward any distance:
-///   rotations follow Acki Nacki's epochs, not bundles, so a rotation that
-///   landed without its receipt can be far past the remembered one (the first
-///   one after a deploy with a genesis cursor of 0 is the whole chain height
-///   away). A forward move is drift only when the contract could not have
-///   accepted it. `applyBkSetUpdate` reverts `PrevSlotStillOwedForBundle` iff
-///   the previous N is non-zero and the next bundle boundary after the cursor
-///   is at or below it. The cursor only moves forward, so the first rotation
-///   newer than the remembered N was accepted at a cursor at or below
-///   `actual.last_seen`; it is contract-impossible only when even
-///   `actual.last_seen` leaves the next boundary at or below the remembered N.
-///   A burst of rotations ahead of the cursor is therefore accepted, as the
-///   contract accepts it.
-pub fn check_chain_monotonicity_with_stride(
+///   rotations follow Acki Nacki's epochs, not bundles, and the contract keeps
+///   every replaced set, so anyone may apply several rotations ahead of the
+///   layer cursor between two reads.
+pub fn check_chain_monotonicity(
     remembered: &BridgeOnChainState,
     actual: &BridgeOnChainState,
     max_forward_gap: u64,
-    bundle_stride: u64,
 ) -> Result<(), HistoryDrift> {
     if actual.last_seen_block_seq_no < remembered.last_seen_block_seq_no {
         return Err(drift(
@@ -257,20 +159,6 @@ pub fn check_chain_monotonicity_with_stride(
             remembered.last_bk_set_update_seq_no.to_string(),
             actual.last_bk_set_update_seq_no.to_string(),
         ));
-    }
-    if actual.last_bk_set_update_seq_no > remembered.last_bk_set_update_seq_no {
-        let next = next_owed_boundary(actual.last_seen_block_seq_no, bundle_stride);
-        if next <= remembered.last_bk_set_update_seq_no {
-            return Err(drift(
-                "last_bk_set_update_seq_no_uncovered",
-                format!(
-                    "previous N={} at or past the next owed boundary {next} (last_seen={}, \
-                     bundle_stride={bundle_stride})",
-                    remembered.last_bk_set_update_seq_no, actual.last_seen_block_seq_no
-                ),
-                actual.last_bk_set_update_seq_no.to_string(),
-            ));
-        }
     }
     Ok(())
 }

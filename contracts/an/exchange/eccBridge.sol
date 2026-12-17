@@ -890,46 +890,25 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
                 _windowUsed(_withdrawalWindow[chainId][tokenId], uint32(block.timestamp / 3600)));
     }
 
-    /// @notice States how much of one chain's principal this bridge still
-    ///         accounts for, which is the ceiling `initiateWithdrawal` pays out
-    ///         to that chain. `confirmDeposit` raises the counter, a withdrawal
-    ///         spends it, and `onCodeUpgrade` carries it between builds that
-    ///         both have it. What leaves it empty is a migration from a build
-    ///         that had none, while the principal stays locked on the source
-    ///         chain. This is how the owner states what is locked there.
-    ///
-    ///         The figure to write is the principal L1 holds less the deposits
-    ///         not yet credited here and the burns L1 has not yet paid out —
-    ///         not L1's balance, which still carries both. The deposit room is
-    ///         bounded on the EVM bridge, not here. Writing more than that
-    ///         figure buys withdrawal room the EVM treasury does not hold.
-    ///         Writing less is the safe direction: it only refuses
-    ///         withdrawals, which return the ECC.
-    ///
-    ///         It moves this counter alone. A withdrawal is still bounded by
-    ///         bridged minted less bridged burned, so where that inventory is
-    ///         empty too — a fresh deployment — this pays nothing out on its
-    ///         own: the withdrawal is refused with `ERR_BURN_EXCEEDS_BRIDGED`
-    ///         instead. It recovers a deployment that carried its inventory
-    ///         across an upgrade but not its per-chain counter. It is no new
-    ///         authority: `mintAndSend` has no ceiling at all, and a call that
-    ///         writes a counter without minting is weaker than one that mints.
-    ///         See `contracts/an/README.md`, *Restoring a chain's outstanding
-    ///         amount*.
-    /// @param chainId — EIP-155 chain id of the destination L1/L2.
-    /// @param amount  — principal outstanding to that chain, in token units,
-    ///                  at most `2^127 - 1` (`ERR_OVERFLOW`, 214). A deposit
-    ///                  is added to this counter after its voucher is spent,
-    ///                  and that addition must not overflow: one deposit is
-    ///                  below `2^64`, so no reachable number of deposits fills
-    ///                  the room the bound leaves, while every sum deposits can
-    ///                  make fits under it.
-    function setOutstandingByChain(uint256 chainId, uint128 amount)
+    /// @notice Credits new EVM treasury backing for ECC already in circulation.
+    ///         The owner matches each funded amount to the bound EVM bridge
+    ///         and credits it once, in the registered token's base units.
+    ///         This credits withdrawal inventory without issuing ECC.
+    function fundTreasury(uint256 chainId, uint32 tokenId, uint128 amount)
         public onlyOwnerPubkey(_ownerPubkey) accept saveMsg
     {
-        require(amount <= type(uint128).max >> 1, ERR_OVERFLOW);
+        require(chainId != 0 && tokenId != NACKL_ECC_ID, ERR_TOKEN_CONFIG);
+        require(_evmBridgeByChain[chainId] != 0, ERR_NO_EVM_BRIDGE);
+        uint256 evmToken = _bridgeTokens[chainId][tokenId].evmToken;
+        require(_requireDepositToken(chainId, evmToken, false) == tokenId, ERR_TOKEN_CONFIG);
+        require(amount > 0, ERR_ZERO_AMOUNT);
+        require(amount <= MAX_CONFIGURED_BACKING
+                && _totalMintedBridgeByToken[tokenId] <= MAX_CONFIGURED_BACKING - amount
+                && _tokenOutstanding(chainId, tokenId) <= MAX_CONFIGURED_BACKING - amount,
+                ERR_OVERFLOW);
+
         ensureBalance();
-        _outstandingByChain[chainId] = amount;
+        _creditToken(chainId, tokenId, amount);
     }
 
     /// @notice Admits a block hash the light client proved final on the source
@@ -1391,8 +1370,8 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
         return _totalMinted;
     }
 
-    /// @notice Returns total ECC minted/burned via the cross-chain bridge path
-    ///         for a specific tokenId. `initiateWithdrawal` uses these as an
+    /// @notice Returns total bridge inventory credited and ECC burned for a
+    ///         specific tokenId. `initiateWithdrawal` uses these as an
     ///         inventory cap (`ERR_BURN_EXCEEDS_BRIDGED` when burned would
     ///         exceed minted).
     function getTotalBridged(uint32 tokenId) external view returns (uint128 minted, uint128 burned) {

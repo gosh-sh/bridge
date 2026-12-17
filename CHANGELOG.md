@@ -60,10 +60,7 @@ assigns it when the release is tagged.
   which keeps every voucher address (from 1.17.0 or 1.18.0, take the 1.19.0 step of 0.10.0 first).
   acki-nacki places the new `contracts/an/exchange/EthTrieFast.sol` (`contracts/an/place.json`). Upgrade
   `ackinacki-bridge` and `deposit-relayer` with the bridge.
-- `eccBridge` 1.21.0: `setOutstandingByChain` refuses an amount above `2^127 - 1` with 214. An upgrade carries
-  each chain's `outstanding` over unchecked: before deposits resume, read `getDepositLimits(chainId)` for every
-  chain in use and write the right figure where it differs
-  ([Restoring a chain's outstanding amount](contracts/an/README.md#restoring-a-chains-outstanding-amount)).
+- AN `eccBridge` replaces `setOutstandingByChain` with owner-only `fundTreasury(chainId, tokenId, amount)`. Use the updated ABI to credit new, confirmed EVM treasury backing.
 - `ackinacki-bridge deposit` adds `refused_txs`, `settled_sends`, `accepted_txs` and `accepted_untraced` to the
   `finalize` block of `<state-dir>/<op-id>.json`; an older CLI drops them, and with them the limit on its sends:
   do not resume an operation in `Finalizing` with one.
@@ -88,6 +85,8 @@ assigns it when the release is tagged.
 - `bridge-owner`, `eth-lc-relayer` and `deposit-relayer` read an AN account twice more within three seconds when the node has no state for it, answers a bare 404 or another error status, or does not answer.
 - `eth-lc-relayer daemon`, `eth-lc-relayer arbitrum-anchors` and `deposit-relayer daemon` start, and sign nothing, while the bridge or a light client it registers is missing from its thread's finalized state or unreadable, and check again before each send; `arbitrum-anchors` waits at start for its bridge and verifier. They stop once such an account is still missing after its thread moved 1,000 blocks on over at least five minutes (10 minutes without a height), naming the address, thread and height: [check the deployment](docker/README.md#recover-an-incomplete-light-client-deployment). `submit-one`, `submit-rotate`, `submit-ancestry` and `finalize-one` fail at once; `deposit-relayer daemon --an-wallet` still exits at start on a wallet the node cannot read.
 - New gauges `eth_lc_relayer_account_unreadable_since_timestamp_seconds`, `arbitrum_anchors_account_unreadable_since_timestamp_seconds` and `deposit_relayer_account_unreadable_since_timestamp_seconds` hold the Unix time since which an account the relayer needs has not been readable (0 while all are); after 10 minutes it is logged as an error every 10 minutes. Alert on 15 minutes ([eth-light-client.md](docs/eth-light-client.md), operator runbook §7 and §9).
+- AN zerostate supports immediate USDC withdrawals against initial backing. Set `BRIDGE_ZS_INITIAL_USDC_BACKING`, `BRIDGE_ZS_USDC_TOKEN`, and `BRIDGE_ZS_USDC_DAILY_LIMIT` when generating a funded [zerostate](contracts/an/README.md#the-zerostate-module).
+
 - `eccBridge.finalizeDeposit` takes an external message for a receipt proof estimated at up to 500,000
   gas: 149 ERC-20 transfers of 157 bytes before the `Deposit`, 126 when it sits at the end of a large
   block (the size of the other logs decides, not only their number). A larger one needs a message from

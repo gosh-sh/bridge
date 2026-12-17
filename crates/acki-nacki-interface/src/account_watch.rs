@@ -11,8 +11,11 @@
 //!
 //! The client records every read of an account here: one that answered
 //! clears what was recorded for the account, a failed one starts or extends
-//! its series. A relayer asks [`AccountWatch::gone`] after each round and
-//! stops on the answer. Whatever the error, a sender check that fails signs
+//! its series. After a round that leaves a failed read on record, a relayer
+//! runs its sender check, which reads every account it needs, and clears the
+//! record if the check passes: an account a round reads only now and then
+//! must not stay on record. Then it asks [`AccountWatch::gone`] and stops on
+//! the answer. Whatever the error, a sender check that fails signs
 //! nothing: what is recorded here only chooses between reading again and
 //! stopping, and says why.
 
@@ -90,6 +93,11 @@ impl AccountWatch {
     /// forgotten.
     pub fn found(&self, address: &str) {
         self.lock().accounts.remove(address);
+    }
+
+    /// Every account the relayer needs was read: forget every failed read.
+    pub fn clear(&self) {
+        self.lock().accounts.clear();
     }
 
     /// A read of `address` failed with `error`. A missing account is
@@ -342,6 +350,18 @@ mod tests {
         watch.found("b");
         assert_eq!(watch.unreadable_since(), None);
         assert_eq!(unix_seconds(None), 0.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn clearing_forgets_every_failed_read() {
+        let watch = AccountWatch::new();
+        watch.failed("a", &missing("a", Some("t"), Some(100)));
+        watch.failed("b", &unavailable("b"));
+        watch.clear();
+        assert_eq!(watch.unreadable_since(), None);
+        tokio::time::advance(ABSENT_FOR * 2).await;
+        watch.failed("a", &missing("a", Some("t"), Some(100 + ABSENT_FOR_BLOCKS)));
+        assert_eq!(watch.gone(), None);
     }
 
     #[tokio::test(start_paused = true)]

@@ -23,10 +23,16 @@ fn owner_pubkey(value: &Value, contract: &str) -> Result<[u8; 32]> {
     Ok(owner.to_be_bytes())
 }
 
+/// The bridge as a missing or unreadable account is named in messages.
+fn bridge_account(bridge: &ExtendedAddress) -> String {
+    format!("eccBridge at {bridge}")
+}
+
 pub async fn bridge_owner(client: &dyn IAckiNacki, bridge: &ExtendedAddress) -> Result<[u8; 32]> {
     let output = client
         .run_getter(&bridge.to_string(), "getOwnerPubkey", json!({}))
-        .await?;
+        .await
+        .map_err(|e| e.naming_account(|| bridge_account(bridge)))?;
     owner_pubkey(&output["value0"], "eccBridge")
 }
 
@@ -38,7 +44,9 @@ pub struct LightClientOwner {
 
 /// The configured client may be read before its bridge or chain is known.
 /// For registered clients prefer the bridge's chain ID, even if initialization
-/// failed and the client still reports zero.
+/// failed and the client still reports zero. A client without an account, or
+/// whose state the node cannot read now, keeps that error, named after the
+/// client and its chain.
 pub async fn light_client_owner(
     client: &dyn IAckiNacki,
     address: &str,
@@ -52,10 +60,14 @@ pub async fn light_client_owner(
         .run_getter(address, "getConfig", json!({}))
         .await
         .map_err(|e| {
-            AckiNackiError::ContractError(format!(
-                "cannot read light client {}: {e}",
-                location(chain)
-            ))
+            if e.is_account_state() {
+                e.naming_account(|| format!("light client {}", location(chain)))
+            } else {
+                AckiNackiError::ContractError(format!(
+                    "cannot read light client {}: {e}",
+                    location(chain)
+                ))
+            }
         })?;
     let chain = chain.or_else(|| {
         config["l1ChainId"]
@@ -97,7 +109,8 @@ pub async fn registered_light_clients(
 }
 
 /// The SDK renders addr_none as an empty string. A malformed reply must
-/// never let a sender skip the light client's owner check.
+/// never let a sender skip the light client's owner check. A bridge without
+/// an account, or whose state the node cannot read now, keeps that error.
 pub async fn light_client_address(
     client: &dyn IAckiNacki,
     bridge: &ExtendedAddress,
@@ -111,7 +124,13 @@ pub async fn light_client_address(
         )
         .await
         .map_err(|e| {
-            AckiNackiError::ContractError(format!("getLightClient({chain_id}) at {bridge}: {e}"))
+            if e.is_account_state() {
+                e.naming_account(|| bridge_account(bridge))
+            } else {
+                AckiNackiError::ContractError(format!(
+                    "getLightClient({chain_id}) at {bridge}: {e}"
+                ))
+            }
         })?;
     match output["value0"].as_str() {
         Some("") => Ok(None),
@@ -242,6 +261,67 @@ mod tests {
         ] {
             assert!(owner_pubkey(&invalid, "eccBridge").is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn missing_accounts_keep_their_error_and_are_named_by_role() {
+        let client = MockAckiNacki::new();
+        let missing = || crate::MockAccountError::NotFound {
+            thread_id: "00ab".into(),
+            height: 7,
+        };
+        client.set_account_error(&bridge().to_string(), Some(missing()));
+        let error = bridge_owner(&client, &bridge()).await.unwrap_err();
+        assert!(matches!(error, AckiNackiError::AccountNotFound { .. }));
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "eccBridge at {} does not exist in thread 00ab at height 7",
+                bridge()
+            )
+        );
+        let error = registered_light_clients(&client, &bridge(), None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().starts_with("eccBridge at "), "{error}");
+        assert!(matches!(error, AckiNackiError::AccountNotFound {
+            height: Some(7),
+            ..
+        }));
+
+        client.set_account_error(
+            &bridge().to_string(),
+            Some(crate::MockAccountError::Unavailable),
+        );
+        let error = light_client_address(&client, &bridge(), 1)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, AckiNackiError::StateUnavailable { .. }));
+
+        // A failure that tells nothing about the account is a plain failure.
+        client.set_account_error(
+            &bridge().to_string(),
+            Some(crate::MockAccountError::Unknown),
+        );
+        let error = light_client_address(&client, &bridge(), 1)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, AckiNackiError::ContractError(_)));
+
+        let address = format!("{}::{}", bridge().dapp_id(), "ab".repeat(32));
+        client.set_account_error(&address, Some(missing()));
+        let error = light_client_owner(&client, &address, Some(560_048))
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(error, AckiNackiError::AccountNotFound { .. }));
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "light client for chain 560048 ({address}) does not exist in thread 00ab at \
+                 height 7"
+            )
+        );
     }
 
     #[tokio::test]

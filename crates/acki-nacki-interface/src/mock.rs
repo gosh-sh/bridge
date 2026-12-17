@@ -20,6 +20,44 @@ use crate::{
 
 type GetterResponses = HashMap<(String, String, String), serde_json::Value>;
 
+/// How a node answers a read of an account, in place of its state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MockAccountError {
+    /// `AccountNotFound` from the finalized state of `thread_id` at `height`.
+    NotFound { thread_id: String, height: u64 },
+    /// `StateUnavailable`: no state to read the account from right now.
+    Unavailable,
+    /// A failure that tells nothing about the account: a BK that predates
+    /// the typed answers, a proxy, a lost connection.
+    Unknown,
+}
+
+impl MockAccountError {
+    fn error(&self, address: &str) -> AckiNackiError {
+        let account = format!("account {address}");
+        match self {
+            Self::NotFound {
+                thread_id,
+                height,
+            } => AckiNackiError::AccountNotFound {
+                account,
+                address: address.to_owned(),
+                thread_id: Some(thread_id.clone()),
+                height: Some(*height),
+            },
+            Self::Unavailable => AckiNackiError::StateUnavailable {
+                account,
+                address: address.to_owned(),
+                thread_id: None,
+                message: "Account state is unavailable, retry later: HTTP 503".to_owned(),
+            },
+            Self::Unknown => AckiNackiError::NetworkError(format!(
+                "Resource not found: /v2/account for {address}"
+            )),
+        }
+    }
+}
+
 /// Mock Acki Nacki blockchain for testing
 #[derive(Debug, Clone)]
 pub struct MockAckiNacki {
@@ -44,6 +82,8 @@ pub struct MockAckiNacki {
     accounts: Arc<Mutex<HashMap<String, AccountInfo>>>,
     deploys: Arc<Mutex<HashMap<String, TxHash>>>,
     ext_out: Arc<Mutex<HashMap<String, Vec<ExtOutMessage>>>>,
+    /// Accounts every `run_getter` of fails, keyed by address.
+    account_errors: Arc<Mutex<HashMap<String, MockAccountError>>>,
 }
 
 impl MockAckiNacki {
@@ -62,7 +102,18 @@ impl MockAckiNacki {
             accounts: Arc::new(Mutex::new(HashMap::new())),
             deploys: Arc::new(Mutex::new(HashMap::new())),
             ext_out: Arc::new(Mutex::new(HashMap::new())),
+            account_errors: Default::default(),
         }
+    }
+
+    /// Fail every `run_getter` of the account at `address` (as `to` names
+    /// it) with `error`, or answer again when `None`.
+    pub fn set_account_error(&self, address: &str, error: Option<MockAccountError>) {
+        let mut errors = self.account_errors.lock().unwrap();
+        match error {
+            Some(error) => errors.insert(address.to_owned(), error),
+            None => errors.remove(address),
+        };
     }
 
     pub fn set_deploy(&self, account_id: &str, tx: TxHash) {
@@ -155,6 +206,12 @@ impl MockAckiNacki {
     pub fn transaction_count(&self) -> usize {
         self.transactions.lock().unwrap().len()
     }
+
+    /// Forget the transactions sent so far. Every `call_contract` is filed
+    /// under [`Self::CALL_TX_HASH`], so this is how a test sees a later call.
+    pub fn clear_transactions(&self) {
+        self.transactions.lock().unwrap().clear();
+    }
 }
 
 impl Default for MockAckiNacki {
@@ -168,8 +225,8 @@ impl IAckiNacki for MockAckiNacki {
     async fn send_transaction(&self, tx: AckiNackiTransaction) -> Result<TxHash> {
         let fail_mode = *self.fail_mode.lock().unwrap();
         if fail_mode {
-            return Err(AckiNackiError::TransactionFailed(
-                "Mock failure mode enabled".to_string(),
+            return Err(AckiNackiError::transaction_failed(
+                "Mock failure mode enabled",
             ));
         }
 
@@ -263,6 +320,9 @@ impl IAckiNacki for MockAckiNacki {
         function: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value> {
+        if let Some(error) = self.account_errors.lock().unwrap().get(to) {
+            return Err(error.error(to));
+        }
         if let Some(output) = self.getter_responses.lock().unwrap().get(&(
             to.into(),
             function.into(),
@@ -391,9 +451,8 @@ impl TransactionSender for MockTransactionSender {
             }
         }
 
-        Err(last_error.unwrap_or_else(|| {
-            AckiNackiError::TransactionFailed("Max retries exceeded".to_string())
-        }))
+        Err(last_error
+            .unwrap_or_else(|| AckiNackiError::transaction_failed("Max retries exceeded")))
     }
 
     async fn send_and_wait(

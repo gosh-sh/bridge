@@ -2570,62 +2570,92 @@ mod tests {
         }
     }
 
+    /// A two-layer block: a bundle boundary at stride 16384.
+    fn two_layers(seq: u64, prev_anchor: U256, bk: U256) -> AnBlockData {
+        let mut b = block(seq, prev_anchor);
+        b.num_layers = 2;
+        b.layer_hashes[1] = U256::from(seq * 100 + 2);
+        b.bk_set_commitment = bk;
+        b
+    }
+
+    /// Rotations land ahead of the cursor without waiting for a bundle, and
+    /// each block then takes the set that signed it, as `_expectedBkSetFor`.
     #[tokio::test]
-    async fn mock_second_rotation_reverts_until_previous_is_covered() {
+    async fn mock_accepts_rotations_ahead_and_picks_each_set() {
         let genesis = U256::from(0xBE5E7u64);
         let next = U256::from(0xC0FFEEu64);
         let third = U256::from(0xD00Du64);
-        let bridge = MockBridgeClient::with_genesis(genesis, U256::ZERO, always_accept());
+        let bridge =
+            MockBridgeClient::with_genesis_stride(genesis, U256::ZERO, 16_384, always_accept());
 
-        match bridge
-            .submit_bk_set_update(&rotation(100, 0, genesis, next))
-            .await
-            .unwrap()
-        {
-            BkSetUpdateSubmitOutcome::Applied {
-                new_state, ..
-            } => {
-                assert_eq!(new_state.last_bk_set_update_seq_no, 100);
-                assert_eq!(new_state.last_seen_block_seq_no, 0);
-            },
-            other => panic!("first rotation must apply ahead of cursor, got {other:?}"),
+        for (seq, old, new) in [(100, genesis, next), (200, next, third)] {
+            match bridge
+                .submit_bk_set_update(&rotation(seq, 0, old, new))
+                .await
+                .unwrap()
+            {
+                BkSetUpdateSubmitOutcome::Applied {
+                    new_state, ..
+                } => {
+                    assert_eq!(new_state.last_bk_set_update_seq_no, seq);
+                    assert_eq!(new_state.last_seen_block_seq_no, 0);
+                    assert_eq!(new_state.prev_bk_set_commitment, old);
+                },
+                other => panic!("rotation {seq} must apply ahead of the cursor, got {other:?}"),
+            }
         }
+        for (seq, want) in [
+            (1, genesis),
+            (100, genesis),
+            (101, next),
+            (200, next),
+            (201, third),
+        ] {
+            assert_eq!(
+                bridge.expected_bk_set(seq).await.unwrap(),
+                want,
+                "seq {seq}"
+            );
+        }
+        let state = bridge.read_state().await.unwrap();
+        assert_eq!(state.next_bundle_bk_set_commitment, Some(third));
 
-        match bridge
-            .submit_bk_set_update(&rotation(200, 0, next, third))
-            .await
-            .unwrap()
-        {
-            BkSetUpdateSubmitOutcome::Reverted {
+        // Below the boundary rule: one layer at stride 16384.
+        let mut one = block(150, U256::ZERO);
+        one.bk_set_commitment = next;
+        match bridge.submit_block(&one).await.unwrap() {
+            SubmitOutcome::Reverted {
                 reason,
-            } => {
-                assert!(reason.contains("PrevSlotStillOwedForBundle"), "{reason}");
-            },
-            other => panic!("second rotation must revert while N1 is uncovered, got {other:?}"),
+            } => assert!(
+                reason.contains("NotBundleBoundary(numLayers=1)"),
+                "{reason}"
+            ),
+            other => panic!("a one-layer block must revert, got {other:?}"),
         }
-
-        let mut cover = block(100, U256::ZERO);
-        cover.bk_set_commitment = genesis;
-        match bridge.submit_block(&cover).await.unwrap() {
+        // A set that did not sign the block.
+        match bridge
+            .submit_block(&two_layers(150, U256::ZERO, genesis))
+            .await
+            .unwrap()
+        {
+            SubmitOutcome::Reverted {
+                reason,
+            } => assert!(reason.contains("BkSetCommitmentMismatch"), "{reason}"),
+            other => panic!("a retired set that did not sign 150 must revert, got {other:?}"),
+        }
+        match bridge
+            .submit_block(&two_layers(150, U256::ZERO, next))
+            .await
+            .unwrap()
+        {
             SubmitOutcome::Verified {
                 new_state, ..
             } => {
-                assert_eq!(new_state.last_seen_block_seq_no, 100);
+                assert_eq!(new_state.last_seen_block_seq_no, 150);
+                assert_eq!(new_state.next_bundle_bk_set_commitment, Some(third));
             },
-            other => panic!("cover verifyBlock failed: {other:?}"),
-        }
-
-        match bridge
-            .submit_bk_set_update(&rotation(200, 0, next, third))
-            .await
-            .unwrap()
-        {
-            BkSetUpdateSubmitOutcome::Applied {
-                new_state, ..
-            } => {
-                assert_eq!(new_state.last_bk_set_update_seq_no, 200);
-            },
-            other => panic!("second rotation must apply after cover, got {other:?}"),
+            other => panic!("block 150 with its own set must verify, got {other:?}"),
         }
     }
 

@@ -82,19 +82,20 @@ mod tests {
     }
 
     #[test]
-    fn submitting_to_an_old_bridge_needs_the_anchor_level() {
-        assert_eq!(
+    fn submitting_needs_the_bridge_to_report_its_stride() {
+        // The anchor level is no fallback any more.
+        assert!(matches!(
             stride_for_submitting(Err(OLD_BRIDGE.to_string()), Some(BUNDLE_STRIDE_L2)),
-            Ok(BUNDLE_STRIDE_L2)
-        );
+            Err(BundleStrideError::Unknown { .. })
+        ));
         assert!(matches!(
             stride_for_submitting(Err(OLD_BRIDGE.to_string()), None),
             Err(BundleStrideError::Unknown { .. })
         ));
-        assert_eq!(
+        assert!(matches!(
             stride_for_submitting(Ok(0), Some(BUNDLE_STRIDE_L1)),
-            Ok(BUNDLE_STRIDE_L1)
-        );
+            Err(BundleStrideError::Unknown { .. })
+        ));
         assert!(matches!(
             stride_for_submitting(Ok(0), None),
             Err(BundleStrideError::Unknown { .. })
@@ -113,7 +114,7 @@ mod tests {
     }
 
     #[test]
-    fn rotations_need_a_bundle_aware_bridge_at_the_daemon_level() {
+    fn rotations_need_the_bridge_at_the_daemon_level() {
         assert_eq!(
             check_stride_for_rotations(Ok(BUNDLE_STRIDE_L2), BUNDLE_STRIDE_L2),
             Ok(())
@@ -124,7 +125,7 @@ mod tests {
         ));
         assert!(matches!(
             check_stride_for_rotations(Err(OLD_BRIDGE.to_string()), BUNDLE_STRIDE_L2),
-            Err(BundleStrideError::PreBundleBridge { .. })
+            Err(BundleStrideError::Unknown { .. })
         ));
     }
 }

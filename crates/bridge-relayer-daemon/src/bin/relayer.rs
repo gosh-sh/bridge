@@ -3626,6 +3626,10 @@ mod daemon_live_startup_tests {
         async fn last_update_at_or_below(&self, _: u64) -> anyhow::Result<Option<u64>> {
             Ok(None)
         }
+
+        async fn first_update_at_or_above(&self, _: u64) -> anyhow::Result<Option<u64>> {
+            Ok(None)
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -3640,6 +3644,7 @@ mod daemon_live_startup_tests {
             bk_set_commitment: [7; 32],
             last_bk_set_update_seq_no: 0,
             prev_bk_set_commitment: [0; 32],
+            next_bundle_bk_set_commitment: None,
             genesis_prev_max_level_layer_hash: [0; 32],
             layer_windows: windows,
         };

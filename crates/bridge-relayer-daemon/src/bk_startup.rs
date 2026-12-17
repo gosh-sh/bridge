@@ -830,6 +830,16 @@ mod tests {
                 .filter(|&h| h <= height)
                 .max())
         }
+
+        async fn first_update_at_or_above(&self, height: u64) -> anyhow::Result<Option<u64>> {
+            self.other_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self
+                .rows
+                .iter()
+                .filter_map(|r| r.height)
+                .filter(|&h| h >= height)
+                .min())
+        }
     }
 
     /// A gql-server the scenario must not ask at all.
@@ -850,6 +860,10 @@ mod tests {
 
         async fn last_update_at_or_below(&self, _: u64) -> anyhow::Result<Option<u64>> {
             panic!("asked for the last rotation")
+        }
+
+        async fn first_update_at_or_above(&self, _: u64) -> anyhow::Result<Option<u64>> {
+            panic!("asked for the first rotation")
         }
     }
 
@@ -922,14 +936,27 @@ mod tests {
         bundles: &[u64],
     ) -> EthBridgeContractState {
         let ws = windows(bundles);
+        // One rotation ahead at most: in the hold window the set N replaced
+        // signs the next bundle. Several ahead: `with_next_bundle`.
+        let held = last_bk != 0 && next_bundle_boundary(last_seen, STRIDE) <= last_bk;
+        let next = if held { prev } else { c(current) };
         EthBridgeContractState {
             last_seen_block_seq_no: last_seen,
             bk_set_commitment: c(current),
             last_bk_set_update_seq_no: last_bk,
             prev_bk_set_commitment: prev,
+            next_bundle_bk_set_commitment: Some(next),
             genesis_prev_max_level_layer_hash: [0u8; 32],
             layer_windows: std::array::from_fn(|i| ws[i].clone()),
         }
+    }
+
+    fn with_next_bundle(
+        mut chain: EthBridgeContractState,
+        next: Option<[u8; 32]>,
+    ) -> EthBridgeContractState {
+        chain.next_bundle_bk_set_commitment = next;
+        chain
     }
 
     fn mirror(
@@ -1042,12 +1069,147 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hold_window_without_a_previous_commitment_is_an_error() {
+    async fn hold_window_without_the_set_of_the_next_bundle_is_an_error() {
         let h = world();
-        let chain = chain_state(16384, 40000, S1, [0u8; 32], &[16384]);
+        let chain = with_next_bundle(chain_state(16384, 40000, S1, c(S0), &[16384]), None);
         let e = contract_bk_fields(&chain, STRIDE, &h).await.unwrap_err();
-        assert!(e.to_string().contains("storedPrevBkSetCommitment"), "{e}");
+        assert!(
+            e.to_string().contains("without the BK set of bundle 32768"),
+            "{e}"
+        );
+        assert!(e.downcast_ref::<Inconsistent>().is_some(), "{e}");
         assert_eq!(h.calls(), 0);
+    }
+
+    /// Rotations 40000 and 50000 are both at or above the next boundary
+    /// 32768: the set that signs it is S0, which 40000 replaced, not S1,
+    /// which 50000 replaced.
+    fn two_rotations_ahead(bundles: &[u64]) -> EthBridgeContractState {
+        with_next_bundle(chain_state(16384, 50000, S2, c(S1), bundles), Some(c(S0)))
+    }
+
+    #[tokio::test]
+    async fn hold_window_with_two_rotations_ahead_takes_the_set_of_the_next_bundle() {
+        let h = world();
+        let chain = two_rotations_ahead(&[16384]);
+        let bk = contract_bk_fields(&chain, STRIDE, &h).await.unwrap();
+        assert_eq!(bk, ContractBk {
+            commitment: c(S0),
+            last_bk_set_update_seq_no: 20000,
+            target: BkTarget {
+                height: 39999,
+                check: FinalCheck::L2Of(40000),
+            },
+        });
+        let built = resolve_bk_set(
+            None,
+            bk.commitment,
+            bk.last_bk_set_update_seq_no,
+            bk.target,
+            &h,
+            &no_wait(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(built.prover_bk_set.pubkeys().unwrap(), set(S0));
+        assert_eq!(built.prover_bk_set.last_applied_update_seq_no, 20000);
+    }
+
+    #[tokio::test]
+    async fn resurrect_with_two_rotations_ahead_and_restart() {
+        let h = world();
+        let chain = two_rotations_ahead(&[16384]);
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StatePaths::under(dir.path());
+        let local = load_mirror(&paths);
+        let decision = decide_on(&local, &chain);
+        assert_eq!(decision_kind(&decision), "resurrect");
+        let started = startup_bk(decision, local, &chain, &paths, STRIDE, &h, &no_wait())
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                started.state.stored_bk_set_commitment,
+                started.state.stored_last_bk_set_update_seq_no
+            ),
+            (c(S0), 20000)
+        );
+        assert_eq!(started.prover_bk_set.pubkeys().unwrap(), set(S0));
+        assert_eq!(started.prover_bk_set.last_applied_update_seq_no, 20000);
+
+        // The restart finds the mirror two rotations behind the contract on
+        // the same windows, takes the BK fields again and keeps the file.
+        let saved = load_mirror(&paths);
+        let decision = decide_on(&saved, &chain);
+        assert_eq!(decision_kind(&decision), "resync");
+        let snapshots = h.snapshot_calls();
+        let restarted = startup_bk(decision, saved, &chain, &paths, STRIDE, &h, &no_wait())
+            .await
+            .unwrap();
+        assert_eq!(h.snapshot_calls(), snapshots, "the set is not built again");
+        assert_eq!(
+            (
+                restarted.state.stored_bk_set_commitment,
+                restarted.state.stored_last_bk_set_update_seq_no
+            ),
+            (c(S0), 20000)
+        );
+        assert_eq!(restarted.prover_bk_set.pubkeys().unwrap(), set(S0));
+        assert_eq!(restarted.prover_bk_set.last_applied_update_seq_no, 20000);
+        assert!(other_files(dir.path()).is_empty(), "the file was kept");
+    }
+
+    #[tokio::test]
+    async fn cold_start_with_rotations_past_the_first_boundary() {
+        let h = world();
+        let chain = two_rotations_ahead(&[]);
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StatePaths::under(dir.path());
+        let local = load_mirror(&paths);
+        let decision = decide_on(&local, &chain);
+        assert_eq!(decision_kind(&decision), "cold");
+        let started = startup_bk(decision, local, &chain, &paths, STRIDE, &h, &no_wait())
+            .await
+            .unwrap();
+        assert_eq!(
+            started.seed_bk,
+            Some(SeedBk {
+                commitment: c(S0),
+                last_bk_set_update_seq_no: 20000,
+            })
+        );
+        assert_eq!(started.prover_bk_set.pubkeys().unwrap(), set(S0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hold_window_waits_for_graphql_to_show_the_rotation() {
+        // The contract has 40000 and 50000; the server knows neither yet.
+        let mut h = world();
+        h.rows
+            .retain(|r| r.height.is_some_and(|height| height < 40000));
+        let chain = two_rotations_ahead(&[16384]);
+        let e = contract_bk_fields(&chain, STRIDE, &h).await.unwrap_err();
+        assert!(e.downcast_ref::<Inconsistent>().is_none(), "{e:#}");
+        assert!(
+            format!("{e:#}").contains("GraphQL shows none in 32768..=50000"),
+            "{e:#}"
+        );
+
+        // Startup retries it within the budget instead of stopping at once.
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StatePaths::under(dir.path());
+        let local = load_mirror(&paths);
+        let decision = decide_on(&local, &chain);
+        let bounded = BuildPolicy {
+            transient_budget: Some(Duration::from_secs(5)),
+            ..unbounded()
+        };
+        let t0 = Instant::now();
+        let e = startup_bk(decision, local, &chain, &paths, STRIDE, &h, &bounded)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, BkStartupError::ContractFields(_)), "{e}");
+        assert_eq!(t0.elapsed(), Duration::from_secs(5));
     }
 
     #[test]
@@ -1797,16 +1959,19 @@ mod tests {
         assert_eq!(h.cursor_calls(), 1);
         assert_eq!(t0.elapsed(), Duration::ZERO);
 
-        // A hold window with no previous commitment on the contract.
+        // A hold window read without the set of the next bundle.
         let h = world();
-        let chain = chain_state(16384, 40000, S1, [0u8; 32], &[16384]);
+        let chain = with_next_bundle(chain_state(16384, 40000, S1, c(S0), &[16384]), None);
         let local = load_mirror(&paths);
         let decision = decide_on(&local, &chain);
         let e = startup_bk(decision, local, &chain, &paths, STRIDE, &h, &unbounded())
             .await
             .unwrap_err();
         assert!(matches!(e, BkStartupError::ContractFields(_)), "{e}");
-        assert!(e.to_string().contains("storedPrevBkSetCommitment"), "{e}");
+        assert!(
+            e.to_string().contains("without the BK set of bundle"),
+            "{e}"
+        );
         assert_eq!(h.calls(), 0);
         assert_eq!(t0.elapsed(), Duration::ZERO);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);

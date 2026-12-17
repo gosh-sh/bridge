@@ -1079,11 +1079,18 @@ mod tests {
 
     #[async_trait::async_trait]
     impl BkUpdateSource for OneShotBkUpdate {
+        /// Like the live source, a rotation below `target` is on the
+        /// contract already and is not served again.
         async fn fetch_bk_update(
             &self,
-            _target: u64,
+            target: u64,
         ) -> Result<Option<BkSetUpdateData>, RelayerError> {
-            Ok(self.upd.lock().unwrap().clone())
+            Ok(self
+                .upd
+                .lock()
+                .unwrap()
+                .clone()
+                .filter(|u| u.block_seq_no >= target))
         }
 
         async fn ack_last_bk_update(&self, seq_no: u64) -> Result<AckOutcome, RelayerError> {
@@ -1676,10 +1683,10 @@ mod tests {
         // not covered the first boundary yet, so the relayer refuses to ack
         // the prover for it. The test then acks by hand — standing in for a
         // source that has already released N1, which the live source never
-        // does before that boundary is proven — so that N2 reaches the
-        // relayer's own deferral guard. The guard must log the deferral,
-        // fall through to the verifyBlock lane (no blocks available →
-        // NotYetAvailable) and leave N2 in the prover's pending slot.
+        // does before that boundary is proven — so that N2 is proven. The
+        // contract keeps every replaced set, so N2 lands ahead of the
+        // cursor too, and stays in the prover's pending slot until its own
+        // bundle gate opens.
         let dir = tempdir().unwrap();
         let bridge = Arc::new(MockBridgeClient::with_genesis_stride(
             U256::from(BK),
@@ -1711,35 +1718,31 @@ mod tests {
         // N1 sits in the second bundle window and `last_seen` is still
         // 0, so the submit-site may_ack guard refuses the ack — the live
         // prover must keep signing against the outgoing set until
-        // `verifyBlock` crosses the next owed boundary. Simulate the
-        // asynchronous ack that would eventually land once `verifyBlock`
-        // catches up (the relayer acks it on a later tick, once `verifyBlock` has
-        // crossed the owed boundary) so that `pending` is clear for N2 on the
-        // next tick.
+        // `verifyBlock` crosses the next boundary. Simulate an ack that
+        // lands early so that `pending` is clear for N2 on the next tick.
         assert_eq!(prover.acks.load(std::sync::atomic::Ordering::SeqCst), 0);
         prover.release_by_hand(1500);
         assert_eq!(prover.acks.load(std::sync::atomic::Ordering::SeqCst), 1);
-        // N2 is discovered and deferred (bundle 1024 is owed by N1).
+        // N2 is proven and applied with the cursor still at 0.
         let out = r.tick().await.unwrap();
         assert!(
-            matches!(out, TickOutcome::NotYetAvailable { .. }),
+            matches!(out, TickOutcome::BkUpdateApplied {
+                seq_no: 3000,
+                ..
+            }),
             "got {out:?}"
         );
         assert_eq!(prover.pending_seq(), Some(3000), "N2 must stay pending");
+        assert_eq!(prover.acks.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
-    async fn tick_defers_second_rotation_when_prev_slot_still_owes_a_bundle() {
-        // Prev-slot-owed path (bundle-aware `PrevSlotStillOwedForBundle`):
-        // N1 lands past the first bundle boundary, so overwriting
-        // `storedPrevBkSetCommitment` with N2 would strand the
-        // seqno-≤-1024 boundary still signed by the outgoing set. The
-        // daemon must defer N2 (log, keep pending) rather than hard-abort
-        // — `verifyBlock` eventually crosses `nextOwedBoundary`, and the
-        // next tick retries the apply.
+    async fn tick_applies_the_second_rotation_after_the_bundle_the_first_holds() {
+        // N1 = 2000 lands past the first bundle boundary 1024, which the set
+        // before it still signs. The prover holds one pending rotation, so N2
+        // is proven only after the bundle 1024 lets it take N1. The contract
+        // would accept N2 earlier: it keeps every replaced set.
         let dir = tempdir().unwrap();
-        // Mock must agree with the daemon on `bundle_stride` or the two
-        // sides disagree about whether the gate is tripped.
         let bridge = Arc::new(MockBridgeClient::with_genesis_stride(
             U256::from(BK),
             U256::ZERO,
@@ -1747,22 +1750,21 @@ mod tests {
             Arc::new(|_| true),
         ));
         let prover = Arc::new(FakeProver::new(1024, U256::from(BK)));
-        // N1 = 2000 lies in bundle window [1024, 2048); next owed
-        // boundary from `last_seen = 0` is 1024, which is `<= 2000`
-        // and trips the gate.
         prover.queue_update(dummy_update(2000, 0));
         let mut n2 = dummy_update(2500, 0);
         n2.old_commitment_l2 = U256::from(0xC0FFEEu64);
         n2.new_commitment_l3 = U256::from(0xD00Du64);
         prover.queue_update(n2);
-        let cfg = RelayerConfig {
-            state_path: dir.path().join("state.json"),
-            poll_interval: Duration::from_millis(0),
-            max_attempts_warn: 16,
-            max_attempts_abort: u32::MAX,
-            bundle_stride: 1024,
-        };
-        let mut r = Relayer::new(cfg, prover.clone(), prover.clone(), bridge).unwrap();
+        let mut anchor = U256::ZERO;
+        for (seq, bk) in [(1024, BK), (2048, 0xC0FFEE), (3072, 0xD00D)] {
+            let mut b = block(seq, anchor);
+            b.bk_set_commitment = U256::from(bk);
+            anchor = b.next_anchor();
+            prover.insert_block(b);
+        }
+        let cfg = cfg_with(dir.path().join("state.json"), 1024, 3);
+        let mut r = Relayer::new(cfg, prover.clone(), prover.clone(), bridge.clone()).unwrap();
+
         assert!(matches!(
             r.tick().await.unwrap(),
             TickOutcome::BkUpdateApplied {
@@ -1770,23 +1772,40 @@ mod tests {
                 ..
             }
         ));
-        // Second tick: the fake prover, like the live source, withholds N2
-        // while N1 is still unacked, so the relayer does not even see N2 and
-        // goes straight to the verifyBlock lane — no block is queued, so the
-        // tick finishes idle without error. The relayer's own deferral guard
-        // is reached in `tick_defers_a_rotation_the_contract_would_refuse`.
-        let outcome = r.tick().await.expect("deferral path must not error");
-        assert!(
-            !matches!(outcome, TickOutcome::BkUpdateApplied { .. }),
-            "N2 must not apply while prev slot is owed, got {outcome:?}"
-        );
+        assert_verified(r.tick().await.unwrap(), 1024);
+        assert!(matches!(
+            r.tick().await.unwrap(),
+            TickOutcome::BkUpdateApplied {
+                seq_no: 2500,
+                ..
+            }
+        ));
+        assert_verified(r.tick().await.unwrap(), 2048);
+        assert_verified(r.tick().await.unwrap(), 3072);
+        assert_eq!(prover.events(), [
+            ("bundle", 1024),
+            ("rotation", 2000),
+            ("bundle", 2048),
+            ("rotation", 2500),
+            ("bundle", 3072),
+        ]);
+        let signed: Vec<_> = bridge
+            .accepted_log()
+            .iter()
+            .map(|b| (b.block_seq_no, b.bk_set_commitment))
+            .collect();
+        assert_eq!(signed, [
+            (1024, U256::from(BK)),
+            (2048, U256::from(0xC0FFEEu64)),
+            (3072, U256::from(0xD00Du64)),
+        ]);
     }
 
     /// Hands out the next queued rotation at or above the target and keeps
     /// no pending slot — unlike the live source, which withholds a newer
-    /// rotation while one is still unacked. With it the relayer's own
-    /// deferral guard is reachable. An ack therefore finds nothing pending
-    /// (the trait's default).
+    /// rotation while one is still unacked. With it a second rotation reaches
+    /// the contract before the bundle the first one holds. An ack therefore
+    /// finds nothing pending (the trait's default).
     struct QueueBkUpdates {
         queued: std::sync::Mutex<Vec<BkSetUpdateData>>,
     }
@@ -1880,6 +1899,10 @@ mod tests {
         async fn expected_prev_anchor(&self, num_layers: u8) -> Result<U256, RelayerError> {
             self.inner.expected_prev_anchor(num_layers).await
         }
+
+        async fn expected_bk_set(&self, block_seq_no: u64) -> Result<U256, RelayerError> {
+            self.inner.expected_bk_set(block_seq_no).await
+        }
     }
 
     fn rotation(seq: u64, old: u64, new: u64) -> BkSetUpdateData {
@@ -1953,10 +1976,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tick_defers_a_rotation_the_contract_would_refuse() {
-        // N1 = 2000 is past the owed boundary 1024, so the contract reverts
-        // N2 until verifyBlock(1024). The relayer must not submit it: it
-        // logs the deferral and falls through to the verifyBlock lane.
+    async fn tick_submits_a_second_rotation_ahead_of_the_bundle_the_first_holds() {
+        // N1 = 2000 is past the boundary 1024. A bridge that kept one
+        // outgoing set refused N2 until verifyBlock(1024); this one keeps
+        // both and still takes block 1 with the set before N1.
         let dir = tempdir().unwrap();
         let bridge = Arc::new(MockBridgeClient::with_genesis_stride(
             U256::from(BK),
@@ -1971,27 +1994,22 @@ mod tests {
             ]),
         });
         let source = Arc::new(InMemoryBlockSource::new());
+        source.insert(block(1, U256::ZERO));
         let cfg = cfg_with(dir.path().join("state.json"), 1024, 3);
         let mut r = Relayer::new(cfg, source, bk, bridge.clone()).unwrap();
 
-        assert!(matches!(
-            r.tick().await.unwrap(),
-            TickOutcome::BkUpdateApplied {
-                seq_no: 2000,
-                ..
-            }
-        ));
-        assert!(matches!(
-            r.tick().await.unwrap(),
-            TickOutcome::NotYetAvailable {
-                target_seq_no: 1
-            }
-        ));
-        assert_eq!(
-            bridge.read_state().await.unwrap().last_bk_set_update_seq_no,
-            2000,
-            "N2 must not be submitted"
-        );
+        for seq in [2000, 2500] {
+            let out = r.tick().await.unwrap();
+            assert!(
+                matches!(out, TickOutcome::BkUpdateApplied { seq_no, .. } if seq_no == seq),
+                "{out:?}"
+            );
+        }
+        assert_verified(r.tick().await.unwrap(), 1);
+        let state = bridge.read_state().await.unwrap();
+        assert_eq!(state.last_bk_set_update_seq_no, 2500);
+        assert_eq!(state.next_bundle_bk_set_commitment, Some(U256::from(BK)));
+        assert_eq!(bridge.accepted_log()[0].bk_set_commitment, U256::from(BK));
         assert_eq!(r.state().bk_update_attempts_since_progress, 0);
     }
 
@@ -2387,12 +2405,15 @@ mod tests {
     }
 
     /// Boundaries signed by the given sets, each anchored on the one before.
+    /// Two layers each: at stride 16384 the bridge refuses fewer.
     fn boundaries(signed: &[(u64, u64)]) -> Vec<AnBlockData> {
         let mut anchor = U256::ZERO;
         signed
             .iter()
             .map(|&(seq, bk)| {
                 let mut b = block(seq, anchor);
+                b.num_layers = 2;
+                b.layer_hashes[1] = U256::from(seq * 100 + 2);
                 b.bk_set_commitment = U256::from(bk);
                 anchor = b.next_anchor();
                 b
@@ -2492,6 +2513,78 @@ mod tests {
             ("bundle", 16_384),
             ("rotation", 20_000),
             ("bundle", 32_768),
+        ]);
+    }
+
+    /// Another relayer applies three rotations ahead of the cursor between
+    /// two ticks, two of them at or past the next boundary. Each bundle goes
+    /// out with the set that signed it, and the prover takes each rotation
+    /// after the last bundle its outgoing set signs.
+    #[tokio::test]
+    async fn tick_survives_several_rotations_applied_ahead_by_a_sibling() {
+        let dir = tempdir().unwrap();
+        let blocks = boundaries(&[(16_384, BK), (32_768, BK), (49_152, C1), (65_536, C2)]);
+        let (bridge, prover, mut r) = verified_16384(&dir, &blocks).await;
+
+        for (seq, old, new) in [(20_000, BK, BK), (40_000, BK, C1), (50_000, C1, C2)] {
+            sibling_rotates(&bridge, seq, old, new).await;
+            prover.queue_applied(seq, old, new);
+        }
+
+        assert_verified(r.tick().await.unwrap(), 32_768);
+        assert_verified(r.tick().await.unwrap(), 49_152);
+        assert_verified(r.tick().await.unwrap(), 65_536);
+        assert_eq!(prover.proofs(), 0, "applied rotations are never proven");
+        assert_eq!(prover.events(), [
+            ("bundle", 16_384),
+            ("rotation", 20_000),
+            ("bundle", 32_768),
+            ("rotation", 40_000),
+            ("bundle", 49_152),
+            ("rotation", 50_000),
+            ("bundle", 65_536),
+        ]);
+        let signed: Vec<_> = bridge
+            .accepted_log()
+            .iter()
+            .map(|b| (b.block_seq_no, b.bk_set_commitment))
+            .collect();
+        assert_eq!(signed, [
+            (16_384, U256::from(BK)),
+            (32_768, U256::from(BK)),
+            (49_152, U256::from(C1)),
+            (65_536, U256::from(C2)),
+        ]);
+    }
+
+    /// Two rotations past the next boundary are on the contract before the
+    /// first bundle. After that bundle Check A expects the set of the next
+    /// one, which the first of them replaced, not the set the latest one
+    /// replaced (`storedPrevBkSetCommitment`).
+    #[tokio::test]
+    async fn check_a_expects_the_set_of_the_next_bundle() {
+        let dir = tempdir().unwrap();
+        let bridge = l2_bridge();
+        sibling_rotates(&bridge, 40_000, BK, C1).await;
+        sibling_rotates(&bridge, 50_000, C1, C2).await;
+        let prover = Arc::new(FakeProver::new(STRIDE_L2, U256::from(BK)));
+        prover.queue_applied(40_000, BK, C1);
+        prover.queue_applied(50_000, C1, C2);
+        for b in boundaries(&[(16_384, BK), (32_768, BK), (49_152, C1), (65_536, C2)]) {
+            prover.insert_block(b);
+        }
+        let mut r = l2_relayer(&dir, &prover, &bridge);
+
+        for seq in [16_384, 32_768, 49_152, 65_536] {
+            assert_verified(r.tick().await.unwrap(), seq);
+        }
+        assert_eq!(prover.events(), [
+            ("bundle", 16_384),
+            ("bundle", 32_768),
+            ("rotation", 40_000),
+            ("bundle", 49_152),
+            ("rotation", 50_000),
+            ("bundle", 65_536),
         ]);
     }
 

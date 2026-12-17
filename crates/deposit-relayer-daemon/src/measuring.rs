@@ -146,6 +146,10 @@ impl IAckiNacki for MeasuringClient {
         self.inner.run_getter(to, function, params).await
     }
 
+    fn account_watch(&self) -> Option<&acki_nacki_interface::account_watch::AccountWatch> {
+        self.inner.account_watch()
+    }
+
     async fn get_internal_children(
         &self,
         tx_hash: &TxHash,

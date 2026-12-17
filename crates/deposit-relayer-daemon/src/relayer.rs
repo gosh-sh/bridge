@@ -370,7 +370,21 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
     /// [`RelayerError::AccountGone`], whatever the tick itself did.
     pub async fn tick(&mut self) -> Result<TickOutcome, RelayerError> {
         let outcome = self.step().await;
-        if let Some(watch) = self.sender_check.as_ref().and_then(|c| c.account_watch()) {
+        let Some(check) = &self.sender_check else {
+            return outcome;
+        };
+        if let Some(watch) = check.account_watch() {
+            // The tick may not read again an account whose read failed: the
+            // check reads every account a send needs.
+            if watch.unreadable_since().is_some() {
+                match check.verify().await {
+                    Err(e) if e.stops_daemon() => return Err(e),
+                    Err(e) => {
+                        debug!(error = %e, "an account the relayer needs is still unreadable")
+                    },
+                    Ok(()) => watch.clear(),
+                }
+            }
             prom::set_account_unreadable_since(watch.unreadable_since());
             if let Some(why) = watch.gone() {
                 error!(%why, "an account the relayer needs is gone; stopping");

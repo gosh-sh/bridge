@@ -767,6 +767,131 @@ mod tests {
         assert_eq!(client.transaction_count(), 0);
     }
 
+    /// A daemon with no deposit to work on over a Sepolia bridge at `11::11`
+    /// whose light client at `11::22` is missing from its thread's finalized
+    /// state at start, at height 100.
+    async fn idle_daemon_without_its_light_client() -> (
+        Arc<acki_nacki_interface::MockAckiNacki>,
+        Arc<InMemoryDepositSource>,
+        R,
+        String,
+        tempfile::TempDir,
+    ) {
+        use acki_nacki_interface::{ExtendedAddress, MockAccountError, MockAckiNacki};
+        use serde_json::json;
+
+        use crate::sender::{SenderCheck, StartCheck};
+
+        let dir = tempdir().unwrap();
+        let source = Arc::new(InMemoryDepositSource::new());
+        let client = Arc::new(MockAckiNacki::new());
+        let bridge = ExtendedAddress::from_legacy(&"11".repeat(32), None).unwrap();
+        let lc = format!("{}::{}", bridge.dapp_id(), "22".repeat(32));
+        client.set_getter(
+            &bridge.to_string(),
+            "getOwnerPubkey",
+            json!({}),
+            json!({"value0":"1"}),
+        );
+        for (id, value) in [
+            ("1", String::new()),
+            ("11155111", format!("0:{}", "22".repeat(32))),
+            ("560048", String::new()),
+        ] {
+            client.set_getter(
+                &bridge.to_string(),
+                "getLightClient",
+                json!({"l1ChainId":id}),
+                json!({"value0":value}),
+            );
+        }
+        client.set_getter(&lc, "getConfig", json!({}), json!({"ownerPubkey":"2"}));
+        client.set_account_error(
+            &lc,
+            Some(MockAccountError::NotFound {
+                thread_id: "00ab".into(),
+                height: 100,
+            }),
+        );
+        let check = SenderCheck::start(
+            client.clone(),
+            bridge,
+            11_155_111,
+            Some([9; 32]),
+            None,
+            StartCheck::RetryBeforeSends,
+        )
+        .await
+        .unwrap();
+        let relayer = make_relayer(
+            source.clone(),
+            Arc::new(MockAnSubmitter::accepting()),
+            dir.path().join("state.json"),
+        )
+        .with_sender_check(check);
+        (client, source, relayer, lc, dir)
+    }
+
+    /// A light client missing only at start, as one just deployed can be, is
+    /// forgotten by the first idle tick: no alarm, and no stop when the first
+    /// deposit an hour later meets a single miss.
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_daemon_forgets_a_light_client_missing_only_at_start() {
+        use acki_nacki_interface::{IAckiNacki, MockAccountError};
+
+        let (client, source, mut relayer, lc, _dir) = idle_daemon_without_its_light_client().await;
+        assert!(client.account_watch().unwrap().unreadable_since().is_some());
+        client.set_account_error(&lc, None);
+        relayer.tick().await.unwrap();
+        assert_eq!(client.account_watch().unwrap().unreadable_since(), None);
+        tokio::time::advance(Duration::from_secs(3600)).await;
+        source.insert(DepositEvent {
+            source_chain_id: 11_155_111,
+            ..deposit(0)
+        });
+        client.set_account_error(
+            &lc,
+            Some(MockAccountError::NotFound {
+                thread_id: "00ab".into(),
+                height: 11_000,
+            }),
+        );
+        let missed = relayer.tick().await.unwrap_err();
+        assert!(!missed.stops_daemon(), "{missed}");
+    }
+
+    /// A light client missing all along stops an idle daemon once its thread
+    /// has moved on without it for a while: each tick checks it again.
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_daemon_stops_on_a_light_client_missing_all_along() {
+        use acki_nacki_interface::{
+            account_watch::{ABSENT_AT_LEAST, ABSENT_FOR_BLOCKS},
+            MockAccountError,
+        };
+
+        let (client, _source, mut relayer, lc, _dir) = idle_daemon_without_its_light_client().await;
+        let mut height = 100;
+        let stopped = loop {
+            height += ABSENT_FOR_BLOCKS / 2;
+            tokio::time::advance(ABSENT_AT_LEAST / 2).await;
+            client.set_account_error(
+                &lc,
+                Some(MockAccountError::NotFound {
+                    thread_id: "00ab".into(),
+                    height,
+                }),
+            );
+            match relayer.tick().await {
+                Err(e) if e.stops_daemon() => break e,
+                _ => assert!(height < 100 + 4 * ABSENT_FOR_BLOCKS, "never taken for gone"),
+            }
+        };
+        assert!(
+            matches!(&stopped, RelayerError::AccountGone(why) if why.contains(&lc)),
+            "{stopped}"
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn daemon_exits_on_pre_resolved_shutdown_after_one_tick() {
         let dir = tempdir().unwrap();

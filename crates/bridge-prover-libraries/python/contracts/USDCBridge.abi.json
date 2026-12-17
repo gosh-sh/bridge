@@ -247,9 +247,10 @@
 			]
 		},
 		{
-			"name": "setOutstandingByChain",
+			"name": "fundTreasury",
 			"inputs": [
 				{"name":"chainId","type":"uint256"},
+				{"name":"tokenId","type":"uint32"},
 				{"name":"amount","type":"uint128"}
 			],
 			"outputs": [

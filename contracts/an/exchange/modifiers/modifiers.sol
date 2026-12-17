@@ -17,6 +17,10 @@ abstract contract eccBridgeModifiers is eccBridgeErrors {
     uint32 constant NACKL_ECC_ID = 1;
     uint128 constant USDC_DECIMALS_FACTOR = 1_000_000;
 
+    // Keep the existing owner accounting ceiling below uint128.max so later
+    // voucher confirmations have room to credit their uint64 amounts.
+    uint128 constant MAX_CONFIGURED_BACKING = type(uint128).max >> 1;
+
     address constant ACCUMULATOR_ADDRESS = address.makeAddrStd(0, 0x3535353535353535353535353535353535353535353535353535353535353535);
     address constant USDC_BRIDGE_ADDRESS = address.makeAddrStd(0, 0x1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a);
 

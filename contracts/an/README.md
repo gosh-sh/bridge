@@ -9,11 +9,12 @@ The TVM side of the bridge, deployed on Acki Nacki. These are the contracts in
   `confirmDeposit`) once the deposit's block is in its anchor set, and burns
   USDC on `initiateWithdrawal`. A withdrawal without enough bridged or destination-chain inventory
   returns the attached ECC without a burn. ECC is fungible: owner-minted and TIP-3-minted ECC can still
-  consume headroom that deposits created; the cap stops burned exceeding
-  minted. An `updateCode` of a live bridge that already burned more than
-  it minted (`getTotalBridged` burned above minted) returns every withdrawal
-  until deposits bring minted up to burned; a fresh zerostate starts both
-  counters at 0. The owner can stop `finalizeDeposit` and `initiateWithdrawal`
+  consume headroom created by deposits or treasury backing. The cap stops
+  burned from exceeding credited inventory. If an upgrade carries more
+  burned than credited (`getTotalBridged`), withdrawals are returned until
+  credited inventory covers the existing burned amount and the new withdrawal.
+  A funded zerostate starts with the paired chain's USDC backing and zero
+  burned. The owner can stop `finalizeDeposit` and `initiateWithdrawal`
   with `setPaused(true)`, which makes them throw `ERR_PAUSED` (231) until
   it is lifted; `confirmDeposit`, owner mint (`mintAndSend`,
   `mintAndSendBridged`, `mintAndSendAccumulator`) and TIP-3 mint keep running.
@@ -387,9 +388,9 @@ rate limit. `getWithdrawalWindow(chainId, tokenId)` returns `(dailyLimit, used)`
 
 `getDepositLimits(chainId)` returns the USDC `maxTvl`, `dailyLimit` and
 `outstanding` in base units; before USDC is registered for the chain the first
-two read 0. `confirmDeposit` increases that chain's outstanding
-amount; a successful `initiateWithdrawal` decreases the destination chain's
-amount. A deposit that no longer fits when its voucher confirms it (another
+two read 0. `confirmDeposit` and `fundTreasury` increase that chain's
+outstanding amount. A successful `initiateWithdrawal` decreases the
+destination chain's amount. A deposit that no longer fits when its voucher confirms it (another
 NACKL deposit took the lock first) is refused: the bridge emits `DepositRefused`
 with the reason (236 or 241) and calls the voucher's `release`, which
 deletes the voucher, so the same deposit can be finalized again once there is
@@ -401,11 +402,9 @@ For that pair,
 `L1 treasuryBalance = AN outstanding + unconfirmed deposits + unpaid burns`.
 Thus confirming a valid pending deposit cannot exceed the L1 cap; simultaneous
 finalizations need no reservation. Pause deposits and drain pending transfers
-before rotating the trusted L1 contract. That identity, and the conclusion drawn
-from it, hold while `confirmDeposit` and `initiateWithdrawal` are the only
-writers of the counter. `setOutstandingByChain` writes it directly with no tie
-to L1, so an owner who writes a figure other than the measured L1 principal
-breaks both — see *Restoring a chain's outstanding amount* below.
+before rotating the trusted L1 contract. Initial backing and later treasury
+top-ups preserve this identity when AN credits the same new principal that
+the paired EVM treasury received. See *Crediting treasury backing* below.
 
 AN finalization checks the token after the receipt proof, since the amount and
 token come from it, so the bridge pays for the proof of a deposit it refuses. A
@@ -575,85 +574,44 @@ Like `_trustedL1Bridge`, the binding is not carried through `updateCode`: after
 an upgrade every withdrawal is refused with 239 until the owner calls
 `setEvmBridge` again for each chain.
 
-### Restoring a chain's outstanding amount
+### Crediting treasury backing
 
-`setOutstandingByChain(chainId, amount)` writes one chain's outstanding amount
-under the owner key, at most `2^127 - 1` (214 above that): a deposit is added
-to the counter after its voucher is spent, and the bound keeps that addition
-from overflowing. One deposit is below `2^64`, so every sum deposits can make
-fits under the bound, and no reachable number of deposits fills the room above it. It
-exists because that counter can legitimately be empty
-while the principal is still locked on L1. `onCodeUpgrade` does carry the field
-— `updateCode` hands it over as the tenth of eleven, and
-`test_upgrade_preserves_both_networks` covers it — but only between builds that
-both have it. 1.12.0 had nine fields and no such field to hand over.
+For USDC already in circulation as ECC on Acki Nacki, first confirm that the
+bound EVM bridge received new USDC through its `fundTreasury(amount)`. Then
+the AN owner calls `fundTreasury(chainId, tokenId, amount)` with that exact
+increment and token id 3. Amounts are in base units (micro-USDC). The call
+increases the global credited inventory and the selected chain's outstanding
+by the same amount. The burned counter, withdrawal window, settlement nonce,
+and circulating ECC supply stay unchanged.
 
-A 1.12.0 bridge therefore cannot reach this build in one `updateCode`:
-`onCodeUpgrade` decodes the eleven-field tuple only, and a direct attempt
-throws on the cell. It throws safely — `updateCode` commits before swapping the
-code, so the account keeps 1.12.0 and its state — but it does not arrive.
-Crossing that gap needs an intermediate build that decodes the old nine fields
-and hands over eleven, leaving the two new ones empty; the deployment procedure
-below is the supported alternative. A bridge that crossed it that way, or any
-bridge whose counter was never credited, holds a zero outstanding amount while
-its principal is still locked on L1, and refuses every withdrawal to that chain
-with 236. Nothing else repairs that: `mintAndSendBridged` raises the counter but
-mints as it goes, so repairing with it widens the gap between the copies on AN
-and the principal actually held on L1.
+Use one AN credit per EVM top-up. The owner reconciles the EVM receipt against
+the AN accounting before crediting it. Message replay protection rejects an
+identical signed message within its expiration window. A freshly signed call
+for the same EVM receipt credits the amount again. Deposits are already
+credited through voucher confirmation.
 
-What it does not do:
+The call requires a bound payout bridge and the token's registration on the
+same chain. NACKL uses lock accounting and is ineligible. Zero amounts fail
+with 204. Each resulting credited counter must fit under the existing
+owner-accounting ceiling of `2^127 - 1` (214), leaving room for subsequent
+voucher confirmations. The usual daily and per-withdrawal checks apply when
+the new backing is spent.
 
-- It moves that counter alone. A withdrawal is still bounded by bridged minted
-  less bridged burned. Where that inventory is zero too — a fresh deployment —
-  the withdrawal is refused with 233 however high the counter is set. Moving a
-  chain's users onto a freshly deployed bridge needs the inventory migrated as
-  well, alongside custody and the consumed withdrawal nullifiers.
-- It does not touch `_totalMinted` or the bridged counters, and `mintAndSend`
-  still does not credit the bridged counters. Owner-minted USDC is not
-  withdrawable inventory, by design: nothing is locked on L1 behind it.
-
-**The figure to write is not L1's balance.** Rearranging the identity above,
-
-```
-outstanding = L1 treasuryBalance - unconfirmed deposits - unpaid burns
-```
-
-where unconfirmed deposits are those locked on L1 but not yet credited on AN,
-and unpaid burns are withdrawals burned on AN but not yet paid out on L1. The
-counter is the withdrawal allowance, so a counter above that figure lets
-withdrawals burn ECC that the L1 treasury cannot pay out. Writing L1's balance
-while transfers are in flight is enough to cause this: with 10,000 USDC on L1 of
-which 50 is a deposit not yet confirmed on AN, the counter belongs at 9,950.
-So pause deposits, let the in-flight transfers on both sides settle, and only
-then measure and write — the same order this section's parent advises before
-rotating a trusted L1 contract. Neither call checks the counter against a TVL
-cap: the USDC TVL is checked on the EVM bridge only.
-
-**If in doubt, write less rather than more.** An under-count only refuses
-withdrawals with 236, which return the ECC untouched and which the owner
-corrects by raising the counter. An over-count strands a depositor, and the
-depositor cannot correct it. For the same reason, raising the counter to the
-ceiling in order to release an inventory larger than the ceiling is not an
-operating procedure.
-
-The ceiling itself still means what it says. It bounds the amount standing at
-one moment rather than the amount that may pass through over time, but that is
-a property of the accounting, not a budget to spend: the figure to write is
-always the measured L1 principal. And the function grants no authority the
-owner did not already hold — `mintAndSend` has no ceiling at all, only a nonce
-and a `uint64` width guard, so an owner key can already create arbitrary
-ECC[3], and a call that writes a counter without minting is strictly weaker
-than one that mints. The ceiling exists to bound what a bug, a forged proof or a
-compromised L1 contract can extract, and it still does that: every path that is
-not owner-signed stays capped at the daily withdrawal limit and at the
-destination chain's outstanding amount.
+A chain whose existing outstanding counter disagrees with custody needs
+separate reconciliation. Compare it with
+`EVM treasuryBalance - unconfirmed deposits - unpaid burns`. Using
+`fundTreasury` to repair a chain-only deficit would credit the global
+inventory again. Historical nine- or eleven-field bridge layouts require a
+reviewed migration.
 
 ### Deployment
 
-Deploy the 1.13.0 bridge as a fresh pair with empty accounting. Its
-upgrade tuple adds chain balances and external-message hashes; the previous
-1.12.0 tuple cannot initialize it. `BridgeZerostateData` encodes the new tuple.
-Normal upgrades within this format retain balances and unexpired replay hashes.
+Deploy the bridge as a fresh pair with initial accounting encoded by
+`BridgeZerostateData`. Its eleven-field upgrade tuple is unchanged. Set the
+initial USDC backing during zerostate generation when the EVM treasury
+already holds it; `usdcChainId` assigns the unburned inventory to that chain.
+Historical nine-field layouts still require a separately reviewed migration.
+Upgrades within the current format retain chain balances and replay hashes.
 
 `mintAndSendBridged(recipient, value, nonce, chainId)` is the owner's mint for
 a deposit whose confirmation aborted; *An aborted confirmation* above says when
@@ -764,15 +722,11 @@ follows the 1.19.0 rule above. 1.22.0 binds each trusted address to one chain,
 and `updateCode` drops that binding together with the allowlist: trust each EVM
 bridge again under its own chain.
 
-**An upgrade carries each chain's outstanding amount over as it is.** Before
-1.21.0 `setOutstandingByChain` took any `uint128`, and `onCodeUpgrade` copies
-what it is given. A counter near `2^128` makes the next USDC confirmation
-overflow after its voucher is spent: an aborted confirmation (above). So before
-deposits resume after an upgrade — before `setTrustedL1Bridge` admits a source
-bridge again — read `getDepositLimits(chainId)` for every chain in use, compare
-`outstanding` with the figure *Restoring a chain's outstanding amount* derives
-from the EVM treasury, and write the right one with `setOutstandingByChain`,
-which from 1.21.0 refuses a figure above `2^127 - 1`.
+Before resuming deposits after an upgrade, reconcile `getDepositLimits(chainId)`
+and `getTotalBridged(tokenId)` against custody and transfers in flight.
+Older code could carry an outstanding counter near `2^128`, where the next
+USDC confirmation could overflow after spending its voucher. Resolve existing
+discrepancies before re-admitting the source bridge.
 
 **What `updateCode` keeps.** The owner key, the USDC wallet, the mint counters
 and per-token totals, each chain's outstanding amount, the replay-protection
@@ -817,6 +771,22 @@ the EVM bridge withdrawals to `BRIDGE_ZS_L1_CHAIN_ID` are bound to. There is no 
 stop generation before any account is changed. `BRIDGE_ZS_L1_CHAIN_ID` defaults
 to Sepolia (`11155111`); set it to the deployment's EIP-155 chain id for another
 network.
+
+To start with USDC backing that is already in the EVM treasury for circulating
+ECC[3], supply these values before generating the zerostate:
+
+- `BRIDGE_ZS_INITIAL_USDC_BACKING` is the matched principal in micro-USDC. It
+  defaults to zero. A positive amount requires the associated chain id to be
+  nonzero and both settings below to be present.
+- `BRIDGE_ZS_USDC_TOKEN` is the paired EVM USDC token's nonzero `0x` address.
+- `BRIDGE_ZS_USDC_DAILY_LIMIT` is the initial AN withdrawal limit in micro-USDC.
+
+The encoder stores the amount in credited USDC inventory with zero burned and
+in the paired chain's outstanding counter. For positive backing, generation
+also registers the USDC withdrawal lane with its daily limit, reported
+`maxTvl` of zero, and deposits initially closed. Withdrawal capacity is
+available on the first block under the normal withdrawal checks. The module
+continues to accept the node's `ctxv2` schema.
 
     python3 contracts/an/zerostate/test_zerostate_init.py
     scripts/check_zerostate_data_encoder.py

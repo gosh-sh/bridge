@@ -3,8 +3,8 @@
 
 acki-nacki's zerostate generator hands this module the image of the premine
 stub, the tools to work on it and the handful of values only it knows (the
-bridge's address, its owner key, the USDC wallet it was given). Everything the
-bridge itself requires — the data cell, the code upgrade, the owner-side setup
+bridge's address and its owner key). Everything the bridge itself requires —
+the data cell, the code upgrade, the owner-side setup
 calls, and the write into the zerostate — is decided here, so a contract change
 lands in this repository alone.
 
@@ -37,6 +37,8 @@ ENCODER_ABI = "contracts/an/zerostate/BridgeZerostateData.abi.json"
 
 # The encoder is never deployed; the debugger runs it at an arbitrary address.
 ENCODER_ADDRESS = "0:" + "22" * 32
+USDC_ECC_ID = "3"
+MAX_CONFIGURED_BACKING = 2**127 - 1
 
 # The 18-key contract the caller (acki-nacki's zerostate generator) hands in.
 # Two of these carry an invariant the caller must honour — getting either
@@ -46,7 +48,7 @@ ENCODER_ADDRESS = "0:" + "22" * 32
 #     interpolated raw into a shell command, so whatever they produce/hold
 #     must already be shell-quoted.
 #   * `account_tvc` is rewritten in place by every debugger call below (that
-#     mutation is how the upgrade and the two owner calls reach the account
+#     mutation is how the upgrade and the owner calls reach the account
 #     this module then writes into the zerostate) — the caller must hand
 #     over a throwaway copy of the premine stub image, and remove it once
 #     this module returns.
@@ -59,7 +61,7 @@ ENCODER_ADDRESS = "0:" + "22" * 32
 # update_zero_abi    -- ABI of the account's current (pre-upgrade) code, for `updateCode`
 # root_keys          -- keys `updateCode` is signed with (the chain's root/BlockKeeper keys)
 # address            -- the bridge account's address in the zerostate
-# keys               -- the bridge owner's keys; sign the two setter calls after the upgrade
+# keys               -- the bridge owner's keys for the setup calls after the upgrade
 # usdc_wallet        -- USDC wallet address baked into the encoded data cell
 # balance            -- nanotoken balance zerostate_helper gives the account
 # dapp_id            -- dapp id zerostate_helper assigns to the account
@@ -110,7 +112,7 @@ def _debugger(ctx: dict, abi: str, address: str, method: str, params: dict,
     return output
 
 
-def _data_cell(ctx: dict, voucher_code: str) -> str:
+def _data_cell(ctx: dict, voucher_code: str, initial_usdc: int) -> str:
     """The cell `updateCode` writes into the premined bridge.
 
     `tvm-debugger run -i` rewrites the persistent-data cell of whatever image
@@ -135,10 +137,11 @@ def _data_cell(ctx: dict, voucher_code: str) -> str:
                 "totalMinted": "0",
                 "mintNonce": "0",
                 "mintAccumulatorNonce": "0",
-                "mintedKeys": [],
-                "mintedValues": [],
+                "mintedKeys": [USDC_ECC_ID] if initial_usdc else [],
+                "mintedValues": [str(initial_usdc)] if initial_usdc else [],
                 "burnedKeys": [],
                 "burnedValues": [],
+                "usdcChainId": L1_CHAIN_ID,
                 "depositVoucherCode": voucher_code,
             },
             image=image,
@@ -150,17 +153,43 @@ def _data_cell(ctx: dict, voucher_code: str) -> str:
     raise SystemExit(f"bridge zerostate: the encoder returned no cell:\n{output}")
 
 
+def _uint_setting(name: str, value: str, minimum: int, maximum: int) -> int:
+    if re.fullmatch(r"[0-9]+|0x[0-9a-fA-F]+", value):
+        try:
+            number = int(value, 16 if value.startswith("0x") else 10)
+        except ValueError:
+            pass
+        else:
+            if minimum <= number <= maximum:
+                return number
+    raise SystemExit(f"bridge zerostate: {name} must be an integer from {minimum} to {maximum}")
+
+
 def initialize(ctx: dict) -> None:
     _check_context(ctx)
 
     if not re.fullmatch(r"0x[0-9a-fA-F]{40}", L1_BRIDGE or "") or int(L1_BRIDGE, 16) == 0:
         raise SystemExit("bridge zerostate: set BRIDGE_ZS_L1_BRIDGE to the fresh paired L1 bridge address; there is no default")
 
+    initial_usdc = _uint_setting(
+        "BRIDGE_ZS_INITIAL_USDC_BACKING", os.environ.get("BRIDGE_ZS_INITIAL_USDC_BACKING", "0"),
+        0, MAX_CONFIGURED_BACKING,
+    )
+    if initial_usdc:
+        _uint_setting("BRIDGE_ZS_L1_CHAIN_ID", L1_CHAIN_ID, 1, 2**256 - 1)
+        usdc_token = os.environ.get("BRIDGE_ZS_USDC_TOKEN", "")
+        if not re.fullmatch(r"0x[0-9a-fA-F]{40}", usdc_token) or int(usdc_token, 16) == 0:
+            raise SystemExit("bridge zerostate: set BRIDGE_ZS_USDC_TOKEN to the paired USDC token address")
+        daily_limit = _uint_setting(
+            "BRIDGE_ZS_USDC_DAILY_LIMIT", os.environ.get("BRIDGE_ZS_USDC_DAILY_LIMIT", ""),
+            1, 2**128 - 1,
+        )
+
     bridge_code = ctx["get_code"](ctx["artefact"](BRIDGE_TVC))
     voucher_code = ctx["get_code"](ctx["artefact"](VOUCHER_TVC))
 
     _debugger(ctx, abi=ctx["update_zero_abi"], address=ctx["address"], method="updateCode",
-              params={"newcode": bridge_code, "cell": _data_cell(ctx, voucher_code)},
+              params={"newcode": bridge_code, "cell": _data_cell(ctx, voucher_code, initial_usdc)},
               image=ctx["account_tvc"], keys=ctx["root_keys"])
 
     # Seed the L1 allowlist INTO the zerostate: the upgrade cell deliberately
@@ -177,6 +206,14 @@ def initialize(ctx: dict) -> None:
               method="setEvmBridge",
               params={"dstChainId": L1_CHAIN_ID, "evmBridge": L1_BRIDGE},
               image=ctx["account_tvc"], keys=ctx["keys"])
+
+    if initial_usdc:
+        # A registered daily limit is required to withdraw the initial backing.
+        _debugger(ctx, abi=ctx["artefact"](BRIDGE_ABI), address=ctx["address"],
+                  method="setBridgeToken",
+                  params={"chainId": L1_CHAIN_ID, "evmToken": usdc_token, "tokenId": USDC_ECC_ID,
+                          "maxTvl": "0", "dailyLimit": str(daily_limit), "depositsEnabled": False},
+                  image=ctx["account_tvc"], keys=ctx["keys"])
 
     # The upgrade cell does not carry the light-client code either, and the
     # bridge derives the light-client address from it, so without this a fresh

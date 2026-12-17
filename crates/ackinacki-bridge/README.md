@@ -447,12 +447,11 @@ on ECC[3] via `USDCBridge.mintAndSend`, then prints two eval-able env
 lines on stdout. Everything else (tvm-cli output, tracer logs) goes
 to stderr, so the `eval` line does not pollute the shell.
 
-`mintAndSend` does not add bridged inventory. `initiateWithdrawal` refuses
-a burn that would take `getTotalBridged` burned above minted (exit 233).
-This step still funds the multisig; withdraw only after a deposit has
-been finalized on this bridge for at least the amount (read
-`getTotalBridged(3)` minted − burned), or preflight and the burn both
-refuse.
+`mintAndSend` funds the multisig through Exchange. To withdraw, check that
+`getTotalBridged(3)` minted minus burned and the destination chain's
+outstanding both cover the amount. Deposits, funded zerostate, and confirmed
+treasury top-ups can add withdrawal capacity. See
+[Crediting treasury backing](../../contracts/an/README.md#crediting-treasury-backing).
 
 The script shells out to `tvm-cli`, which is platform-specific and is
 not shipped here. Confirm the one it will pick actually runs on this

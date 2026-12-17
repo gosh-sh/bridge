@@ -78,6 +78,13 @@ The daemon checks at startup and again before preparing each deposit for submiss
 A wallet message that expires before sending gets a fresh check before the
 replacement signature. This also covers a client deployed after startup. A missing or malformed getter response
 or a zero owner key blocks submission. A matching owner key stops the daemon.
+A node that cannot read an account now (no state, a bare 404, no answer) is asked twice more within
+three seconds. An account missing from its thread's finalized state, which a just-deployed light client
+can be, blocks submission the same way and does not stop the daemon at startup. The daemon stops once
+the account is still missing after its thread has moved 1,000 blocks on, or after 10 minutes when the
+node reports no height; the error names the chain, the address, the thread and the height.
+`finalize-one` fails on the first such error. `deposit_relayer_sender_check_failures` counts the checks
+that failed in a row, and every tenth is also logged as an error.
 
 If a light client has a zero owner key or its account is unreadable, use the
 chain ID and address in the error to check `getLightClient` and `getConfig` on
@@ -346,6 +353,7 @@ recommendations, not tested values.
 | `increase(deposit_relayer_wallet_sends_total[24h])` close to `WALLET_MAX_SENDS_PER_DAY` | the wallet is sending at its cap; each send counts against it, and those that ran were paid for |
 | `increase(deposit_relayer_ticks_total{outcome="an_pending"}[30m]) > 10` | AN slow, unreachable, or the lane paused |
 | `increase(deposit_relayer_eth_get_logs_total{outcome="error"}[15m]) > 0` | the Ethereum RPC is refusing log queries |
+| `deposit_relayer_sender_check_failures > 10` | the check of the signing keys fails before every send and nothing is signed: the bridge or a light client it registers is missing or unreadable (§2) |
 
 `deposit_relayer_outstanding_deposits` does not count deposits waiting for a wallet; those are
 `deposit_relayer_wallet_deposits`. `deposit_relayer_parked_deposits` counts the deposits parked after
@@ -438,6 +446,7 @@ tested values.
 | `arbitrum_anchors_oldest_pending_deposit_block > 0` and `arbitrum_anchors_arbitrum_head_block - arbitrum_anchors_oldest_pending_deposit_block > 300000` | that block is three quarters through the 393 168 blocks after which it can no longer be proven; past them only the owner's `setAcceptedBlockHash` anchors it |
 | `increase(arbitrum_anchors_expired_deposit_blocks_total[1h]) > 0` | a deposit block was given up as too old: it needs the owner now |
 | `increase(arbitrum_anchors_proofs_failed_total[1h]) > 3` or `increase(arbitrum_anchors_spans_failed_total[1h]) > 0` | Acki Nacki keeps refusing `proveBlock` or `submitAncestry` |
+| `arbitrum_anchors_sender_check_failures > 10` | the check of the sender key fails before every `proveBlock` and `submitAncestry` and nothing is signed: the bridge or a light client it registers is missing or unreadable ([recovery](../../../docker/README.md#recover-an-incomplete-light-client-deployment)) |
 
 When a deposit block waits too long, the gauges say where: `arbitrum_anchors_held_batch_ends`
 and `arbitrum_anchors_ready_proofs` both at 0 mean no batch was taken (the proof endpoint),

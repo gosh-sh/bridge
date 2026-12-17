@@ -633,10 +633,38 @@ mod tests {
             }
             Ok(self.last_le.get(&height).copied())
         }
+
+        async fn first_update_at_or_above(&self, height: u64) -> anyhow::Result<Option<u64>> {
+            Ok(self
+                .rows
+                .iter()
+                .filter_map(|r| r.height)
+                .filter(|&h| h >= height)
+                .min())
+        }
     }
 
     fn back_target() -> BkTarget {
         seed_target(16384)
+    }
+
+    /// The bridge's own example: rotations at 100, 200 and 300 ahead of any
+    /// verified block. A set signs its own rotation block.
+    #[test]
+    fn expected_bk_set_picks_the_set_that_signed_the_block() {
+        let retired = [(2u64, 100u64), (3, 200), (4, 300)];
+        for (seq_no, want) in [
+            (1, 2),
+            (100, 2),
+            (101, 3),
+            (200, 3),
+            (201, 4),
+            (300, 4),
+            (301, 5),
+        ] {
+            assert_eq!(expected_bk_set(&retired, 5, seq_no), want, "seq_no {seq_no}");
+        }
+        assert_eq!(expected_bk_set::<u64>(&[], 7, 1), 7, "no rotation yet");
     }
 
     #[tokio::test(start_paused = true)]

@@ -199,6 +199,15 @@ mod anchor_mode_tests {
     }
 
     #[test]
+    fn next_bundle_boundary_is_strictly_above() {
+        assert_eq!(next_bundle_boundary(0, 16_384), 16_384);
+        assert_eq!(next_bundle_boundary(16_383, 16_384), 16_384);
+        assert_eq!(next_bundle_boundary(16_384, 16_384), 32_768);
+        assert_eq!(next_bundle_boundary(5, 0), 6);
+        assert_eq!(next_bundle_boundary(u64::MAX, 1), u64::MAX);
+    }
+
+    #[test]
     fn default_is_l1() {
         assert_eq!(AnchorMode::default(), AnchorMode::L1);
     }

@@ -185,7 +185,7 @@ contract AckiNackiBridgeApplyBkSetUpdateOrderingTest is Test {
     }
 
     // -----------------------------------------------------------------
-    // Case 4-B — bundle-aware burst (shellnet BK-rotation pattern)
+    // Case 4-B — production stride (shellnet BK-rotation pattern)
     // -----------------------------------------------------------------
     //
     // The default `bundleStride == 1` suite above exercises the degenerate
@@ -238,7 +238,7 @@ contract AckiNackiBridgeApplyBkSetUpdateOrderingTest is Test {
     }
 
     /// @notice The shellnet burst as it lands: several rotations before the
-    ///         next owed boundary, none of them at or past it, apply one after
+    ///         next bundle boundary, none of them at or past it, apply one after
     ///         another with the cursor never moving — no `verifyBlock` between
     ///         them.
     function test_applyBkSetUpdate_burstBeforeBoundary_appliesAtUnmovedCursor() public {
@@ -413,13 +413,11 @@ contract AckiNackiBridgeApplyBkSetUpdateOrderingTest is Test {
         _rebuildBridgeWithStride(STRIDE);
         _verifyN(STRIDE, L2, 2);
 
-        uint256[10] memory layers;
-        layers[0] = 1;
         uint256 anchor = bridge.expectedPrevAnchor(1);
         vm.expectRevert(
             abi.encodeWithSelector(AckiNackiBridge.NotBundleBoundary.selector, uint8(1))
         );
-        _submit(STRIDE + 128, L2, 1, layers, anchor);
+        _verify(STRIDE + 128, L2, anchor);
         assertEq(bridge.storedLastSeenBlockSeqNo(), STRIDE, "cursor unchanged");
 
         _verifyN(2 * STRIDE, L2, 2);
@@ -430,13 +428,11 @@ contract AckiNackiBridgeApplyBkSetUpdateOrderingTest is Test {
     ///         layer is refused, two and three are accepted.
     function test_verifyBlock_firstBlock_betweenBoundaries_reverts() public {
         _rebuildBridgeWithStride(STRIDE);
-        uint256[10] memory layers;
-        layers[0] = 1;
         uint256 anchor = bridge.expectedPrevAnchor(1);
         vm.expectRevert(
             abi.encodeWithSelector(AckiNackiBridge.NotBundleBoundary.selector, uint8(1))
         );
-        _submit(128, L2, 1, layers, anchor);
+        _verify(128, L2, anchor);
         _assertPristine();
 
         _verifyN(STRIDE, L2, 2);
@@ -476,17 +472,7 @@ contract AckiNackiBridgeApplyBkSetUpdateOrderingTest is Test {
     function _verify(uint64 target, uint256 bkSet, uint256 prevAnchor) internal {
         uint256[10] memory layers;
         layers[0] = 1;
-        bridge.verifyBlock(
-            AckiNackiBridge.FinalizationType.Primary,
-            hex"00",
-            hex"00",
-            1,
-            bkSet,
-            target,
-            1,
-            layers,
-            prevAnchor
-        );
+        _submit(target, bkSet, 1, layers, prevAnchor);
     }
 
     /// @dev Verify a block at `target` carrying `nl` layers, against the

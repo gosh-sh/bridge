@@ -2656,71 +2656,23 @@ mod tests {
         }
     }
 
-    /// An HTTP JSON-RPC server on localhost that answers each request with
+    /// A local JSON-RPC endpoint that answers each request with
     /// `answer(&request)` and records every request it got.
     async fn fake_rpc<F>(answer: F) -> (String, Arc<Mutex<Vec<serde_json::Value>>>)
     where
         F: Fn(&serde_json::Value) -> serde_json::Value + Send + Sync + 'static,
     {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
         let seen = Arc::clone(&requests);
-        let answer = Arc::new(answer);
-        tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
-                let seen = Arc::clone(&seen);
-                let answer = Arc::clone(&answer);
-                tokio::spawn(async move {
-                    let mut buf = Vec::new();
-                    loop {
-                        let mut chunk = [0u8; 4096];
-                        let n = sock.read(&mut chunk).await.unwrap_or(0);
-                        if n == 0 {
-                            return;
-                        }
-                        buf.extend_from_slice(&chunk[..n]);
-                        let text = String::from_utf8_lossy(&buf).to_string();
-                        let Some((head, body)) = text.split_once("\r\n\r\n") else {
-                            continue;
-                        };
-                        let len = head
-                            .lines()
-                            .find_map(|l| {
-                                let (k, v) = l.split_once(':')?;
-                                k.eq_ignore_ascii_case("content-length")
-                                    .then(|| v.trim().parse::<usize>().ok())
-                                    .flatten()
-                            })
-                            .unwrap_or(0);
-                        if body.len() < len {
-                            continue;
-                        }
-                        let req: serde_json::Value = serde_json::from_str(&body[..len]).unwrap();
-                        buf.clear();
-                        let result = answer(&req);
-                        seen.lock().unwrap().push(req.clone());
-                        let reply = serde_json::json!({
-                            "jsonrpc": "2.0",
-                            "id": req["id"],
-                            "result": result,
-                        })
-                        .to_string();
-                        let response = format!(
-                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: \
-                             {}\r\n\r\n{reply}",
-                            reply.len()
-                        );
-                        if sock.write_all(response.as_bytes()).await.is_err() {
-                            return;
-                        }
-                    }
-                });
-            }
-        });
-        (url, requests)
+        let (url, _) = crate::eth_rpc::test_support::endpoint(Arc::new(move |req| {
+            seen.lock().unwrap().push(req.clone());
+            Some((
+                200,
+                serde_json::json!({ "jsonrpc": "2.0", "result": answer(req) }),
+            ))
+        }))
+        .await;
+        (url.to_string(), requests)
     }
 
     /// The calldata of an `eth_call` request.
@@ -2731,6 +2683,11 @@ mod tests {
             .or_else(|| call["data"].as_str())
             .unwrap_or("")
             .to_string()
+    }
+
+    /// The single `uint64` argument of a call's calldata.
+    fn call_arg(input: &str) -> u64 {
+        U256::from_str_radix(&input[10..], 16).unwrap().to::<u64>()
     }
 
     fn selector_of<C: alloy::sol_types::SolCall>() -> String {
@@ -2835,8 +2792,7 @@ mod tests {
             } else if input
                 .starts_with(&selector_of::<AckiNackiBridge::expectedBkSetCommitmentCall>())
             {
-                let arg = U256::from_str_radix(&input[10..], 16).unwrap();
-                PICK + arg.to::<u64>()
+                PICK + call_arg(&input)
             } else {
                 0
             };
@@ -2863,8 +2819,7 @@ mod tests {
             let input = call_input(req);
             let tag = req["params"][1].to_string();
             if input.starts_with(&pick) {
-                let arg = U256::from_str_radix(&input[10..], 16).unwrap();
-                picks.push((arg.to::<u64>(), tag));
+                picks.push((call_arg(&input), tag));
             } else {
                 others.push(tag);
             }

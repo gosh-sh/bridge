@@ -939,7 +939,7 @@ mod tests {
         let ws = windows(bundles);
         // One rotation ahead at most: in the hold window the set N replaced
         // signs the next bundle. Several ahead: `with_next_bundle`.
-        let held = last_bk != 0 && next_bundle_boundary(last_seen, STRIDE) <= last_bk;
+        let held = in_hold_window(last_seen, last_bk, STRIDE);
         let next = if held { prev } else { c(current) };
         EthBridgeContractState {
             last_seen_block_seq_no: last_seen,

@@ -1383,7 +1383,7 @@ mod tests {
             let local = self
                 .local_last_seen
                 .load(std::sync::atomic::Ordering::SeqCst);
-            let next_local = (local / self.stride + 1) * self.stride;
+            let next_local = next_bundle_boundary(local, self.stride);
             let blocks = self.blocks.lock().unwrap();
             if next_local < target {
                 // The contract has this boundary already: take it, serve
@@ -1788,11 +1788,7 @@ mod tests {
             ("rotation", 2500),
             ("bundle", 3072),
         ]);
-        let signed: Vec<_> = bridge
-            .accepted_log()
-            .iter()
-            .map(|b| (b.block_seq_no, b.bk_set_commitment))
-            .collect();
+        let signed = signed_by(&bridge);
         assert_eq!(signed, [
             (1024, U256::from(BK)),
             (2048, U256::from(0xC0FFEEu64)),
@@ -2284,10 +2280,8 @@ mod tests {
     async fn tick_survives_a_rotation_that_landed_without_a_receipt() {
         // A burst at stride 1024: N1 = 500 applies normally; N2 = 900 lands
         // but its receipt read fails, so the snapshot still says 500 while
-        // the chain says 900 with the cursor at 0. The old Check B called
-        // that uncovered and failed every later tick; the contract allowed
-        // it (next boundary 1024 > 500), so the relayer must carry on and
-        // rotate the prover.
+        // the chain says 900 with the cursor at 0. The relayer must carry on
+        // and rotate the prover.
         let dir = tempdir().unwrap();
         let bridge = Arc::new(FlakyBridge::new(MockBridgeClient::with_genesis_stride(
             U256::from(BK),
@@ -2438,6 +2432,15 @@ mod tests {
         );
     }
 
+    /// The blocks the bridge accepted, each with the set it was signed by.
+    fn signed_by(bridge: &MockBridgeClient) -> Vec<(u64, U256)> {
+        bridge
+            .accepted_log()
+            .iter()
+            .map(|b| (b.block_seq_no, b.bk_set_commitment))
+            .collect()
+    }
+
     fn assert_verified(out: TickOutcome, seq: u64) {
         assert!(
             matches!(out, TickOutcome::Verified { seq_no, .. } if seq_no == seq),
@@ -2543,11 +2546,7 @@ mod tests {
             ("rotation", 50_000),
             ("bundle", 65_536),
         ]);
-        let signed: Vec<_> = bridge
-            .accepted_log()
-            .iter()
-            .map(|b| (b.block_seq_no, b.bk_set_commitment))
-            .collect();
+        let signed = signed_by(&bridge);
         assert_eq!(signed, [
             (16_384, U256::from(BK)),
             (32_768, U256::from(BK)),
@@ -2634,11 +2633,7 @@ mod tests {
             ("rotation", 40_000),
             ("bundle", 49_152),
         ]);
-        let signed: Vec<_> = bridge
-            .accepted_log()
-            .iter()
-            .map(|b| (b.block_seq_no, b.bk_set_commitment))
-            .collect();
+        let signed = signed_by(&bridge);
         assert_eq!(signed, [
             (16_384, U256::from(BK)),
             (32_768, U256::from(BK)),

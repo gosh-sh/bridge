@@ -215,6 +215,15 @@ mod anchor_mode_tests {
     }
 
     #[test]
+    fn hold_window_starts_at_a_rotation_on_the_next_boundary() {
+        assert!(!in_hold_window(0, 0, 16_384), "no rotation yet");
+        assert!(!in_hold_window(16_384, 32_767, 16_384));
+        assert!(in_hold_window(16_384, 32_768, 16_384));
+        assert!(in_hold_window(16_384, 50_000, 16_384));
+        assert!(!in_hold_window(32_768, 32_768, 16_384));
+    }
+
+    #[test]
     fn default_is_l1() {
         assert_eq!(AnchorMode::default(), AnchorMode::L1);
     }

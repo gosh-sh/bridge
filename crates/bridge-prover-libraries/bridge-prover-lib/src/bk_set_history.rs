@@ -360,9 +360,7 @@ pub fn seed_target(seed: u64) -> BkTarget {
 /// The set a relayer must hold, given the last seen block `last_seen`, the
 /// newest rotation `last_bk_update` and the bundle `stride`.
 pub fn bk_target(last_seen: u64, last_bk_update: u64, stride: u64) -> BkTarget {
-    let held = last_bk_update != 0
-        && stride != 0
-        && crate::next_bundle_boundary(last_seen, stride) <= last_bk_update;
+    let held = stride != 0 && crate::in_hold_window(last_seen, last_bk_update, stride);
     if held {
         BkTarget {
             height: last_bk_update - 1,

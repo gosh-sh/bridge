@@ -34,6 +34,7 @@ use bridge_prover_lib::{
     bk_set_history::{build_bk_set_with_retry, BkSetHistory, BuildError, BuildPolicy},
     bk_set_replay::{commitment, BkTarget, FinalCheck},
     bridge_state::{BridgeState, EthBridgeContractState},
+    in_hold_window,
     live_driver::{SeedBk, SeedPolicy},
     next_bundle_boundary,
     prover_bk_set::ProverBkSet,
@@ -87,7 +88,7 @@ pub async fn contract_bk_fields<H: BkSetHistory>(
     let last_seen = chain.last_seen_block_seq_no;
     let n = chain.last_bk_set_update_seq_no;
     let boundary = next_bundle_boundary(last_seen, stride);
-    if n == 0 || boundary > n {
+    if !in_hold_window(last_seen, n, stride) {
         return Ok(ContractBk {
             commitment: chain.bk_set_commitment,
             last_bk_set_update_seq_no: n,

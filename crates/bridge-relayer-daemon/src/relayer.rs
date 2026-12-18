@@ -22,7 +22,7 @@
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use alloy::primitives::U256;
-use bridge_prover_lib::{next_bundle_boundary, BUNDLE_STRIDE_L1};
+use bridge_prover_lib::{in_hold_window, next_bundle_boundary, BUNDLE_STRIDE_L1};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, error, info, warn};
 
@@ -299,84 +299,83 @@ impl<S: BlockSource, U: BkUpdateSource, B: BridgeClient> Relayer<S, U, B> {
                         upd.old_commitment_l2, on_chain.bk_set_commitment
                     ),
                 });
-            } else {
-                match self.bridge.submit_bk_set_update(&upd).await? {
-                    BkSetUpdateSubmitOutcome::Applied {
+            }
+            match self.bridge.submit_bk_set_update(&upd).await? {
+                BkSetUpdateSubmitOutcome::Applied {
+                    new_state,
+                    tx_hash,
+                } => {
+                    // Keep the prover on the outgoing set until the
+                    // next bundle target is above N. Ack the just-
+                    // applied seq, not an unpinned `last_bk` read.
+                    // A cursor still behind N is not a failed tick: the
+                    // verifyBlock lane catches those bundles up.
+                    if self.try_ack_rotation(&new_state, upd.block_seq_no).await? {
+                        self.after_ack_consistency(upd.block_seq_no, &new_state)
+                            .await?;
+                    }
+                    self.state.record_bk_update_progress(upd.block_seq_no);
+                    self.state.last_observed_on_chain = Some(new_state.clone());
+                    self.persist_state()?;
+                    info!(
+                        seq_no = upd.block_seq_no,
+                        tx = ?tx_hash,
+                        "bk-set update applied",
+                    );
+                    return Ok(TickOutcome::BkUpdateApplied {
+                        seq_no: upd.block_seq_no,
                         new_state,
                         tx_hash,
-                    } => {
-                        // Keep the prover on the outgoing set until the
-                        // next bundle target is above N. Ack the just-
-                        // applied seq, not an unpinned `last_bk` read.
-                        // A cursor still behind N is not a failed tick: the
-                        // verifyBlock lane catches those bundles up.
-                        if self.try_ack_rotation(&new_state, upd.block_seq_no).await? {
-                            self.after_ack_consistency(upd.block_seq_no, &new_state)
-                                .await?;
-                        }
-                        self.state.record_bk_update_progress(upd.block_seq_no);
-                        self.state.last_observed_on_chain = Some(new_state.clone());
-                        self.persist_state()?;
-                        info!(
-                            seq_no = upd.block_seq_no,
-                            tx = ?tx_hash,
-                            "bk-set update applied",
-                        );
-                        return Ok(TickOutcome::BkUpdateApplied {
-                            seq_no: upd.block_seq_no,
-                            new_state,
-                            tx_hash,
-                        });
-                    },
-                    BkSetUpdateSubmitOutcome::Reverted {
+                    });
+                },
+                BkSetUpdateSubmitOutcome::Reverted {
+                    reason,
+                } if is_unconfirmed_submit_failure(&reason) => {
+                    // The RPC refused or lost the request, or the receipt
+                    // never came: the rotation may have landed. The next
+                    // tick re-reads the chain (Check B accepts a landed
+                    // rotation, and Phase 2 acks the prover for it).
+                    warn!(
+                        seq_no = upd.block_seq_no,
+                        reason = %reason,
+                        "bk-set update not confirmed — RPC failure, not counted toward the \
+                         abort threshold",
+                    );
+                    return Ok(TickOutcome::BkUpdateReverted {
+                        seq_no: upd.block_seq_no,
                         reason,
-                    } if is_unconfirmed_submit_failure(&reason) => {
-                        // The RPC refused or lost the request, or the receipt
-                        // never came: the rotation may have landed. The next
-                        // tick re-reads the chain (Check B accepts a landed
-                        // rotation, and Phase 2 acks the prover for it).
-                        warn!(
-                            seq_no = upd.block_seq_no,
-                            reason = %reason,
-                            "bk-set update not confirmed — RPC failure, not counted toward the \
-                             abort threshold",
-                        );
-                        return Ok(TickOutcome::BkUpdateReverted {
+                    });
+                },
+                BkSetUpdateSubmitOutcome::Reverted {
+                    reason,
+                } => {
+                    // Keep pending so next tick retries the same update,
+                    // with its proof aggregated again: the contract saw
+                    // this one and refused it.
+                    self.state.record_bk_update_attempt(upd.block_seq_no);
+                    self.persist_state()?;
+                    self.bk_update_source
+                        .discard_rejected_bk_update_proof(upd.block_seq_no)
+                        .await;
+                    warn!(
+                        seq_no = upd.block_seq_no,
+                        reason = %reason,
+                        "bk-set update reverted",
+                    );
+                    if self.state.bk_update_attempts_since_progress
+                        >= self.config.max_attempts_abort
+                    {
+                        return Err(RelayerError::Stuck {
                             seq_no: upd.block_seq_no,
-                            reason,
+                            attempts: self.state.bk_update_attempts_since_progress,
+                            reason: format!("applyBkSetUpdate: {reason}"),
                         });
-                    },
-                    BkSetUpdateSubmitOutcome::Reverted {
+                    }
+                    return Ok(TickOutcome::BkUpdateReverted {
+                        seq_no: upd.block_seq_no,
                         reason,
-                    } => {
-                        // Keep pending so next tick retries the same update,
-                        // with its proof aggregated again: the contract saw
-                        // this one and refused it.
-                        self.state.record_bk_update_attempt(upd.block_seq_no);
-                        self.persist_state()?;
-                        self.bk_update_source
-                            .discard_rejected_bk_update_proof(upd.block_seq_no)
-                            .await;
-                        warn!(
-                            seq_no = upd.block_seq_no,
-                            reason = %reason,
-                            "bk-set update reverted",
-                        );
-                        if self.state.bk_update_attempts_since_progress
-                            >= self.config.max_attempts_abort
-                        {
-                            return Err(RelayerError::Stuck {
-                                seq_no: upd.block_seq_no,
-                                attempts: self.state.bk_update_attempts_since_progress,
-                                reason: format!("applyBkSetUpdate: {reason}"),
-                            });
-                        }
-                        return Ok(TickOutcome::BkUpdateReverted {
-                            seq_no: upd.block_seq_no,
-                            reason,
-                        });
-                    },
-                }
+                    });
+                },
             }
         }
 
@@ -531,7 +530,7 @@ impl<S: BlockSource, U: BkUpdateSource, B: BridgeClient> Relayer<S, U, B> {
     /// is signed by the new set (`seq > N`).
     fn prover_rotation_may_ack(on_chain: &BridgeOnChainState, stride: u64) -> bool {
         let n = on_chain.last_bk_set_update_seq_no;
-        n != 0 && next_bundle_boundary(on_chain.last_seen_block_seq_no, stride) > n
+        n != 0 && !in_hold_window(on_chain.last_seen_block_seq_no, n, stride)
     }
 
     /// BK set the prover must hold: the one that signs the next bundle. Its
@@ -543,7 +542,7 @@ impl<S: BlockSource, U: BkUpdateSource, B: BridgeClient> Relayer<S, U, B> {
         stride: u64,
     ) -> Result<(U256, Option<u64>), RelayerError> {
         let n = on_chain.last_bk_set_update_seq_no;
-        if n == 0 || Self::prover_rotation_may_ack(on_chain, stride) {
+        if !in_hold_window(on_chain.last_seen_block_seq_no, n, stride) {
             return Ok((on_chain.bk_set_commitment, Some(n)));
         }
         let held = on_chain.next_bundle_bk_set_commitment.ok_or_else(|| {
@@ -571,9 +570,9 @@ impl<S: BlockSource, U: BkUpdateSource, B: BridgeClient> Relayer<S, U, B> {
         }
     }
 
-    /// The contract, applying N, stored the set after it and moved the set
-    /// before it to the previous slot. A rotation at N that leads between
-    /// other sets means the prover follows another BK-set history.
+    /// The contract, applying N, stored the set after it and retired the set
+    /// before it (`storedPrevBkSetCommitment`). A rotation at N that leads
+    /// between other sets means the prover follows another BK-set history.
     fn check_rotation_at_n(
         rotation: &AppliedRotation,
         on_chain: &BridgeOnChainState,

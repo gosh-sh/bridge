@@ -1315,7 +1315,7 @@ fn ack_delta(
     stride: u64,
     delta: &BkUpdateDelta,
 ) -> DriverResult<()> {
-    // Structural guard on the two-slot BK-set model.
+    // Structural guard on the prover's single BK set.
     //
     // The rotation on-chain (`applyBkSetUpdate(N)`) may land BEFORE
     // `verifyBlock` has caught up to N — the contract keeps every replaced

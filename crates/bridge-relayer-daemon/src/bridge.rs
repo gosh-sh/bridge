@@ -1454,18 +1454,10 @@ where
         // rotation and the current set signs it: no extra read.
         let next_bundle_bk = match self.bundle_stride {
             None => None,
+            Some(stride) if !bridge_prover_lib::in_hold_window(last, last_bk, stride) => Some(bk),
             Some(stride) => {
                 let boundary = bridge_prover_lib::next_bundle_boundary(last, stride);
-                Some(if boundary > last_bk {
-                    bk
-                } else {
-                    self.contract
-                        .expectedBkSetCommitment(boundary)
-                        .block(at)
-                        .call()
-                        .await
-                        .map_err(map_contract_err)?
-                })
+                Some(self.expected_bk_set_at(boundary, at).await?)
             },
         };
         Ok(BridgeOnChainState {
@@ -1476,6 +1468,20 @@ where
             prev_max_level_layer_hash: anchor,
             last_bk_set_update_seq_no: last_bk,
         })
+    }
+
+    /// `expectedBkSetCommitment(blockSeqNo)` as of block `at`.
+    async fn expected_bk_set_at(
+        &self,
+        block_seq_no: u64,
+        at: BlockId,
+    ) -> Result<U256, RelayerError> {
+        self.contract
+            .expectedBkSetCommitment(block_seq_no)
+            .block(at)
+            .call()
+            .await
+            .map_err(map_contract_err)
     }
 
     /// Read every field the daemon needs to reconstruct `BridgeState`
@@ -2065,13 +2071,7 @@ where
                 ),
             });
         }
-        let expected_bk = self
-            .contract
-            .expectedBkSetCommitment(block.block_seq_no)
-            .block(at)
-            .call()
-            .await
-            .map_err(map_contract_err)?;
+        let expected_bk = self.expected_bk_set_at(block.block_seq_no, at).await?;
         if expected_bk != block.bk_set_commitment {
             return Ok(SubmitOutcome::Reverted {
                 reason: format!(
@@ -2134,11 +2134,8 @@ where
     }
 
     async fn expected_bk_set(&self, block_seq_no: u64) -> Result<U256, RelayerError> {
-        self.contract
-            .expectedBkSetCommitment(block_seq_no)
-            .call()
+        self.expected_bk_set_at(block_seq_no, BlockId::latest())
             .await
-            .map_err(map_contract_err)
     }
 
     async fn read_state_pinned(&self) -> Result<BridgeOnChainState, RelayerError> {

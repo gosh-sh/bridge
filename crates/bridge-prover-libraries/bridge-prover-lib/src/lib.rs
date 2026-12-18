@@ -71,6 +71,13 @@ pub fn next_bundle_boundary(last_seen: u64, stride: u64) -> u64 {
     (last_seen / stride).saturating_add(1).saturating_mul(stride)
 }
 
+/// Whether the rotation at `last_bk` holds the next bundle: the first bundle
+/// boundary above `last_seen` is at or below it, so that bundle is signed by a
+/// set a rotation has already replaced.
+pub fn in_hold_window(last_seen: u64, last_bk: u64, stride: u64) -> bool {
+    next_bundle_boundary(last_seen, stride) <= last_bk
+}
+
 /// Anchor level selector for the prover pipeline. L1 is the current default;
 /// L2 is the opt-in supercritical mode (see [`BUNDLE_STRIDE_L2`]).
 ///

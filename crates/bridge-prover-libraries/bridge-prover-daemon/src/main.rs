@@ -490,7 +490,7 @@ async fn startup_bk(
                     },
                 }
             };
-            let seed = (head / stride + 1) * stride;
+            let seed = bridge_prover_lib::next_bundle_boundary(head, stride);
             info!(
                 "bootstrap: Auto seed pinned at seq_no={} (chain head at {})",
                 seed, head

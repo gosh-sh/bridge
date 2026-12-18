@@ -16,8 +16,10 @@ contract BridgeZerostateData is eccBridgeModifiers {
         uint128 totalMinted, uint64 mintNonce, uint64 mintAccumulatorNonce,
         uint32[] mintedKeys, uint128[] mintedValues,
         uint32[] burnedKeys, uint128[] burnedValues,
-        TvmCell depositVoucherCode
+        uint256 usdcChainId, TvmCell depositVoucherCode
     ) public pure returns (TvmCell) {
+        require(mintedKeys.length == mintedValues.length
+                && burnedKeys.length == burnedValues.length, ERR_TOKEN_CONFIG);
         mapping(uint32 => uint128) totalMintedBridgeByToken;
         mapping(uint32 => uint128) totalBurnedBridgeByToken;
         for (uint i = 0; i < mintedKeys.length; i++) {
@@ -31,6 +33,13 @@ contract BridgeZerostateData is eccBridgeModifiers {
         // here: the zerostate carries the voucher code in `depositVoucherCode`.
         TvmCell userCell;
         mapping(uint256 => uint128) outstandingByChain;
+        uint128 minted = totalMintedBridgeByToken[USDC_ECC_ID];
+        uint128 burned = totalBurnedBridgeByToken[USDC_ECC_ID];
+        require(minted <= MAX_CONFIGURED_BACKING && burned <= minted, ERR_OVERFLOW);
+        if (minted > burned) {
+            require(usdcChainId != 0, ERR_TOKEN_CONFIG);
+            outstandingByChain[usdcChainId] = minted - burned;
+        }
         mapping(uint32 => mapping(uint256 => bool)) messages;
         return abi.encode(pubkey, usdcWallet, totalMinted, mintNonce, mintAccumulatorNonce,
                           totalMintedBridgeByToken, totalBurnedBridgeByToken, depositVoucherCode,

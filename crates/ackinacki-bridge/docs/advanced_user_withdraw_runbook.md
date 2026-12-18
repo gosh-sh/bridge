@@ -444,12 +444,12 @@ pass:
   wait budget)
 
 The same 5-step Quick Start applies: wallet + config, deploy msig +
-mint (`scripts/deploy_msig_and_mint.sh` works against your own
-deploy too — no changes needed; `mintAndSend` ECC does not add
-bridged inventory, so `initiateWithdrawal` still needs
-`getTotalBridged` headroom from a prior deposit or it is refused
-with 233), treasury check (should be covered from Step L2), dry-run,
-real submit. See README Step 4/5 for the full `cargo run` invocation
+mint (`scripts/deploy_msig_and_mint.sh` works against your own deployment).
+Ordinary `mintAndSend` does not add bridged inventory: fund the EVM treasury
+and credit its backing through `fundTreasury`, initialize backed inventory in
+zerostate, or finalize a deposit first. Confirm both `getTotalBridged(3)`
+minted minus burned and destination-chain outstanding cover the withdrawal.
+Then run the treasury check, dry-run and real submit. See README Step 4/5 for the full `cargo run` invocation
 and expected log markers.
 
 **Ground-truth log lines to grep:** `resolved anchor: L2` and

@@ -241,11 +241,41 @@ pub fn compute_bk_set_commitment_padded<F: BigPrimeField>(
     num_limbs: usize,
     actual_bk_set_size: usize,
 ) -> (AssignedValue<F>, AssignedValue<F>) {
+    let is_real_flags: Vec<F> = (0..assigned_pks.len())
+        .map(|k| {
+            if k < actual_bk_set_size {
+                F::ONE
+            } else {
+                F::ZERO
+            }
+        })
+        .collect();
+    compute_bk_set_commitment_padded_with_flags(
+        builder,
+        range,
+        assigned_pks,
+        sorted_bk_set_indices,
+        num_limbs,
+        &is_real_flags,
+    )
+}
+
+/// Test/audit entry point accepting raw `is_real` field witnesses.
+/// The production wrapper above derives the same canonical flags as before.
+pub fn compute_bk_set_commitment_padded_with_flags<F: BigPrimeField>(
+    builder: &mut BaseCircuitBuilder<F>,
+    range: &RangeChip<F>,
+    assigned_pks: &[EcPoint<F, ProperCrtUint<F>>],
+    sorted_bk_set_indices: &[u16],
+    num_limbs: usize,
+    is_real_flags: &[F],
+) -> (AssignedValue<F>, AssignedValue<F>) {
     assert_eq!(
         assigned_pks.len(),
         sorted_bk_set_indices.len(),
         "assigned_pks and sorted_bk_set_indices must be padded to the same length"
     );
+    assert_eq!(assigned_pks.len(), is_real_flags.len());
 
     let ctx = builder.main(0);
     let gate = range.gate();
@@ -263,17 +293,34 @@ pub fn compute_bk_set_commitment_padded<F: BigPrimeField>(
         Vec::with_capacity(assigned_pks.len() * elems_per_pk);
 
     // Accumulate n_real_pubkeys = sum(is_real) for threshold checks.
-    let mut n_real = ctx.load_constant(F::ZERO);
+    let zero = ctx.load_constant(F::ZERO);
+    let one = ctx.load_constant(F::ONE);
+    let padding_index = ctx.load_constant(F::from(PADDING_SIGNER_INDEX as u64));
+    let mut n_real = zero;
+    let mut previous_is_real = None;
 
     for k in 0..assigned_pks.len() {
-        // is_real: 1 for real entries, 0 for padding (witness, bit-constrained).
-        let is_real_val = if k < actual_bk_set_size { F::ONE } else { F::ZERO };
-        let is_real = ctx.load_witness(is_real_val);
+        let is_real = ctx.load_witness(is_real_flags[k]);
         gate.assert_bit(ctx, is_real);
-        n_real = gate.add(ctx, n_real, is_real);
 
-        // Index: loaded as witness for single-VK support.
+        // Index: loaded as witness for single-VK support. Bind the real/padding
+        // flag to the reserved sentinel in both directions:
+        //   is_real == 1  <=>  idx != PADDING_SIGNER_INDEX.
         let idx_cell = ctx.load_witness(F::from(sorted_bk_set_indices[k] as u64));
+        let is_padding = gate.is_equal(ctx, idx_cell, padding_index);
+        let expected_is_real = gate.sub(ctx, one, is_padding);
+        ctx.constrain_equal(&is_real, &expected_is_real);
+
+        // Real keys form a prefix, followed only by padding. Together with the
+        // sentinel equality this makes n_real the exact committed BK-set size and
+        // prevents active signers from selecting a hidden, non-committed key.
+        if let Some(previous) = previous_is_real {
+            let previous_was_padding = gate.sub(ctx, one, previous);
+            let forbidden_zero_then_one = gate.mul(ctx, previous_was_padding, is_real);
+            ctx.constrain_equal(&forbidden_zero_then_one, &zero);
+        }
+        previous_is_real = Some(is_real);
+        n_real = gate.add(ctx, n_real, is_real);
         poseidon_input.push(idx_cell);
 
         // Limbs: multiply by is_real to zero out padding entries.

@@ -9,8 +9,8 @@ edition = "2021"
 # public inputs. Modeled after `gosh-dark-dex-halo2-new-circuit`.
 
 [dependencies]
-gosh-sha256-chip = { git = "https://github.com/gosh-sh/gosh-halo2-crypto-lib", branch = "bump-halo2-lib-v0.4.1" }
-gosh-dense-balanced-tree = { git = "https://github.com/gosh-sh/gosh-halo2-crypto-lib", branch = "bump-halo2-lib-v0.4.1" }
+gosh-sha256-chip = { git = "https://github.com/gosh-sh/gosh-halo2-crypto-lib", tag = "v0.1.0" }
+gosh-dense-balanced-tree = { git = "https://github.com/gosh-sh/gosh-halo2-crypto-lib", tag = "v0.1.0" }
 # Native Poseidon hasher + Merkle tree helpers. Promoted from dev-dep so the
 # `test_helpers` module (now exposed publicly) can be reused by downstream
 # crates that need a deterministic synthetic witness for keygen — e.g.

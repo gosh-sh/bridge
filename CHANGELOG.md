@@ -134,6 +134,7 @@ assigns it when the release is tagged.
 - `ackinacki-bridge deposit` sends `finalizeDeposit` again by itself, twice a run at most, for a deposit
   the bridge refused for now; exit 38 (`CreditRefused`) means nothing was paid, exit 34 that this is not
   known yet: continue with `--resume`. `--credit-timeout-s` also bounds the wait for the released voucher.
+- `crates/bridge-prover-libraries` (`ackinacki-bridge`, `relayer` and the prover daemons), `eth-light-client-prover` and `crates/bridge-circuits` build against `gosh-halo2-crypto-lib` tag `v0.1.0` instead of branch `bump-halo2-lib-v0.4.1`. Its code is unchanged: verification keys and proofs stay valid, nothing to do.
 
 ### Fixes
 

@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""Exercise the owner-write preflight with independent offline beacon fixtures."""
+
+import copy
+import hashlib
+import unittest
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from verify_beacon_anchor import provider_host, verify
+
+
+GENESIS = 1655733600
+PERIOD_SLOTS = 8192
+PERIOD = 20
+CHAIN = 11155111
+GENESIS_ROOT = "0x" + "11" * 32
+EXECUTION = "0x" + "22" * 32
+
+
+def hash_pair(left, right):
+    return hashlib.sha256(left + right).digest()
+
+
+def tree(chunks):
+    if len(chunks) == 1:
+        return chunks[0]
+    half = len(chunks) // 2
+    return hash_pair(tree(chunks[:half]), tree(chunks[half:]))
+
+
+def hexword(data):
+    return "0x" + data.hex()
+
+
+def key(index):
+    return hashlib.sha512(index.to_bytes(4, "big")).digest()[:48]
+
+
+MATERIAL = b"".join(key(i) for i in range(513))
+
+
+def fixture(slot, fork, index):
+    # Build the whole tree and read sibling nodes from it. The verifier
+    # reconstructs a path using only the serialized committee and those siblings.
+    key_nodes = [hashlib.sha256(key(i) + bytes(16)).digest() for i in range(513)]
+    committee_root = hash_pair(tree(key_nodes[:512]), key_nodes[512])
+    depth = index.bit_length() - 1
+    nodes = [bytes(32)] * (1 << depth)
+    nodes[index - len(nodes)] = committee_root
+    nodes[0] = bytes([85]) * 32
+    branch = []
+    position = index - len(nodes)
+    while len(nodes) > 1:
+        branch.append(hexword(nodes[position ^ 1]))
+        nodes = [hash_pair(*nodes[i:i + 2]) for i in range(0, len(nodes), 2)]
+        position //= 2
+    proposer = 9
+    parent, body = bytes([3]) * 32, bytes([4]) * 32
+    beacon_root = hexword(tree([slot.to_bytes(32, "little"), proposer.to_bytes(32, "little"),
+                                parent, nodes[0], body, bytes(32), bytes(32), bytes(32)]))
+    beacon = {"slot": str(slot), "proposer_index": str(proposer), "parent_root": hexword(parent),
+              "state_root": hexword(nodes[0]), "body_root": hexword(body)}
+    execution = ({"execution_block_hash": EXECUTION} if fork == "gloas"
+                 else {"execution": {"block_hash": EXECUTION}})
+    bootstrap = {"version": fork, "data": {"header": {"beacon": beacon, **execution},
+                 "current_sync_committee": {"pubkeys": [hexword(key(i)) for i in range(512)],
+                                            "aggregate_pubkey": hexword(key(512))},
+                 "current_sync_committee_branch": branch}}
+    finalized = {"finalized": True, "execution_optimistic": False,
+                 "data": {"canonical": True, "root": beacon_root, "header": {"message": beacon}}}
+    return beacon_root, bootstrap, finalized
+
+
+class AnchorTests(unittest.TestCase):
+    def setUp(self):
+        self.slot = PERIOD * PERIOD_SLOTS + 90
+        self.now = GENESIS + (self.slot + 96) * 12
+        self.root, self.bootstrap, self.finalized = fixture(self.slot, "gloas", 2945)
+        self.anchor = {"chainId": CHAIN, "genesisValidatorsRoot": GENESIS_ROOT,
+                       "committee": {"beaconRoot": self.root, "fork": "gloas"}}
+        # Poseidon is supplied by the production step prover. Use a separate
+        # deterministic oracle here and assert exactly which bytes it receives.
+        self.proposal = {"period": PERIOD, "attestedSlot": self.slot, "commitment": hexword(self.digest(MATERIAL))}
+        self.first = self.endpoints(self.root, self.bootstrap, self.finalized)
+        self.second = copy.deepcopy(self.first)
+
+    @staticmethod
+    def endpoints(root, bootstrap, finalized):
+        return {"/eth/v1/beacon/genesis": {"data": {"genesis_validators_root": GENESIS_ROOT,
+                                                   "genesis_time": str(GENESIS)}},
+                "/eth/v1/config/spec": {"data": {"DEPOSIT_CHAIN_ID": str(CHAIN)}},
+                "/eth/v1/beacon/light_client/bootstrap/" + root: bootstrap,
+                "/eth/v1/beacon/headers/" + root: finalized}
+
+    @staticmethod
+    def digest(material):
+        return hashlib.sha256(material).digest()
+
+    def calculate(self, material):
+        self.assertEqual(material, MATERIAL)
+        return self.digest(material)
+
+    def verify(self):
+        return verify(self.anchor, self.proposal, [self.first.__getitem__, self.second.__getitem__],
+                      self.calculate, self.now)
+
+    def recovery(self, slot, fork, index):
+        root, bootstrap, finalized = fixture(slot, fork, index)
+        self.first.update(self.endpoints(root, bootstrap, finalized))
+        self.second = copy.deepcopy(self.first)
+        self.anchor["checkpoint"] = {"beaconRoot": root, "slot": slot, "executionBlockHash": EXECUTION}
+        self.proposal["checkpoint"] = {"finalizedBeaconRoot": root, "finalizedSlot": slot,
+                                       "executionBlockHash": EXECUTION}
+        return root
+
+    def test_bootstrap_pinned_independently_and_recomputed(self):
+        self.assertEqual(self.verify(), CHAIN)
+        self.proposal["commitment"] = "0x" + "6f" * 32
+        with self.assertRaisesRegex(ValueError, "commitment differs"):
+            self.verify()
+
+    def test_two_matching_peers_cannot_replace_the_pinned_root(self):
+        _, different, _ = fixture(self.slot + 1, "gloas", 2945)
+        for peer in (self.first, self.second):
+            peer["/eth/v1/beacon/light_client/bootstrap/" + self.root] = different
+        with self.assertRaisesRegex(ValueError, "trusted beacon root"):
+            self.verify()
+
+    def test_committee_branch_and_fork_are_checked(self):
+        path = "/eth/v1/beacon/light_client/bootstrap/" + self.root
+        self.second[path]["data"]["current_sync_committee"]["pubkeys"][0] = hexword(key(600))
+        with self.assertRaisesRegex(ValueError, "state root"):
+            self.verify()
+        self.second[path] = copy.deepcopy(self.bootstrap)
+        self.second[path]["version"] = "electra"
+        with self.assertRaisesRegex(ValueError, "fork mismatch"):
+            self.verify()
+
+    def test_bootstrap_rejects_mismatched_network_and_missing_secondary(self):
+        self.second["/eth/v1/config/spec"]["data"]["DEPOSIT_CHAIN_ID"] = "1"
+        with self.assertRaisesRegex(ValueError, "wrong network"):
+            self.verify()
+        self.second.clear()
+        with self.assertRaises(KeyError):
+            self.verify()
+        with self.assertRaisesRegex(ValueError, "two independent"):
+            verify(self.anchor, self.proposal, [self.first.__getitem__], self.calculate, self.now)
+
+    def test_period_boundary_uses_a_separate_pinned_committee_anchor(self):
+        self.proposal["attestedSlot"] = PERIOD * PERIOD_SLOTS - 1
+        self.assertEqual(self.verify(), CHAIN)
+        old_root = self.recovery(PERIOD * PERIOD_SLOTS - 1, "electra", 86)
+        self.assertEqual(self.verify(), CHAIN)
+        self.anchor["committee"] = {"beaconRoot": old_root, "fork": "electra"}
+        with self.assertRaisesRegex(ValueError, "requested period"):
+            self.verify()
+
+    def test_electra_committee_is_valid_until_end_of_previous_period_grace(self):
+        root, bootstrap, finalized = fixture(self.slot, "electra", 86)
+        self.anchor["committee"] = {"beaconRoot": root, "fork": "electra"}
+        self.first = self.endpoints(root, bootstrap, finalized)
+        self.second = copy.deepcopy(self.first)
+        next_period = (PERIOD + 1) * PERIOD_SLOTS
+        self.now = GENESIS + (next_period + 599) * 12
+        self.assertEqual(self.verify(), CHAIN)
+        self.now += 12
+        with self.assertRaisesRegex(ValueError, "stale or in the future"):
+            self.verify()
+
+    def test_checkpoint_freshness_and_candidate_hash(self):
+        self.recovery(self.slot, "gloas", 2945)
+        self.assertEqual(self.verify(), CHAIN)
+        self.proposal["checkpoint"]["executionBlockHash"] = "0x1234"
+        with self.assertRaisesRegex(ValueError, "independent pin"):
+            self.verify()
+        self.proposal["checkpoint"]["executionBlockHash"] = EXECUTION
+        self.now = GENESIS + (self.slot + 601) * 12
+        with self.assertRaisesRegex(ValueError, "recovery window"):
+            self.verify()
+
+    def test_checkpoint_requires_both_finalized_execution_validated_responses(self):
+        root = self.recovery(PERIOD * PERIOD_SLOTS - 1, "electra", 86)
+        path = "/eth/v1/beacon/headers/" + root
+        for field in ("finalized", "execution_optimistic"):
+            with self.subTest(field=field):
+                value = self.second[path][field]
+                self.second[path][field] = not value
+                with self.assertRaisesRegex(ValueError, "finalized and execution-validated"):
+                    self.verify()
+                self.second[path][field] = value
+        self.second["/eth/v1/beacon/light_client/bootstrap/" + root]["data"]["header"]["execution"]["block_hash"] = "0x" + "23" * 32
+        with self.assertRaisesRegex(ValueError, "execution hash mismatch"):
+            self.verify()
+
+    def test_hosts_normalize_and_urls_require_http(self):
+        self.assertEqual(provider_host("https://Beacon.example.:8000/beacon"), "beacon.example")
+        with self.assertRaisesRegex(ValueError, "HTTP"):
+            provider_host("file:///tmp/beacon")
+
+    def test_isolated_embedded_cli_rejects_missing_pin_before_provider_access(self):
+        code = Path(__file__).with_name("verify_beacon_anchor.py").read_text()
+        with tempfile.TemporaryDirectory() as work:
+            result = subprocess.run([
+                sys.executable, "-I", "-c", code,
+                "--trusted-anchor", str(Path(work) / "absent.json"),
+                "--beacon-url", "https://beacon-a.invalid",
+                "--independent-beacon-url", "https://beacon-b.invalid",
+                "--step-prover-bin", str(Path(work) / "unused-prover"),
+            ], input="{}", capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("could not read provider, anchor or prover", result.stderr)
+        self.assertNotIn("beacon-a.invalid", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -52,9 +52,9 @@ historical-layer-hashes-movement-checker-circuit = { path = "../bridge-circuits/
 bridge-poseidon = { path = "../bridge-circuits/bridge-poseidon" }
 bridge-test-data-gen = { path = "../bridge-circuits/test-data-gen" }
 bridge-event-prove-circuit = { path = "../bridge-circuits/bridge-event-prove-circuit" }
-gosh-bls-verification = { git = "https://github.com/gosh-sh/gosh-halo2-crypto-lib", branch = "bump-halo2-lib-v0.4.1" }
-gosh-dense-balanced-tree = { git = "https://github.com/gosh-sh/gosh-halo2-crypto-lib", branch = "bump-halo2-lib-v0.4.1" }
-gosh-sha256-chip = { git = "https://github.com/gosh-sh/gosh-halo2-crypto-lib", branch = "bump-halo2-lib-v0.4.1" }
+gosh-bls-verification = { git = "https://github.com/gosh-sh/gosh-halo2-crypto-lib", tag = "v0.1.0" }
+gosh-dense-balanced-tree = { git = "https://github.com/gosh-sh/gosh-halo2-crypto-lib", tag = "v0.1.0" }
+gosh-sha256-chip = { git = "https://github.com/gosh-sh/gosh-halo2-crypto-lib", tag = "v0.1.0" }
 gosh-zk-snark-halo2-utils = { git = "https://github.com/gosh-sh/gosh-zk-snark-halo2-utils", branch = "main", features = ["download"] }
 pse-poseidon = { git = "https://github.com/axiom-crypto/pse-poseidon.git" }
 

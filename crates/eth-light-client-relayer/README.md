@@ -117,10 +117,47 @@ For a failed deployment see [light client recovery](../../docker/README.md#recov
 - Run `bridge-owner set-gloas-fork-slot --slot <slot>` after deployment.
 - To bootstrap, or to advance a still-active committee with owner rotation enabled, independently
   check the signing committee and period before running `bridge-owner set-committee --bundle-dir <bundle>`.
-  Supply `--period <signing-period>` for attestations in the last epoch. The CLI trusts the input.
+  Supply `--period <signing-period>` for attestations in the last epoch. Manual committee and
+  checkpoint writes require the independent anchor checks below; a bundle alone is insufficient.
 - For expired trust, run `bridge-owner re-anchor-checkpoint --checkpoint <verified.json>`.
   Neither command takes `--state-dir`. The daemon reads the change from the chain and resumes
   with its existing queue. Check on-chain state before retrying an unconfirmed transaction.
+For `set-committee`, `re-anchor-committee` and `re-anchor-checkpoint`, also supply:
+
+```text
+--trusted-beacon-anchor /owner/verified-anchor.json
+--beacon-url https://primary-beacon.example
+--independent-beacon-url https://independent-beacon.example
+--step-prover-bin /owner/bin/export_step_vk_blob
+```
+
+Install Python 3 and build the matching `export_step_vk_blob` on the owner's machine.
+The helper's `--committee-commitment` mode computes the production Poseidon commitment
+from all 512 public keys and the aggregate key without loading an SRS or proving.
+The public relayer image does not need Python or these owner-side inputs.
+
+Authenticate the anchor through an independent trusted channel before saving it.
+It contains `chainId`, `genesisValidatorsRoot` and `committee` with `beaconRoot`
+and `fork`. Checkpoint recovery also requires `checkpoint` with `beaconRoot`,
+`slot` and `executionBlockHash`. These pins must not be copied unchecked from
+one of the provider responses. Choose independently controlled providers;
+distinct hostnames alone do not establish independent ownership.
+
+Before reading owner keys, the command binds the exact proposal, checks both
+providers' network/genesis and finalized headers, verifies the committee's SSZ
+branch against the pinned root, and recomputes its Poseidon commitment. The
+current signing period and the 600-slot recovery window are checked against
+the clock. After connecting, `getConfig().l1ChainId` must match the verified
+network before the owner call. A failed check sends nothing. The original
+verified values are used for signing; the checkpoint file is not read again.
+`re-anchor-committee` uses the contract's existing owner recovery operation;
+its on-chain trust-window restrictions still apply.
+
+`make test-all` runs this crate with `live-submit`, including `bridge-owner`.
+The Rust CI pipeline also runs `cargo test --locked --features live-submit --bin bridge-owner`
+from this crate, so the pre-key-read regression is not hidden behind the default features.
+The independent SSZ/provider tests run in the hygiene pipeline.
+
 - Before `bridge-owner flip-owner`, read the [restrictions](../../scripts/ursus/flip_deposit_to_light_client.md).
   Pass `--an-usdc-bridge` (`AN_USDC_BRIDGE`) and, for a different bridge owner,
   `--an-bridge-keys-path` (`AN_BRIDGE_KEYS_PATH`). Otherwise both calls use `AN_KEYS_PATH`.

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Check that every committed verifier source compiles to its committed bytecode.
+# Check the ceremony operands and the source/bytecode match for all verifiers.
 #
 # The bridge deploys `<name>.bin`; `aggregate-proof` self-checks every proof
 # against `<name>.sol`. Nothing on the withdrawal or relayer path compiles one
@@ -22,6 +22,8 @@ REQUIRED_SOLC_VERSION="0.8.19"
 EIP170_MAX_BYTES=24576
 SOLC=${SOLC:-solc}
 DIR=${1:-contracts/ethereum/verifiers}
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+python3 "$script_dir/check_verifier_ceremony.py" "$DIR"
 
 version=$("$SOLC" --version 2>/dev/null | sed -n 's/.*Version: \([0-9][0-9.]*\).*/\1/p') || version=""
 if [ "$version" != "$REQUIRED_SOLC_VERSION" ]; then

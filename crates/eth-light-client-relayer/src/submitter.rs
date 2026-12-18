@@ -1369,6 +1369,7 @@ impl<C: IAckiNacki> AnInterfaceSubmitter<C> {
 #[cfg(feature = "live-submit")]
 pub enum OwnerFunction {
     ReAnchorCheckpoint,
+    ReAnchorCommittee,
     SetGloasForkSlot,
     SetCommitteeCommitment,
     DisableOwnerAnchorsOn,
@@ -1386,6 +1387,7 @@ impl AnSubmitConfig {
     ) -> Result<SubmitOutcome, RelayerError> {
         let function = match operation {
             OwnerFunction::ReAnchorCheckpoint => "reAnchorCheckpoint",
+            OwnerFunction::ReAnchorCommittee => "reAnchorCommittee",
             OwnerFunction::SetGloasForkSlot => "setGloasForkSlot",
             OwnerFunction::SetCommitteeCommitment => "setCommitteeCommitment",
             OwnerFunction::DisableOwnerAnchorsOn => "disableOwnerAnchorsOn",

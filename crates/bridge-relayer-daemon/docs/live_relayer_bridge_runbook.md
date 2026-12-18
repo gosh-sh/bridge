@@ -49,16 +49,16 @@ folds them up the 16-leaf tree and requires the result to equal the attested
 A rotation takes ~4–5 min to prove ([Proof times](#proof-times)). Shellnet rotates about 5 times
 an hour, at most 7.
 
-**Current and previous set.** The contract stores the current set
-(`storedBkSetCommitment`) and the previous one (`storedPrevBkSetCommitment`): a
-`verifyBlock` for a block at or below `N = storedLastBkSetUpdateSeqNo` must be
-signed by the previous set. Rotations that land before the boundary of the next
-unverified bundle are applied back-to-back. One rotation past that boundary is
-applied too; the daemon picks up the next one only after the bundle is
-verified, so it never runs into the contract's `PrevSlotStillOwedForBundle`
-check. The prover keeps
-proving bundles with the outgoing set until the next bundle it proves lies
-past `N`.
+**Every set the bundles need.** The contract stores the current set
+(`storedBkSetCommitment`) and every set a rotation replaced, each with its
+rotation block. A `verifyBlock` for a block at or below
+`N = storedLastBkSetUpdateSeqNo` must be signed by the set that signed that
+block; `expectedBkSetCommitment(blockSeqNo)` names it. The contract therefore
+takes rotations any number of bundles ahead of the verified ones, from any
+sender. The prover holds one set: it keeps proving bundles with the outgoing
+set until the next bundle it proves lies past the rotation, and only then takes
+the rotation and proves the next one. `verifyBlock` takes only bundle
+boundaries: at `bundleStride` 16384 a block needs at least two layers.
 
 **One prover.** Each tick handles rotations first, then bundles, one at a
 time; a rotation never runs in parallel with a bundle.
@@ -344,8 +344,8 @@ nohup ./target/release/relayer daemon-live --work-dir ./work --log-dir ./logs \
 Within ~10 s the log shows (abridged):
 
 ```
-INFO relayer: startup: read on-chain state for routing chain_last_seen=<S> chain_bk_upd=<C> local_last_seen=0 local_bk_upd=0 local_initialized=false anchor_level=2 bundle_stride=16384
 INFO relayer: startup: bridge bundleStride matches chain_stride=16384
+INFO relayer: startup: read on-chain state for routing chain_last_seen=<S> chain_bk_upd=<C> local_last_seen=0 local_bk_upd=0 local_initialized=false anchor_level=2 bundle_stride=16384
 INFO bridge_relayer_daemon::bk_startup: startup: Cold — seeding with the contract's BK fields seed_policy=Explicit(<S>) commitment=<K> last_bk_set_update_seq_no=<C>
 WARN bridge_relayer_daemon::bk_startup: building the prover BK set from GraphQL reason=there is no readable prover BK set file height=…
 INFO bridge_relayer_daemon::bk_startup: built the prover BK set from GraphQL commitment=<K> height=… cursor=<C>
@@ -377,10 +377,13 @@ INFO bridge_prover_lib::live_driver: live_driver: bootstrap seed applied — seq
 - A daemon at another anchor level than the bridge's stops with
   `bridge … has bundleStride=…, but this daemon runs at L… with stride …`;
   check `BRIDGE_ANCHOR_LEVEL`.
-- A bridge deployed before `bundleStride()` existed stops it with
-  `bridge …: the bridge cannot report bundleStride() (…)`: such a bridge
-  still applies the old rotation rule, which the daemon does not follow.
-  Redeploy ([§5.5](#55-when-to-redeploy)); if the RPC failed, start again.
+- A bridge deployed before `expectedBkSetCommitment(uint64)` existed stops it
+  with `bridge … does not answer expectedBkSetCommitment (…): it was deployed
+  before the contract kept every BK set`: such a bridge keeps one outgoing set
+  and applies a rotation rule this daemon does not follow. `daemon`,
+  `daemon-bridge`, `smoke-fixture`, `submit-verify-block`, `verify-fixture` and
+  `verify-prover-proof` refuse it the same way. Redeploy
+  ([§5.5](#55-when-to-redeploy)); if the RPC failed, start again.
 
 **Timing.** The seed is trusted, not proven. Rotations after S are proven and
 applied as they appear. The first `verifyBlock` comes once the chain passes
@@ -543,10 +546,10 @@ cause before resetting counters:
 | `0x87bf1c06` | `AttestationProofRejected()` | both | An attestation public input does not match. On `applyBkSetUpdate` the inputs are `(blockId, oldCommitmentL2, blockSeqNo, attestationLastSeen)`; the proof must be against the outgoing set. |
 | `0xe57f07c1` | `PrevAnchorMismatch(supplied, stored)` | verifyBlock | The bundle's Circuit 2 instance 13 does not match `expectedPrevAnchor(numLayers)`. Either local prover state diverged from the contract ([rebuild per §5.4](#54-new-machine-contract-already-advanced): move the state aside and startup picks `Resurrect`) or the contract moved between the pre-check and the send. Populated windows keep their last hash, so `t` does not fall when later key blocks skip higher layers. |
 | `0xc3438e78` | `BkSetCommitmentMismatch(supplied, stored)` | verifyBlock | The bundle was proven with the wrong set: a missed rotation, a premature switch to the incoming set, or a rotation applied by someone else. |
+| `0x400c4a58` | `NotBundleBoundary(numLayers)` | verifyBlock | The block has fewer layers than a bundle boundary at the bridge's `bundleStride`: at 16384 it needs two. The daemon proves only boundaries, so it means a prover at another anchor level than the bridge's. |
 | `0x33af5682` | `BlockSeqNoNotMonotonic(supplied, stored)` | verifyBlock | The block is at or below `storedLastSeenBlockSeqNo` — usually a state reset against an advanced contract. |
 | `0x703a55ba` | `StaleBkSetCommitment(supplied, stored)` | applyBkSetUpdate | The rotation's old set is not the contract's current set. The daemon pre-checks this and sends nothing (`off-chain old_commitment … != on-chain …`); on-chain it means someone else applied a rotation. |
 | `0xc942350c` | `BkUpdateSeqNoNotMonotonic(supplied, stored)` | applyBkSetUpdate | The rotation is already applied. |
-| `0x4613e279` | `PrevSlotStillOwedForBundle(lastBkSetUpdateSeqNo, nextOwedBoundary)` | applyBkSetUpdate | A rotation while the previous one is at or past the next owed bundle boundary. The daemon holds these back itself, so on-chain it means another sender. |
 | `0x5e38623e` | `AttestationLastSeenNotBeforeSeqNo(lastSeen, blockSeqNo)` | applyBkSetUpdate | The rotation was proven only after a bundle at or past its seq_no had been verified. |
 | `0x24f0a1fa` | `BkUpdateMerkleMismatch(computedRoot, blockId)` | applyBkSetUpdate | The leaves or siblings do not belong to the attested block, or a byte-order regression. |
 | `0x56048090` | `BkUpdateDisabled()` | applyBkSetUpdate | The bridge was deployed without the attestation verifiers — redeploy. |
@@ -578,12 +581,26 @@ prepared. Startup stops instead (`Stop`) when local state is ahead of the
 chain, belongs to another contract, or has a different anchor level; archive
 the state dir and investigate.
 
+Another sender may have applied several rotations ahead of the next bundle
+`B`. Startup then builds the set that signs `B`, `expectedBkSetCommitment(B)`,
+not the one the latest rotation replaced, and checks it against leaf [2] of the
+first rotation at or above `B`. The prover takes the rotations one at a time,
+each after the bundles its outgoing set signs. A restart on those files takes
+the contract's BK fields again (`the contract applied BK set updates the local
+mirror has not`) and keeps the set file. While GraphQL does not show a rotation
+the contract already has, startup retries with backoff (`looking up the
+contract's BK fields failed, will retry … GraphQL shows none in B..=N yet`)
+instead of stopping.
+
 ### 5.5 When to redeploy
 
 - The bridge fell behind GraphQL retention: the log keeps repeating
   `required object /blockchain/blockByHeight is null` for blocks the next
   bundle needs, and the contract can no longer advance.
 - Startup refuses to resume and the state cannot be reconciled.
+- The bridge does not answer `expectedBkSetCommitment(uint64)`: it was deployed
+  before the contract kept every BK set, and this relayer refuses it
+  ([§3.5](#35-start-the-daemon)). Withdrawals from it keep working.
 - The daemon stopped with `Acki Nacki chain head … is below the bridge's last
   verified block`: the chain head stayed below the bridge for 5 minutes, over
   at least 5 polls in a row. Shellnet was restarted from a new zerostate (or

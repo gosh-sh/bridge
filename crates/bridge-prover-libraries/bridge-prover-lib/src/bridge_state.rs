@@ -183,6 +183,10 @@ pub struct EthBridgeContractState {
     /// on-chain rotation. Startup uses it to recognise the hold window
     /// (local still on the outgoing set, chain already on the new one).
     pub prev_bk_set_commitment: [u8; 32],
+    /// LE mirror of `expectedBkSetCommitment(B)` for the next bundle boundary
+    /// `B` above `last_seen_block_seq_no`: the set that signs the next
+    /// bundle. `None` when the state was read without the bundle stride.
+    pub next_bundle_bk_set_commitment: Option<[u8; 32]>,
     /// LE mirror of the contract's `immutable storedPrevMaxLevelLayerHash`
     /// (constructor-set from `genesisPrevMaxLevelLayerHash`, never mutated).
     /// Used by `startup_decide` as a bridge-identity check. Not read by
@@ -508,6 +512,7 @@ mod tests {
             bk_set_commitment: [0u8; 32],
             last_bk_set_update_seq_no: 0,
             prev_bk_set_commitment: [0u8; 32],
+            next_bundle_bk_set_commitment: None,
             genesis_prev_max_level_layer_hash: [0u8; 32],
             layer_windows: std::array::from_fn(|_| empty_win.clone()),
         }
@@ -761,6 +766,7 @@ mod tests {
             bk_set_commitment: s.stored_bk_set_commitment,
             last_bk_set_update_seq_no: s.stored_last_bk_set_update_seq_no,
             prev_bk_set_commitment: [0u8; 32],
+            next_bundle_bk_set_commitment: None,
             genesis_prev_max_level_layer_hash: [0u8; 32],
             layer_windows,
         }
@@ -831,6 +837,7 @@ mod tests {
             bk_set_commitment: [0u8; 32],
             last_bk_set_update_seq_no: 0,
             prev_bk_set_commitment: [0u8; 32],
+            next_bundle_bk_set_commitment: None,
             genesis_prev_max_level_layer_hash: [0u8; 32],
             layer_windows: arr,
         };
@@ -858,6 +865,7 @@ mod tests {
             bk_set_commitment: [0u8; 32],
             last_bk_set_update_seq_no: 0,
             prev_bk_set_commitment: [0u8; 32],
+            next_bundle_bk_set_commitment: None,
             genesis_prev_max_level_layer_hash: [0u8; 32],
             layer_windows: arr,
         };
@@ -891,6 +899,7 @@ mod tests {
             bk_set_commitment: [0u8; 32],
             last_bk_set_update_seq_no: 0,
             prev_bk_set_commitment: [0u8; 32],
+            next_bundle_bk_set_commitment: None,
             genesis_prev_max_level_layer_hash: [0u8; 32],
             layer_windows: arr,
         };

@@ -64,6 +64,20 @@ pub const BUNDLE_STRIDE_L1: u64 =
 pub const BUNDLE_STRIDE_L2: u64 =
     (crate::poseidon_dense::HISTORY_PROOF_WINDOW_SIZE as u64).pow(2);
 
+/// The first bundle boundary strictly above `last_seen`: the next multiple of
+/// `stride`. A zero `stride` counts as 1.
+pub fn next_bundle_boundary(last_seen: u64, stride: u64) -> u64 {
+    let stride = stride.max(1);
+    (last_seen / stride).saturating_add(1).saturating_mul(stride)
+}
+
+/// Whether the rotation at `last_bk` holds the next bundle: the first bundle
+/// boundary above `last_seen` is at or below it, so that bundle is signed by a
+/// set a rotation has already replaced.
+pub fn in_hold_window(last_seen: u64, last_bk: u64, stride: u64) -> bool {
+    next_bundle_boundary(last_seen, stride) <= last_bk
+}
+
 /// Anchor level selector for the prover pipeline. L1 is the current default;
 /// L2 is the opt-in supercritical mode (see [`BUNDLE_STRIDE_L2`]).
 ///
@@ -189,6 +203,24 @@ mod anchor_mode_tests {
         assert_eq!(AnchorMode::L2.stride(), 16_384);
         assert_eq!(AnchorMode::L1.stride(), BUNDLE_STRIDE_L1);
         assert_eq!(AnchorMode::L2.stride(), BUNDLE_STRIDE_L2);
+    }
+
+    #[test]
+    fn next_bundle_boundary_is_strictly_above() {
+        assert_eq!(next_bundle_boundary(0, 16_384), 16_384);
+        assert_eq!(next_bundle_boundary(16_383, 16_384), 16_384);
+        assert_eq!(next_bundle_boundary(16_384, 16_384), 32_768);
+        assert_eq!(next_bundle_boundary(5, 0), 6);
+        assert_eq!(next_bundle_boundary(u64::MAX, 1), u64::MAX);
+    }
+
+    #[test]
+    fn hold_window_starts_at_a_rotation_on_the_next_boundary() {
+        assert!(!in_hold_window(0, 0, 16_384), "no rotation yet");
+        assert!(!in_hold_window(16_384, 32_767, 16_384));
+        assert!(in_hold_window(16_384, 32_768, 16_384));
+        assert!(in_hold_window(16_384, 50_000, 16_384));
+        assert!(!in_hold_window(32_768, 32_768, 16_384));
     }
 
     #[test]

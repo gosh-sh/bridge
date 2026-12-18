@@ -71,6 +71,15 @@ note here calling out the drift.
 > §10 `fundToken` / `migrateToken` rows cite `src/AckiNackiBridge.sol` as of this change. Other
 > citations were not re-anchored.
 
+> **Drift note, 2026-12-18 (every retired BK set, `verifyBlock` only at bundle boundaries).**
+> `storedPrevBkSetCommitment` became a view over `_retiredBkSets` (slot 16), `applyBkSetUpdate`
+> lost its bundle-boundary rule and `PrevSlotStillOwedForBundle`, `verifyBlock` gained
+> `NotBundleBoundary`, and `expectedBkSetCommitment(uint64)` was added. §4.1 (regenerated with
+> `forge inspect`), §4.2's `bundleStride` row, §5's `bundleStride` paragraph, §7.1's checks 2a and
+> 5, §7.3, §7.4, §11.2, §11.3, §12.2's `BUNDLE_STRIDE` row, §13's ordering row and §15's
+> invariant 13 cite `src/AckiNackiBridge.sol` as of this change. Other citations were not
+> re-anchored.
+
 **Method:** written by reading the contract sources only. No pre-existing prose was used as input;
 where the older documentation and the code disagree, the divergences are itemised in §16.
 
@@ -215,7 +224,7 @@ relying on them for a storage-level migration.
 | 14 | 0 | `storedBkSetCommitment` | `uint256` | 255 | constructor, `applyBkSetUpdate` |
 | 15 | 0 | `storedLastBkSetUpdateSeqNo` | `uint64` | 262 | `applyBkSetUpdate` |
 | 15 | 8 | `storedLastSeenBlockSeqNo` | `uint64` | 266 | constructor, `verifyBlock` |
-| 16 | 0 | `storedPrevBkSetCommitment` | `uint256` | 273 | `applyBkSetUpdate` |
+| 16 | 0 | `_retiredBkSets` | `RetiredBkSet[]` (`commitment`, `lastSeqNo`) | 268 | `applyBkSetUpdate` (push only) |
 | 17 | — | `_nullifiers` | `mapping(bytes32 ⇒ bool)` | 369 | `withdrawByProof` |
 | 18 | — | `_layerWindows` | `mapping(uint8 ⇒ HistoryWindow)` | 388 | `_appendLayer` |
 | 19–20 | — | `_nackl` | `NacklMint.State` (`token` + `handedOver` in 19, `minted` in 20) | 378 | `listNackl`, `withdrawByProof` (NACKL, `minted`), `migrateToken(1, …)` (`handedOver`) |
@@ -242,7 +251,7 @@ read anywhere in `src/`. It is retained for a future burn-proof flow (`:106-110`
 | `usdc` | `IERC20` | 117 | Deposit/payout token. Must be non-zero. |
 | `aavePool`, `aUSDC` | `IAavePool`, `IERC20` | 120, 123 | Both zero ⇒ AAVE disabled; exactly one zero ⇒ constructor reverts. |
 | `primaryVerifier`, `fallbackVerifier`, `layerHashesVerifier` | interfaces | 159, 165, 171 | Any zero ⇒ `verifyBlock` disabled. |
-| `bundleStride` | `uint64` | 234 | Prover bundle width in block seq-nos (L1 = 1024, L2 = 16384); divisor in the `applyBkSetUpdate` boundary invariant. Mandatory when the verifier triple is wired; may be zero when `verifyBlock` is disabled. L1↔L2 switch requires a redeploy. |
+| `bundleStride` | `uint64` | 300 | Prover bundle width (L1 = 1024, L2 = 16384). Sets the lowest order of block `verifyBlock` accepts (§7.1, check 2a); the relayer reads it too. Mandatory when the verifier triple is wired; may be zero when `verifyBlock` is disabled. L1↔L2 switch requires a redeploy. |
 | `storedPrevMaxLevelLayerHash` | `uint256` | 204 | **Genesis seed only** since storage v2.0 (2026-08-04). Read exclusively by `_expectedPrevAnchor` when no layer window is populated (`:1118`). |
 | `bridgeWithdrawalVerifier` | `IBridgeWithdrawalVerifier` | 218 | Zero ⇒ `withdrawByProof` disabled. |
 | `bridgeWithdrawalDappFr`, `bridgeWithdrawalAccFr` | `uint256` | 226, 229 | AN-side bridge identity the C4 proof must bind to. |
@@ -286,11 +295,15 @@ constructor(
 
 `VerifyBlockConfig` (`:495-516`): `primaryVerifier`, `fallbackVerifier`, `layerHashesVerifier`,
 `genesisBkSetCommitment`, `genesisPrevMaxLevelLayerHash`, `genesisLastSeenBlockSeqNo`,
-`bundleStride`. `bundleStride` is the prover's bundle width in block seq-nos (W·P = 1024 for L1,
-W² = 16384 for L2) and is immutable after construction; `applyBkSetUpdate` divides by it to detect
-whether a second rotation would cross an unverified bundle boundary. When the verifier triple is
-wired, `bundleStride != 0` is required (else `InvalidBundleStride`, `:714`); when the triple is
-unwired (`verifyBlock` disabled) the field is unused and may be zero.
+`bundleStride`. `bundleStride` is the prover's bundle width (W·P = 1024 for L1, W² = 16384 for
+L2) and is immutable after construction; `verifyBlock` refuses a block with fewer layers than a
+bundle boundary at this stride carries (§7.1, check 2a). When the verifier triple is wired,
+`bundleStride != 0` is required (else `InvalidBundleStride`, `:676`); when the triple is unwired
+(`verifyBlock` disabled) the field is unused and may be zero.
+
+The constructor accepts a zero genesis seed (`genesisLastSeenBlockSeqNo = 0`), which the local
+e2e and `--seed-seqno 0` use. Deploy mainnet with a non-zero seed: from a zero seed anyone may
+submit a later bundle boundary as the first block, skipping the first one.
 
 `BridgeWithdrawConfig` (`:801-837`): `bridgeWithdrawalVerifier`, `dappFr`, `accFr`, `altDstChainId`,
 `altDstHostChainId`, `usdcTokenId`, `predecessor`, `usdcTvlCap`, `usdcDailyLimit`. `predecessor` is
@@ -432,14 +445,22 @@ Permissionless. Order of operations is deliberately cheap-checks-first, then cry
 | # | Check | Line | Revert |
 |---:|---|---:|---|
 | 1 | all three verifier slots non-zero | 750 | `VerifyBlockDisabled` |
-| 2 | `1 ≤ numLayers ≤ 10` | 759 | `InvalidNumLayers` |
+| 2 | `1 ≤ numLayers ≤ 10` | 1263 | `InvalidNumLayers` |
+| 2a | `128 ** (numLayers + 1) > bundleStride` | 1269 | `NotBundleBoundary(numLayers)` (`0x400c4a58`) |
 | 3 | `layerHashes[i] == 0` for `i ≥ numLayers` | 762 | `LayerHashTailNonZero(i)` |
 | 4 | `layerHashes[i] != 0` for `i < numLayers` | 767 | `LayerHashActiveZero(i)` (QC-A2-3: a zero active slot would let `_appendLayerHashes` skip a layer and desync the windows) |
-| 5 | `bkSetCommitment == storedBkSetCommitment` | 777 | `BkSetCommitmentMismatch` |
+| 5 | `bkSetCommitment == _expectedBkSetFor(blockSeqNo)` (§7.3) | 1288 | `BkSetCommitmentMismatch` |
 | 6 | `blockSeqNo > storedLastSeenBlockSeqNo` | 785 | `BlockSeqNoNotMonotonic` |
 | 7 | `prevMaxLevelLayerHash == _expectedPrevAnchor(numLayers)` | 797-802 | `PrevAnchorMismatch` |
 | 8 | attestation proof accepted (1A or 1B per `finType`) | 812-832 | `AttestationProofRejected` |
 | 9 | layer-hash proof accepted | 834-844 | `LayerHashesProofRejected` |
+
+Check 2a admits only bundle boundaries, the first block after deployment included. A block carries
+layer L only at a height divisible by `HISTORY_PROOF_WINDOW ** L` (128^L), and Circuit 2 takes
+`numLayers` from the block id, so the layer count is the block's order. `blockSeqNo` cannot stand
+in for it: it is the seq_no from the attestation, which may run ahead of the height the node picks
+key blocks by. With `bundleStride = 16384` a block needs at least two layers; with 1024 the rule
+refuses nothing.
 
 The attestation call passes the **pre-update** `storedLastSeenBlockSeqNo` as the circuit's
 `lastSeenBlockSeqNo` public input (`:820`, `:828`) — that is what binds the submitted block to the
@@ -590,7 +611,7 @@ Permissionless. Gate: `primaryVerifier` and `fallbackVerifier` both non-zero (`:
 1. `oldCommitmentL2 == storedBkSetCommitment` else `StaleBkSetCommitment` (`:913`).
 2. `blockSeqNo > storedLastBkSetUpdateSeqNo` else `BkUpdateSeqNoNotMonotonic` (`:916`) — an
    **independent** cursor from `storedLastSeenBlockSeqNo`.
-3. Attestation proof verified with `(blockId, oldCommitmentL2, blockSeqNo, storedLastSeenBlockSeqNo)`
+3. Attestation proof verified with `(blockId, oldCommitmentL2, blockSeqNo, attestationLastSeen)`
    (`:947-965`).
 4. Open the depth-4 / 16-leaf block-id tree at leaves 2 and 3 (`:980-985`):
 
@@ -608,21 +629,21 @@ Permissionless. Gate: `primaryVerifier` and `fallbackVerifier` both non-zero (`:
    `Fr` image that the attestation adapter compares against — without it roughly four rotations in
    five would be unsatisfiable by any argument.
 
-5. Effects: `storedBkSetCommitment = newCommitmentL3`, `storedLastBkSetUpdateSeqNo = blockSeqNo`,
-   `emit BkSetUpdated(old, new, blockSeqNo)` (`:1000-1003`).
+5. Effects: `_retiredBkSets.push(RetiredBkSet(oldCommitmentL2, blockSeqNo))` (`:1512`),
+   `storedBkSetCommitment = newCommitmentL3`, `storedLastBkSetUpdateSeqNo = blockSeqNo`,
+   `emit BkSetUpdated(old, new, blockSeqNo)`.
 
-Before step 5, the contract enforces the **bundle-boundary invariant**: if
-`storedLastBkSetUpdateSeqNo != 0`, compute
-`nextOwedBoundary = ((storedLastSeenBlockSeqNo / bundleStride) + 1) * bundleStride`
-and revert `PrevSlotStillOwedForBundle(storedLastBkSetUpdateSeqNo, nextOwedBoundary)` when
-`nextOwedBoundary <= storedLastBkSetUpdateSeqNo`. The guard only trips when the previous
-rotation's seq-no sits at or past the next bundle target the chain still owes; the incoming
-rotation's own seq-no plays no part. Rotations therefore apply back-to-back until one lands at
-or past that target, and the next one reverts until `verifyBlock` has advanced
-`storedLastSeenBlockSeqNo` to the last boundary at or below that previous seq-no. With
-`bundleStride = 16384` and the cursor at 0: N1 = 10 then N2 = 16389 both apply, although N2
-crosses a boundary; N1 = 16394 then N2 = 16397 lie in one window, yet N2 reverts until
-`verifyBlock(16384)`.
+**Set selection.** The contract keeps every set a rotation replaced, with the rotation block: the
+last block that set signed. `verifyBlock` picks the set by `blockSeqNo` (`_expectedBkSetFor`,
+`:1622`): above `storedLastBkSetUpdateSeqNo` the current set, otherwise the first retired set whose
+rotation block is at or above `blockSeqNo`, found by binary search. A set signs its own rotation
+block. Rotations therefore apply any number of bundles ahead of the layer cursor, and each block
+still needs the set that signed it. `expectedBkSetCommitment(blockSeqNo)` exposes the pick (§7.4).
+With rotations at 100, 200 and 300 ahead of the cursor, block 150 needs the set 100 installed and
+is refused with any other, the current one included.
+
+The list grows by one entry per rotation (about 200 000 a year at 22.5 rotations an hour); the
+search reads about 18 entries at that size.
 
 `storedLastSeenBlockSeqNo` is **not** advanced by a rotation.
 
@@ -630,15 +651,12 @@ crosses a boundary; N1 = 16394 then N2 = 16397 lie in one window, yet N2 reverts
 proof was baked against (`block_seq_no > last_seen`). That is the layer
 cursor at prove time, typically the previous key block — not
 `storedLastSeenBlockSeqNo` after `verifyBlock(N)`, which equals N and
-makes the circuit unsatisfiable. `storedLastBkSetUpdateSeqNo` selects
-the set and gates the next rotation. A rotation can be applied before
-the layer cursor reaches N; `verifyBlock` accepts the outgoing set for
-`seqNo <= N`. AN must announce a rotation at bundle target N
+makes the circuit unsatisfiable. A rotation can be applied before
+the layer cursor reaches N, and so can any number after it; `verifyBlock`
+then takes, for each block at or below N, the set that signed it.
+AN must announce a rotation at bundle target N
 *before* that bundle is proven: a proof that already baked
-`last_seen = N` cannot satisfy `attestationLastSeen < N`. A burst of
-rotations applies in order until one lands at or past the next owed
-bundle target; the rest wait for `verifyBlock` to reach the last
-boundary at or below it — usually just that one bundle.
+`last_seen = N` cannot satisfy `attestationLastSeen < N`.
 
 ### 7.3a NACKL: minted payouts, the daily limit and the handover
 
@@ -675,7 +693,9 @@ limit is not NACKL-specific any more: it is the per-token withdrawal window of �
 
 | View | Line | Returns |
 |---|---:|---|
-| `expectedPrevAnchor(uint8 numLayers)` | 1283 | The anchor the next `verifyBlock` will require. |
+| `expectedPrevAnchor(uint8 numLayers)` | 1662 | The anchor the next `verifyBlock` will require. |
+| `expectedBkSetCommitment(uint64 blockSeqNo)` | 1673 | The BK-set commitment `verifyBlock` requires for `blockSeqNo` (§7.3). The relayer reads it for the next bundle boundary and refuses a bridge without it. |
+| `storedPrevBkSetCommitment()` | 1667 | The set the latest rotation replaced; zero before the first. A view over `_retiredBkSets`, no longer a storage slot. |
 | `getLatestPerLayer()` | 1156 | `uint256[10]`, entry `[L-1]` = head of window `L` (0 if empty). Replaces the removed `getStoredLayerHashes()`. |
 | `isKnownAnchor(uint256)` | 1173 | Flat membership across all 10 windows. **Not** the `withdrawByProof` predicate — a monitor that pre-checks only this view will accept a proof the contract then rejects if `anchorLayer` names a different window. |
 | `isKnownLayerAnchor(uint8, uint256)` | 1212 | Membership in one window. This is what `withdrawByProof` uses. |
@@ -880,6 +900,9 @@ Also emitted: `SuppliedToAave`, `WithdrawnFromAave`, `YieldHarvested`, `AaveEnab
 | `0xdcb4c795` | `applyBkSetUpdate(uint8,bytes,uint256,uint64,uint64,uint256,uint256,bytes32,bytes32,bytes32)` |
 | `0xc7d38069` | `withdrawByProof(bytes,(uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256))` |
 | `0x6e55e4eb` | `expectedPrevAnchor(uint8)` |
+| `0x7e2bb8c4` | `expectedBkSetCommitment(uint64)` |
+| `0xd0845abb` | `storedPrevBkSetCommitment()` |
+| `0xcb8bf241` | `bundleStride()` |
 | `0x22c341e9` | `getLatestPerLayer()` |
 | `0xe57869a8` | `isKnownAnchor(uint256)` |
 | `0xa7744702` | `isKnownLayerAnchor(uint8,uint256)` |
@@ -925,10 +948,12 @@ Treasury handover: `NotOwnerOrPredecessor`, `NotPaused`, `NotSuccessor`, `Nothin
 
 `verifyBlock`: `VerifyBlockDisabled`, `AttestationProofRejected`, `LayerHashesProofRejected`,
 `BkSetCommitmentMismatch`, `BlockSeqNoNotMonotonic`, `PrevAnchorMismatch`, `InvalidNumLayers`,
-`LayerHashTailNonZero`, `LayerHashActiveZero`, `LayerOutOfRange`, `NonMonotonicLayerHeight`.
+`NotBundleBoundary(uint8 numLayers)` (`0x400c4a58`), `LayerHashTailNonZero`, `LayerHashActiveZero`,
+`LayerOutOfRange`, `NonMonotonicLayerHeight`.
 
 `applyBkSetUpdate`: `BkUpdateDisabled`, `StaleBkSetCommitment`, `BkUpdateSeqNoNotMonotonic`,
-`BkUpdateMerkleMismatch`, `PrevSlotStillOwedForBundle`, `AttestationLastSeenNotBeforeSeqNo`.
+`BkUpdateMerkleMismatch`, `AttestationLastSeenNotBeforeSeqNo`. `PrevSlotStillOwedForBundle`
+(`0x4613e279`) is gone.
 
 `withdrawByProof`: `WithdrawByProofDisabled`, `WithdrawalProofRejected`, `NullifierAlreadyUsed`,
 `DstChainIdMismatch`, `RecipientHalfOutOfRange`, `WithdrawIdentityMismatch`, `UnknownAnchor`,
@@ -976,7 +1001,7 @@ Pause: `BridgePaused` (`deposit`, `verifyBlock`, `applyBkSetUpdate`, `withdrawBy
 | `GENESIS_PREV_MAX_LEVEL_LAYER_HASH` | same | Immutable genesis anchor seed. |
 | `GENESIS_LAST_SEEN_BLOCK_SEQNO` | same | Must equal the `last_seen` baked into the first proof, else the first `verifyBlock` reverts `AttestationProofRejected`. Off-chain it must sit on a key-block boundary: `W·P` with `W = 128` (`bridge-prover-lib/src/poseidon_dense.rs:15`) and `P = 8` (`bridge-prover-lib/src/lib.rs:46`, bumped 4 → 8 in `a69ba36`) ⇒ **1024-aligned** at L1; under L2 anchoring it must be a multiple of `BUNDLE_STRIDE` = 16384. Deploys made against the old `P = 4` (512-aligned) stride need a fresh genesis seed. |
 | `GENESIS_LAST_BK_SET_UPDATE_SEQNO` | same | Initial `storedLastBkSetUpdateSeqNo`: the last `bkSetUpdates.height` at or below the seed, printed by `compute_bridge_anchors`. `vm.envOr` default `0` (a chain without rotations). |
-| `BUNDLE_STRIDE` | same | Export the value printed by `compute_bridge_anchors` for the daemon's anchor level (1024 for L1, 16384 for L2). The deployment reads it with `vm.envUint` and has no default. With the verifier triple wired, zero reverts with `InvalidBundleStride`. The bridge's `bundleStride()` is immutable. `daemon-live` refuses to start with a different stride. |
+| `BUNDLE_STRIDE` | same | Export the value printed by `compute_bridge_anchors` for the daemon's anchor level (1024 for L1, 16384 for L2). The deployment reads it with `vm.envUint` and has no default. With the verifier triple wired, zero reverts with `InvalidBundleStride`. The bridge's `bundleStride()` is immutable and decides the lowest order of block `verifyBlock` accepts: at 16384 a block needs two layers. `daemon-live` refuses to start with a different stride. |
 | `GENESIS_LAST_SEEN_BLOCK_SEQ_NO` | GenesisCursor only | Post-construction cursor override (note the different spelling). |
 | `WITHDRAW_ACC_FR` / `WITHDRAW_DAPP_FR` | RealBridge, Shellnet, Reuse | AN-side C4 identity. `ACC_FR` required, `DAPP_FR` may be 0. |
 | `WITHDRAW_ALT_DST_CHAIN_ID`, `WITHDRAW_ALT_DST_HOST_CHAIN_ID` | same | Shellnet destination aliases (§7.2). |
@@ -1037,6 +1062,7 @@ was written in, so the suite was read, not executed).
 | `AckiNackiBridgeAaveInvariant.t.sol` | TC-14: a handler drives deposits, payouts, direct USDC, interest, a pool that refuses supplies or runs short, and every owner AAVE path; INV-1..3 hold after each call, and ST-1, ST-2, VT-1..3, HL-1, HL-2, HL-4 inside it. |
 | `AckiNackiBridgeAavePayout.t.sol` | `withdrawByProof` against a pool whose book and aToken balance disagree (ETH-28). |
 | `AckiNackiBridgeArbSepoliaAaveFork.t.sol` | Arbitrum Sepolia fork, run by `.woodpecker/solidity.yaml`: the Circle USDC market, the supply in `deposit` and the refill in `withdrawByProof`, a paused, frozen and capped reserve through the market's `PoolConfigurator`, a reserve with its liquidity borrowed out, interest, harvest, withdraw, emergency unwind, both deploy scripts (TC-15..20), and the live `0x3FB0…8638` accepted as `predecessor` (`FOUNDRY_PROFILE=fork`). Skips when `FORK_URL` is unset or the fork is not chain id 421614. |
+| `AckiNackiBridgeApplyBkSetUpdateOrdering.t.sol` (19) | Rotations ahead of the layer cursor, several of them before one boundary and with seq_no ahead of height; each block accepted only with the set that signed it (`expectedBkSetCommitment` on both sides of every rotation block); `NotBundleBoundary` for a one-layer block at stride 16384, the first block included; level-1 stride takes one layer. |
 | `AckiNackiBridgeApplyBkSetUpdate.t.sol` (11) | Depth-4 fold, off-chain vector match, rejection of the legacy depth-3 root and of unreduced roots, replay/monotonicity, two chained rotations. |
 | `AckiNackiBridgeLayerAnchor.t.sol` (5) | `_expectedPrevAnchor` under grow/shrink walks — the AB-Q4 regression — and QC-A2-4: `t` does not fall when later blocks skip higher layers. |
 | `AckiNackiBridgeStorageV2.t.sol` (3) | Genesis seed immutability, per-layer heads, shallow-successor does not zero deep layers. |
@@ -1073,7 +1099,7 @@ with no range check. `MockBridgeWithdrawalVerifier` has loose and strict-PI mode
 
 | Component | Uses |
 |---|---|
-| `crates/bridge-relayer-daemon` | `verifyBlock`, `applyBkSetUpdate`, `withdrawByProof`, reads `storedLastSeenBlockSeqNo`, `storedBkSetCommitment`, `expectedPrevAnchor(numLayers)`, `storedPrevMaxLevelLayerHash`. Its `MockBridgeClient` mirrors the contract's cheap pre-flight checks exactly (`src/bridge.rs:15-23`). |
+| `crates/bridge-relayer-daemon` | `verifyBlock`, `applyBkSetUpdate`, `withdrawByProof`, reads `storedLastSeenBlockSeqNo`, `storedBkSetCommitment`, `expectedPrevAnchor(numLayers)`, `expectedBkSetCommitment(blockSeqNo)`, `bundleStride()`, `storedPrevMaxLevelLayerHash`. Its `MockBridgeClient` mirrors the contract's cheap pre-flight checks exactly (`src/bridge.rs:15-23`). |
 | `crates/bridge-relayer-daemon/src/withdraw_e2e/` | In-process AN→ETH withdrawal driver (`a69ba36`): capture the live `WithdrawalInitiated` ExtOut → export + enrich the witness → Circuit-4 SHPLONK proof → optional `withdrawByProof`. Exposed as `relayer withdraw-e2e` (`src/bin/relayer.rs:442`); the ETH leg is opt-in (`--rpc-url` + `--bridge-address` + `--private-key`, with `--dry-run` doing an `eth_call` only), so `run_once` itself has no EVM dependency. |
 | `crates/deposit-relayer-daemon` | Polls the `Deposit` log in 10-block `eth_getLogs` chunks (`EthLogSource::scan_for_deposit` in `src/source.rs`), builds the receipt proof with `crates/deposit-receipt` and submits the AN-side `finalizeDeposit`. |
 | `crates/deposit-receipt` | Builds the `finalizeDeposit` arguments for one deposit (`src/lib.rs:200`): fetches the receipt, the header and the block's receipts, checks the header hash, the rebuilt `receiptsRoot` and the `Deposit` log shape, and emits the receipt-trie proof. |
@@ -1144,8 +1170,8 @@ Read off the code, without a formal audit claim.
    (`bundleStride = W·P`, `:234`): the relayer submits `verifyBlock` at every W·P boundary, and
    only the W²-aligned blocks among them carry an L2 hash. On an L2 deploy (`bundleStride = W²`;
    the shellnet kit's `docker/relayer/preflight.sh`
-   accepts no other `BRIDGE_ANCHOR_LEVEL`) every submitted block is W²-aligned and carries at
-   least the L1 and L2 hashes, so `_appendLayerHashes` (`:1170-1181`) advances the L1 and L2
+   accepts no other `BRIDGE_ANCHOR_LEVEL`) every block the contract accepts carries at least the
+   L1 and L2 hashes (§7.1, check 2a, from any sender), so `_appendLayerHashes` (`:1170-1181`) advances the L1 and L2
    windows together, one slot per bundle. The L1 window then lasts as long as L2 (≈ 8 days) — it
    slows to the L2 cadence, the reverse of the collapse described next — and `--anchor-layer
    auto`'s L1→L2 step buys no runway; the next layer that does is L3. Operator alerting on this
@@ -1195,6 +1221,12 @@ Read off the code, without a formal audit claim.
     distinct nullifiers. The circuit binds `events_pos` to the Merkle
     direction bits (heap-index reconstruction), so a custom prover cannot
     vary a fake position to double-spend one event.
+13. *`blockSeqNo` is a seq_no, not a height.* The node picks key blocks and bundle boundaries by
+    height; seq_no may run ahead of it. Nothing in the contract divides `blockSeqNo` by
+    `bundleStride`: the boundary rule reads `numLayers` (§7.1, check 2a), and the set is picked by
+    comparing `blockSeqNo` with rotation blocks, both seq_nos (§7.3). A bridge deployed from a zero
+    genesis seed admits a later boundary as its first block (§5); mainnet deploys with a non-zero
+    seed.
 
 ---
 

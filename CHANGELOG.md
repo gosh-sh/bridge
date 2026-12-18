@@ -60,7 +60,7 @@ assigns it when the release is tagged.
   which keeps every voucher address (from 1.17.0 or 1.18.0, take the 1.19.0 step of 0.10.0 first).
   acki-nacki places the new `contracts/an/exchange/EthTrieFast.sol` (`contracts/an/place.json`). Upgrade
   `ackinacki-bridge` and `deposit-relayer` with the bridge.
-- AN `eccBridge` replaces `setOutstandingByChain` with owner-only `fundTreasury(chainId, tokenId, amount)`. Use the updated ABI to credit new, confirmed EVM treasury backing.
+- AN `eccBridge` (code hash `b5228acd…`) replaces `setOutstandingByChain` with owner-only `fundTreasury(chainId, tokenId, amount)`. Use the updated ABI to credit new, confirmed EVM treasury backing.
 - `ackinacki-bridge deposit` adds `refused_txs`, `settled_sends`, `accepted_txs` and `accepted_untraced` to the
   `finalize` block of `<state-dir>/<op-id>.json`; an older CLI drops them, and with them the limit on its sends:
   do not resume an operation in `Finalizing` with one.

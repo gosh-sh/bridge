@@ -783,7 +783,7 @@ in the paired chain's outstanding counter. For positive backing, generation
 also registers the USDC withdrawal lane with its daily limit, reported
 `maxTvl` of zero, and deposits initially closed. Withdrawal capacity is
 available on the first block under the normal withdrawal checks. The module
-continues to accept the node's `ctxv2` schema.
+continues to accept the node's context version 1 schema, including `usdc_wallet`.
 
     python3 contracts/an/zerostate/test_zerostate_init.py
     scripts/check_zerostate_data_encoder.py

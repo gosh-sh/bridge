@@ -1104,6 +1104,8 @@ class BridgeLimits(unittest.TestCase):
             "--abi-header", json.dumps({"expire": int(time.time()) + 240}),
             "-m", "getBridgeData", "-p", json.dumps({
                 "pubkey": "0x" + self.keys["public"], "mintNonce": "0",
+                "usdcWallet": "0:" + "00" * 32, "totalMinted": "0",
+                "mintAccumulatorNonce": "0",
                 "mintedKeys": ["3"], "mintedValues": [str(TRANSFER + 1)],
                 "burnedKeys": [], "burnedValues": [], "usdcChainId": "2",
                 "depositVoucherCode": self.voucher_code,

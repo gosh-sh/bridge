@@ -1511,11 +1511,10 @@ mod tests {
             .get_code_hash()
             .expect("an Active bridge has a code hash")
             .as_hex_string();
-        // sold 0.80.1 build of eccBridge 1.23.0 with the owner and chain checks
-        // in deployLightClient.
+        // sold 0.80.1 build with owner-only treasury backing credits.
         assert_eq!(
             &hash[..8],
-            "63da491c",
+            "b5228acd",
             "full code hash {hash} — put the first eight hex digits in CHANGELOG"
         );
     }

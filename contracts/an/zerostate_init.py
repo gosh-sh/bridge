@@ -3,7 +3,7 @@
 
 acki-nacki's zerostate generator hands this module the image of the premine
 stub, the tools to work on it and the handful of values only it knows (the
-bridge's address and its owner key). Everything the bridge itself requires —
+bridge's address, its owner key and its USDC wallet). Everything the bridge requires —
 the data cell, the code upgrade, the owner-side setup
 calls, and the write into the zerostate — is decided here, so a contract change
 lands in this repository alone.

@@ -97,6 +97,11 @@ assigns it when the release is tagged.
   `wallet_last_refusal`: do not downgrade the relayer while a wallet attempt is open or a deposit waits
   for a wallet.
 
+- Deploy a new `AckiNackiBridge` and move `relayer` to this release with it. `daemon`, `daemon-bridge`, `daemon-live`, `smoke-fixture`, `submit-verify-block` (without `--dry-run`), `verify-fixture` and `verify-prover-proof` refuse a bridge without `expectedBkSetCommitment(uint64)`. Withdrawals from an older bridge keep working.
+- `verifyBlock` reverts `NotBundleBoundary(numLayers)` (`0x400c4a58`) for a block with fewer layers than a bundle boundary at the bridge's `bundleStride`: at 16384 a block needs at least two, the first block included. Deploy mainnet bridges with a non-zero genesis seed.
+- `applyBkSetUpdate` no longer reverts `PrevSlotStillOwedForBundle` (`0x4613e279`); remove handling of that error. `storedPrevBkSetCommitment()` keeps its selector, but storage slot 16 now holds every replaced BK set: regenerate slot-based readers.
+- `--anchor-level` / `BRIDGE_ANCHOR_LEVEL` of `daemon`, `daemon-bridge` and `smoke-fixture` only checks the bridge's `bundleStride()`; a bridge that cannot report it is refused.
+
 ### New / Improvements
 
 - `bridge-owner`, `eth-lc-relayer` and `deposit-relayer` use `tvm-sdk` `v3.1.2.an`. On updated nodes account read errors say whether the account is missing or the node lacks its state, with its thread and height. Update log filters that match the old error messages.
@@ -150,6 +155,8 @@ assigns it when the release is tagged.
   the bridge refused for now; exit 38 (`CreditRefused`) means nothing was paid, exit 34 that this is not
   known yet: continue with `--resume`. `--credit-timeout-s` also bounds the wait for the released voucher.
 - `crates/bridge-prover-libraries` (`ackinacki-bridge`, `relayer` and the prover daemons), `eth-light-client-prover` and `crates/bridge-circuits` build against `gosh-halo2-crypto-lib` tag `v0.1.0` instead of branch `bump-halo2-lib-v0.4.1`. Its code is unchanged: verification keys and proofs stay valid, nothing to do.
+
+- `AckiNackiBridge.expectedBkSetCommitment(uint64 blockSeqNo)` returns the BK-set commitment `verifyBlock` requires for a block. The bridge keeps every replaced set, so rotations can be applied any number of bundles ahead, and `daemon-live` keeps running and starts when another sender has applied several.
 
 ### Fixes
 

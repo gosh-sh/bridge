@@ -32,8 +32,8 @@ verifying against the same endpoint that produced the witness proves nothing.
 Chains without a default node need `--rpc`; `RPC_URL` is not read, since on a
 relayer's host it is the relayer's own node.
 
-`--no-verify` prints the arguments without asking any node. `--verify` is the
-default and stays for scripts that pass it.
+`--no-verify` prints the arguments, marked `UNCHECKED`, without asking any node.
+`--verify` is the default and stays for scripts that pass it.
 
 The arguments printed are for the owner's `setAcceptedBlockHash`, the one anchor
 writer a person calls; `eccBridge` has no attester path. `--call` stays for
@@ -137,10 +137,14 @@ def verify_final(url: str, chain_id: int, block_hash: int) -> list[str]:
 
     number = int(block["number"], 16)
     at_number = rpc(url, "eth_getBlockByNumber", [hex(number), False])
-    if at_number is None or int(at_number["hash"], 16) != block_hash:
-        seen = "none" if at_number is None else at_number["hash"]
+    if at_number is None:
         return [
-            f"block {number} is canonically {seen}, not {hash_hex} — "
+            f"the node has no block at height {number}, though it knows the hash; "
+            "run again, or use another node"
+        ]
+    if int(at_number["hash"], 16) != block_hash:
+        return [
+            f"block {number} is canonically {at_number['hash']}, not {hash_hex} — "
             "this header was reorged out"
         ]
 
@@ -213,6 +217,8 @@ def main() -> int:
                     problems = verify_final(url, chain_id, block_hash)
                 except RpcError as exc:
                     problems.append(str(exc))
+                except (KeyError, TypeError, ValueError) as exc:
+                    problems.append(f"{url}: an answer that cannot be read ({exc!r})")
 
         if problems:
             rejected += 1
@@ -225,7 +231,8 @@ def main() -> int:
             "blockHash": f"0x{block_hash:064x}",
             "accepted": True,
         }
-        print(f"    {args.call} " + json.dumps(call_args))
+        mark = "" if args.verify else "UNCHECKED "
+        print(f"    {mark}{args.call} " + json.dumps(call_args))
 
     if not args.verify:
         print(

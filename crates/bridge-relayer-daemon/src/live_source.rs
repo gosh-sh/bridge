@@ -687,6 +687,7 @@ mod tests {
             last_seen_block_seq_no: 16_384,
             bk_set_commitment: U256::from(0xC1C1_0102_0304u64),
             prev_bk_set_commitment: U256::from(0xC0C0_0506_0708u64),
+            next_bundle_bk_set_commitment: None,
             prev_max_level_layer_hash: U256::ZERO,
             last_bk_set_update_seq_no: 20_000,
         };

@@ -47,7 +47,7 @@ different labels run side by side:
 |---|---|---|---|
 | `local-network-i0` … `local-network-i4` | i0 … i4 | secret `LOCAL_NET_HOST_I0` … `_I4`, inventory group `bridge_e2e_i0` … `_i4` | 28100 + 10·k … + 6 (i3: 28130–28136) |
 | `local-network-i5` | i5, **hardware unstable**: its VPS is reset from the provider's side now and then (seven times from September to December 2026, mostly 14:25–15:55 UTC), which ends a run on it | secret `LOCAL_NET_HOST`, inventory group `bridge_e2e_i5`; dexdo's e2e shares this host | 28150–28156 |
-| `local-network`, **deprecated** | i5 | the one network before they were numbered; a branch without this scheme runs only on it, with its own pipeline: merge main into the branch and use another label | 28150–28156 (28080, 28081, 28600–28604 for a branch without the scheme) |
+| `local-network`, **deprecated** | i5 | the one network before they were numbered; a branch without this scheme runs only on it, with its own pipeline: merge dev into the branch and use another label | 28150–28156 (28080, 28081, 28600–28604 for a branch without the scheme) |
 | a manual run, variable `LOCAL_NETWORK` = `i0` … `i5` (or a label's name; `i5` when unset) | that one | | |
 
 - A pull request carries exactly one of these labels; with two, `pick-network` stops the run.

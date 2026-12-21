@@ -14,4 +14,4 @@ historical-layer-hashes-movement-checker-circuit = { path = "../historical-layer
 bridge-test-data-gen = { path = "../test-data-gen" }
 bridge-poseidon = { path = "../bridge-poseidon" }
 halo2-base = { workspace = true, features = ["test-utils"] }
-gosh-dense-balanced-tree = { git = "https://github.com/gosh-sh/gosh-halo2-crypto-lib", branch = "bump-halo2-lib-v0.4.1" }
+gosh-dense-balanced-tree = { git = "https://github.com/gosh-sh/gosh-halo2-crypto-lib", tag = "v0.1.0" }

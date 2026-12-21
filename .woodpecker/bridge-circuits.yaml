@@ -40,10 +40,10 @@
 # deps:
 #   - `branch = "..."`: halo2-axiom@main,
 #     halo2-lib-zkevm-sha256-and-bls12-381@bump-halo2-lib-v0.4.1,
-#     gosh-halo2-crypto-lib@bump-halo2-lib-v0.4.1,
 #     axiom-eth@gosh-stable-rlcmanager-assignment,
 #     gosh-zk-snark-halo2-utils@bump-halo2-lib-v0.4.1.
-#   - `tag = "..."`: dense-balanced-tree@v1.0.0.
+#   - `tag = "..."`: gosh-halo2-crypto-lib@v0.1.0,
+#     dense-balanced-tree@v1.0.0.
 #   - `rev = "..."`: gosh_blst pinned to a specific commit.
 # Branch-pinned deps resolve to whatever tip cargo sees at fetch time,
 # so `cargo test` here is deliberately non-deterministic across CI runs.

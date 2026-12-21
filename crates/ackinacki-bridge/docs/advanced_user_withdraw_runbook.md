@@ -149,15 +149,24 @@ regardless of L1 vs L2, run once and confirm:
 ```bash
 cast call $BRIDGE_ADDRESS 'bridgeWithdrawalAccFr()(uint256)' --rpc-url $RPC_URL
 # Must print: 12714425484881778321019559138208868313300233610344846247469852361653206391836
+cast call $BRIDGE_ADDRESS 'bridgeWithdrawalDappFr()(uint256)' --rpc-url $RPC_URL
+# Must print: 0
 #   `cast` renders a uint256 in decimal; that value is
 #   1c1c…1c1c as 64 hex, i.e. USDC_BRIDGE_ACCOUNT_ID in the profile.
 #   To compare against the profile line directly:
 #     printf '%064x\n' "$(cast call $BRIDGE_ADDRESS 'bridgeWithdrawalAccFr()(uint256)' --rpc-url $RPC_URL)"
 ```
 
-If this returns anything else, every C4 submit will revert on the
-`WITHDRAW_ACC_FR` equality check. Redeploy with the correct
-`WITHDRAW_ACC_FR` exported before running `DeployShellnetE2EBridge`.
+Before signing a burn, read `eccBridge.getEvmBridge(dstChainId)` on the
+dedicated AN bridge and check that its returned EVM address is the address
+queried above. Verify both immutable identity fields there: the account is
+`1c…1c` and the dApp is `0`. Repeat these checks after any configuration change.
+
+If either field or the registered EVM address differs, **do not burn**. The
+EVM payout rejects a mismatched identity with `WithdrawIdentityMismatch()`;
+redeploying at another address does not recover an already bound burn.
+Correct the deployment and its AN registration, then repeat both checks
+before enabling withdrawals.
 
 ---
 

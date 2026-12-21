@@ -63,7 +63,7 @@ class Node:
                 call = json.loads(self.rfile.read(int(self.headers["content-length"])))
                 key = (call["method"], (call["params"] or [None])[0])
                 node.calls.append(key)
-                answer = node.answers.get(key) or {"result": node.result(*key[:1], call["params"])}
+                answer = node.answers.get(key) or {"result": node.result(key[0], call["params"])}
                 node.after.get(key, lambda: None)()
                 body = json.dumps({"jsonrpc": "2.0", "id": call["id"], **answer}).encode()
                 self.send_response(200)
@@ -152,7 +152,6 @@ class DepositAnchorParams(unittest.TestCase):
         """The chain finalizes a replacement right after the block at that height was read."""
         node = Node()
         number = FINALIZED + 1
-        node.known[hash_at(number)] = number
 
         def replace_and_finalize():
             node.chain[number] = hash_at(number, fork=1)

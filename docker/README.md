@@ -26,7 +26,7 @@ sources came from is the OCI label `org.opencontainers.image.revision` and the f
 carries, and the relayer's preflight checks it on every start.
 
 CI (`.woodpecker/images.yaml`) builds all four on every pull request and pushes them to
-`docker.gosh.sh/<image>` on a push to `main` (`sha-<12>`, `latest`) and on a version tag.
+`docker.gosh.sh/<image>` on a push to `dev` (`sha-<12>`) or `main` (`sha-<12>`, `latest`) and on a version tag.
 Locally:
 
 ```bash

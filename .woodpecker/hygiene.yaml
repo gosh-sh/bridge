@@ -18,7 +18,7 @@
 when:
   - event: pull_request
   - event: push
-    branch: main
+    branch: dev
 
 variables:
   - &gitleaks_image "docker.gosh.sh/gitleaks"

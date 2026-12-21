@@ -31,12 +31,27 @@ struct Args {
     an_sender: Option<String>,
 }
 
+#[derive(clap::Args, Debug)]
+struct BeaconTrustArgs {
+    /// Independently authenticated beacon anchor JSON for this write.
+    #[arg(long)]
+    trusted_beacon_anchor: PathBuf,
+    #[arg(long, env = "BEACON_URL", hide_env_values = true)]
+    beacon_url: String,
+    #[arg(long, env = "INDEPENDENT_BEACON_URL", hide_env_values = true)]
+    independent_beacon_url: String,
+    #[arg(long, env = "LIGHT_CLIENT_STEP_PROVER_BIN")]
+    step_prover_bin: PathBuf,
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Install an independently verified finalized checkpoint and committee.
     ReAnchorCheckpoint {
         #[arg(long)]
         checkpoint: PathBuf,
+        #[command(flatten)]
+        trust: BeaconTrustArgs,
     },
     /// Bootstrap the signing committee from a verified step bundle while owner
     /// rotation is enabled.
@@ -47,6 +62,17 @@ enum Cmd {
         /// period.
         #[arg(long)]
         period: Option<u64>,
+        #[command(flatten)]
+        trust: BeaconTrustArgs,
+    },
+    /// Recover a committee while the contract's owner trust window is active.
+    ReAnchorCommittee {
+        #[arg(long)]
+        bundle_dir: PathBuf,
+        #[arg(long)]
+        period: Option<u64>,
+        #[command(flatten)]
+        trust: BeaconTrustArgs,
     },
     /// Pin the Gloas fork slot before proving updates or rotations.
     SetGloasForkSlot {
@@ -109,6 +135,8 @@ fn connect(
 
 async fn run(args: Args) -> anyhow::Result<()> {
     use anyhow::Context;
+    // Bind the exact proposal before reading keys or connecting a signer.
+    let prepared = prepare_manual_write(&args.cmd).await?;
     let url = args.an_graphql_url.context("missing --an-graphql-url")?;
     let key = args.an_keys_path.context("missing --an-keys-path")?;
     let (client, public_key) = connect(
@@ -129,14 +157,17 @@ async fn run(args: Args) -> anyhow::Result<()> {
     // require access to its host or a copy of its state file.
     let outcome = match args.cmd {
         Cmd::ReAnchorCheckpoint {
-            checkpoint,
+            ..
+        }
+        | Cmd::SetCommittee {
+            ..
+        }
+        | Cmd::ReAnchorCommittee {
+            ..
         } => {
-            owner
-                .call(
-                    OwnerFunction::ReAnchorCheckpoint,
-                    checkpoint_params(&checkpoint)?,
-                )
-                .await?
+            let prepared = prepared.context("manual write was not verified")?;
+            owner.require_l1_chain_id(prepared.chain_id).await?;
+            owner.call(prepared.function, prepared.params).await?
         },
         Cmd::SetGloasForkSlot {
             slot,
@@ -145,24 +176,6 @@ async fn run(args: Args) -> anyhow::Result<()> {
                 .call(
                     OwnerFunction::SetGloasForkSlot,
                     json!({"gloasForkSlot":slot}),
-                )
-                .await?
-        },
-        Cmd::SetCommittee {
-            bundle_dir,
-            period,
-        } => {
-            let bundle = StepProofBundle::from_dir(&bundle_dir)?;
-            let commitment = bundle.parsed.committee_commitment;
-            let period = committee_period(&commitment, bundle.parsed.attested_slot, period)?;
-            info!(period, commitment = %le_word_to_uint256_hex(&commitment), "setCommitteeCommitment");
-            owner
-                .call(
-                    OwnerFunction::SetCommitteeCommitment,
-                    json!({
-                        "committeeCommitment":le_word_to_uint256_hex(&commitment),
-                        "period":period,
-                    }),
                 )
                 .await?
         },
@@ -195,6 +208,106 @@ async fn run(args: Args) -> anyhow::Result<()> {
         },
     }
     Ok(())
+}
+
+struct PreparedOwnerWrite {
+    function: OwnerFunction,
+    params: serde_json::Value,
+    chain_id: u64,
+}
+
+async fn prepare_manual_write(command: &Cmd) -> anyhow::Result<Option<PreparedOwnerWrite>> {
+    let (function, params, trust, proposal) = match command {
+        Cmd::ReAnchorCheckpoint {
+            checkpoint,
+            trust,
+        } => {
+            let params = checkpoint_params(checkpoint)?;
+            let proposal = json!({
+                "period":params["period"], "commitment":params["committeeCommitment"],
+                "checkpoint":&params,
+            });
+            (OwnerFunction::ReAnchorCheckpoint, params, trust, proposal)
+        },
+        Cmd::SetCommittee {
+            bundle_dir,
+            period,
+            trust,
+        }
+        | Cmd::ReAnchorCommittee {
+            bundle_dir,
+            period,
+            trust,
+        } => {
+            let bundle = StepProofBundle::from_dir(bundle_dir)?;
+            let commitment = bundle.parsed.committee_commitment;
+            let period = committee_period(&commitment, bundle.parsed.attested_slot, *period)?;
+            let word = le_word_to_uint256_hex(&commitment);
+            let proposal = json!({ "period":period, "attestedSlot":bundle.parsed.attested_slot, "commitment":word });
+            let function = if matches!(command, Cmd::ReAnchorCommittee { .. }) {
+                OwnerFunction::ReAnchorCommittee
+            } else {
+                OwnerFunction::SetCommitteeCommitment
+            };
+            (
+                function,
+                json!({"committeeCommitment":word,"period":period}),
+                trust,
+                proposal,
+            )
+        },
+        _ => return Ok(None),
+    };
+    let chain_id = verify_beacon_write(trust, proposal).await?;
+    Ok(Some(PreparedOwnerWrite {
+        function,
+        params,
+        chain_id,
+    }))
+}
+
+fn beacon_verifier_command(trust: &BeaconTrustArgs) -> tokio::process::Command {
+    use std::process::Stdio;
+    let mut command = tokio::process::Command::new("python3");
+    command
+        .arg("-I")
+        .arg("-c")
+        .arg(include_str!("verify_beacon_anchor.py"))
+        .arg("--trusted-anchor")
+        .arg(&trust.trusted_beacon_anchor)
+        .arg("--request-stdin")
+        .arg("--step-prover-bin")
+        .arg(&trust.step_prover_bin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true);
+    command
+}
+
+async fn verify_beacon_write(
+    trust: &BeaconTrustArgs,
+    proposal: serde_json::Value,
+) -> anyhow::Result<u64> {
+    use tokio::io::AsyncWriteExt;
+    let mut child = beacon_verifier_command(trust).spawn()?;
+    let mut input = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("no beacon verifier stdin"))?;
+    input
+        .write_all(&serde_json::to_vec(&json!({
+            "proposal": proposal,
+            "beaconUrl": trust.beacon_url,
+            "independentBeaconUrl": trust.independent_beacon_url,
+        }))?)
+        .await?;
+    drop(input);
+    let output = child.wait_with_output().await?;
+    anyhow::ensure!(
+        output.status.success(),
+        "independent beacon anchor verification failed"
+    );
+    Ok(serde_json::from_slice(&output.stdout)?)
 }
 
 fn bridge_keys<'a>(
@@ -278,6 +391,24 @@ struct Owner<C> {
 }
 
 impl<C: IAckiNacki> Owner<C> {
+    async fn require_l1_chain_id(&self, expected: u64) -> anyhow::Result<()> {
+        let config = self
+            .client
+            .run_getter(&self.config.light_client, "getConfig", json!({}))
+            .await?;
+        let chain = config.get("l1ChainId").and_then(|value| {
+            value
+                .as_u64()
+                .map(U256::from)
+                .or_else(|| value.as_str()?.parse::<U256>().ok())
+        });
+        anyhow::ensure!(
+            chain == Some(U256::from(expected)),
+            "light client chain differs from trusted chain {expected}"
+        );
+        Ok(())
+    }
+
     async fn call(
         &self,
         function: OwnerFunction,
@@ -476,6 +607,48 @@ mod tests {
             std::fs::write(&file, serde_json::to_vec(&bad).unwrap()).unwrap();
             assert!(checkpoint_params(&file).is_err(), "{bad_hash}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_failed_beacon_check_stops_before_reading_owner_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkpoint = dir.path().join("checkpoint.json");
+        std::fs::write(
+            &checkpoint,
+            serde_json::to_vec(&json!({
+                "committeeCommitment":"0xcafe", "period":1500, "finalizedSlot":12288000,
+                "finalizedBeaconRoot":"0x1234", "executionBlockHash":"0x5678",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let error = run(Args {
+            cmd: Cmd::ReAnchorCheckpoint {
+                checkpoint,
+                trust: BeaconTrustArgs {
+                    trusted_beacon_anchor: dir.path().join("missing-anchor.json"),
+                    beacon_url: "https://beacon-a.invalid".into(),
+                    independent_beacon_url: "https://beacon-b.invalid".into(),
+                    step_prover_bin: dir.path().join("unused-prover"),
+                },
+            },
+            an_graphql_url: Some("https://unused.invalid/graphql".into()),
+            an_keys_path: Some(dir.path().join("owner-key-must-not-be-read.json")),
+            an_light_client: Some(extended(&lc())),
+            an_sender: Some(extended(&"55".repeat(32))),
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("independent beacon anchor verification failed"),
+            "{error}"
+        );
+        assert!(
+            !error.to_string().contains("owner-key-must-not-be-read"),
+            "{error}"
+        );
     }
 
     fn lc() -> String {
@@ -996,6 +1169,52 @@ mod tests {
         assert!(signing_period(2 * p - 32, None).is_err());
         assert_eq!(signing_period(2 * p - 1, Some(2)).unwrap(), 2);
         assert_eq!(signing_period(2 * p, None).unwrap(), 2);
+    }
+
+    #[test]
+    fn provider_credentials_are_not_in_the_child_process_arguments() {
+        let trust = BeaconTrustArgs {
+            trusted_beacon_anchor: "approved-anchor.json".into(),
+            beacon_url: "https://operator:private-primary@primary.invalid".into(),
+            independent_beacon_url: "https://operator:private-secondary@independent.invalid".into(),
+            step_prover_bin: "./chosen-prover".into(),
+        };
+        let command = beacon_verifier_command(&trust);
+        let args: Vec<_> = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy())
+            .collect();
+        assert!(args.iter().any(|arg| arg == "--request-stdin"));
+        for arg in args {
+            assert!(!arg.contains("private-primary"));
+            assert!(!arg.contains("private-secondary"));
+            assert!(!arg.contains("https://operator:"));
+        }
+    }
+
+    #[test]
+    fn both_provider_urls_accept_protected_environment_inputs() {
+        use clap::CommandFactory;
+        let command = Args::command();
+        for operation in [
+            "set-committee",
+            "re-anchor-committee",
+            "re-anchor-checkpoint",
+        ] {
+            let subcommand = command.find_subcommand(operation).unwrap();
+            for (name, environment) in [
+                ("beacon_url", "BEACON_URL"),
+                ("independent_beacon_url", "INDEPENDENT_BEACON_URL"),
+            ] {
+                let argument = subcommand
+                    .get_arguments()
+                    .find(|arg| arg.get_id() == name)
+                    .unwrap();
+                assert_eq!(argument.get_env(), Some(std::ffi::OsStr::new(environment)));
+                assert!(argument.is_hide_env_values_set());
+            }
+        }
     }
 
     #[test]

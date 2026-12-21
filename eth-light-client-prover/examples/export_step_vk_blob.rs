@@ -72,25 +72,29 @@
 
 use std::{
     fs,
+    io::{self, Read},
     path::{Path, PathBuf},
     time::Instant,
 };
 
 use eth_light_client_prover::{
+    committee::{PUBKEYS_PER_SHARD, SYNC_COMMITTEE_SIZE},
     live_witness::{
         step_witness_from_beacon_with_params, synthetic_step_witness, update_headers, ChainParams,
     },
+    rotate::{commit_sync_committee_2level, new_committee_hasher},
     step::{verify_step, StepWitness, STEP_INSTANCE_LEN},
 };
 use gosh_sha256_chip::Sha256Chip;
 use halo2_base::{
     gates::{
         circuit::{builder::BaseCircuitBuilder, BaseCircuitParams, CircuitBuilderStage},
-        RangeChip,
+        GateChip, RangeChip,
     },
     halo2_proofs::{
         halo2curves::{
             bn256::{Bn256, Fr, G1Affine},
+            ff::PrimeField,
             serde::SerdeObject,
         },
         plonk::{keygen_pk, keygen_vk, verify_proof, ProvingKey, VerifyingKey},
@@ -110,7 +114,8 @@ use halo2_base::{
 
 const FIXTURE: &str = include_str!("../fixtures/mainnet/finality_update.json");
 
-/// Frozen `VkBlob` magic (see `crates/bridge-snark-utils/src/halo2_tvm_bundle.rs`).
+/// Frozen `VkBlob` magic (see
+/// `crates/bridge-snark-utils/src/halo2_tvm_bundle.rs`).
 const VK_BLOB_MAGIC: &[u8; 8] = b"VKBLOB\x00\x00";
 /// Hermez `[s]·G2` raw-bytes head — the ceremony the opcode embeds.
 const HERMEZ_SG2_HEAD: [u8; 4] = [0x92, 0x8f, 0xaf, 0xb3];
@@ -148,7 +153,10 @@ fn build_witness() -> anyhow::Result<StepWitness> {
         "WARN: COMMITTEE_JSON_PATH/BOOTSTRAP_PATH unset — synthetic 512-committee (VK emit only, \
          not chain-valid)"
     );
-    Ok(synthetic_step_witness(update_headers(&finality, params.gloas_fork_slot)?, &params))
+    Ok(synthetic_step_witness(
+        update_headers(&finality, params.gloas_fork_slot)?,
+        &params,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -307,7 +315,42 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+// Compute the same Poseidon commitment used by step and rotate. The
+// witness-only context evaluates the gadget without loading an SRS or
+// generating a proof.
+fn print_committee_commitment() -> anyhow::Result<()> {
+    const PUBKEY_BYTES: usize = SYNC_COMMITTEE_SIZE * 48;
+    const INPUT_BYTES: usize = PUBKEY_BYTES + 48;
+    let mut bytes = Vec::with_capacity(INPUT_BYTES);
+    io::stdin()
+        .lock()
+        .take((INPUT_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() == INPUT_BYTES,
+        "expected 512 pubkeys and one aggregate pubkey"
+    );
+    let mut builder = BaseCircuitBuilder::<Fr>::new(true);
+    let ctx = builder.main(0);
+    let gate = GateChip::<Fr>::default();
+    let hasher = new_committee_hasher(ctx, &gate);
+    let assigned: Vec<_> = bytes
+        .into_iter()
+        .map(|byte| ctx.load_witness(Fr::from(u64::from(byte))))
+        .collect();
+    let (keys, aggregate) = assigned.split_at(PUBKEY_BYTES);
+    let commitment =
+        commit_sync_committee_2level(&hasher, ctx, &gate, keys, aggregate, PUBKEYS_PER_SHARD);
+    let mut word = commitment.value().to_repr();
+    word.as_mut().reverse();
+    println!("0x{}", hex::encode(word));
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--committee-commitment") {
+        return print_committee_commitment();
+    }
     println!("=== M5: export production step VkBlob (Hermez k={K}) ===\n");
 
     let srs_path =

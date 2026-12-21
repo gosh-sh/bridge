@@ -35,6 +35,12 @@ assigns it when the release is tagged.
 - `AckiNackiBridge.expectedBkSetCommitment(uint64 blockSeqNo)` returns the BK-set commitment `verifyBlock` requires for a block. The bridge keeps every replaced set, so rotations can be applied any number of bundles ahead, and `daemon-live` keeps running and starts when another sender has applied several.
 - Service images are also pushed from `dev`, as `sha-<12>`; `latest` still comes from `main`, which now moves only at a release or a hotfix. Pull requests go into `dev`.
 
+### Fixes
+
+- `bridge-owner` requires two beacon providers and an independently trusted anchor before signing initial committee or re-anchor writes.
+- Owner beacon checks preserve explicit relative prover paths and support HTTPS Basic authentication without exposing credentials in child arguments, request URLs or transport errors. Supply credentialed providers through `BEACON_URL` and `INDEPENDENT_BEACON_URL`.
+- The EVM verifier source check rejects incomplete verifier sets, unsupported Yul operand layouts and any coordinates that differ from the Hermez ceremony points.
+
 ## [0.11.0] – 2026-12-21
 
 ### Breaking Changes
@@ -106,6 +112,10 @@ assigns it when the release is tagged.
   `wallet_send_times_unix` and, in each entry of `outstanding_deposits`, `wallet_sends` and
   `wallet_last_refusal`: do not downgrade the relayer while a wallet attempt is open or a deposit waits
   for a wallet.
+
+- `scripts/deposit_anchor_params.py` accepts a block only if it is not above the node's `finalized` block, on every chain; 64 confirmations are no longer enough, so expect to wait 13 to 25 minutes. Drop `--min-confirmations`, and use a node that serves `finalized`.
+- `scripts/deposit_anchor_params.py` checks the block without `--verify` too; the flag is still accepted. Only `--no-verify` prints the arguments of an unchecked block, marked `UNCHECKED`.
+- `scripts/deposit_anchor_params.py` no longer reads `RPC_URL`. Pass `--rpc` for World Chain, Mantle and Blast, with a node the relayer does not control.
 
 ### New / Improvements
 

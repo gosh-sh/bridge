@@ -96,7 +96,10 @@ leaves its USDC in the EVM bridge, which has no refund.
 Three writers
 fill the anchor set: the owner, the light clients and the Arbitrum block
 verifiers. The owner admits or retracts hashes with `setAcceptedBlockHash`
-until the flip. The `Deposit` event carries no chain id, so the `chainId` a
+until the flip. The bridge does not check a hash the owner admits: the block
+must be final on its chain, by the rule in
+[Anchoring a block by hand](../../crates/deposit-relayer-daemon/docs/operator_runbook.md#anchoring-a-block-by-hand).
+The `Deposit` event carries no chain id, so the `chainId` a
 hash is admitted under binds its block to a chain, and the emitter must be
 trusted under that same `chainId`. While an address stays trusted under one
 chain, one deposit cannot be finalized under two chains. Moving its trust to

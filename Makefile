@@ -122,6 +122,7 @@ test-all: ## Run every Rust crate outside crates/bridge-circuits + the Solidity 
 	done; \
 	run . python3 scripts/test_an_interface_sdk.py; \
 	run . python3 scripts/test_shellnet_owner_key.py; \
+	run . python3 scripts/test_deposit_anchor_params.py; \
 	run docker/relayer bash test-sender-checks.sh; \
 	run contracts/ethereum forge test; \
 	if [ -n "$$failed" ]; then echo "$(YELLOW)Failed:$$failed$(NC)"; exit 1; fi; \

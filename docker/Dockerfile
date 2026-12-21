@@ -9,8 +9,8 @@
 #   docker build -f docker/Dockerfile --target bridge-cli             -t bridge-cli .
 #   docker build -f docker/Dockerfile --target tools --output type=local,dest=out .
 #
-# `tools` is every binary the images carry, as plain files: the local-network
-# e2e builds it once and runs the one-shot jobs from it. The builder stages
+# The local-network e2e builds `tools` once for its one-shot jobs. It includes
+# bridge-owner, which is absent from the service images. The builder stages
 # share one cargo home (registry, git checkouts and cargo's own lock file, so
 # the stages that build at the same time do not race on a checkout) and one
 # target directory per workspace through BuildKit cache mounts, so a rebuild
@@ -84,8 +84,8 @@ FROM source AS build-lc-relayer
 RUN --mount=type=cache,id=cargo-home,target=/cargo \
     --mount=type=cache,id=target-lc-relayer,target=/src/crates/eth-light-client-relayer/target \
     cd crates/eth-light-client-relayer \
-    && cargo build --release --locked --features live-submit --bin eth-lc-relayer \
-    && install -D -m 0755 -t /out target/release/eth-lc-relayer
+    && cargo build --release --locked --features live-submit --bin eth-lc-relayer --bin bridge-owner \
+    && install -D -m 0755 -t /out target/release/eth-lc-relayer target/release/bridge-owner
 
 FROM source AS build-lc-prover
 RUN --mount=type=cache,id=cargo-home,target=/cargo \
@@ -162,7 +162,7 @@ COPY contracts/ethereum/verifiers/PrimaryAggregatorVerifier.bin \
      contracts/ethereum/verifiers/BridgeWithdrawalAggregatorVerifier.sol \
      /opt/bridge/verifiers/
 COPY docker/relayer/container-entrypoint.sh docker/relayer/container-paths.sh \
-     docker/relayer/preflight.sh docker/relayer/verify-params.sh /opt/bridge/bin/
+     docker/relayer/preflight.sh docker/relayer/sender-checks.sh docker/relayer/verify-params.sh /opt/bridge/bin/
 RUN chmod 0555 /opt/bridge/bin/* && chmod 0444 /opt/bridge/verifiers/* \
     && cd /opt/bridge \
     && sha256sum bin/* verifiers/* >IMAGE-SHA256SUMS \

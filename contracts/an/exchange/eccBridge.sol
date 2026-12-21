@@ -17,7 +17,7 @@ import "./EthTrieFast.sol";
 ///         TIP-3 conversion and ordinary owner minting belong to the separate
 ///         unchanged Exchange at 0:1a...1a. This contract owns no TIP-3 wallet.
 contract eccBridge is eccBridgeModifiers, BridgeReplayProtection {
-    string constant version = "1.22.0";
+    string constant version = "1.23.0";
 
     uint32 constant WITHDRAWAL_WINDOW_HOURS = 25;
     uint8 constant REGISTRY_FORMAT = 1;
@@ -555,8 +555,11 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection {
         uint256 bootstrapCommittee,
         uint64  bootstrapPeriod
     ) public onlyOwnerPubkey(_ownerPubkey) accept saveMsg {
+        require(pubkey != 0, ERR_ZERO_PUBKEY);
         require(_lightClientCode.depth() != 0, ERR_LIGHT_CLIENT_UNSET);
-        require(l1ChainId != 0, ERR_NOT_LIGHT_CLIENT_CHAIN);
+        // Every registered client must have a beacon clock and be checked by relayers.
+        require(l1ChainId == 1 || l1ChainId == 11155111 || l1ChainId == 560048,
+                ERR_NOT_LIGHT_CLIENT_CHAIN);
         ensureBalance();
         TvmCell stateInit = abi.encodeStateInit({
             contr: EthBeaconLightClient,

@@ -42,6 +42,8 @@ if [ ! -f L2_config/env ]; then
   exit 1
 fi
 set -a && source L2_config/env && set +a
+source scripts/withdraw_shellnet.sh
+check_shellnet_owner_key
 
 # Guard: make sure we're actually running against an L2 deploy.
 if [ "${BRIDGE_ANCHOR_LEVEL:-1}" != "2" ]; then
@@ -57,7 +59,7 @@ fi
 SNARK_DIR_ABS=$(python3 -c "import os,sys; print(os.path.abspath('L2_config/work_dir/shplonk-snark'))")
 
 echo "==> Step 1/3  launch withdraw-e2e (baseline snapshot before burn, L2)"
-nohup ./target/release/relayer withdraw-e2e \
+nohup env -u USDC_BRIDGE_KEY_PATH ./target/release/relayer withdraw-e2e \
   --gql-endpoint "$BRIDGE_GQL_ENDPOINT" \
   --prover-state-path L2_config/state/prover_state.json \
   --window-size 128 \
@@ -95,13 +97,7 @@ fi
 echo "    baseline snapshot OK; withdraw-e2e now polling (up to 2 h capture budget)"
 
 echo "==> Step 3/3  fire burn (python)"
-MODE=shellnet python3 python/test_deploy_and_withdraw_only.py 2>&1 | tee "$BURN_LOG"
-BURN_STATUS=${PIPESTATUS[0]}
-if [ "$BURN_STATUS" -ne 0 ]; then
-  echo "!!! burn script exited $BURN_STATUS; withdraw-e2e still running (PID=$WITHDRAW_PID)"
-  echo "!!! kill it manually if you want to abort: kill $WITHDRAW_PID"
-  exit "$BURN_STATUS"
-fi
+burn_or_stop_withdraw "$WITHDRAW_PID" "$BURN_LOG"
 
 echo "==> All launched.  withdraw-e2e PID=$WITHDRAW_PID"
 echo "    Follow it with:  tail -f $WITHDRAW_LOG"

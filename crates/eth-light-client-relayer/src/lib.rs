@@ -7,11 +7,6 @@
 //! `submitRotate` ([`rotate`]); `--no-rotate` opts out.
 //! Epoch ancestry: [`ancestry`]
 //! (off-chain) + [`header_rlp`] + `submitAncestry` (on-chain writer).
-//! `finalizeDeposit` flip, only with `--flip-owner`. After the first
-//! accepted update it checks the bridge's `getLightClient(l1ChainId)` for
-//! the chain its own client reports against `AN_LIGHT_CLIENT`, then calls
-//! `disableOwnerAnchorsOn(l1ChainId)` + `disableOwnerRotation`. A Gloas
-//! pin of `u64::MAX` is a setting (`setGloasForkSlot`), not a flip gate.
 //! With
 //! `ETH_RPC_URL` each accepted tick then `rePushAnchor`s the checkpoint and
 //! runs `link_headers` locally on the span back to the previous checkpoint.
@@ -43,6 +38,7 @@ pub mod submitter;
 pub mod types;
 pub mod watcher;
 
+pub use acki_nacki_interface::account_watch::StartCheck;
 pub use an_config::AnConfig;
 pub use ancestry::{covers_deposit, ExecLink};
 pub use daemon::{BackoffConfig, RelayerMetrics};

@@ -42,6 +42,7 @@ async fn live_voucher_precheck_finds_a_finalized_deposit() {
             secret: "00".repeat(32),
         },
         bridge_abi: abi.clone(),
+        watch: Default::default(),
     })
     .unwrap();
     let bridge = "1a".repeat(32);

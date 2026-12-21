@@ -349,8 +349,7 @@ pub async fn finalize_one(
                 return Err(RelayerError::other(format!(
                     "{}: an external message carries this deposit, and finalize-one was given no \
                      signer for one. Run it again with --an-keys-path <keys.json> --an-sender \
-                     <dapp_id::account_id>: any key pair signs it, since the bridge takes the \
-                     message from anyone and pays for its check. Nothing was sent",
+                     <dapp_id::account_id> using an unprivileged sender key. Nothing was sent",
                     deposit.name()
                 )));
             };
@@ -562,7 +561,7 @@ impl<'a> Deposit<'a> {
                 ))),
             },
             SubmitOutcome::Rejected {
-                reason,
+                reason, ..
             } => match flow::voucher_outcome(read, &self.id).await {
                 // A refusal carries no payout. When the deposit's voucher
                 // shows its callback failed, the owner needs what that
@@ -831,7 +830,7 @@ fn may_still_run(
 fn bridge_refusal(exit_code: Option<i32>, detail: &str) -> String {
     match exit_code.map(|code| classify_exit(code, "finalizeDeposit refused", detail)) {
         Some(SubmitOutcome::Rejected {
-            reason,
+            reason, ..
         }) => reason,
         Some(SubmitOutcome::Pending {
             reason,

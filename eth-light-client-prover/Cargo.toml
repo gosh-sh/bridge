@@ -28,10 +28,10 @@ halo2-ecc = { git = "https://github.com/gosh-sh/halo2-lib-zkevm-sha256-and-bls12
 # In-circuit committee BLS aggregate verification (MSM + 2/3 threshold + pairing).
 # We reuse this gadget verbatim; M1 only adds the Ethereum-specific glue
 # (bitmask -> signers_data, POP_ DST hash-to-curve, compressed-G2 sig decode).
-gosh-bls-verification = { git = "https://github.com/gosh-sh/gosh-halo2-crypto-lib", branch = "bump-halo2-lib-v0.4.1" }
+gosh-bls-verification = { git = "https://github.com/gosh-sh/gosh-halo2-crypto-lib", tag = "v0.1.0" }
 # Pulled now for M2 (in-circuit SSZ SHA-256 merkleization + hash-to-field);
 # unused in M1 code but keeps the dependency graph stable across milestones.
-gosh-sha256-chip = { git = "https://github.com/gosh-sh/gosh-halo2-crypto-lib", branch = "bump-halo2-lib-v0.4.1" }
+gosh-sha256-chip = { git = "https://github.com/gosh-sh/gosh-halo2-crypto-lib", tag = "v0.1.0" }
 
 # SNARK verifier — gosh fork (164bd42). Only pulled
 # under the `aggregation` feature (the M6 recursive-rotate RotateAggregationCircuit),

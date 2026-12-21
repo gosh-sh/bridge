@@ -86,9 +86,6 @@ pub struct RelayerState {
     /// written off with a warning.
     #[serde(default)]
     pub owed_spans: Vec<OwedSpan>,
-    /// Relayer already issued the one-way owner flip.
-    #[serde(default)]
-    pub owner_flip_done: bool,
     /// `genesis_validators_root` (0x-hex) of the beacon network this state was
     /// built against. A source reporting a different root is refused, so a
     /// mainnet state file is never advanced from a Sepolia node or vice versa.
@@ -210,6 +207,14 @@ impl StateLock {
     }
 }
 
+/// Wall-clock seconds, for bounds that must not move with the poll interval.
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use tempfile::tempdir;
@@ -234,7 +239,6 @@ mod tests {
         assert_eq!(s.last_finalized_slot, Some(100));
         assert_eq!(s.updates_applied, 3);
         assert!(s.owed_spans.is_empty(), "no spans were owed in that file");
-        assert!(!s.owner_flip_done);
     }
 
     /// And a queue has to come back as it went in: this is the only record of
@@ -280,12 +284,4 @@ mod tests {
         assert_eq!(loaded.last_finalized_slot, Some(100));
         assert_eq!(loaded.updates_applied, 1);
     }
-}
-
-/// Wall-clock seconds, for bounds that must not move with the poll interval.
-pub fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }

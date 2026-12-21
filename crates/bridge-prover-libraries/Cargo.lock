@@ -6,6 +6,7 @@ version = 4
 name = "acki-nacki-interface"
 version = "0.2.0"
 dependencies = [
+ "alloy-primitives",
  "async-trait",
  "hex",
  "serde",
@@ -4065,7 +4066,7 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 [[package]]
 name = "gosh-bls-verification"
 version = "0.1.0"
-source = "git+https://github.com/gosh-sh/gosh-halo2-crypto-lib?branch=bump-halo2-lib-v0.4.1#a79a0c71e80d307a99dd47f713b4342ea4b9cbd6"
+source = "git+https://github.com/gosh-sh/gosh-halo2-crypto-lib?tag=v0.1.0#aa6b6c6e1d2d09b60442a2a1502d0009764d5891"
 dependencies = [
  "halo2-base",
  "halo2-ecc",
@@ -4075,7 +4076,7 @@ dependencies = [
 [[package]]
 name = "gosh-dense-balanced-tree"
 version = "0.1.0"
-source = "git+https://github.com/gosh-sh/gosh-halo2-crypto-lib?branch=bump-halo2-lib-v0.4.1#a79a0c71e80d307a99dd47f713b4342ea4b9cbd6"
+source = "git+https://github.com/gosh-sh/gosh-halo2-crypto-lib?tag=v0.1.0#aa6b6c6e1d2d09b60442a2a1502d0009764d5891"
 dependencies = [
  "halo2-base",
  "pse-poseidon",
@@ -4084,7 +4085,7 @@ dependencies = [
 [[package]]
 name = "gosh-sha256-chip"
 version = "0.1.0"
-source = "git+https://github.com/gosh-sh/gosh-halo2-crypto-lib?branch=bump-halo2-lib-v0.4.1#a79a0c71e80d307a99dd47f713b4342ea4b9cbd6"
+source = "git+https://github.com/gosh-sh/gosh-halo2-crypto-lib?tag=v0.1.0#aa6b6c6e1d2d09b60442a2a1502d0009764d5891"
 dependencies = [
  "halo2-base",
  "halo2-ecc",

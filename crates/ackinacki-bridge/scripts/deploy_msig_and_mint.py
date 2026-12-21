@@ -22,17 +22,14 @@ needs a prior `finalizeDeposit` covering the amount (`getTotalBridged`).
 Env vars honored:
   BRIDGE_CONFIG           REQUIRED path to a network profile file
                           (config/bridge_config.{shellnet,local,mainnet}
-                          or the unsuffixed symlink). All values below
-                          come from it unless overridden in the shell.
+                          or the unsuffixed symlink).
   NETWORK                 tvm-cli --url target (from profile)
   BRIDGE_GQL_ENDPOINT     GQL endpoint used only for resolving the
                           USDCBridge dapp_id inside `mint_usdc`
                           (from profile)
   USDC_BRIDGE_KEY_PATH    bridge-owner key for USDCBridge.mintAndSend
-                          (from profile; local devnet auto-materializes
-                          if the profile-declared path is the bundled
-                          placeholder and the file has never been
-                          rewritten)
+                          Set it on the owner's machine for shellnet.
+                          The local profile supplies a devnet key path.
   BRIDGE_WORK_DIR         where the multisig .keys.json + deployx
                           artifacts land (default: ./work_dir under the
                           CLI crate root)
@@ -47,6 +44,7 @@ import re
 import shlex
 import sys
 import time
+from urllib.parse import urlparse
 
 # Locate the sibling `python/` tree (helper.msig + helper.bridge_e2e
 # + helper.common all live there, and bin/tvm-cli is symlinked below it).
@@ -99,8 +97,8 @@ def main(emit=None):
     # everything else to stderr.
     emit = emit if emit is not None else sys.stdout
     # Profile resolution: BRIDGE_CONFIG (env) → config/bridge_config
-    # (symlink default). Everything else — NETWORK, BRIDGE_GQL_ENDPOINT,
-    # USDC_BRIDGE_KEY_PATH — comes from that file.
+    # (symlink default). Preserve an explicit key even on local devnet.
+    explicit_key = os.environ.get("USDC_BRIDGE_KEY_PATH")
     cfg_path = os.environ.get(
         "BRIDGE_CONFIG",
         os.path.join(_CLI_ROOT, "config", "bridge_config"),
@@ -113,15 +111,15 @@ def main(emit=None):
     missing = [k for k, v in [
         ("NETWORK", network),
         ("BRIDGE_GQL_ENDPOINT", graphql),
-        ("USDC_BRIDGE_KEY_PATH", usdc_bridge_key),
     ] if not v]
     if missing:
         _log(f"profile {cfg_path} missing required keys: {', '.join(missing)}")
         sys.exit(2)
 
-    # Local devnet is anything on localhost/127.*; used only to decide
-    # whether to re-materialize USDCBridge.keys.json from the node config.
-    is_local = network.startswith("http://127.") or "localhost" in network
+    # Only a loopback node can use a development fixture.
+    host = urlparse(network if "://" in network else "//" + network).hostname
+    is_local = host in ("localhost", "127.0.0.1", "::1")
+    usdc_bridge_key = be.bridge_key_path(not is_local, usdc_bridge_key if is_local else explicit_key)
     gql_kwargs = ({} if is_local
                   else {"user_agent": "ackinacki-bridge-deploy-msig/1.0",
                         "timeout": 30})
@@ -154,16 +152,14 @@ def main(emit=None):
         sys.exit(3)
     tracer.log(f"  USDCBridge active at {USDC_BRIDGE_ADDRESS}")
 
-    # Local devnet: refresh USDCBridge.keys.json from the running node's
-    # config on every invocation. Remote profiles (shellnet, mainnet)
-    # use the pinned partner-provided file declared in the profile.
-    if is_local:
+    # Never overwrite an explicit owner key with a devnet fixture.
+    if is_local and not explicit_key:
         tracer.log_phase("Materializing USDCBridge.keys.json from local cluster config")
         prover_dir = os.path.dirname(_PY_ROOT)   # crates/bridge-prover-libraries
         materialize_usdc_bridge_key_from_node_config(tracer, prover_dir, usdc_bridge_key)
 
     tracer.log_phase("Validating USDCBridge owner key against on-chain getOwnerPubkey")
-    validate_usdc_bridge_key(tracer, usdc_bridge_key, overridden=False)
+    validate_usdc_bridge_key(tracer, usdc_bridge_key, overridden=bool(explicit_key))
 
     msig_key_path = os.path.join(work_dir, "msig_withdraw_cli.keys.json")
     msig_address, _msig_abi = deploy_multisig(
@@ -186,8 +182,7 @@ def main(emit=None):
 
     # stdout: only the eval-able lines. Nothing else.
     #
-    # Quoted and validated, because README Step 2 is
-    # `eval "$(scripts/deploy_msig_and_mint.sh)"` — every character
+    # Quoted and validated because README Step 2 evaluates the exports. Every character
     # printed here becomes shell code in the operator's own session.
     #
     # Neither value is a literal in this file. `abs_key_path` derives from

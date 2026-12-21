@@ -250,7 +250,7 @@ command itself:
 1. `$BRIDGE_CONFIG` points at a profile file for endpoints and state dirs.
    Set `BRIDGE_ADDRESS` for the new paired deployment;
    the shipped profile leaves it unset. Deposits require `deposit(address,uint256,bytes32)`
-   on EVM and `eccBridge` 1.20.0, 1.21.0 or 1.22.0 on AN; a new deployment uses 1.22.0, and a bridge of 1.19.0 or
+   on EVM and `eccBridge` 1.20.0 through 1.23.0 on AN; a new deployment uses 1.23.0, and a bridge of 1.19.0 or
    older is refused.
 2. The working directory is `crates/ackinacki-bridge/`, because every path
    in every shipped profile is relative to it.
@@ -460,13 +460,15 @@ machine before spending a deploy on finding out:
 
 ```bash
 scripts/check_fixture_prereqs.sh
-# OK: tvm-cli = /usr/local/bin/tvm-cli (tvm-cli 3.0.5)
+# OK: tvm-cli = /usr/local/bin/tvm-cli (tvm-cli 3.1.2)
 ```
 
-If it fails, install `tvm-cli` or export `CLI_NAME=/path/to/tvm-cli`.
+Use `tvm-cli` from `v3.1.2.an`. Set `CLI_NAME=/path/to/tvm-cli` to select the binary.
+Run the shellnet mint on the owner's machine with a private key outside the checkout.
 
 ```bash
-eval "$(scripts/deploy_msig_and_mint.sh)"
+exports=$(USDC_BRIDGE_KEY_PATH=/private/path/to/bridge-owner.keys.json \
+  scripts/deploy_msig_and_mint.sh) && eval "$exports"
 # → sets WITHDRAW_FROM      (e.g. 2bd287b8ddb28adec2a17863ffc2d6e1c4fc48fbd1c833c6564f7f843588aad0::2bd287b8ddb28adec2a17863ffc2d6e1c4fc48fbd1c833c6564f7f843588aad0)
 #     format: <64-hex dapp_id>::<64-hex account_id> — single-custodian, both halves match
 # → sets WITHDRAW_FROM_KEYS (e.g. ./work_dir/msig_withdraw_cli.keys.json — the script emits an absolute path)
@@ -737,12 +739,9 @@ side-effect-free.
 ### Burn broadcast, outcome unknown (exit 10)
 
 `sendTransaction` broadcast but the CLI could not observe the resulting
-message on GQL within its budget. Typical root cause on the pinned
-shellnet deploy: the bundled `USDCBridge.shellnet.keys.json` in
-`bridge-prover-libraries/python/contracts/` has drifted from the
-current on-chain owner pubkey — the deploy script would have refused
-in this case, so if you see this you likely bypassed the deploy step.
-Fix the key and re-run the SAME withdrawal command.
+message on GQL within its budget. Check the multisig transaction
+and its outgoing messages before retrying. The burn uses the user's wallet.
+No bridge owner key is needed.
 
 **Whether that resumes depends on the record.** If it carries an
 `an_tx_hash`, a re-run **with `--allow-retry`** skips the burn and picks
@@ -775,9 +774,7 @@ procedure: advanced runbook,
 fresh multisig, which is a different `--from`, which is a different dedup
 identity — the record for the burn already on the wire is orphaned, and
 nothing will ever resume it. That script is for standing up a new test
-withdrawal, not for recovering one. If the bundled
-`USDCBridge.shellnet.keys.json` has drifted from the current on-chain
-owner pubkey, correct the key file itself.
+withdrawal, not for recovering one.
 
 ### Capture timeout (exit 11)
 
@@ -1097,7 +1094,7 @@ Located under `scripts/`:
 | Script                     | Purpose |
 |----------------------------|---------|
 | `deploy_msig_and_mint.sh`  | Deploy a fresh single-custodian AN multisig + mint 1 USDC on ECC[3]. Emits eval-able `export WITHDRAW_FROM=…` / `WITHDRAW_FROM_KEYS=…` lines on stdout. See Step 2. |
-| `deploy_msig_and_mint.py`  | Python driver behind the `.sh`. Consumes the same `$BRIDGE_CONFIG` profile as the Rust CLI — `NETWORK`, `BRIDGE_GQL_ENDPOINT`, `USDC_BRIDGE_KEY_PATH` all come from there. `BRIDGE_WORK_DIR` optional override. |
+| `deploy_msig_and_mint.py`  | Python driver behind the `.sh`. Reads `NETWORK` and `BRIDGE_GQL_ENDPOINT` from `$BRIDGE_CONFIG`. On shellnet, supply `USDC_BRIDGE_KEY_PATH` in the environment. `BRIDGE_WORK_DIR` optional override. |
 | `local_smoke.sh`           | `--dry-run` wrapper — same command as Step 4; reads all plumbing from `$BRIDGE_CONFIG` (default: `config/bridge_config`). |
 | `live_smoke.sh`            | Real-submit wrapper — same command as Step 5. Same profile handshake. |
 
@@ -1678,7 +1675,7 @@ receipt proof is fitted to; 1.19.0 and older check a receipt at another cost,
 `(maxTvl, dailyLimit, outstanding)`) in another shape, and the oldest expect a
 Halo2 proof this CLI no longer makes. `withdraw` preflight refuses an older
 bridge as well. A bridge newer than the newest this build was checked against
-(`NEWEST_KNOWN_BRIDGE_VERSION`, `1.22.0`) is refused by a released CLI too,
+(`NEWEST_KNOWN_BRIDGE_VERSION`, `1.23.0`) is refused by a released CLI too,
 since its `finalizeDeposit` may take other arguments. A source build with `--features dev-unfixed-bridge`
 turns the refusal of a newer bridge into a warning.
 

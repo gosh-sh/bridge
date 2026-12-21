@@ -52,6 +52,7 @@ use crate::{
         classify_withdraw_revert, decode_withdraw_revert, DryRunOutcome, EthBridgeClient,
         WithdrawRevertKind, WithdrawSubmitOutcome, HISTORY_PROOF_WINDOW,
     },
+    error::RelayerError,
     withdraw_e2e::{
         driver::{enrich_captured_with, prove_enriched},
         CapturedEvent, WithdrawE2EConfig,
@@ -356,11 +357,14 @@ where
         })
     }
 
-    /// A round every [`POLL_INTERVAL`], forever. A round that fails is
-    /// logged and the next one starts on time.
-    pub async fn run(mut self) {
+    /// Retry failed rounds every [`POLL_INTERVAL`] unless the signer
+    /// became the bridge owner or pending owner.
+    pub async fn run(mut self) -> Result<()> {
         loop {
             if let Err(e) = self.round().await {
+                if RelayerError::is_owner_key(&e) {
+                    return Err(e);
+                }
                 warn!(error = %format!("{e:#}"), "withdraw claimer: the round failed");
             }
             tokio::time::sleep(POLL_INTERVAL).await;
@@ -410,6 +414,7 @@ where
                     self.proofs.remove(&id);
                     let _ = std::fs::remove_dir_all(self.work_dir_for(&id));
                 },
+                Err(StepError::Retry(e)) if RelayerError::is_owner_key(&e) => return Err(e),
                 Err(StepError::Retry(e)) => {
                     let text = format!("{e:#}");
                     warn!(message_id = %id, error = %text, "withdraw claimer: will try again next round");

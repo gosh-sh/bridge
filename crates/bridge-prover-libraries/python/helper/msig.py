@@ -122,10 +122,10 @@ def deploy_multisig(tracer, gql, *, work_dir: str, msig_key_path: str,
         "value":           100_000_000,
         **(extra_constructor or {}),
     }
+    # deployx derives the destination dapp ID from the wallet address.
     common.execute_cli_cmd(
         f"deployx --abi {msig_abi_copy} --keys {msig_key_path} "
-        f"--dst-dapp-id {msig_dapp_id} {msig_tvc_copy}.tvc "
-        f"{common.format_params(constructor_params)}",
+        f"{msig_tvc_copy}.tvc {common.format_params(constructor_params)}",
         True,
     )
     common.wait_account_active(msig_address)

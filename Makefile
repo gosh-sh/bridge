@@ -118,8 +118,12 @@ test-all: ## Run every Rust crate outside crates/bridge-circuits + the Solidity 
 	for d in $(STANDALONE_CRATES); do \
 		flags=""; [ -f $$d/Cargo.lock ] && flags="--locked"; \
 		[ $$d = crates/bridge-evm-aggregator ] && flags="$$flags --release"; \
+		if [ $$d = crates/eth-light-client-relayer ]; then run $$d cargo check $$flags; flags="$$flags --features live-submit"; fi; \
 		run $$d cargo test $$flags; \
 	done; \
+	run . python3 scripts/test_an_interface_sdk.py; \
+	run . python3 scripts/test_shellnet_owner_key.py; \
+	run docker/relayer bash test-sender-checks.sh; \
 	run contracts/ethereum forge test; \
 	if [ -n "$$failed" ]; then echo "$(YELLOW)Failed:$$failed$(NC)"; exit 1; fi; \
 	echo "$(GREEN)All test suites passed$(NC)"

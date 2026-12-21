@@ -133,6 +133,7 @@ impl<S: BeaconSource + 'static, P: ProofGenerator + 'static, A: AnSubmitter> Rel
                                 warn!(?o, secs = delay.as_secs(), "tick failed; backing off");
                             }
                         }
+                        Err(e) if e.stops_daemon() => return Err(e),
                         Err(e) => {
                             delay = backoff.bump(delay);
                             warn!(error = %e, secs = delay.as_secs(), "tick error; backing off");

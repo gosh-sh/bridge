@@ -4,18 +4,12 @@
 //! - `beacon-watch` — fetch `finality_update`, print slots (no prove/submit)
 //! - `prove-one` — subprocess `export_step_vk_blob` (needs Hermez SRS + n14
 //!   RAM)
-//! - `submit-one` / `submit-rotate` / `flip-owner` — send to AN
-//! - `set-committee` — owner `setCommitteeCommitment` from a proven bundle
-//!   (weak-subjectivity bootstrap / manual hop while `--no-rotate`)
-//! - `set-gloas-fork-slot` — owner `setGloasForkSlot`; required after deploy
-//!   (and again on mainnet once Gloas is scheduled) or `submitUpdate` /
-//!   `submitRotate` revert 256
+//! - `submit-one` / `submit-rotate` — send to AN
 //! - `gloas-slot-user-cell` — print the `updateCode` user cell that pins the
 //!   Gloas fork slot, as the base64 BOC `tvm-cli callx` takes
 //! - `ancestry-one` — parent-hash chain of an epoch vs a checkpoint hash
 //! - `daemon` — loop; `--dry-run` mocks AN, `--mock-prove` skips Halo2,
-//!   `--no-rotate` opts out of rotation, `--flip-owner` opts in to the owner
-//!   flip. Every checkpoint the beacon node finalizes is queued as it appears
+//!   `--no-rotate` opts out of rotation. Every finalized checkpoint is queued
 //!   and proven in the background, `--parallel-proofs` at once. The blocks of
 //!   checkpoints it missed are closed with `submitAncestry` back from the next
 //!   one, from the headers of `ETH_RPC_URL`, which is required.
@@ -39,14 +33,7 @@ use alloy::{
 };
 use clap::{Parser, Subcommand};
 #[cfg(feature = "live-submit")]
-use eth_light_client_relayer::AnInterfaceSubmitter;
-#[cfg(feature = "live-submit")]
 use eth_light_client_relayer::RelayerState;
-#[cfg(feature = "live-submit")]
-use eth_light_client_relayer::{
-    abi::{bridge_abi, light_client_abi},
-    RotateProofBundle, StepProofBundle,
-};
 use eth_light_client_relayer::{
     arbitrum, arbitrum_metrics, metrics as relayer_metrics, prepare_dir, refuse_unrecognised_state,
     rotate::pinned_rotate_vk_sha256, AnConfig, AnSubmitter, BackoffConfig, BeaconSource,
@@ -56,28 +43,13 @@ use eth_light_client_relayer::{
     SubprocessRotateRunner, ANCHORS_LOG_FILE_PREFIX, ANCHORS_STATE_FILE_NAME, LOG_FILE_PREFIX,
     STATE_FILE_NAME,
 };
+#[cfg(feature = "live-submit")]
+use eth_light_client_relayer::{AnInterfaceSubmitter, StartCheck};
+#[cfg(feature = "live-submit")]
+use eth_light_client_relayer::{RotateProofBundle, StepProofBundle};
 use tracing::{error, info, warn};
 #[cfg(feature = "live-submit")]
 use tvm_client::crypto::KeyPair;
-
-#[derive(clap::Args, Debug)]
-struct CheckpointArgs {
-    #[arg(
-        long,
-        help = "JSON with the independently verified finalized checkpoint and current committee"
-    )]
-    checkpoint: PathBuf,
-    #[arg(long, env = "ETH_LC_RELAYER_STATE_DIR")]
-    state_dir: PathBuf,
-    #[arg(long, env = "AN_GRAPHQL_URL")]
-    an_graphql_url: String,
-    #[arg(long, env = "AN_KEYS_PATH")]
-    an_keys_path: String,
-    #[arg(long, env = "AN_LIGHT_CLIENT")]
-    an_light_client: String,
-    #[arg(long, env = "AN_SENDER")]
-    an_sender: String,
-}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -199,48 +171,6 @@ enum Cmd {
         #[arg(long, env = "AN_SENDER")]
         an_sender: String,
     },
-    ReAnchorCheckpoint(CheckpointArgs),
-    /// Owner `setCommitteeCommitment(commitment, period)` from a proven step
-    /// bundle (public-input word 5 = commitment of the committee that signed
-    /// the attested header). Bootstraps a fresh contract and hops periods
-    /// while rotate is off; records the period in `--state` so the daemon
-    /// does not re-flag it. Refused by the contract after
-    /// `disableOwnerRotation`.
-    SetCommittee {
-        #[arg(long)]
-        bundle_dir: PathBuf,
-        /// Override the period (default: attested slot of the bundle / 8192).
-        #[arg(long)]
-        period: Option<u64>,
-        /// The daemon's state directory: the period is recorded in the
-        /// state file there, so a stopped daemon resumes from it.
-        #[arg(long, env = "ETH_LC_RELAYER_STATE_DIR")]
-        state_dir: PathBuf,
-        #[arg(long, env = "AN_GRAPHQL_URL")]
-        an_graphql_url: String,
-        #[arg(long, env = "AN_KEYS_PATH")]
-        an_keys_path: String,
-        #[arg(long, env = "AN_LIGHT_CLIENT")]
-        an_light_client: String,
-        #[arg(long, env = "AN_SENDER")]
-        an_sender: String,
-    },
-    /// Owner `setGloasForkSlot(slot)`. After `deployLightClient` (or
-    /// `updateCode` with an empty user cell) both `submitUpdate` and
-    /// `submitRotate` revert 256 until this runs. Sepolia: `11296768`.
-    /// Mainnet (Gloas unscheduled): `18446744073709551615`.
-    SetGloasForkSlot {
-        #[arg(long)]
-        slot: u64,
-        #[arg(long, env = "AN_GRAPHQL_URL")]
-        an_graphql_url: String,
-        #[arg(long, env = "AN_KEYS_PATH")]
-        an_keys_path: String,
-        #[arg(long, env = "AN_LIGHT_CLIENT")]
-        an_light_client: String,
-        #[arg(long, env = "AN_SENDER")]
-        an_sender: String,
-    },
     /// Print the `updateCode` user cell that sets the Gloas fork slot: one
     /// cell holding `slot` as 64 bits, which `onCodeUpgrade` reads with
     /// `load(uint64)`. Output is the base64 BOC `tvm-cli callx` takes for a
@@ -298,23 +228,6 @@ enum Cmd {
         #[arg(long, env = "AN_SENDER")]
         an_sender: String,
     },
-    /// Owner flip: `getLightClient(l1ChainId)`, then
-    /// `disableOwnerAnchorsOn(chainId)` + `disableOwnerRotation`. Relayer
-    /// keys must be the owner pubkey. Afterwards the light client is the
-    /// only anchor writer, and it anchors one checkpoint block per epoch
-    /// and no L2. Gloas is a setting (`set-gloas-fork-slot`), not a gate.
-    FlipOwner {
-        #[arg(long, env = "AN_GRAPHQL_URL")]
-        an_graphql_url: String,
-        #[arg(long, env = "AN_KEYS_PATH")]
-        an_keys_path: String,
-        #[arg(long, env = "AN_LIGHT_CLIENT")]
-        an_light_client: String,
-        #[arg(long, env = "AN_SENDER")]
-        an_sender: String,
-        #[arg(long, env = "AN_USDC_BRIDGE")]
-        an_usdc_bridge: String,
-    },
     /// Long-running fetch → prove → submit loop.
     Daemon {
         #[command(flatten)]
@@ -365,15 +278,6 @@ enum Cmd {
         /// `<work-dir>/rotate-<P>/`, and sent with `submitRotate`.
         #[arg(long, default_value_t = false)]
         no_rotate: bool,
-        /// After the first accepted `submitUpdate`, run the owner flip
-        /// (`disableOwnerAnchors` + `disableOwnerRotation`). Default **off**.
-        /// Needs `AN_USDC_BRIDGE`.
-        #[arg(long, default_value_t = false, conflicts_with = "no_flip_owner")]
-        flip_owner: bool,
-        /// No owner flip. This is the default; the flag is kept so existing
-        /// units keep starting.
-        #[arg(long, default_value_t = false)]
-        no_flip_owner: bool,
         /// Execution JSON-RPC of the followed chain. Required: the blocks of
         /// checkpoints the daemon missed (it or the beacon node was down, or a
         /// proof failed three times) are closed with `submitAncestry` back
@@ -399,14 +303,6 @@ enum Cmd {
         /// (`eth_lc_relayer_*`, listed in `src/metrics.rs`). Off without it.
         #[arg(long, env = "ETH_LC_RELAYER_METRICS_ADDR")]
         metrics_addr: Option<std::net::SocketAddr>,
-        /// On a period jump the contract has no rotate for, prove a step of
-        /// the new period and advance the committee with the owner key
-        /// (`setCommitteeCommitment`) instead of waiting for a rotate proof.
-        /// With rotate on this is the fallback, logged as an ERROR with the
-        /// reason the rotate did not make it. Refused by the contract after
-        /// `disableOwnerRotation`.
-        #[arg(long, default_value_t = false)]
-        owner_hop: bool,
         #[arg(long, env = "AN_GRAPHQL_URL")]
         an_graphql_url: Option<String>,
         #[arg(long, env = "AN_KEYS_PATH")]
@@ -469,7 +365,8 @@ enum Cmd {
         #[arg(long, env = "AN_GRAPHQL_URL")]
         an_graphql_url: String,
         /// tvm-cli keys JSON that signs the `proveBlock` and `submitAncestry`
-        /// messages (any key: both calls are permissionless).
+        /// messages. Use a key distinct from the bridge owner and the owners
+        /// of all its light clients.
         #[arg(long, env = "AN_KEYS_PATH")]
         an_keys_path: String,
         /// Bridge contract address (`dapp_id::account_id`, SDK 3.0 form).
@@ -607,27 +504,6 @@ async fn real_main() -> anyhow::Result<()> {
             )
             .await
         },
-        Cmd::ReAnchorCheckpoint(args) => re_anchor_checkpoint(args).await,
-        Cmd::SetCommittee {
-            bundle_dir,
-            period,
-            state_dir,
-            an_graphql_url,
-            an_keys_path,
-            an_light_client,
-            an_sender,
-        } => {
-            set_committee(
-                bundle_dir,
-                period,
-                state_dir,
-                an_graphql_url,
-                an_keys_path,
-                an_light_client,
-                an_sender,
-            )
-            .await
-        },
         Cmd::SubmitOne {
             bundle_dir,
             an_graphql_url,
@@ -637,22 +513,6 @@ async fn real_main() -> anyhow::Result<()> {
         } => {
             submit_one(
                 bundle_dir,
-                an_graphql_url,
-                an_keys_path,
-                an_light_client,
-                an_sender,
-            )
-            .await
-        },
-        Cmd::SetGloasForkSlot {
-            slot,
-            an_graphql_url,
-            an_keys_path,
-            an_light_client,
-            an_sender,
-        } => {
-            set_gloas_fork_slot(
-                slot,
                 an_graphql_url,
                 an_keys_path,
                 an_light_client,
@@ -711,22 +571,6 @@ async fn real_main() -> anyhow::Result<()> {
             )
             .await
         },
-        Cmd::FlipOwner {
-            an_graphql_url,
-            an_keys_path,
-            an_light_client,
-            an_sender,
-            an_usdc_bridge,
-        } => {
-            flip_owner_cmd(
-                an_graphql_url,
-                an_keys_path,
-                an_light_client,
-                an_sender,
-                an_usdc_bridge,
-            )
-            .await
-        },
         Cmd::Daemon {
             dirs,
             state: _,
@@ -740,13 +584,10 @@ async fn real_main() -> anyhow::Result<()> {
             mock_prove,
             dry_run,
             no_rotate,
-            flip_owner,
-            no_flip_owner,
             eth_rpc_url,
             submit_ancestry,
             parallel_proofs,
             metrics_addr,
-            owner_hop,
             an_graphql_url,
             an_keys_path,
             an_light_client,
@@ -804,11 +645,9 @@ async fn real_main() -> anyhow::Result<()> {
                 mock_prove,
                 dry_run,
                 !no_rotate,
-                flip_owner && !no_flip_owner,
                 eth_rpc_url,
                 submit_ancestry,
                 usize::from(parallel_proofs),
-                owner_hop,
                 an,
                 allow_insecure_graphql,
                 BackoffConfig {
@@ -931,178 +770,6 @@ async fn beacon_watch(beacon_url: String) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn checkpoint_params(path: &std::path::Path) -> anyhow::Result<serde_json::Value> {
-    let params: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
-    let fields = [
-        "committeeCommitment",
-        "period",
-        "finalizedSlot",
-        "finalizedBeaconRoot",
-        "executionBlockHash",
-    ];
-    let object = params
-        .as_object()
-        .ok_or_else(|| anyhow::anyhow!("checkpoint must be a JSON object"))?;
-    if object.len() != fields.len() || fields.iter().any(|name| !object.contains_key(*name)) {
-        anyhow::bail!("checkpoint requires exactly: {}", fields.join(", "));
-    }
-    for name in [
-        "committeeCommitment",
-        "finalizedBeaconRoot",
-        "executionBlockHash",
-    ] {
-        let value: alloy::primitives::U256 = params[name]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("{name} must be a uint256 string"))?
-            .parse()?;
-        if value.is_zero() {
-            anyhow::bail!("{name} must be nonzero");
-        }
-    }
-    for name in ["period", "finalizedSlot"] {
-        if params[name].as_u64().is_none() {
-            anyhow::bail!("{name} must be a uint64 JSON number");
-        }
-    }
-    Ok(params)
-}
-
-#[cfg(not(feature = "live-submit"))]
-async fn re_anchor_checkpoint(args: CheckpointArgs) -> anyhow::Result<()> {
-    checkpoint_params(&args.checkpoint)?;
-    Err(live_submit_needs_feature())
-}
-
-#[cfg(feature = "live-submit")]
-async fn re_anchor_checkpoint(args: CheckpointArgs) -> anyhow::Result<()> {
-    let params = checkpoint_params(&args.checkpoint)?;
-    prepare_dir("state", &args.state_dir).map_err(|e| anyhow::anyhow!(e))?;
-    let state = args.state_dir.join(STATE_FILE_NAME);
-    refuse_unrecognised_state(&state, STATE_FILE_NAME)?;
-    let _lock = StateLock::acquire(&state)?;
-    let mut st = RelayerState::load(&state)?.unwrap_or_default();
-    let keys: KeyPair = serde_json::from_str(&std::fs::read_to_string(&args.an_keys_path)?)?;
-    let tvm = TvmAckiNacki::connect(TvmClientConfig {
-        graphql_endpoints: vec![args.an_graphql_url],
-        keys,
-        bridge_abi: light_client_abi(),
-    })
-    .map_err(|e| anyhow::anyhow!("tvm connect: {e}"))?;
-    let submitter =
-        AnInterfaceSubmitter::new(Arc::new(tvm), eth_light_client_relayer::AnSubmitConfig {
-            from: args.an_sender,
-            light_client: args.an_light_client,
-            confirm_timeout_secs: 120,
-            usdc_bridge: None,
-        });
-    match submitter.re_anchor_checkpoint(params.clone()).await? {
-        eth_light_client_relayer::SubmitOutcome::Accepted {
-            ..
-        } => {},
-        other => {
-            anyhow::bail!("reAnchorCheckpoint: {other:?}; check the on-chain state before retrying")
-        },
-    }
-    st.record_rotate(params["period"].as_u64().expect("validated"));
-    st.save(&state)?;
-    info!(checkpoint = %args.checkpoint.display(), "trusted finalized checkpoint installed; pending block spans retained");
-    Ok(())
-}
-
-#[cfg(not(feature = "live-submit"))]
-#[allow(clippy::too_many_arguments)]
-async fn set_committee(
-    _bundle_dir: PathBuf,
-    _period: Option<u64>,
-    _state_dir: PathBuf,
-    _an_graphql_url: String,
-    _an_keys_path: String,
-    _an_light_client: String,
-    _an_sender: String,
-) -> anyhow::Result<()> {
-    Err(live_submit_needs_feature())
-}
-
-#[cfg(feature = "live-submit")]
-#[allow(clippy::too_many_arguments)]
-async fn set_committee(
-    bundle_dir: PathBuf,
-    period: Option<u64>,
-    state_dir: PathBuf,
-    an_graphql_url: String,
-    an_keys_path: String,
-    an_light_client: String,
-    an_sender: String,
-) -> anyhow::Result<()> {
-    use eth_light_client_relayer::{RelayerState, SLOTS_PER_SYNC_PERIOD};
-
-    let bundle = StepProofBundle::from_dir(&bundle_dir)?;
-    let commitment = bundle.parsed.committee_commitment;
-    if commitment == [0u8; 32] {
-        anyhow::bail!("bundle public inputs carry a zero committee commitment");
-    }
-    // The committee is filed under the period it signs in, which the bundle
-    // does not carry: the signature slot comes after the attested one, and a
-    // header in the last epoch of a period may be signed in the next.
-    let attested = bundle.parsed.attested_slot;
-    let period = match period {
-        Some(period) => period,
-        None if attested % SLOTS_PER_SYNC_PERIOD >= SLOTS_PER_SYNC_PERIOD - 32 => anyhow::bail!(
-            "the bundle's attested slot {attested} is in the last epoch of period {}: its \
-             signature may fall in the next one; pass --period",
-            attested / SLOTS_PER_SYNC_PERIOD
-        ),
-        None => attested / SLOTS_PER_SYNC_PERIOD,
-    };
-    let keys: KeyPair = serde_json::from_str(&std::fs::read_to_string(&an_keys_path)?)?;
-    let abi = light_client_abi();
-    let tvm = TvmAckiNacki::connect(TvmClientConfig {
-        graphql_endpoints: vec![an_graphql_url],
-        keys,
-        bridge_abi: abi,
-    })
-    .map_err(|e| anyhow::anyhow!("tvm connect: {e}"))?;
-    let submitter =
-        AnInterfaceSubmitter::new(Arc::new(tvm), eth_light_client_relayer::AnSubmitConfig {
-            from: an_sender,
-            light_client: an_light_client,
-            confirm_timeout_secs: 120,
-            usdc_bridge: None,
-        });
-    info!(
-        period,
-        attested_slot = bundle.parsed.attested_slot,
-        commitment = %eth_light_client_relayer::le_word_to_uint256_hex(&commitment),
-        "setCommitteeCommitment"
-    );
-    // The state directory is checked before the transaction: a wrong or
-    // read-only directory must not leave the chain updated and the period
-    // unrecorded.
-    prepare_dir("state", &state_dir).map_err(|e| anyhow::anyhow!(e))?;
-    let state = state_dir.join(STATE_FILE_NAME);
-    // The daemon's lock: a running daemon would overwrite what is recorded
-    // here with its own copy of the state, so it has to be stopped first.
-    refuse_unrecognised_state(&state, STATE_FILE_NAME)?;
-    let _lock = StateLock::acquire(&state)?;
-    let mut st = RelayerState::load(&state)?.unwrap_or_default();
-    match submitter
-        .set_committee_commitment(commitment, period)
-        .await?
-    {
-        eth_light_client_relayer::SubmitOutcome::Accepted {
-            tx_hash,
-        } => {
-            info!(tx = ?tx_hash.map(hex::encode), "setCommitteeCommitment accepted");
-        },
-        other => anyhow::bail!("setCommitteeCommitment: {other:?}"),
-    }
-    st.last_committee_period = Some(period);
-    st.rotate_pending_period = None;
-    st.save(&state)?;
-    info!(state = %state.display(), period, "state file records the committee period");
-    Ok(())
-}
-
 #[cfg(not(feature = "live-submit"))]
 fn gloas_slot_user_cell(_slot: u64) -> anyhow::Result<String> {
     Err(live_submit_needs_feature())
@@ -1162,53 +829,6 @@ mod gloas_slot_user_cell_tests {
             assert_eq!(decoded_slot(&gloas_slot_user_cell(slot).unwrap()), slot);
         }
     }
-}
-
-#[cfg(not(feature = "live-submit"))]
-#[allow(clippy::too_many_arguments)]
-async fn set_gloas_fork_slot(
-    _slot: u64,
-    _an_graphql_url: String,
-    _an_keys_path: String,
-    _an_light_client: String,
-    _an_sender: String,
-) -> anyhow::Result<()> {
-    Err(live_submit_needs_feature())
-}
-
-#[cfg(feature = "live-submit")]
-async fn set_gloas_fork_slot(
-    slot: u64,
-    an_graphql_url: String,
-    an_keys_path: String,
-    an_light_client: String,
-    an_sender: String,
-) -> anyhow::Result<()> {
-    let keys: KeyPair = serde_json::from_str(&std::fs::read_to_string(&an_keys_path)?)?;
-    let abi = light_client_abi();
-    let tvm = TvmAckiNacki::connect(TvmClientConfig {
-        graphql_endpoints: vec![an_graphql_url],
-        keys,
-        bridge_abi: abi,
-    })
-    .map_err(|e| anyhow::anyhow!("tvm connect: {e}"))?;
-    let submitter =
-        AnInterfaceSubmitter::new(Arc::new(tvm), eth_light_client_relayer::AnSubmitConfig {
-            from: an_sender,
-            light_client: an_light_client,
-            confirm_timeout_secs: 120,
-            usdc_bridge: None,
-        });
-    info!(slot, "setGloasForkSlot");
-    match submitter.set_gloas_fork_slot(slot).await? {
-        eth_light_client_relayer::SubmitOutcome::Accepted {
-            tx_hash,
-        } => {
-            info!(tx = ?tx_hash.map(hex::encode), "setGloasForkSlot accepted");
-        },
-        other => anyhow::bail!("setGloasForkSlot: {other:?}"),
-    }
-    Ok(())
 }
 
 /// The step prover for `daemon` and `prove-one`, checked to exist and be
@@ -1443,6 +1063,45 @@ fn live_submit_needs_feature() -> anyhow::Error {
     anyhow::anyhow!("rebuild with `--features live-submit` to submit to AN (or pass --dry-run)")
 }
 
+#[cfg(feature = "live-submit")]
+fn sender_keys(path: &str) -> anyhow::Result<KeyPair> {
+    let bytes =
+        std::fs::read(path).map_err(|e| anyhow::anyhow!("read AN_KEYS_PATH {path}: {e}"))?;
+    serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid keys file {path}"))
+}
+
+/// Both the daemon and one-shot commands must validate the key they actually
+/// load.
+#[cfg(feature = "live-submit")]
+async fn live_submitter<C: acki_nacki_interface::IAckiNacki>(
+    an: &AnConfig,
+    start: StartCheck,
+    connect: impl Fn(TvmClientConfig) -> acki_nacki_interface::Result<C>,
+) -> anyhow::Result<AnInterfaceSubmitter<C>> {
+    AnInterfaceSubmitter::connect(an, sender_keys(&an.keys_path)?, start, connect).await
+}
+
+#[cfg(feature = "live-submit")]
+async fn one_shot_submitter(
+    graphql_url: String,
+    keys_path: String,
+    light_client: String,
+    sender: String,
+) -> anyhow::Result<AnInterfaceSubmitter<TvmAckiNacki>> {
+    live_submitter(
+        &AnConfig {
+            graphql_url,
+            keys_path,
+            light_client,
+            sender,
+            ..AnConfig::default()
+        },
+        StartCheck::MustPass,
+        TvmAckiNacki::connect,
+    )
+    .await
+}
+
 #[cfg(not(feature = "live-submit"))]
 async fn submit_one(
     _bundle_dir: PathBuf,
@@ -1463,21 +1122,8 @@ async fn submit_one(
     an_sender: String,
 ) -> anyhow::Result<()> {
     let bundle = StepProofBundle::from_dir(&bundle_dir)?;
-    let keys: KeyPair = serde_json::from_str(&std::fs::read_to_string(&an_keys_path)?)?;
-    let abi = light_client_abi();
-    let tvm = TvmAckiNacki::connect(TvmClientConfig {
-        graphql_endpoints: vec![an_graphql_url],
-        keys,
-        bridge_abi: abi,
-    })
-    .map_err(|e| anyhow::anyhow!("tvm connect: {e}"))?;
     let submitter =
-        AnInterfaceSubmitter::new(Arc::new(tvm), eth_light_client_relayer::AnSubmitConfig {
-            from: an_sender,
-            light_client: an_light_client,
-            confirm_timeout_secs: 120,
-            usdc_bridge: None,
-        });
+        one_shot_submitter(an_graphql_url, an_keys_path, an_light_client, an_sender).await?;
     match submitter.submit_update(&bundle).await? {
         eth_light_client_relayer::SubmitOutcome::Accepted {
             tx_hash,
@@ -1511,26 +1157,11 @@ async fn submit_rotate(
     an_sender: String,
 ) -> anyhow::Result<()> {
     let bundle = RotateProofBundle::from_dir(&bundle_dir)?;
-    let keys: KeyPair = serde_json::from_str(&std::fs::read_to_string(&an_keys_path)?)?;
-    let abi = light_client_abi();
-    let tvm = TvmAckiNacki::connect(TvmClientConfig {
-        graphql_endpoints: vec![an_graphql_url],
-        keys,
-        bridge_abi: abi,
-    })
-    .map_err(|e| anyhow::anyhow!("tvm connect: {e}"))?;
     let submitter =
-        AnInterfaceSubmitter::new(Arc::new(tvm), eth_light_client_relayer::AnSubmitConfig {
-            from: an_sender,
-            light_client: an_light_client,
-            confirm_timeout_secs: 120,
-            usdc_bridge: None,
-        });
-    // The state directory is checked before the transaction (see
-    // `set_committee`).
+        one_shot_submitter(an_graphql_url, an_keys_path, an_light_client, an_sender).await?;
+    // Check and lock the state directory before sending.
     prepare_dir("state", &state_dir).map_err(|e| anyhow::anyhow!(e))?;
     let state = state_dir.join(STATE_FILE_NAME);
-    // The daemon's lock, as in `set_committee`.
     refuse_unrecognised_state(&state, STATE_FILE_NAME)?;
     let _lock = StateLock::acquire(&state)?;
     let mut st = RelayerState::load(&state)?.unwrap_or_default();
@@ -1617,21 +1248,8 @@ async fn submit_ancestry_cmd(
                  adjacent with nothing between them"
             )
         })?;
-    let keys: KeyPair = serde_json::from_str(&std::fs::read_to_string(&an_keys_path)?)?;
-    let abi = light_client_abi();
-    let tvm = TvmAckiNacki::connect(TvmClientConfig {
-        graphql_endpoints: vec![an_graphql_url],
-        keys,
-        bridge_abi: abi,
-    })
-    .map_err(|e| anyhow::anyhow!("tvm connect: {e}"))?;
     let submitter =
-        AnInterfaceSubmitter::new(Arc::new(tvm), eth_light_client_relayer::AnSubmitConfig {
-            from: an_sender,
-            light_client: an_light_client,
-            confirm_timeout_secs: 120,
-            usdc_bridge: None,
-        });
+        one_shot_submitter(an_graphql_url, an_keys_path, an_light_client, an_sender).await?;
     match submitter.submit_ancestry(&headers).await? {
         eth_light_client_relayer::SubmitOutcome::Accepted {
             tx_hash,
@@ -1639,61 +1257,6 @@ async fn submit_ancestry_cmd(
             info!(n = headers.len(), tx = ?tx_hash.map(hex::encode), "submitAncestry accepted");
         },
         other => anyhow::bail!("submitAncestry: {other:?}"),
-    }
-    Ok(())
-}
-
-#[cfg(not(feature = "live-submit"))]
-#[allow(clippy::too_many_arguments)]
-async fn flip_owner_cmd(
-    _an_graphql_url: String,
-    _an_keys_path: String,
-    _an_light_client: String,
-    _an_sender: String,
-    _an_usdc_bridge: String,
-) -> anyhow::Result<()> {
-    Err(live_submit_needs_feature())
-}
-
-#[cfg(feature = "live-submit")]
-#[allow(clippy::too_many_arguments)]
-async fn flip_owner_cmd(
-    an_graphql_url: String,
-    an_keys_path: String,
-    an_light_client: String,
-    an_sender: String,
-    an_usdc_bridge: String,
-) -> anyhow::Result<()> {
-    let keys: KeyPair = serde_json::from_str(&std::fs::read_to_string(&an_keys_path)?)?;
-    let lc_abi = light_client_abi();
-    let usdc_abi = bridge_abi();
-    let tvm_lc = TvmAckiNacki::connect(TvmClientConfig {
-        graphql_endpoints: vec![an_graphql_url.clone()],
-        keys: keys.clone(),
-        bridge_abi: lc_abi,
-    })
-    .map_err(|e| anyhow::anyhow!("tvm connect LC: {e}"))?;
-    let tvm_usdc = TvmAckiNacki::connect(TvmClientConfig {
-        graphql_endpoints: vec![an_graphql_url],
-        keys,
-        bridge_abi: usdc_abi,
-    })
-    .map_err(|e| anyhow::anyhow!("tvm connect USDC: {e}"))?;
-    let submitter =
-        AnInterfaceSubmitter::new(Arc::new(tvm_lc), eth_light_client_relayer::AnSubmitConfig {
-            from: an_sender,
-            light_client: an_light_client,
-            confirm_timeout_secs: 120,
-            usdc_bridge: Some(an_usdc_bridge.clone()),
-        })
-        .with_usdc(an_usdc_bridge, Arc::new(tvm_usdc));
-    match submitter.flip_owner().await? {
-        eth_light_client_relayer::SubmitOutcome::Accepted {
-            tx_hash,
-        } => {
-            info!(tx = ?tx_hash.map(hex::encode), "flip-owner accepted");
-        },
-        other => anyhow::bail!("flip-owner: {other:?}"),
     }
     Ok(())
 }
@@ -1709,11 +1272,9 @@ async fn run_daemon(
     mock_prove: bool,
     dry_run: bool,
     enable_rotate: bool,
-    flip_owner: bool,
     eth_rpc_url: Option<String>,
     submit_ancestry: bool,
     parallel_proofs: usize,
-    owner_hop: bool,
     an: AnConfig,
     allow_insecure: bool,
     backoff: BackoffConfig,
@@ -1769,8 +1330,6 @@ async fn run_daemon(
     let mut cfg = RelayerConfig::new(state_path.clone());
     cfg.poll_interval = Duration::from_secs(poll_secs);
     cfg.enable_rotate = enable_rotate;
-    cfg.flip_owner = flip_owner;
-    cfg.owner_hop = owner_hop;
     cfg.submit_ancestry = submit_ancestry;
     cfg.parallel_proofs = parallel_proofs;
 
@@ -1831,32 +1390,15 @@ async fn run_daemon(
     {
         an.validate_live_graphql_endpoint(allow_insecure)
             .map_err(|e| anyhow::anyhow!(e))?;
-        an.validate_flip_owner(cfg.flip_owner)
-            .map_err(|e| anyhow::anyhow!(e))?;
         if !an.is_live_submit_ready() {
             anyhow::bail!(
                 "live submit needs AN_GRAPHQL_URL, AN_KEYS_PATH, AN_LIGHT_CLIENT, AN_SENDER (or \
                  pass --dry-run)"
             );
         }
-        let keys: KeyPair = serde_json::from_str(&std::fs::read_to_string(&an.keys_path)?)?;
-        let tvm = TvmAckiNacki::connect(TvmClientConfig {
-            graphql_endpoints: vec![an.graphql_url.clone()],
-            keys: keys.clone(),
-            bridge_abi: light_client_abi(),
-        })
-        .map_err(|e| anyhow::anyhow!("tvm connect: {e}"))?;
-        let mut submitter = AnInterfaceSubmitter::new(Arc::new(tvm), an.to_submit_config());
-        {
-            let tvm_usdc = TvmAckiNacki::connect(TvmClientConfig {
-                graphql_endpoints: vec![an.graphql_url.clone()],
-                keys,
-                bridge_abi: bridge_abi(),
-            })
-            .map_err(|e| anyhow::anyhow!("tvm connect USDC: {e}"))?;
-            submitter = submitter.with_usdc(an.usdc_bridge.clone(), Arc::new(tvm_usdc));
-        }
-        let submitter = Arc::new(submitter);
+        let submitter = Arc::new(
+            live_submitter(&an, StartCheck::RetryBeforeSends, TvmAckiNacki::connect).await?,
+        );
 
         if mock_prove {
             let relayer =
@@ -2091,16 +1633,18 @@ async fn arbitrum_anchors(
     )
     .await?;
     let chain = view.chain;
-    let keys: KeyPair = serde_json::from_str(&std::fs::read_to_string(&an.keys_path)?)?;
+    let keys = sender_keys(&an.keys_path)?;
     anyhow::ensure!(
         !an.token_bridge.is_empty(),
         "token_bridge is required (dapp_id::account_id form)"
     );
-    let target = arbitrum::TvmAnchorTarget::connect(
+    let target = arbitrum::TvmAnchorTarget::connect_waiting(
         &an.graphql_url,
         keys,
         acki_nacki_interface::ExtendedAddress::parse(&an.token_bridge)?,
         &chain,
+        poll,
+        TvmAckiNacki::connect,
     )
     .await?;
     let mut state = match arbitrum::AnchorState::load(state_path)? {
@@ -2148,17 +1692,28 @@ async fn arbitrum_anchors(
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
     loop {
-        match arbitrum::tick(&chain, &view, &target, &mut state, &cfg).await {
-            Ok(r) if r != arbitrum::TickReport::default() => info!(?r, "arbitrum-anchors tick"),
-            Ok(_) => {},
-            Err(e) => warn!(error = %e, "arbitrum-anchors tick failed; retrying"),
-        }
+        let result = arbitrum::tick(&chain, &view, &target, &mut state, &cfg).await;
         state.batch_txs = view
             .batch_txs
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        state.save(state_path)?;
+        let saved = state.save(state_path);
+        let result = match result {
+            Err(stop) if stop.stops_daemon() => {
+                if let Err(e) = saved {
+                    warn!(error = %e, "could not save anchor state before stopping");
+                }
+                return Err(stop.into());
+            },
+            other => other,
+        };
+        saved?;
+        match result {
+            Ok(r) if r != arbitrum::TickReport::default() => info!(?r, "arbitrum-anchors tick"),
+            Ok(_) => {},
+            Err(e) => warn!(error = %e, "arbitrum-anchors tick failed; retrying"),
+        }
         tokio::select! {
             _ = &mut shutdown => break,
             _ = tokio::time::sleep(poll) => {},
@@ -2308,36 +1863,6 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn checkpoint_file_requires_the_complete_explicit_nonzero_tuple() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("checkpoint.json");
-        let valid = serde_json::json!({
-            "committeeCommitment": "0xcafe", "period": 1500, "finalizedSlot": 12288000,
-            "finalizedBeaconRoot": "0x1234", "executionBlockHash": "0x5678",
-        });
-        std::fs::write(&file, serde_json::to_vec(&valid).unwrap()).unwrap();
-        assert_eq!(checkpoint_params(&file).unwrap(), valid);
-        for name in [
-            "committeeCommitment",
-            "period",
-            "finalizedSlot",
-            "finalizedBeaconRoot",
-            "executionBlockHash",
-        ] {
-            let mut bad = valid.clone();
-            bad.as_object_mut().unwrap().remove(name);
-            std::fs::write(&file, serde_json::to_vec(&bad).unwrap()).unwrap();
-            assert!(checkpoint_params(&file).is_err(), "missing {name}");
-        }
-        for bad_hash in ["0x0", "invalid", "-1"] {
-            let mut bad = valid.clone();
-            bad["executionBlockHash"] = serde_json::json!(bad_hash);
-            std::fs::write(&file, serde_json::to_vec(&bad).unwrap()).unwrap();
-            assert!(checkpoint_params(&file).is_err(), "{bad_hash}");
-        }
-    }
-
     /// A file `require_executable` accepts; nothing runs it.
     fn executable(dir: &Path, name: &str) -> PathBuf {
         let path = dir.join(name);
@@ -2404,35 +1929,154 @@ mod tests {
             .is_none());
     }
 
+    #[cfg(feature = "live-submit")]
+    #[tokio::test]
+    async fn live_startup_checks_the_key_file_against_both_owners() {
+        use acki_nacki_interface::MockAckiNacki;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sender.json");
+        let ctx = tvm_client::ClientContext::new(Default::default()).unwrap();
+        let keys = tvm_client::crypto::generate_random_sign_keys(Arc::new(ctx)).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&keys).unwrap()).unwrap();
+        let an = AnConfig {
+            keys_path: path.display().to_string(),
+            light_client: format!("{0}::{0}", "22".repeat(32)),
+            ..AnConfig::default()
+        };
+        let public = format!("0x{}", keys.public);
+        for (lc, bridge, other, refused) in [
+            (&public[..], "2", "3", "EthBeaconLightClient"),
+            ("1", &public[..], "3", "eccBridge"),
+            ("1", "2", &public[..], "EthBeaconLightClient"),
+            ("1", "2", "3", ""),
+        ] {
+            let result = live_submitter(&an, StartCheck::MustPass, |config| {
+                assert_eq!(config.keys.public, keys.public);
+                let client = MockAckiNacki::new();
+                use serde_json::json;
+                client.set_getter(
+                    &an.light_client,
+                    "getConfig",
+                    json!({}),
+                    json!({"ownerPubkey":lc,"usdcBridge":format!("0:{}", "1a".repeat(32))}),
+                );
+                client.set_getter(
+                    &format!("{}::{}", "22".repeat(32), "1a".repeat(32)),
+                    "getOwnerPubkey",
+                    json!({}),
+                    json!({"value0":bridge}),
+                );
+                for id in ["1", "11155111", "560048"] {
+                    let address = if id == "1" {
+                        format!("0:{}", "44".repeat(32))
+                    } else {
+                        String::new()
+                    };
+                    client.set_getter(
+                        &format!("{}::{}", "22".repeat(32), "1a".repeat(32)),
+                        "getLightClient",
+                        json!({"l1ChainId":id}),
+                        json!({"value0":address}),
+                    );
+                }
+                client.set_getter(
+                    &format!("{}::{}", "22".repeat(32), "44".repeat(32)),
+                    "getConfig",
+                    json!({}),
+                    json!({"ownerPubkey":other}),
+                );
+                Ok(client)
+            })
+            .await;
+            if refused.is_empty() {
+                assert!(result.is_ok());
+            } else {
+                assert!(result
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains(&format!("{refused} owner")));
+            }
+        }
+    }
+
+    /// A light client the bridge has just registered can be missing from its
+    /// thread's finalized state: the daemon starts and checks again before
+    /// every send, a one-shot command fails with the chain, the address, the
+    /// thread and the height.
+    #[cfg(feature = "live-submit")]
+    #[tokio::test]
+    async fn only_the_daemon_starts_while_a_light_client_is_missing() {
+        use acki_nacki_interface::{MockAccountError, MockAckiNacki};
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sender.json");
+        let ctx = tvm_client::ClientContext::new(Default::default()).unwrap();
+        let keys = tvm_client::crypto::generate_random_sign_keys(Arc::new(ctx)).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&keys).unwrap()).unwrap();
+        let an = AnConfig {
+            keys_path: path.display().to_string(),
+            light_client: format!("{0}::{0}", "22".repeat(32)),
+            ..AnConfig::default()
+        };
+        let bridge = format!("{}::{}", "22".repeat(32), "1a".repeat(32));
+        let other = format!("{}::{}", "22".repeat(32), "44".repeat(32));
+        let client = MockAckiNacki::new();
+        client.set_getter(
+            &an.light_client,
+            "getConfig",
+            json!({}),
+            json!({"ownerPubkey":"1","usdcBridge":format!("0:{}", "1a".repeat(32))}),
+        );
+        client.set_getter(&bridge, "getOwnerPubkey", json!({}), json!({"value0":"2"}));
+        for id in ["1", "11155111", "560048"] {
+            let registered = if id == "1" {
+                format!("0:{}", "44".repeat(32))
+            } else {
+                String::new()
+            };
+            client.set_getter(
+                &bridge,
+                "getLightClient",
+                json!({"l1ChainId":id}),
+                json!({"value0":registered}),
+            );
+        }
+        client.set_account_error(&other, Some(MockAccountError::missing_at(7)));
+        let error = live_submitter(&an, StartCheck::MustPass, |_| Ok(client.clone()))
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains(&format!(
+                "light client for chain 1 ({other}) does not exist in thread 00ab at height 7"
+            )),
+            "{error}"
+        );
+        assert!(
+            live_submitter(&an, StartCheck::RetryBeforeSends, |_| Ok(client.clone()))
+                .await
+                .is_ok()
+        );
+    }
+
     #[test]
-    fn owner_hop_no_longer_needs_no_rotate() {
-        use clap::Parser;
-        let args = Args::try_parse_from([
-            "eth-lc-relayer",
-            "daemon",
-            "--state-dir",
-            "/s",
-            "--work-dir",
-            "/w",
-            "--log-dir",
-            "/l",
-            "--beacon-url",
-            "http://beacon",
-            "--owner-hop",
-        ])
-        .unwrap();
-        match args.cmd {
-            Cmd::Daemon {
-                owner_hop,
-                no_rotate,
-                rotate_timeout_secs,
-                ..
-            } => {
-                assert!(owner_hop);
-                assert!(!no_rotate);
-                assert_eq!(rotate_timeout_secs, 10800);
-            },
-            _ => panic!("not daemon"),
+    fn owner_operations_are_unavailable() {
+        use clap::CommandFactory;
+        let mut cli = Args::command();
+        for name in [
+            "set-committee",
+            "set-gloas-fork-slot",
+            "flip-owner",
+            "re-anchor-checkpoint",
+        ] {
+            assert!(cli.find_subcommand(name).is_none());
+        }
+        let daemon = cli.find_subcommand_mut("daemon").unwrap();
+        for name in ["owner-hop", "flip-owner", "no-flip-owner"] {
+            assert!(!daemon
+                .get_arguments()
+                .any(|arg| arg.get_long() == Some(name)));
         }
     }
 

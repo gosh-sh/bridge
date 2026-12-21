@@ -322,6 +322,9 @@ impl<S: BlockSource, U: crate::source::BkUpdateSource, B: BridgeClient> Relayer<
                         }
                     }
                     summary.tick_errors += 1;
+                    if matches!(e, RelayerError::OwnerKey { .. }) {
+                        return Err(e);
+                    }
                     if matches!(e, RelayerError::Stuck { .. }) {
                         // Hard stop: same seqNo has been rejected past the
                         // abort threshold. Log loudly and break out of the

@@ -41,9 +41,9 @@ variables:
   - &registry "docker.gosh.sh"
   # Contract toolchain for zerostate generation and for the test on the host (the checkout's
   # own contracts/compiler binaries are macOS builds). Every tarball is sha256-verified.
-  - &tvm_cli_version "v3.0.4-rc.an"
-  - &tvm_cli_sha256 "d5c0427237a4ccf06e7ec352ecda31c51f2be6f44bb680a36b5d8375db355cd0"
-  - &tvm_debugger_sha256 "328d63ea196b5a79f59dee790c5211b84eca0bf750fe2cc22b034da72015e727"
+  - &tvm_cli_version "v3.1.2.an"
+  - &tvm_cli_sha256 "13f9e75cad16dadf8a46cb792fbca22583668b6f1faedc8cbcdb948d9612e2f2"
+  - &tvm_debugger_sha256 "045aedfa13afeaa6528cf6a93dfa474dff5f43d6b67624c590172bc6cfcc42cf"
   - &sold_version "gosh_0.81.0"
   - &sold_sha256 "79b43aab6ae2fdc35c1cb3b486453aa2cf4f2718c58b69ccefab1122c704853c"
   # L1 bridge address baked as the trusted pair; nothing in the withdraw-only test uses it.

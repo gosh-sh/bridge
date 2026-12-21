@@ -68,10 +68,8 @@ BRIDGE_GQL_ENDPOINT=https://shellnet.ackinacki.org/graphql
 # check below is what tells them apart.
 USDC_BRIDGE_ACCOUNT_ID=1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c
 
-# Partner-provided bridge-owner key for dedicated bridge manual settlement (`mintAndSendBridged`). Used
-# only by `scripts/deploy_msig_and_mint.py` to seed a fresh multisig
-# with 1 USDC on ECC[3]. The Rust CLI does not read this.
-USDC_BRIDGE_KEY_PATH=../bridge-prover-libraries/python/contracts/USDCBridge.shellnet.keys.json
+# On the owner's machine, set USDC_BRIDGE_KEY_PATH in the environment
+# for scripts/deploy_msig_and_mint.sh. The Rust CLI does not need it.
 
 # --- L2 anchor selection ------------------------------------------------------
 # Defaults for an L2-anchored deployment (anchor_level=2). Confirm these
@@ -118,7 +116,7 @@ BRIDGE_DEPOSIT_CONFIRMATIONS=12
 
 # --- Deploy target ------------------------------------------------------------
 # Set it for your fresh deployment. This build uses
-# deposit(address,uint256,bytes32) and requires eccBridge 1.20.0, 1.21.0 or 1.22.0 for deposits;
+# deposit(address,uint256,bytes32) and requires eccBridge 1.20.0 through 1.23.0 for deposits;
 # earlier workchain-bearing EVM deployments cannot accept its deposit calls.
 # Keep USDC_BRIDGE_ACCOUNT_ID above paired with this EVM contract.
 # BRIDGE_ADDRESS=0x<new-AckiNackiBridge-address>

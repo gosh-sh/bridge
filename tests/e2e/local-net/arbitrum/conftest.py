@@ -248,7 +248,7 @@ class Attempts:
     def __call__(self):
         try:
             answer = self.fetch()
-        except (OSError, ValueError, AssertionError, http.client.HTTPException) as e:
+        except (OSError, ValueError, AssertionError, http.client.HTTPException, subprocess.TimeoutExpired) as e:
             self.last = f"{type(e).__name__}: {e}"
             return False
         self.last = repr(answer)
@@ -543,7 +543,7 @@ def run(ph, an, sha):
     threading.Thread(target=heartbeat, daemon=True).start()
     yield r
     stop.set()
-    for job in ("lc-prove", "lc-bootstrap", "lc-relayer", "relayer", "anchors", "deposit-relayer", "cli-deposit",
+    for job in ("lc-prove", "lc-bootstrap", "lc-flip", "lc-relayer", "relayer", "anchors", "deposit-relayer", "cli-deposit",
                 "burst-deposit", "relayer-state"):
         text = r.log(job, 80)
         if text:

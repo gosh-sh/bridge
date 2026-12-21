@@ -1382,7 +1382,7 @@ mod tests {
         .account;
         assert_eq!(
             getter(boc.clone(), "getVersion", json!({})).await["value0"],
-            "1.22.0"
+            "1.23.0"
         );
         assert_eq!(
             getter(
@@ -1622,10 +1622,11 @@ mod tests {
             .get_code_hash()
             .expect("an Active bridge has a code hash")
             .as_hex_string();
-        // sold 0.80.1 build with voucher-mediated deposit payouts.
+        // sold 0.80.1 build of dedicated eccBridge 1.23.0 with the owner and chain checks
+        // in deployLightClient.
         assert_eq!(
             &hash[..8],
-            "e908c6a3",
+            "e1579fd5",
             "full code hash {hash} — put the first eight hex digits in CHANGELOG"
         );
     }

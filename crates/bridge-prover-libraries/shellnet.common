@@ -15,14 +15,10 @@
 #     ignored too.
 
 # --- Ethereum side (Sepolia) --------------------------------------------------
-# RELAYER_PRIVATE_KEY comes from .env: a Sepolia EOA of your own, used for
-# BOTH the deploy (owner) role and the relayer role (`verifyBlock` and
-# `withdrawByProof` are permissionless). Never share it: the relayer replaces
-# whatever transaction waits at its account's next nonce, so two daemons on
-# one key replace each other's transactions. Do NOT reuse it for anything of
-# value on any other network. To deploy a bridge with it, re-export it as
-# `PRIVATE_KEY` for `DeployShellnetE2EBridge` on Arbitrum Sepolia
-# (tests/e2e/local-net/prover-host/jobs/deploy.sh is the worked example).
+# RELAYER_PRIVATE_KEY in .env is a funded EOA for daemon-live alone. The
+# daemon refuses the bridge owner. The withdrawal daemon needs its own EOA.
+# Deploy off the relayer host with the owner's PRIVATE_KEY or immediately
+# complete transferOwnership + acceptOwnership to an off-host owner.
 # RPC_URL is the primary Ethereum endpoint; the relayer falls back to the
 # RPC_FAILOVER_URLS entries in order when it fails
 # (crates/bridge-relayer-daemon/src/eth_rpc.rs). Together they must accept

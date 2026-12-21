@@ -19,6 +19,8 @@ the node's VM, the verifier's message to the bridge and the bridge's checks.
   4. `proveBlock` again, from nobody in particular: N is in the anchor set
      for 421614, and only there.
 
+On shellnet run on the owner's machine and set USDC_BRIDGE_KEY_PATH.
+
 Env vars: MODE (local|shellnet), NETWORK, PROVER_DIR, WORK_DIR,
 USDC_BRIDGE_KEY_PATH, ACKI_NACKI_ROOT, BRIDGE_READY_TIMEOUT_SECS,
 ANCHOR_TIMEOUT_SECS, L2_VECTORS (space-separated vector files).
@@ -36,7 +38,7 @@ os.environ["PATH"] = os.path.join(_HERE, "bin") + os.pathsep + os.environ.get("P
 from helper import common
 from helper import bridge_e2e as be
 from helper.bridge_e2e import (
-    USDC_BRIDGE_ABI, USDC_BRIDGE_ADDRESS, USDC_BRIDGE_KEYS, USDC_BRIDGE_KEYS_SHELLNET,
+    USDC_BRIDGE_ABI, USDC_BRIDGE_ADDRESS, bridge_key_path,
     materialize_usdc_bridge_key_from_node_config, validate_usdc_bridge_key,
 )
 
@@ -56,7 +58,7 @@ DEFAULT_NETWORK = "shellnet.ackinacki.org" if IS_SHELLNET else "http://127.0.0.1
 PROVER_DIR = os.environ.get("PROVER_DIR", os.path.dirname(_HERE))
 WORK_DIR = os.environ.get("WORK_DIR", os.path.join(PROVER_DIR, "work-shellnet" if IS_SHELLNET else "work-local"))
 USDC_BRIDGE_KEY_PATH_OVERRIDE = os.environ.get("USDC_BRIDGE_KEY_PATH")
-USDC_BRIDGE_KEY_PATH = USDC_BRIDGE_KEY_PATH_OVERRIDE or (USDC_BRIDGE_KEYS_SHELLNET if IS_SHELLNET else USDC_BRIDGE_KEYS)
+USDC_BRIDGE_KEY_PATH = bridge_key_path(IS_SHELLNET, USDC_BRIDGE_KEY_PATH_OVERRIDE)
 BRIDGE_READY_TIMEOUT_SECS = float(os.environ.get("BRIDGE_READY_TIMEOUT_SECS", "180"))
 # A deploy, a proof and the bridge's answer each wait for a block to finalize.
 ANCHOR_TIMEOUT_SECS = float(os.environ.get("ANCHOR_TIMEOUT_SECS", "180"))

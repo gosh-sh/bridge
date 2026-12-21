@@ -5,8 +5,12 @@
 //! Nacki team.
 
 #[cfg_attr(not(feature = "tvm-sdk"), allow(dead_code))]
+mod account_read;
+#[cfg_attr(not(feature = "tvm-sdk"), allow(dead_code))]
 mod account_reads;
+pub mod account_watch;
 pub mod address;
+pub mod bridge;
 #[cfg_attr(not(feature = "tvm-sdk"), allow(dead_code))]
 mod children;
 pub mod error;
@@ -20,13 +24,10 @@ pub mod types;
 
 pub use address::ExtendedAddress;
 pub use error::{AckiNackiError, Result};
-pub use mock::{MockAckiNacki, MockTransactionSender};
+pub use mock::{MockAccountError, MockAckiNacki, MockTransactionSender};
 pub use traits::{IAckiNacki, TransactionSender};
 #[cfg(feature = "tvm-sdk")]
-pub use tvm_client::{
-    parse_exit_code_from_message, TvmAckiNacki, TvmClientConfig, EXIT_CONSTRUCTOR_ALREADY_CALLED,
-    HD_PATH_V3,
-};
+pub use tvm_client::{TvmAckiNacki, TvmClientConfig, EXIT_CONSTRUCTOR_ALREADY_CALLED, HD_PATH_V3};
 pub use types::{
     AccountHistory, AccountInfo, AccountTransaction, AckiNackiTransaction, ChildOutcome,
     ChildTransaction, ContractCallRequest, ExtOutMessage, ExtOutPage, MessageInfo,

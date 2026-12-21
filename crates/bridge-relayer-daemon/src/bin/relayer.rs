@@ -1199,10 +1199,14 @@ async fn read_provider(rpc_url: &str) -> anyhow::Result<RootProvider> {
 async fn wallet_provider(
     rpc_url: &str,
     private_key: &str,
+    bridge_address: Address,
 ) -> anyhow::Result<(impl Provider + Clone + 'static, Address)> {
     let signer: PrivateKeySigner = private_key.parse()?;
     let sender = signer.address();
     let provider = eth_rpc::wallet_provider(&rpc_endpoints(rpc_url)?, signer).await?;
+    EthBridgeClient::new(bridge_address, provider.clone())
+        .check_relayer_sender(sender)
+        .await?;
     Ok((provider, sender))
 }
 
@@ -1247,7 +1251,7 @@ async fn smoke_fixture(
     max_ticks: usize,
     anchor_level: Option<u8>,
 ) -> anyhow::Result<()> {
-    let (provider, sender) = wallet_provider(&rpc_url, &private_key).await?;
+    let (provider, sender) = wallet_provider(&rpc_url, &private_key, bridge_address).await?;
 
     let bridge = Arc::new(EthBridgeClient::new(bridge_address, provider).with_sender(sender));
     let source = Arc::new(FixturesBlockSource::open(
@@ -1279,7 +1283,7 @@ async fn run_daemon(
     backoff: BackoffConfig,
     anchor_level: Option<u8>,
 ) -> anyhow::Result<()> {
-    let (provider, sender) = wallet_provider(&rpc_url, &private_key).await?;
+    let (provider, sender) = wallet_provider(&rpc_url, &private_key, bridge_address).await?;
 
     let bridge = Arc::new(EthBridgeClient::new(bridge_address, provider).with_sender(sender));
     let source = Arc::new(FixturesBlockSource::open(
@@ -1528,7 +1532,7 @@ async fn submit_verify_block(
         return Ok(());
     }
 
-    let (provider, sender) = wallet_provider(&rpc_url, &private_key).await?;
+    let (provider, sender) = wallet_provider(&rpc_url, &private_key, bridge_address).await?;
     let bridge = EthBridgeClient::new(bridge_address, provider).with_sender(sender);
 
     match bridge.submit_block(&block).await? {
@@ -2004,7 +2008,7 @@ async fn run_withdraw_daemon(
     backoff: BackoffConfig,
     dry_run: bool,
 ) -> anyhow::Result<()> {
-    let (provider, sender) = wallet_provider(&rpc_url, &private_key).await?;
+    let (provider, sender) = wallet_provider(&rpc_url, &private_key, bridge_address).await?;
     let bridge = EthBridgeClient::new(bridge_address, provider)
         .with_sender(sender)
         .with_withdraw_receipt_timeout(WITHDRAW_RECEIPT_TIMEOUT);
@@ -2089,7 +2093,7 @@ async fn run_bridge_daemon(
     dry_run: bool,
     anchor_level: Option<u8>,
 ) -> anyhow::Result<()> {
-    let (provider, sender) = wallet_provider(&rpc_url, &private_key).await?;
+    let (provider, sender) = wallet_provider(&rpc_url, &private_key, bridge_address).await?;
 
     // Prover leg: cursor-driven `Relayer` over the partner proof bundles.
     let source = Arc::new(ProverProofsBlockSource::new(&proofs_dir));
@@ -2151,6 +2155,7 @@ async fn run_bridge_daemon(
                 warn!(seq_no, %reason, "daemon-bridge: applyBkSetUpdate reverted; backing off");
                 had_transient = true;
             },
+            Err(e) if matches!(e, RelayerError::OwnerKey { .. }) => return Err(e.into()),
             Err(e) => {
                 // `RelayerError::Stuck` means the same seqNo has been
                 // rejected past the abort threshold — retrying is what
@@ -2176,6 +2181,7 @@ async fn run_bridge_daemon(
         // ── Leg 2: pay out ready withdrawal proofs (withdrawByProof). ──
         match withdraw_scan_once(&wd_bridge, &proofs_dir, dry_run, &mut wd_state).await {
             Ok(transient) => had_transient |= transient,
+            Err(e) if RelayerError::is_owner_key(&e) => return Err(e),
             Err(e) => {
                 warn!(?e, "daemon-bridge: withdraw scan hard error; backing off");
                 had_transient = true;
@@ -2251,7 +2257,7 @@ async fn submit_withdraw(
         return Ok(());
     }
 
-    let (provider, sender) = wallet_provider(&rpc_url, &private_key).await?;
+    let (provider, sender) = wallet_provider(&rpc_url, &private_key, bridge_address).await?;
     let bridge = EthBridgeClient::new(bridge_address, provider).with_sender(sender);
 
     match bridge.submit_withdraw(&proof, &pub_inputs).await? {
@@ -2327,6 +2333,24 @@ async fn withdraw_e2e_cli(args: WithdrawE2ECliArgs) -> anyhow::Result<()> {
         replay_latest: args.replay_latest,
     };
 
+    // Shellnet launchers burn as soon as capture starts. Check the payout
+    // signer first. prepare_send checks ownership again after proving.
+    let submit = match (args.rpc_url, args.bridge_address, args.private_key) {
+        (Some(rpc), Some(addr), Some(pk)) => {
+            let signer = if args.dry_run {
+                None
+            } else {
+                Some(wallet_provider(&rpc, &pk, addr).await?)
+            };
+            Some((rpc, addr, signer))
+        },
+        (None, None, None) => None,
+        _ => anyhow::bail!(
+            "must supply all three of --rpc-url / --bridge-address / --private-key together (or \
+             none)"
+        ),
+    };
+
     let summary = run_withdraw_e2e_once(cfg).await?;
 
     info!(
@@ -2341,24 +2365,16 @@ async fn withdraw_e2e_cli(args: WithdrawE2ECliArgs) -> anyhow::Result<()> {
         "withdraw-e2e: capture + prove complete",
     );
 
-    let submit = match (args.rpc_url, args.bridge_address, args.private_key) {
-        (Some(rpc), Some(addr), Some(pk)) => Some((rpc, addr, pk)),
-        (None, None, None) => {
-            info!("no ETH submit trio supplied — stopping after prove");
-            return Ok(());
-        },
-        _ => anyhow::bail!(
-            "must supply all three of --rpc-url / --bridge-address / --private-key together (or \
-             none)"
-        ),
+    let Some((rpc_url, bridge_address, signer)) = submit else {
+        info!("no ETH submit trio supplied — stopping after prove");
+        return Ok(());
     };
-    let (rpc_url, bridge_address, private_key) = submit.unwrap();
 
     let proof_bytes = summary.proof.proof_bytes()?;
     let pub_inputs = summary.proof.public_inputs()?;
     ensure_names_bridge(&pub_inputs, bridge_address)?;
 
-    if args.dry_run {
+    let Some((provider, sender)) = signer else {
         let provider = read_provider(&rpc_url).await?;
         let bridge = EthBridgeClient::new(bridge_address, provider);
         match bridge.dry_run_withdraw(&proof_bytes, &pub_inputs).await? {
@@ -2368,9 +2384,7 @@ async fn withdraw_e2e_cli(args: WithdrawE2ECliArgs) -> anyhow::Result<()> {
             } => anyhow::bail!("dry-run reverted: {reason}"),
         }
         return Ok(());
-    }
-
-    let (provider, sender) = wallet_provider(&rpc_url, &private_key).await?;
+    };
     let bridge = EthBridgeClient::new(bridge_address, provider).with_sender(sender);
 
     match bridge.submit_withdraw(&proof_bytes, &pub_inputs).await? {
@@ -2418,7 +2432,7 @@ async fn submit_bk_update(
         .await?
         .ok_or_else(|| anyhow::anyhow!("no bkupd bundle for seq_no={block_seq_no}"))?;
 
-    let (provider, sender) = wallet_provider(&rpc_url, &private_key).await?;
+    let (provider, sender) = wallet_provider(&rpc_url, &private_key, bridge_address).await?;
     let bridge = EthBridgeClient::new(bridge_address, provider).with_sender(sender);
 
     match bridge.submit_bk_set_update(&update).await? {
@@ -2540,7 +2554,7 @@ async fn run_daemon_live(
         "daemon-live: Ethereum RPC",
     );
     let bridge_probe = {
-        let (provider, sender) = wallet_provider(&rpc_url, &private_key).await?;
+        let (provider, sender) = wallet_provider(&rpc_url, &private_key, bridge_address).await?;
         EthBridgeClient::new(bridge_address, provider).with_sender(sender)
     };
     let chain_full = bridge_probe
@@ -2812,7 +2826,7 @@ async fn run_daemon_withdraw_live(
     // `withdrawByProof` waits for its receipt at most this long, so that one
     // lost transaction does not stop the claimer.
     let bridge = {
-        let (provider, sender) = wallet_provider(&rpc_url, &private_key).await?;
+        let (provider, sender) = wallet_provider(&rpc_url, &private_key, bridge_address).await?;
         EthBridgeClient::new(bridge_address, provider)
             .with_sender(sender)
             .with_withdraw_receipt_timeout(WITHDRAW_RECEIPT_TIMEOUT)
@@ -2863,7 +2877,7 @@ async fn run_daemon_withdraw_live(
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
     tokio::select! {
-        () = claimer.run() => Err(anyhow::anyhow!("the withdrawal claimer returned")),
+        result = claimer.run() => result,
         () = &mut shutdown => {
             info!("daemon-withdraw-live: stopping");
             Ok(())
@@ -3507,6 +3521,43 @@ mod daemon_live_startup_tests {
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn daemon_requires_a_known_owner_distinct_from_the_signer() {
+        use alloy::{providers::ProviderBuilder, transports::mock::Asserter};
+        let rpc = Asserter::new();
+        let provider = ProviderBuilder::new().connect_mocked_client(rpc.clone());
+        let bridge = EthBridgeClient::new(Address::repeat_byte(3), provider);
+        let owner = Address::repeat_byte(1);
+        let sender = Address::repeat_byte(2);
+        rpc.push_success(&"0xabc");
+        rpc.push_success(&owner.into_word());
+        assert!(bridge
+            .check_relayer_sender(owner)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("is the bridge owner"));
+        rpc.push_success(&"0xabc");
+        rpc.push_success(&owner.into_word());
+        rpc.push_success(&sender.into_word());
+        assert!(bridge
+            .check_relayer_sender(sender)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("pending bridge owner"));
+        rpc.push_success(&"0xabc");
+        rpc.push_success(&owner.into_word());
+        rpc.push_success(&Address::ZERO.into_word());
+        bridge.check_relayer_sender(sender).await.unwrap();
+        rpc.push_success(&"0xabc");
+        rpc.push_success(&owner.into_word());
+        rpc.push_failure_msg("unavailable");
+        assert!(bridge.check_relayer_sender(sender).await.is_err());
+        rpc.push_failure_msg("unavailable");
+        assert!(bridge.check_relayer_sender(sender).await.is_err());
+    }
 
     #[test]
     fn daemon_live_has_no_bk_set_config_flag() {

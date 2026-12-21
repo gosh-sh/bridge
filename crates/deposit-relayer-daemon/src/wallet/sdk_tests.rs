@@ -821,6 +821,7 @@ async fn the_signed_wallet_message_is_longer_than_the_external_one() {
             graphql_endpoints: vec!["http://127.0.0.1:1/graphql".to_owned()],
             keys: generate_random_sign_keys(ctx()).unwrap(),
             bridge_abi: bridge_abi(),
+            watch: Default::default(),
         })
         .unwrap(),
     );

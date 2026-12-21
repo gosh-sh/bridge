@@ -57,11 +57,18 @@ steps:
     depends_on: [ ]
     commands:
       - python3 scripts/check_place_manifest.py
+  shellnet-owner-key:
+    # The offline tests run the Bash launchers with a fake relayer.
+    image: python:3
+    depends_on: [ ]
+    commands:
+      - python3 scripts/test_shellnet_owner_key.py
   relayer-abis:
     image: python:3-alpine
     depends_on: [ ]
     commands:
       - python3 scripts/check_lc_relayer_abis.py
+      - python3 docker/test_check_an_keys.py
   tvm:
     # Debian: make for the Makefile, curl and sha256sum for the downloads.
     image: python:3

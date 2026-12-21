@@ -63,8 +63,13 @@ pub enum SubmitOutcome {
     /// observe). Treated as success for progress purposes.
     AlreadyFinalized,
     /// AN rejected the submission (receipt proof refused, malformed call).
-    /// The relayer logs and records an attempt.
-    Rejected { reason: String },
+    /// The relayer logs and records an attempt. `exit_code` is the code the
+    /// node reported `finalizeDeposit` refused with; `None` when it reported
+    /// none, or when the failure came after it (the voucher, its callback).
+    Rejected {
+        reason: String,
+        exit_code: Option<i32>,
+    },
     /// The tx was broadcast but confirmation timed out while still pending.
     /// Distinct from [`Rejected`] — the relayer retries without counting it
     /// as a failed attempt.
@@ -217,6 +222,7 @@ impl AnSubmitter for MockAnSubmitter {
         if !(self.verifier)(witness) {
             return Ok(SubmitOutcome::Rejected {
                 reason: "the mock bridge refused the receipt proof".to_string(),
+                exit_code: None,
             });
         }
         inner.nullifiers.insert(event.deposit_id);
@@ -378,7 +384,16 @@ impl<C: IAckiNacki> AnInterfaceSubmitter<C> {
 
         let sent = match self.client.call_contract(call).await {
             Ok(hash) => hash,
-            Err(e) => return Ok(classify_call_error(&e.to_string())),
+            // Neither a local expiry nor a missing confirmation is evidence
+            // of a refusal. Leave the retry budget intact and check the voucher.
+            Err(
+                e @ (AckiNackiError::ExpiredBeforeSend | AckiNackiError::TransactionNotFound(_)),
+            ) => {
+                return Ok(SubmitOutcome::Pending {
+                    reason: e.to_string(),
+                });
+            },
+            Err(e) => return Ok(classify_call_error(&e)),
         };
         let receipt = self
             .client
@@ -584,6 +599,7 @@ fn rejected(code: i32, context: &str, detail: &str) -> SubmitOutcome {
     };
     SubmitOutcome::Rejected {
         reason,
+        exit_code: Some(code),
     }
 }
 
@@ -643,17 +659,20 @@ fn classify_reverted(exit_code: Option<i32>, detail: &str) -> SubmitOutcome {
         Some(code) => classify_exit(code, "finalizeDeposit reverted", detail),
         None => SubmitOutcome::Rejected {
             reason: format!("finalizeDeposit tx status = {detail}"),
+            exit_code: None,
         },
     }
 }
 
-fn classify_call_error(msg: &str) -> SubmitOutcome {
-    // Prefer acki_nacki_interface parser when the tvm-sdk feature is on; fall
-    // back to a local regex-free scan so this module still builds without it.
-    match parse_exit_code_loose(msg) {
-        Some(code) => classify_exit(code, "finalizeDeposit failed", msg),
+/// A failed `finalizeDeposit` call by the exit code the node or the SDK
+/// reported with it; the text is never read for one.
+fn classify_call_error(error: &AckiNackiError) -> SubmitOutcome {
+    let msg = error.to_string();
+    match error.exit_code() {
+        Some(code) => classify_exit(code, "finalizeDeposit failed", &msg),
         None => SubmitOutcome::Rejected {
             reason: format!("finalizeDeposit call failed: {msg}"),
+            exit_code: None,
         },
     }
 }
@@ -930,6 +949,7 @@ fn aborted_reason(c: &ChildOutcome, voucher: &str) -> String {
 fn aborted_confirm(c: ChildOutcome, voucher: &str) -> SubmitOutcome {
     SubmitOutcome::Rejected {
         reason: aborted_reason(&c, voucher),
+        exit_code: None,
     }
 }
 
@@ -975,6 +995,7 @@ async fn settle_finalize<C: IAckiNacki>(
             reason,
         } => SubmitOutcome::Rejected {
             reason,
+            exit_code: None,
         },
     }))
 }
@@ -987,24 +1008,6 @@ pub(crate) const SETTLE_POLL: Duration = Duration::from_secs(2);
 /// least a second.
 pub(crate) fn settle_timeout(confirm_timeout_secs: u64) -> Duration {
     Duration::from_secs(confirm_timeout_secs.max(1))
-}
-
-fn parse_exit_code_loose(msg: &str) -> Option<i32> {
-    if let Some(c) = acki_nacki_interface::parse_exit_code_from_message(msg) {
-        return Some(c);
-    }
-    for marker in ["exit_code=Some(", "exit_code=", "local_exit_code="] {
-        if let Some(rest) = msg.split(marker).nth(1) {
-            let digits: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_digit() || *c == '-')
-                .collect();
-            if let Ok(code) = digits.parse::<i32>() {
-                return Some(code);
-            }
-        }
-    }
-    None
 }
 
 /// The external `finalizeDeposit` call of `witness` from `from` to the bridge
@@ -1186,7 +1189,7 @@ mod tests {
         let b = witness(&ev);
         match sub.submit(&ev, &b).await.unwrap() {
             SubmitOutcome::Rejected {
-                reason,
+                reason, ..
             } => assert!(reason.contains("refused the receipt proof")),
             other => panic!("expected Rejected, got {other:?}"),
         }
@@ -1301,6 +1304,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn expiry_and_unknown_confirmation_leave_the_deposit_pending() {
+        for error in [
+            AckiNackiError::ExpiredBeforeSend,
+            AckiNackiError::TransactionNotFound("confirmation timeout (outcome unknown)".into()),
+        ] {
+            let reason = error.to_string();
+            let client = Arc::new(acki_nacki_interface::MockAckiNacki::new());
+            client.fail_next_call(error);
+            let dapp = "1a".repeat(32);
+            let sub = AnInterfaceSubmitter::new(client, AnSubmitConfig {
+                from: format!("{dapp}::{}", "ff".repeat(32)),
+                token_bridge: format!("{dapp}::{dapp}"),
+                confirm_timeout_secs: 1,
+            });
+            let outcome = sub.submit_witness(&witness(&event(5))).await.unwrap();
+            assert!(
+                matches!(outcome, SubmitOutcome::Pending { reason: actual } if actual == reason)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn the_external_message_is_measured_on_the_finalize_call_a_send_makes_and_not_sent() {
         let client = Arc::new(EncodingClient {
             inner: acki_nacki_interface::MockAckiNacki::new(),
@@ -1338,6 +1363,7 @@ mod tests {
                 graphql_endpoints: vec!["http://127.0.0.1:1/graphql".to_owned()],
                 keys: tvm_client::crypto::generate_random_sign_keys(ctx.clone()).unwrap(),
                 bridge_abi: crate::an_config::bridge_abi(),
+                watch: Default::default(),
             })
             .unwrap(),
         );
@@ -1615,7 +1641,7 @@ mod tests {
     async fn failed_voucher_deploy_is_rejected_not_finalized() {
         match submit_with_chain(Some(9), None).await {
             SubmitOutcome::Rejected {
-                reason,
+                reason, ..
             } => {
                 assert!(reason.contains("_depositVoucherCode"), "{reason}");
                 assert!(reason.contains("nothing was minted"), "{reason}");
@@ -1628,7 +1654,7 @@ mod tests {
     async fn failed_confirm_deposit_is_rejected_not_finalized() {
         match submit_with_chain(Some(0), Some(214)).await {
             SubmitOutcome::Rejected {
-                reason,
+                reason, ..
             } => {
                 assert!(reason.contains("confirmDeposit failed"), "{reason}");
                 // Not a state the bridge reaches by itself, and no owner mint is named.
@@ -1647,7 +1673,7 @@ mod tests {
     async fn the_external_path_keeps_its_outcomes_and_texts() {
         let reason = |outcome: SubmitOutcome| match outcome {
             SubmitOutcome::Rejected {
-                reason,
+                reason, ..
             } => reason,
             other => panic!("expected Rejected, got {other:?}"),
         };
@@ -1770,10 +1796,44 @@ mod tests {
         }
     }
 
+    /// A refusal as `call_contract` reports it, with its exit code.
+    fn aborted(code: i32) -> AckiNackiError {
+        AckiNackiError::TransactionFailed {
+            message: format!("contract call aborted (exit_code=Some({code}))"),
+            exit_code: Some(code),
+        }
+    }
+
+    /// Only the code the node or the SDK reported counts: one quoted in a
+    /// message is not the bridge's answer.
+    #[test]
+    fn an_exit_code_only_in_the_text_is_not_read() {
+        for error in [
+            AckiNackiError::TransactionFailed {
+                message: "contract call aborted (exit_code=Some(51))".to_owned(),
+                exit_code: None,
+            },
+            AckiNackiError::NetworkError("exit_code=231 local_exit_code=51".to_owned()),
+        ] {
+            assert!(matches!(
+                classify_call_error(&error),
+                SubmitOutcome::Rejected { exit_code: None, reason }
+                    if reason.starts_with("finalizeDeposit call failed")
+            ));
+        }
+        assert!(matches!(
+            classify_call_error(&aborted(224)),
+            SubmitOutcome::Rejected {
+                exit_code: Some(224),
+                ..
+            }
+        ));
+    }
+
     #[test]
     fn paused_bridge_is_pending_not_rejected() {
         for outcome in [
-            classify_call_error("contract call aborted (exit_code=231)"),
+            classify_call_error(&aborted(231)),
             classify_reverted(Some(231), "Reverted"),
         ] {
             match outcome {
@@ -1796,7 +1856,7 @@ mod tests {
     #[test]
     fn classify_exit_51_as_already_finalized() {
         assert!(matches!(
-            classify_call_error("contract call aborted (exit_code=Some(51))"),
+            classify_call_error(&aborted(51)),
             SubmitOutcome::AlreadyFinalized
         ));
         assert!(matches!(
@@ -1819,12 +1879,12 @@ mod tests {
             (308, "ERR_RECEIPT_STATUS"),
         ] {
             for outcome in [
-                classify_call_error(&format!("contract call aborted (exit_code={code})")),
+                classify_call_error(&aborted(code)),
                 classify_reverted(Some(code), "Reverted"),
             ] {
                 match outcome {
                     SubmitOutcome::Rejected {
-                        reason,
+                        reason, ..
                     } => {
                         assert!(reason.contains(name), "{code}: {reason}");
                         assert!(reason.contains(&format!("exit_code={code}")), "{reason}");
@@ -1846,7 +1906,7 @@ mod tests {
         for code in [235, 241, 243, 400, 402] {
             for result in [
                 classify_reverted(Some(code), "Reverted"),
-                classify_call_error(&format!("exit_code={code}")),
+                classify_call_error(&aborted(code)),
             ] {
                 assert!(
                     matches!(result, SubmitOutcome::Pending { .. }),
@@ -1870,12 +1930,12 @@ mod tests {
             (224, "ERR_UNKNOWN_BLOCK", "setAcceptedBlockHash"),
         ] {
             for outcome in [
-                classify_call_error(&format!("contract call aborted (exit_code={code})")),
+                classify_call_error(&aborted(code)),
                 classify_reverted(Some(code), "Reverted"),
             ] {
                 match outcome {
                     SubmitOutcome::Rejected {
-                        reason,
+                        reason, ..
                     } => {
                         assert!(reason.contains(err_name), "{code}: {reason}");
                         assert!(reason.contains(setter), "{code}: {reason}");

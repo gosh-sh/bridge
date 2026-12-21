@@ -61,6 +61,10 @@ verify_verifier_lane() {
   ok "$label verifier stack adapter=$adapter wrapper=$wrapper yul=$yul"
 }
 
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=sender-checks.sh
+source "$script_dir/sender-checks.sh"
+
 env_file=${1:-}
 [[ -n "$env_file" && -f "$env_file" ]] ||
   die "usage: $0 /path/to/daemon-live.env|withdraw-live.env"
@@ -74,7 +78,6 @@ runtime_layout=${RELAYER_RUNTIME_LAYOUT:-host}
 case "$runtime_layout" in
   host) ;;
   compose)
-    script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
     # shellcheck disable=SC1091
     source "$script_dir/container-paths.sh"
     remap_compose_runtime_paths
@@ -126,6 +129,8 @@ for name in "${required[@]}"; do
   [[ -n "$value" && "$value" != *CHANGEME* ]] || die "${name/#RELAYER_/${key_prefix}_} is missing"
 done
 
+check_sender_address "$role" "$RELAYER_ADDRESS" "${BUNDLE_SENDER_ADDRESS:-}"
+
 required_commands=(cast curl jq od sha256sum xxd)
 [[ "$runtime_layout" == host ]] && required_commands+=(git)
 for command_name in "${required_commands[@]}"; do
@@ -140,7 +145,6 @@ if [[ "$role" == bundles ]]; then
 fi
 [[ "$EXPECTED_EVM_CHAIN_ID" =~ ^[0-9]+$ ]] || die "EXPECTED_EVM_CHAIN_ID must be the decimal chain id the bridge is deployed on"
 [[ "$BRIDGE_ADDRESS" =~ ^0x[0-9a-fA-F]{40}$ ]] || die "bad bridge address"
-[[ "$RELAYER_ADDRESS" =~ ^0x[0-9a-fA-F]{40}$ ]] || die "bad ${key_prefix}_ADDRESS"
 [[ "$RELAYER_PRIVATE_KEY" =~ ^(0x)?[0-9a-fA-F]{64}$ ]] || die "bad ${key_prefix}_PRIVATE_KEY shape"
 [[ "$MIN_RELAYER_BALANCE_WEI" =~ ^[0-9]+$ ]] || die "bad minimum balance"
 [[ "$EXPECTED_WITHDRAW_DAPP_FR" =~ ^(0x[0-9a-fA-F]{1,64}|[0-9]+)$ ]] || die "bad withdraw dApp Fr"
@@ -258,14 +262,7 @@ done
 ok "chain checks below use RPC $(rpc_label "$check_rpc")"
 require_code "$BRIDGE_ADDRESS" "bridge"
 
-owner=$(call_word "$BRIDGE_ADDRESS" 'owner()(address)')
-if [[ "$role" == bundles ]]; then
-  [[ "${owner,,}" == "${RELAYER_ADDRESS,,}" ]] || die "bridge owner $owner != expected EOA $RELAYER_ADDRESS"
-else
-  # daemon-live sends from the owner's EOA: the payer needs one of its own.
-  [[ "${owner,,}" != "${RELAYER_ADDRESS,,}" ]] ||
-    die "WITHDRAW_ADDRESS is the bridge owner, daemon-live's EOA; give withdraw-live its own"
-fi
+check_bridge_owners "$BRIDGE_ADDRESS" "$RELAYER_ADDRESS" "$key_prefix"
 usdc=$(call_word "$BRIDGE_ADDRESS" 'usdc()(address)')
 [[ "${usdc,,}" == "${EXPECTED_USDC_ADDRESS,,}" ]] || die "bridge USDC $usdc != $EXPECTED_USDC_ADDRESS"
 

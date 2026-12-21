@@ -103,7 +103,6 @@ async fn a_step_cycle_writes_only_into_the_three_directories() {
     });
     let mut cfg = RelayerConfig::new(dirs.state_file(STATE_FILE_NAME));
     cfg.enable_rotate = false;
-    cfg.flip_owner = false;
     let mut relayer = Relayer::new(
         cfg,
         Arc::new(InMemoryBeaconSource::new(vec![update()])),

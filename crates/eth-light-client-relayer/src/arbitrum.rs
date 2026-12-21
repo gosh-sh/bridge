@@ -39,9 +39,11 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use acki_nacki_interface::account_watch::AccountWatch;
 #[cfg(feature = "live-submit")]
 use acki_nacki_interface::{
-    ContractCallRequest, ExtendedAddress, IAckiNacki, TvmAckiNacki, TvmClientConfig,
+    account_watch::StartCheck, bridge::bridge_account, ContractCallRequest, ExtendedAddress,
+    IAckiNacki, TvmAckiNacki, TvmClientConfig,
 };
 use alloy::{
     consensus::ReceiptEnvelope,
@@ -486,6 +488,16 @@ pub trait AnchorTarget: Send + Sync {
     }
     /// `submitAncestry(headerRlps)` on the light client, oldest header first.
     async fn submit_ancestry(&self, headers: &[Bytes]) -> Result<(), RelayerError>;
+    /// Where the clients record the account reads they make.
+    fn account_watch(&self) -> Option<&AccountWatch> {
+        None
+    }
+
+    /// The sender check, which reads every account a send needs. It signs
+    /// nothing.
+    async fn check_accounts(&self) -> Result<(), RelayerError> {
+        Ok(())
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -561,6 +573,18 @@ pub async fn tick<V: ArbitrumView + ?Sized, T: AnchorTarget + ?Sized>(
     let mut report = TickReport::default();
     let ended = round(chain, view, an, state, cfg, &mut report).await;
     prom::record_tick(&report, ended.is_ok(), state);
+    if let Some(watch) = an.account_watch() {
+        let gone = watch
+            .after_round(
+                an.check_accounts(),
+                RelayerError::stops_daemon,
+                prom::set_account_unreadable_since,
+            )
+            .await?;
+        if let Some(why) = gone {
+            return Err(RelayerError::AccountGone(why));
+        }
+    }
     ended.map(|()| report)
 }
 
@@ -755,6 +779,9 @@ async fn round<V: ArbitrumView + ?Sized, T: AnchorTarget + ?Sized>(
             {
                 proof.span_tried = Some(now);
                 if let Err(e) = cover_parent_block(chain, view, an, proof, report).await {
+                    if e.stops_daemon() {
+                        return Err(e);
+                    }
                     warn!(
                         parent_block = proof.parent_block,
                         error = %e,
@@ -800,6 +827,7 @@ async fn round<V: ArbitrumView + ?Sized, T: AnchorTarget + ?Sized>(
             // try, and the proofs after it go on: one proof Acki Nacki keeps
             // refusing must not hold up every other deposit.
             match an.prove_block(&call).await {
+                Err(e) if e.stops_daemon() => return Err(e),
                 Ok(()) => {
                     info!(block = n, m = proof.end.number, "proveBlock sent");
                     report.proofs_sent += 1;
@@ -810,7 +838,7 @@ async fn round<V: ArbitrumView + ?Sized, T: AnchorTarget + ?Sized>(
                         m = proof.end.number,
                         error = %e,
                         retry_in_secs = cfg.resend_after_secs,
-                        "proveBlock refused; trying again later, the other proofs go on"
+                        "proveBlock submission failed, retrying later"
                     );
                     report.proofs_failed += 1;
                 },
@@ -989,12 +1017,8 @@ async fn cover_parent_block<V: ArbitrumView + ?Sized, T: AnchorTarget + ?Sized>(
                 return Ok(());
             }
         },
-        Err(e)
-            if matches!(
-                crate::submitter::parsed_exit_code(&e.to_string()),
-                Some(259 | 262)
-            ) =>
-        {
+        Err(e) if e.not_broadcast() => return Err(e),
+        Err(e) if matches!(e.exit_code(), Some(259 | 262)) => {
             proof.ancestry_cursor = None;
             return Ok(());
         },
@@ -1505,17 +1529,14 @@ impl<P: Provider, A: Provider> ArbitrumView for RpcArbitrumView<P, A> {
 /// The bridge's getters, the chain's verifier and the parent chain's light
 /// client over tvm_client.
 #[cfg(feature = "live-submit")]
-pub struct TvmAnchorTarget {
-    bridge: TvmAckiNacki,
-    verifier: TvmAckiNacki,
+pub struct TvmAnchorTarget<C = TvmAckiNacki> {
+    bridge: C,
+    verifier: C,
     bridge_address: ExtendedAddress,
     verifier_address: ExtendedAddress,
-    light_client: TvmAckiNacki,
+    light_client: C,
+    sender: [u8; 32],
     parent_chain_id: u64,
-    /// The parent chain's light client, once the bridge names one
-    /// (`getLightClient`). Asked again until it does: the relayer may start
-    /// before `deployLightClient`.
-    light_client_address: std::sync::Mutex<Option<ExtendedAddress>>,
 }
 
 /// A uint160 address getter value, hex or decimal.
@@ -1542,26 +1563,76 @@ fn abi_uint(v: &serde_json::Value) -> Option<u128> {
 }
 
 #[cfg(feature = "live-submit")]
-impl TvmAnchorTarget {
+impl<C: IAckiNacki> TvmAnchorTarget<C> {
+    /// [`Self::connect`], tried again every `pause` while the bridge or its
+    /// verifier is missing from its thread's finalized state or unreadable:
+    /// until it is found, or until the account has stayed missing while its
+    /// thread moved on, which is [`RelayerError::AccountGone`]. Any other
+    /// error is returned at once.
+    pub async fn connect_waiting(
+        graphql_url: &str,
+        keys: KeyPair,
+        bridge_address: ExtendedAddress,
+        chain: &ArbitrumChain,
+        pause: std::time::Duration,
+        connect: impl Fn(TvmClientConfig) -> acki_nacki_interface::Result<C>,
+    ) -> Result<Self, RelayerError> {
+        let watch = std::sync::Arc::<AccountWatch>::default();
+        loop {
+            match Self::connect(
+                graphql_url,
+                keys.clone(),
+                bridge_address.clone(),
+                chain,
+                watch.clone(),
+                &connect,
+            )
+            .await
+            {
+                Err(RelayerError::An(error)) if error.is_account_state() => {
+                    if let Some(why) = watch.judge(prom::set_account_unreadable_since) {
+                        return Err(RelayerError::AccountGone(why));
+                    }
+                    warn!(
+                        %error,
+                        retry_in_secs = pause.as_secs(),
+                        "cannot start yet: an account the relayer reads is missing or unreadable"
+                    );
+                    tokio::time::sleep(pause).await;
+                },
+                other => return other,
+            }
+        }
+    }
+
     /// Connects, and finds the verifier the bridge recorded for `chain`
     /// (`getL2Verifier`). Refuses a chain without one, or one recorded for
-    /// another parent chain.
+    /// another parent chain. The clients record their reads in `watch`.
     pub async fn connect(
         graphql_url: &str,
         keys: KeyPair,
         bridge_address: ExtendedAddress,
         chain: &ArbitrumChain,
+        watch: std::sync::Arc<AccountWatch>,
+        connect: impl Fn(TvmClientConfig) -> acki_nacki_interface::Result<C>,
     ) -> Result<Self, RelayerError> {
         // The ABIs are built in (`crate::abi`): the bridge's for the
         // getters and `isAcceptedBlockHash`, the verifier's for `proveBlock`.
-        let client = |abi: tvm_client::abi::Abi| -> Result<TvmAckiNacki, RelayerError> {
-            Ok(TvmAckiNacki::connect(TvmClientConfig {
+        let client = |abi: tvm_client::abi::Abi| -> Result<C, RelayerError> {
+            Ok(connect(TvmClientConfig {
                 graphql_endpoints: vec![graphql_url.to_string()],
                 keys: keys.clone(),
                 bridge_abi: abi,
+                watch: watch.clone(),
             })?)
         };
         let bridge = client(crate::abi::bridge_abi())?;
+        let sender = keys
+            .decode()
+            .map_err(|_| RelayerError::other("invalid AN_KEYS_PATH key pair"))?
+            .verifying_key()
+            .to_bytes();
+        crate::submitter::check_bridge_sender(&bridge, &bridge_address, sender).await?;
         let verifier = client(crate::abi::arbitrum_verifier_abi())?;
         let got = bridge
             .run_getter(
@@ -1569,7 +1640,8 @@ impl TvmAnchorTarget {
                 "getL2Verifier",
                 serde_json::json!({ "l2ChainId": chain.chain_id.to_string() }),
             )
-            .await?;
+            .await
+            .map_err(|e| e.naming_account(|| bridge_account(&bridge_address)))?;
         let parent = got.get("parentChainId").and_then(abi_uint);
         let account = got
             .get("verifier")
@@ -1592,7 +1664,15 @@ impl TvmAnchorTarget {
                 "getConfig",
                 serde_json::json!({}),
             )
-            .await?;
+            .await
+            .map_err(|e| {
+                e.naming_account(|| {
+                    format!(
+                        "ArbitrumBlockVerifier of {} ({verifier_address})",
+                        chain.name
+                    )
+                })
+            })?;
         let checks = (
             cfg.get("l2ChainId").and_then(abi_uint),
             cfg.get("l1ChainId").and_then(abi_uint),
@@ -1619,16 +1699,21 @@ impl TvmAnchorTarget {
             bridge_address,
             verifier_address,
             light_client: client(crate::abi::light_client_abi())?,
+            sender,
             parent_chain_id: chain.parent_chain_id,
-            light_client_address: std::sync::Mutex::new(None),
         };
-        if target.light_client_address().await?.is_none() {
-            warn!(
+        // A light client the bridge has just registered may not be in its
+        // thread's finalized state yet: every send checks again first.
+        match target.discover_light_client().await {
+            Ok(Some(_)) => {},
+            Ok(None) => warn!(
                 "the bridge has no light client for parent chain {} yet: until it has, no \
                  submitAncestry is sent and the assertions' blocks need the owner's \
                  setAcceptedBlockHash",
                 chain.parent_chain_id
-            );
+            ),
+            Err(RelayerError::An(error)) => StartCheck::RetryBeforeSends.accept(error)?,
+            Err(e) => return Err(e),
         }
         Ok(target)
     }
@@ -1636,42 +1721,60 @@ impl TvmAnchorTarget {
     /// The parent chain's light client, which the spans for the assertions'
     /// blocks go to; `None` while the bridge has none.
     async fn light_client_address(&self) -> Result<Option<ExtendedAddress>, RelayerError> {
-        if let Some(address) = self
-            .light_client_address
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
+        Ok(acki_nacki_interface::bridge::light_client_address(
+            &self.bridge,
+            &self.bridge_address,
+            self.parent_chain_id,
+        )
+        .await?)
+    }
+
+    /// Checks the sender against every registered light client's owner and
+    /// returns the parent chain's client.
+    async fn discover_light_client(&self) -> Result<Option<ExtendedAddress>, RelayerError> {
+        let mut parent = None;
+        for (chain, address) in acki_nacki_interface::bridge::registered_light_clients(
+            &self.bridge,
+            &self.bridge_address,
+            Some(self.parent_chain_id),
+        )
+        .await?
         {
-            return Ok(Some(address));
-        }
-        let got = self
-            .bridge
-            .run_getter(
-                &self.bridge_address.to_string(),
-                "getLightClient",
-                serde_json::json!({ "l1ChainId": self.parent_chain_id.to_string() }),
+            crate::submitter::check_light_client_sender(
+                &self.light_client,
+                &address.to_string(),
+                Some(chain),
+                self.sender,
             )
             .await?;
-        let account = got
-            .get("value0")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        if !account.starts_with("0:") {
-            return Ok(None);
+            if chain == self.parent_chain_id {
+                parent = Some(address);
+            }
         }
-        let address = ExtendedAddress::from_legacy(account, Some(self.bridge_address.dapp_id()))?;
-        info!(light_client = %address, "EthBeaconLightClient of parent chain {}", self.parent_chain_id);
-        *self
-            .light_client_address
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(address.clone());
-        Ok(Some(address))
+        Ok(parent)
+    }
+
+    /// Checks the sender against the bridge's owner and every registered
+    /// light client's, and returns the parent chain's client.
+    async fn signing_target(&self) -> Result<Option<ExtendedAddress>, RelayerError> {
+        crate::submitter::check_bridge_sender(&self.bridge, &self.bridge_address, self.sender)
+            .await?;
+        self.discover_light_client().await
     }
 }
 
 #[cfg(feature = "live-submit")]
 #[async_trait]
-impl AnchorTarget for TvmAnchorTarget {
+impl<C: IAckiNacki> AnchorTarget for TvmAnchorTarget<C> {
+    /// The three clients record in one watch.
+    fn account_watch(&self) -> Option<&AccountWatch> {
+        self.bridge.account_watch()
+    }
+
+    async fn check_accounts(&self) -> Result<(), RelayerError> {
+        self.signing_target().await.map(|_| ())
+    }
+
     async fn is_accepted(&self, chain_id: u64, block_hash: B256) -> Result<bool, RelayerError> {
         let out = self
             .bridge
@@ -1691,6 +1794,14 @@ impl AnchorTarget for TvmAnchorTarget {
     }
 
     async fn prove_block(&self, call: &ProveBlock) -> Result<(), RelayerError> {
+        // Already accepted parent blocks skip the ancestry path. Check for a
+        // newly deployed light client here too, before signing proveBlock.
+        self.signing_target().await.map_err(|e| {
+            if e.stops_daemon() {
+                return e;
+            }
+            RelayerError::other(format!("sender check before proveBlock failed: {e}"))
+        })?;
         // External and permissionless: the hashes are the authorization, and
         // the verifier pays its own gas. The keys only sign the message.
         self.verifier
@@ -1754,6 +1865,10 @@ impl AnchorTarget for TvmAnchorTarget {
         let proven = matches!(out.get("value0"), Some(serde_json::Value::Bool(true)))
             || out.get("value0").and_then(serde_json::Value::as_str) == Some("true");
         if proven {
+            // Only a delivery is signed, so only it needs the owner checks.
+            let Some(address) = self.signing_target().await? else {
+                return Ok(false);
+            };
             self.light_client
                 .call_contract(ContractCallRequest {
                     from: address.clone(),
@@ -1805,9 +1920,13 @@ impl AnchorTarget for TvmAnchorTarget {
     }
 
     async fn submit_ancestry(&self, headers: &[Bytes]) -> Result<(), RelayerError> {
-        let Some(address) = self.light_client_address().await? else {
-            return Err(RelayerError::other(
-                "the bridge has no light client for the parent chain",
+        let Some(address) = self
+            .signing_target()
+            .await
+            .map_err(RelayerError::sender_check)?
+        else {
+            return Err(RelayerError::SenderCheck(
+                "the bridge has no light client for the parent chain".into(),
             ));
         };
         // External and permissionless, like `proveBlock`: the parent-hash
@@ -1951,6 +2070,427 @@ mod tests {
     use alloy::{primitives::keccak256, rpc::types::Header as RpcHeader};
 
     use super::*;
+
+    #[cfg(feature = "live-submit")]
+    #[tokio::test]
+    async fn anchor_startup_and_prove_block_check_the_actual_signer() {
+        use acki_nacki_interface::MockAckiNacki;
+        use serde_json::json;
+        let client = MockAckiNacki::new();
+        let chain = arbitrum_chain(421614).unwrap();
+        let dapp = "1a".repeat(32);
+        let address = ExtendedAddress::parse(&format!("{dapp}::{dapp}")).unwrap();
+        let bridge = address.to_string();
+        let ctx = tvm_client::ClientContext::new(Default::default()).unwrap();
+        let keys = tvm_client::crypto::generate_random_sign_keys(std::sync::Arc::new(ctx)).unwrap();
+        let owner = format!("0x{}", keys.public);
+        let start = || {
+            TvmAnchorTarget::connect(
+                "mock",
+                keys.clone(),
+                address.clone(),
+                chain,
+                Default::default(),
+                |_| Ok(client.clone()),
+            )
+        };
+        client.set_getter(
+            &bridge,
+            "getOwnerPubkey",
+            json!({}),
+            json!({"value0":owner}),
+        );
+        assert!(matches!(
+            start().await,
+            Err(RelayerError::OwnerKey(name)) if name.starts_with("eccBridge owner")
+        ));
+        client.set_getter(&bridge, "getOwnerPubkey", json!({}), json!({"value0":"1"}));
+        let verifier = "34".repeat(32);
+        client.set_getter(
+            &bridge,
+            "getL2Verifier",
+            json!({"l2ChainId":"421614"}),
+            json!({"verifier":format!("0:{verifier}"),"parentChainId":"11155111"}),
+        );
+        client.set_getter(
+            &format!("{dapp}::{verifier}"),
+            "getConfig",
+            json!({}),
+            json!({"l1ChainId":"11155111","l2ChainId":"421614","rollup":chain.rollup}),
+        );
+        let set_lc = |output| {
+            client.set_getter(
+                &bridge,
+                "getLightClient",
+                json!({"l1ChainId":"11155111"}),
+                output,
+            )
+        };
+        for id in ["1", "560048"] {
+            client.set_getter(
+                &bridge,
+                "getLightClient",
+                json!({"l1ChainId":id}),
+                json!({"value0":""}),
+            );
+        }
+        set_lc(json!({"value0":format!("0:{}", "00".repeat(32))}));
+        assert!(start().await.is_ok());
+        set_lc(json!({"value0":""}));
+        let target = start().await.unwrap();
+        let call = ProveBlock {
+            l1_header: Bytes::new(),
+            tx_index: 0,
+            receipt_proof: vec![],
+            l2_header: Bytes::new(),
+            account_proof: vec![],
+            block_number: 1,
+            storage_proof: vec![],
+        };
+        let other = "44".repeat(32);
+        client.set_getter(
+            &bridge,
+            "getLightClient",
+            json!({"l1ChainId":"1"}),
+            json!({"value0":format!("0:{other}")}),
+        );
+        client.set_getter(
+            &format!("{dapp}::{other}"),
+            "getConfig",
+            json!({}),
+            json!({"ownerPubkey":owner}),
+        );
+        assert!(matches!(
+            start().await,
+            Err(RelayerError::OwnerKey(name)) if name.starts_with("EthBeaconLightClient owner")
+        ));
+        assert!(matches!(
+            target.prove_block(&call).await,
+            Err(RelayerError::OwnerKey(name)) if name.starts_with("EthBeaconLightClient owner")
+        ));
+        client.set_getter(
+            &format!("{dapp}::{other}"),
+            "getConfig",
+            json!({}),
+            json!({"ownerPubkey":"4"}),
+        );
+        for bad in [
+            json!({}),
+            json!({"value0":false}),
+            json!({"value0":"garbage"}),
+            json!({"value0":"0:00"}),
+            json!({"value0":format!("-1:{}", "22".repeat(32))}),
+        ] {
+            set_lc(bad);
+            assert!(matches!(
+                target.submit_ancestry(&[]).await,
+                Err(RelayerError::SenderCheck(_))
+            ));
+            assert!(target
+                .prove_block(&call)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("check before proveBlock"));
+        }
+        let lc = "22".repeat(32);
+        set_lc(json!({"value0":format!("0:{lc}")}));
+        client.set_getter(
+            &format!("{dapp}::{lc}"),
+            "getConfig",
+            json!({}),
+            json!({"ownerPubkey":owner}),
+        );
+        assert!(matches!(
+            target.prove_block(&call).await,
+            Err(RelayerError::OwnerKey(name)) if name.starts_with("EthBeaconLightClient owner")
+        ));
+        assert_eq!(client.transaction_count(), 0);
+        client.set_getter(
+            &format!("{dapp}::{lc}"),
+            "getConfig",
+            json!({}),
+            json!({"ownerPubkey":"2"}),
+        );
+        target.prove_block(&call).await.unwrap();
+        client.set_getter(
+            &format!("{dapp}::{lc}"),
+            "getConfig",
+            json!({}),
+            json!({"ownerPubkey":"0"}),
+        );
+        let error = target.prove_block(&call).await.unwrap_err();
+        assert!(error.to_string().contains(&format!(
+            "chain 11155111 ({dapp}::{lc}) has a zero owner key"
+        )));
+        client.set_getter(
+            &format!("{dapp}::{lc}"),
+            "getConfig",
+            json!({}),
+            json!({"ownerPubkey":owner}),
+        );
+        assert!(matches!(
+            target.submit_ancestry(&[]).await,
+            Err(RelayerError::OwnerKey(name)) if name.starts_with("EthBeaconLightClient owner")
+        ));
+        client.set_getter(
+            &bridge,
+            "getOwnerPubkey",
+            json!({}),
+            json!({"value0":owner}),
+        );
+        assert!(matches!(
+            target.prove_block(&call).await,
+            Err(RelayerError::OwnerKey(name)) if name.starts_with("eccBridge owner")
+        ));
+    }
+
+    /// Answers of `client` for the bridge at `1a::1a` on [`ARB`], whose parent
+    /// chain's light client is at `1a::22`; every getter without an answer of
+    /// its own answers `value0` false and owner key 2.
+    #[cfg(feature = "live-submit")]
+    fn mock_anchor_bridge(client: &acki_nacki_interface::MockAckiNacki) -> ExtendedAddress {
+        use serde_json::json;
+        let dapp = "1a".repeat(32);
+        let address = ExtendedAddress::parse(&format!("{dapp}::{dapp}")).unwrap();
+        let bridge = address.to_string();
+        client.set_getter(&bridge, "getOwnerPubkey", json!({}), json!({"value0":"1"}));
+        let verifier = "34".repeat(32);
+        client.set_getter(
+            &bridge,
+            "getL2Verifier",
+            json!({"l2ChainId":ARB.chain_id.to_string()}),
+            json!({"verifier":format!("0:{verifier}"),"parentChainId":ARB.parent_chain_id.to_string()}),
+        );
+        client.set_getter(
+            &format!("{dapp}::{verifier}"),
+            "getConfig",
+            json!({}),
+            json!({
+                "l1ChainId":ARB.parent_chain_id.to_string(),
+                "l2ChainId":ARB.chain_id.to_string(),
+                "rollup":ARB.rollup,
+            }),
+        );
+        for id in [1, 11_155_111, 560_048] {
+            let value = if id == ARB.parent_chain_id {
+                format!("0:{}", "22".repeat(32))
+            } else {
+                String::new()
+            };
+            client.set_getter(
+                &bridge,
+                "getLightClient",
+                json!({"l1ChainId":id.to_string()}),
+                json!({"value0":value}),
+            );
+        }
+        client.set_getter_response(json!({"value0":false,"ownerPubkey":"2"}));
+        address
+    }
+
+    #[cfg(feature = "live-submit")]
+    fn sender_keys() -> KeyPair {
+        let ctx = tvm_client::ClientContext::new(Default::default()).unwrap();
+        tvm_client::crypto::generate_random_sign_keys(std::sync::Arc::new(ctx)).unwrap()
+    }
+
+    /// A target over `client` for the bridge of [`mock_anchor_bridge`], and
+    /// that bridge's address.
+    #[cfg(feature = "live-submit")]
+    async fn mock_anchor_target(
+        client: &acki_nacki_interface::MockAckiNacki,
+    ) -> (TvmAnchorTarget<acki_nacki_interface::MockAckiNacki>, String) {
+        let address = mock_anchor_bridge(client);
+        let bridge = address.to_string();
+        let target = TvmAnchorTarget::connect(
+            "mock",
+            sender_keys(),
+            address,
+            ARB,
+            Default::default(),
+            |_| Ok(client.clone()),
+        )
+        .await
+        .unwrap();
+        (target, bridge)
+    }
+
+    /// The parent chain's light client, or the bridge, missing from its
+    /// thread's finalized state after the relayer started: every send is
+    /// refused with the chain, the address, the thread and the height, and
+    /// the rounds go on, failed or not, until the thread has moved on without
+    /// the account for a while. Then a round stops the relayer.
+    #[cfg(feature = "live-submit")]
+    #[tokio::test(start_paused = true)]
+    async fn anchor_rounds_stop_once_an_account_stays_missing() {
+        use acki_nacki_interface::{
+            account_watch::{ABSENT_AT_LEAST, ABSENT_FOR_BLOCKS},
+            MockAccountError, MockAckiNacki,
+        };
+        let missing = |height| Some(MockAccountError::missing_at(height));
+        let lc = format!("{}::{}", "1a".repeat(32), "22".repeat(32));
+        for light_client in [true, false] {
+            let client = MockAckiNacki::new();
+            let (target, bridge) = mock_anchor_target(&client).await;
+            let address = if light_client { lc.clone() } else { bridge };
+            client.set_account_error(&address, missing(100));
+            if light_client {
+                let call = ProveBlock {
+                    l1_header: Bytes::new(),
+                    tx_index: 0,
+                    receipt_proof: vec![],
+                    l2_header: Bytes::new(),
+                    account_proof: vec![],
+                    block_number: 1,
+                    storage_proof: vec![],
+                };
+                let error = target.prove_block(&call).await.unwrap_err();
+                assert!(!error.stops_daemon(), "{error}");
+                assert!(
+                    error.to_string().contains(&format!(
+                        "light client for chain {} ({lc}) does not exist in thread 00ab at height \
+                         100",
+                        ARB.parent_chain_id
+                    )),
+                    "{error}"
+                );
+            }
+            let (chain, _) = deposit_with_parent_chain(&[]);
+            let mut state = AnchorState::default();
+            let cfg = TickConfig {
+                resend_after_secs: 0,
+                ..cfg()
+            };
+            let mut height = 100;
+            let stopped = loop {
+                client.set_account_error(&address, missing(height));
+                match tick(ARB, &chain, &target, &mut state, &cfg).await {
+                    Err(e) if e.stops_daemon() => break e,
+                    _ => {},
+                }
+                assert!(
+                    height < 100 + 4 * ABSENT_FOR_BLOCKS,
+                    "{address} never taken for gone"
+                );
+                height += ABSENT_FOR_BLOCKS / 2;
+                tokio::time::advance(ABSENT_AT_LEAST / 2).await;
+            };
+            assert!(
+                matches!(&stopped, RelayerError::AccountGone(why) if why.contains(&address)),
+                "{stopped}"
+            );
+            assert_eq!(client.transaction_count(), 0);
+        }
+    }
+
+    /// A light client the bridge registers could not be read at start and can
+    /// now. No deposit waits, so no round reads it: the round after the
+    /// failure checks once more and forgets it. While it stays missing, those
+    /// checks find it so, and a round stops the relayer.
+    #[cfg(feature = "live-submit")]
+    #[tokio::test(start_paused = true)]
+    async fn idle_anchor_rounds_recheck_an_account_they_failed_to_read() {
+        use acki_nacki_interface::{
+            account_watch::{ABSENT_AT_LEAST, ABSENT_FOR_BLOCKS},
+            MockAccountError, MockAckiNacki,
+        };
+        let lc = format!("{}::{}", "1a".repeat(32), "22".repeat(32));
+        let idle = || {
+            let chain = one_deposit();
+            chain.lock().unwrap().deposits.clear();
+            chain
+        };
+        let client = MockAckiNacki::new();
+        client.set_account_error(&lc, Some(MockAccountError::Unavailable));
+        let (target, _) = mock_anchor_target(&client).await;
+        client.set_account_error(&lc, None);
+        let chain = idle();
+        let mut state = AnchorState::default();
+        tick(ARB, &chain, &target, &mut state, &cfg())
+            .await
+            .unwrap();
+        assert_eq!(target.account_watch().unwrap().unreadable_since(), None);
+
+        let client = MockAckiNacki::new();
+        let missing = |height| Some(MockAccountError::missing_at(height));
+        client.set_account_error(&lc, missing(100));
+        let (target, _) = mock_anchor_target(&client).await;
+        let chain = idle();
+        let mut state = AnchorState::default();
+        let mut height = 100;
+        let stopped = loop {
+            match tick(ARB, &chain, &target, &mut state, &cfg()).await {
+                Err(e) if e.stops_daemon() => break e,
+                result => {
+                    result.unwrap();
+                },
+            }
+            assert!(height < 100 + 4 * ABSENT_FOR_BLOCKS, "never taken for gone");
+            height += ABSENT_FOR_BLOCKS / 2;
+            tokio::time::advance(ABSENT_AT_LEAST / 2).await;
+            client.set_account_error(&lc, missing(height));
+        };
+        assert!(
+            matches!(&stopped, RelayerError::AccountGone(why) if why.contains(&lc)),
+            "{stopped}"
+        );
+    }
+
+    /// `arbitrum-anchors` does not stop at start on a bridge missing from its
+    /// thread's finalized state: it waits for it, and stops once the thread
+    /// has moved on without it.
+    #[cfg(feature = "live-submit")]
+    #[tokio::test(start_paused = true)]
+    async fn anchor_startup_waits_for_a_missing_bridge() {
+        use acki_nacki_interface::{
+            account_watch::ABSENT_FOR_BLOCKS, MockAccountError, MockAckiNacki,
+        };
+        let client = MockAckiNacki::new();
+        let address = mock_anchor_bridge(&client);
+        let bridge = address.to_string();
+        let missing = |height| Some(MockAccountError::missing_at(height));
+        let pause = std::time::Duration::from_secs(10);
+        let start = || {
+            let client = client.clone();
+            let address = address.clone();
+            tokio::spawn(async move {
+                TvmAnchorTarget::connect_waiting(
+                    "mock",
+                    sender_keys(),
+                    address,
+                    ARB,
+                    pause,
+                    |config| Ok(client.clone().recording_in(config.watch)),
+                )
+                .await
+                .map(|_| ())
+            })
+        };
+        for found in [true, false] {
+            client.set_account_error(&bridge, missing(100));
+            let waiting = start();
+            tokio::time::sleep(pause * 3).await;
+            assert!(!waiting.is_finished());
+            client.set_account_error(
+                &bridge,
+                if found {
+                    None
+                } else {
+                    missing(100 + ABSENT_FOR_BLOCKS)
+                },
+            );
+            let started = waiting.await.unwrap();
+            if found {
+                started.unwrap();
+            } else {
+                assert!(
+                    matches!(&started, Err(RelayerError::AccountGone(why)) if why.contains(&bridge)),
+                    "{started:?}"
+                );
+            }
+        }
+    }
 
     fn fixture(rel: &str) -> serde_json::Value {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
@@ -2193,6 +2733,9 @@ mod tests {
 
     #[derive(Default)]
     struct FakeBridge {
+        owner_key: bool,
+        /// Every signed call stops on an account that stayed missing.
+        account_gone: bool,
         accepted: Mutex<Vec<(u64, B256)>>,
         sent: Mutex<Vec<ProveBlock>>,
         /// How many proveBlock calls fail before one is sent.
@@ -2204,6 +2747,10 @@ mod tests {
         spans: Mutex<Vec<Vec<Bytes>>>,
         /// How many submitAncestry calls fail before one is sent.
         failing_spans: Mutex<u32>,
+        /// The exit code they fail with; 250 when `None`.
+        span_refusal: Option<i32>,
+        sender_check_fails: bool,
+        expire_ancestry: bool,
         /// Block hashes `is_accepted` fails for, once each.
         failing_accepted: Mutex<Vec<B256>>,
     }
@@ -2223,6 +2770,7 @@ mod tests {
                 .contains(&(chain_id, block_hash)))
         }
         async fn prove_block(&self, call: &ProveBlock) -> Result<(), RelayerError> {
+            self.check_sender()?;
             let mut failing = self.failing_sends.lock().unwrap();
             if *failing > 0 {
                 *failing -= 1;
@@ -2231,20 +2779,52 @@ mod tests {
             self.sent.lock().unwrap().push(call.clone());
             Ok(())
         }
+        async fn retry_proven_parent_delivery(&self, _: B256) -> Result<bool, RelayerError> {
+            self.check_sender()?;
+            Ok(false)
+        }
         async fn light_client_head_slot(&self) -> Result<Option<u64>, RelayerError> {
             Ok(*self.head_slot.lock().unwrap())
         }
         async fn submit_ancestry(&self, headers: &[Bytes]) -> Result<(), RelayerError> {
+            if self.sender_check_fails {
+                return Err(RelayerError::SenderCheck("getConfig unavailable".into()));
+            }
+            if self.expire_ancestry {
+                return Err(acki_nacki_interface::AckiNackiError::ExpiredBeforeSend.into());
+            }
             let mut failing = self.failing_spans.lock().unwrap();
             if *failing > 0 {
                 *failing -= 1;
-                return Err(RelayerError::AckiNacki("exit code 250".into()));
+                let code = self.span_refusal.unwrap_or(250);
+                return Err(acki_nacki_interface::AckiNackiError::TransactionFailed {
+                    message: format!("contract call aborted (exit_code=Some({code}))"),
+                    exit_code: Some(code),
+                }
+                .into());
             }
             let mut accepted = self.accepted.lock().unwrap();
             for rlp in &headers[1..headers.len() - 1] {
                 accepted.push((ARB.parent_chain_id, keccak256(rlp)));
             }
             self.spans.lock().unwrap().push(headers.to_vec());
+            Ok(())
+        }
+    }
+
+    impl FakeBridge {
+        /// What the sender check before a signed call ends with.
+        fn check_sender(&self) -> Result<(), RelayerError> {
+            if self.owner_key {
+                return Err(RelayerError::OwnerKey(
+                    "EthBeaconLightClient owner key".into(),
+                ));
+            }
+            if self.account_gone {
+                return Err(RelayerError::AccountGone(
+                    "light client for chain 11155111 does not exist".into(),
+                ));
+            }
             Ok(())
         }
     }
@@ -2288,6 +2868,28 @@ mod tests {
             batch_ends: BTreeMap::from([(7, 150)]),
             ..FakeChain::default()
         })
+    }
+
+    #[tokio::test]
+    async fn late_owner_conflict_aborts_both_ancestry_and_prove_block() {
+        for (parent_accepted, owner_key) in
+            [(false, true), (true, true), (false, false), (true, false)]
+        {
+            let chain = one_deposit();
+            let an = FakeBridge {
+                owner_key,
+                account_gone: !owner_key,
+                ..Default::default()
+            };
+            if parent_accepted {
+                accept(&an, ARB.parent_chain_id, h(1_000_020));
+            }
+            let mut state = AnchorState::default();
+            let result = tick(ARB, &chain, &an, &mut state, &cfg()).await;
+            assert!(matches!(&result, Err(e) if e.stops_daemon()), "{result:?}");
+            assert!(an.sent.lock().unwrap().is_empty());
+            assert!(an.spans.lock().unwrap().is_empty());
+        }
     }
 
     #[tokio::test]
@@ -3106,6 +3708,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unbroadcast_messages_preserve_the_parent_span_budget() {
+        let (chain, _) = deposit_with_parent_chain(&[]);
+        let parent = chain.lock().unwrap().parent.clone();
+        let mut an = FakeBridge {
+            sender_check_fails: true,
+            ..Default::default()
+        };
+        accept(&an, ARB.parent_chain_id, at_slot(&parent, E0 - 1).hash);
+        accept(&an, ARB.parent_chain_id, at_slot(&parent, E0 + 31).hash);
+        *an.head_slot.lock().unwrap() = Some(E0 + 32);
+        let mut state = AnchorState::default();
+        for _ in 0..=MAX_SPAN_SENDS {
+            run_now(&chain, &an, &mut state).await;
+            assert_eq!(state.ready[0].spans_sent, 0);
+        }
+        an.sender_check_fails = false;
+        an.expire_ancestry = true;
+        for _ in 0..=MAX_SPAN_SENDS {
+            run_now(&chain, &an, &mut state).await;
+            assert_eq!(state.ready[0].spans_sent, 0);
+        }
+        an.expire_ancestry = false;
+        assert_eq!(run_now(&chain, &an, &mut state).await.spans_sent, 1);
+    }
+
+    #[tokio::test]
     async fn a_refused_span_is_sent_again_at_most_max_span_sends_times() {
         let (chain, _) = deposit_with_parent_chain(&[]);
         let parent = chain.lock().unwrap().parent.clone();
@@ -3122,6 +3750,30 @@ mod tests {
         }
         assert_eq!(failed, MAX_SPAN_SENDS as usize);
         assert_eq!(state.ready[0].spans_sent, MAX_SPAN_SENDS);
+    }
+
+    /// Refused for the light client's checkpoint (262) or the committee's
+    /// age (259), a span is built again from the light client's head, and no
+    /// attempt is charged; the code is the one the node reported, whatever
+    /// the message says.
+    #[tokio::test]
+    async fn a_span_refused_for_its_checkpoint_is_rebuilt_without_charge() {
+        for (code, charged) in [(262, false), (259, false), (250, true)] {
+            let (chain, _) = deposit_with_parent_chain(&[]);
+            let parent = chain.lock().unwrap().parent.clone();
+            let an = FakeBridge {
+                span_refusal: Some(code),
+                ..Default::default()
+            };
+            accept(&an, ARB.parent_chain_id, at_slot(&parent, E0 - 1).hash);
+            accept(&an, ARB.parent_chain_id, at_slot(&parent, E0 + 31).hash);
+            *an.head_slot.lock().unwrap() = Some(E0 + 32);
+            *an.failing_spans.lock().unwrap() = 1;
+            let mut state = AnchorState::default();
+            let r = run_now(&chain, &an, &mut state).await;
+            assert_eq!(r.spans_failed, usize::from(charged), "{code}");
+            assert_eq!(state.ready[0].spans_sent, u32::from(charged), "{code}");
+        }
     }
 
     #[tokio::test]

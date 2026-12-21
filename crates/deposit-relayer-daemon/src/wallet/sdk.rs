@@ -29,7 +29,6 @@ use tvm_client::{
         CallSet, FunctionHeader, ParamsOfDecodeAccountData, ParamsOfDecodeMessageBody,
         ParamsOfEncodeMessage, ParamsOfEncodeMessageBody, Signer,
     },
-    account::{get_account, ParamsOfGetAccount},
     crypto::{nacl_sign_keypair_from_secret_key, KeyPair, ParamsOfNaclSignKeyPairFromSecret},
     error::ClientError,
     processing::{
@@ -650,18 +649,14 @@ struct LiveNode {
 #[async_trait]
 impl SdkNode for LiveNode {
     async fn account_boc(&self, address: &ExtendedAddress) -> Result<String, RelayerError> {
-        let account = get_account(self.ctx.clone(), ParamsOfGetAccount {
-            account_id: address.account_id().to_owned(),
-            dapp_id: address.dapp_id().to_owned(),
-        })
-        .await
-        .map_err(|e| sdk_err(&format!("read the account {address}"), e))?;
-        if account.boc.is_empty() {
-            return Err(RelayerError::AckiNacki(format!(
-                "the account {address} has no state on Acki Nacki"
-            )));
-        }
-        Ok(account.boc)
+        acki_nacki_interface::tvm_client::read_account_boc(self.ctx.clone(), address)
+            .await
+            .map_err(|e| {
+                if e.is_account_state() {
+                    return RelayerError::from(e);
+                }
+                sdk_err(&format!("read the account {address}"), e)
+            })
     }
 
     async fn send_message(
@@ -1272,6 +1267,11 @@ impl<C: IAckiNacki> SdkWalletIo<C> {
     fn with_node(mut self, node: Arc<dyn SdkNode>) -> Self {
         self.node = node;
         self
+    }
+
+    /// The custodian key verified by the constructor.
+    pub fn public_key(&self) -> &str {
+        &self.keys.public
     }
 
     /// The wallet's version, given by a caller that knows it, such as a test

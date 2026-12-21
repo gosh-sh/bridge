@@ -15,7 +15,7 @@
 # Optional:
 #   HELPERS_DIR       dir with prebuilt node-helper + zerostate-helper (CI copies them
 #                     out of the all-bin image); default ACKI_DIR/.bin
-#   TVM_CLI_VERSION   tvmlabs/tvm-sdk release (tvm-cli + tvm-debugger), default v3.0.4-rc.an
+#   TVM_CLI_VERSION   tvmlabs/tvm-sdk release (tvm-cli + tvm-debugger), default v3.1.2.an
 #   TVM_CLI_SHA256 / TVM_DEBUGGER_SHA256  sha256 of the two x86_64 tarballs of that release
 #   SOLD_VERSION / SOLD_SHA256  gosh-sh/TVM-Solidity-Compiler release + sha256 of its tarball
 #   BRIDGE_ZS_L1_CHAIN_ID  default 11155111 (zerostate_init.py default)
@@ -24,9 +24,9 @@ set -Eeuo pipefail
 ACKI=${ACKI_DIR:?ACKI_DIR}; BRIDGE=${BRIDGE_REPO:?BRIDGE_REPO}; BSHA=${BRIDGE_SHA:?BRIDGE_SHA}
 : "${BRIDGE_ZS_L1_BRIDGE:?BRIDGE_ZS_L1_BRIDGE}"
 HELPERS=${HELPERS_DIR:-$ACKI/.bin}
-TVM_VER=${TVM_CLI_VERSION:-v3.0.4-rc.an}
-TVM_CLI_SHA=${TVM_CLI_SHA256:-d5c0427237a4ccf06e7ec352ecda31c51f2be6f44bb680a36b5d8375db355cd0}
-TVM_DBG_SHA=${TVM_DEBUGGER_SHA256:-328d63ea196b5a79f59dee790c5211b84eca0bf750fe2cc22b034da72015e727}
+TVM_VER=${TVM_CLI_VERSION:-v3.1.2.an}
+TVM_CLI_SHA=${TVM_CLI_SHA256:-13f9e75cad16dadf8a46cb792fbca22583668b6f1faedc8cbcdb948d9612e2f2}
+TVM_DBG_SHA=${TVM_DEBUGGER_SHA256:-045aedfa13afeaa6528cf6a93dfa474dff5f43d6b67624c590172bc6cfcc42cf}
 SOLD_VER=${SOLD_VERSION:-gosh_0.81.0}
 SOLD_SHA=${SOLD_SHA256:-79b43aab6ae2fdc35c1cb3b486453aa2cf4f2718c58b69ccefab1122c704853c}
 cd "$ACKI"

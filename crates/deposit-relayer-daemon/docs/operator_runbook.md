@@ -69,6 +69,36 @@ download.
 
 ## 2. Setup that avoids the known problems
 
+Use separate unprivileged keys for `AN_KEYS_PATH` and the optional wallet custodian.
+Both `daemon` and `finalize-one` check the signing keys they load against
+`eccBridge.getOwnerPubkey()` and `getConfig().ownerPubkey` on every light client
+returned by `getLightClient` for Ethereum mainnet (1), Sepolia (11155111), Hoodi
+(560048) and the configured L2 parent, even for deposits on another network.
+The daemon checks at startup and again before preparing each deposit for submission.
+A wallet message that expires before sending gets a fresh check before the
+replacement signature. This also covers a client deployed after startup. A missing or malformed getter response
+or a zero owner key blocks submission. A matching owner key stops the daemon.
+A node that cannot read an account now (no state, a bare 404, no answer) is asked twice more within
+three seconds. An account missing from its thread's finalized state, which a just-deployed light client
+can be, blocks submission the same way and does not stop the daemon at startup. With `--an-wallet` the
+daemon still reads the wallet at startup and exits if the node cannot; its supervisor restarts it. The
+check's error names the account, with its chain for a light client, the address, the thread and the
+height. The daemon stops once the bridge or a light client it registers is still missing after its
+thread has moved 1,000 blocks on over at least five minutes, or after 10 minutes when the node reports
+no height; the error names the address, the thread and the height. `finalize-one` fails on the first
+such error. `deposit_relayer_account_unreadable_since_timestamp_seconds` holds the Unix time since
+which such an account has not been readable, 0 while all are; after 10 minutes this is also logged as
+an error, every 10 minutes.
+
+If a light client has a zero owner key or its account is unreadable, use the
+chain ID and address in the error to check `getLightClient` and `getConfig` on
+a second, current node. Wait for in-flight messages and rule out node lag.
+If deployment failed and the account is absent or uninitialized, the bridge
+owner can repeat `deployLightClient` with the intended nonzero public key and
+verified bootstrap committee and period. The same client code and chain ID
+give the same address. Verify the chain, owner and committee before restarting
+a stopped daemon. See [deployment recovery](../../../docker/README.md#recover-an-incomplete-light-client-deployment).
+
 | Setting | Value | Why |
 |---|---|---|
 | Daemons per AN bridge | **exactly one** | `StateLock` (an advisory `flock` on `<state>.lock`) only stops a second daemon on the *same host and file*. Two hosts with the same keys would both submit every deposit. The vouchers keep that safe, but the bridge pays gas twice and the two senders compete. |
@@ -170,7 +200,7 @@ interval. Per-deposit retry deadlines and age-based delays (§3) still apply.
 | `finalized`, `already_finalized` | voucher deployed / already there | next deposit | resets the count |
 | `not_yet_available` | deposit not made, or not `--confirmations` deep | wait | no |
 | `waiting_for_anchor` | the confirmed deposit's block is not yet accepted by the AN bridge | save the log reference; a first wait resets daemon delay, repeat waits preserve failure backoff and otherwise reset idle delay; honor per-id retry deadlines; nothing is built or broadcast, later ids remain runnable | **no** |
-| `an_pending` | the outcome is not known yet | outstanding with backoff, no extra attempt; ready retries alternate with new work. On the next retry the voucher pre-check (`AnSubmitter::is_finalized`) answers before anything is sent again | **no** |
+| `an_pending` | the deposit can be retried, including when a message expires before sending, the send response is lost or confirmation is still missing | outstanding with backoff, no extra attempt. Ready retries alternate with new work. On the next retry the voucher pre-check (`AnSubmitter::is_finalized`) answers before anything is sent again | **no** |
 | `proof_failed` | building the receipt proof failed: an RPC error, a node that does not serve `eth_getBlockReceipts` or no longer has the block, receipts that do not rebuild the block's `receiptsRoot`, or a deposit that moved to another block; or the `finalizeDeposit` message could not be encoded to be measured (nothing was sent) | retried | yes |
 | `an_rejected` | AN refused the deposit (exit code in the log) | retried with a freshly built proof | yes |
 | `unprovable` | the deposit cannot be finalized by any message: the transaction failed, the log is not a `Deposit` in the one shape the AN bridge reads (3 topics, 4 data words), the transaction or log index is over 65535, the AN bridge's check of the receipt takes more gas than one transaction may spend (`deposit_receipt::AN_TX_GAS_LIMIT`, 10 000 000), or the message is longer than one request to a node takes (`MAX_MESSAGE_BASE64`, 64 916 base64 characters: a node's 64 KiB request less the fields tvm-sdk sends beside the message; about 260 ERC-20 transfers of 157 bytes by calculation), judged first by the header and proof alone (`DepositWitness::check_payload_size`: over 48 687 bytes no message can carry them), before anything is encoded | recorded in `unprovable_deposit_ids` and skipped at once; nothing is sent. For a deposit over one transaction's gas or too long for one request no command helps, and **no mint is made for it**: its voucher is unspent, and a message that later gets through would credit it a second time (§11). An entry written by the previous relayer for the 500 000 gas credit alone is different: finish it by hand with `prove-one` and `finalize-one`, with `--an-wallet` when the witness needs a wallet (§10) | no |
@@ -332,6 +362,7 @@ recommendations, not tested values.
 | `increase(deposit_relayer_wallet_sends_total[24h])` close to `WALLET_MAX_SENDS_PER_DAY` | the wallet is sending at its cap; each send counts against it, and those that ran were paid for |
 | `increase(deposit_relayer_ticks_total{outcome="an_pending"}[30m]) > 10` | AN slow, unreachable, or the lane paused |
 | `increase(deposit_relayer_eth_get_logs_total{outcome="error"}[15m]) > 0` | the Ethereum RPC is refusing log queries |
+| `deposit_relayer_account_unreadable_since_timestamp_seconds > 0` and `time() - deposit_relayer_account_unreadable_since_timestamp_seconds > 900` | the bridge or a light client it registers has not been readable for 15 minutes and nothing that needs it is signed (§2) |
 
 `deposit_relayer_outstanding_deposits` does not count deposits waiting for a wallet; those are
 `deposit_relayer_wallet_deposits`. `deposit_relayer_parked_deposits` counts the deposits parked after
@@ -383,7 +414,7 @@ bridge operator.
 | `ARBITRUM_RPC_URL` | any Arbitrum node, a public one included (`sepolia-rollup.arbitrum.io`, publicnode); `--arbitrum-log-span` within its `eth_getLogs` range | The head, the bridge's `depositCounter`, its `Deposit` logs, blocks and NodeInterface. The counter is read each tick, and the logs only when it moved. |
 | `ARBITRUM_PROOF_RPC_URL` | a node that serves `eth_getProof` on blocks a few minutes old, such as an Alchemy key | Only `eth_getProof`, read when a batch lands past a deposit, 40–60 s after its last block. Public nodes keep about 128 blocks of state, half a minute on Arbitrum, and miss many batches; a missed batch waits for the next one. Unset, `ARBITRUM_RPC_URL` serves the proofs and has to keep that state. |
 | `--bridge-address`, `--from-block` | `AckiNackiBridge` on the Arbitrum chain and its deploy block | Its `Deposit` logs are the blocks to anchor. Without a state file the relayer refuses to start without `--from-block`. |
-| `AN_GRAPHQL_URL`, `AN_KEYS_PATH`, `AN_TOKEN_BRIDGE` | as for `daemon` | Any key signs: `proveBlock` is permissionless. The bridge and verifier ABIs are built in; the verifier's address comes from the bridge (`getL2Verifier`), and the relayer refuses to start before `deployL2Verifier` or when the verifier's `getConfig()` names another chain, parent chain or rollup. |
+| `AN_GRAPHQL_URL`, `AN_KEYS_PATH`, `AN_TOKEN_BRIDGE` | as for `daemon` | Use a key distinct from the bridge owner and all registered light-client owners, including the L2 parent. The bridge and verifier ABIs are built in; the verifier's address comes from the bridge (`getL2Verifier`), and the relayer refuses to start before `deployL2Verifier` or when the verifier's `getConfig()` names another chain, parent chain or rollup. |
 | `ARBITRUM_ANCHORS_STATE_DIR`, `ARBITRUM_ANCHORS_WORK_DIR`, `ARBITRUM_ANCHORS_LOG_DIR` | three absolute directories on persistent disk (`--state-dir`, `--work-dir`, `--log-dir`) | The state directory holds `arbitrum-anchors-state.json`, backed up like the deposit relayer's: it keeps the proofs taken at batch time until their assertion lands, 30–60 min later, and they cannot be fetched again. The work directory stays empty (the command starts no prover); the log directory holds its own log. |
 | `ARBITRUM_ANCHORS_METRICS_ADDR` | loopback or a monitoring-only interface (`--metrics-addr`); 9469 in `docker/compose.yaml` | Prometheus `GET /metrics`; unset, no metrics. The names are listed below. |
 
@@ -424,6 +455,7 @@ tested values.
 | `arbitrum_anchors_oldest_pending_deposit_block > 0` and `arbitrum_anchors_arbitrum_head_block - arbitrum_anchors_oldest_pending_deposit_block > 300000` | that block is three quarters through the 393 168 blocks after which it can no longer be proven; past them only the owner's `setAcceptedBlockHash` anchors it |
 | `increase(arbitrum_anchors_expired_deposit_blocks_total[1h]) > 0` | a deposit block was given up as too old: it needs the owner now |
 | `increase(arbitrum_anchors_proofs_failed_total[1h]) > 3` or `increase(arbitrum_anchors_spans_failed_total[1h]) > 0` | Acki Nacki keeps refusing `proveBlock` or `submitAncestry` |
+| `arbitrum_anchors_account_unreadable_since_timestamp_seconds > 0` and `time() - arbitrum_anchors_account_unreadable_since_timestamp_seconds > 900` | the bridge, the verifier or a light client the bridge registers has not been readable for 15 minutes and nothing that needs it is signed ([recovery](../../../docker/README.md#recover-an-incomplete-light-client-deployment)) |
 
 When a deposit block waits too long, the gauges say where: `arbitrum_anchors_held_batch_ends`
 and `arbitrum_anchors_ready_proofs` both at 0 mean no batch was taken (the proof endpoint),

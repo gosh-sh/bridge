@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use tokio::time::{sleep, Duration};
 
 use crate::{
+    account_watch::AccountWatch,
     address::ExtendedAddress,
     error::{AckiNackiError, Result},
     traits::{IAckiNacki, TransactionSender},
@@ -17,6 +18,54 @@ use crate::{
         ExtOutPage, TransactionReceipt, TransactionStatus, TxHash,
     },
 };
+
+type GetterResponses = HashMap<(String, String, String), serde_json::Value>;
+
+/// How a node answers a read of an account, in place of its state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MockAccountError {
+    /// `AccountNotFound` from the finalized state of `thread_id` at `height`.
+    NotFound { thread_id: String, height: u64 },
+    /// `StateUnavailable`: no state to read the account from right now.
+    Unavailable,
+    /// A failure that tells nothing about the account: a BK that predates
+    /// the typed answers, a proxy, a lost connection.
+    Unknown,
+}
+
+impl MockAccountError {
+    /// [`Self::NotFound`] from thread `00ab` at `height`.
+    pub fn missing_at(height: u64) -> Self {
+        Self::NotFound {
+            thread_id: "00ab".into(),
+            height,
+        }
+    }
+
+    fn error(&self, address: &str) -> AckiNackiError {
+        let account = format!("account {address}");
+        match self {
+            Self::NotFound {
+                thread_id,
+                height,
+            } => AckiNackiError::AccountNotFound {
+                account,
+                address: address.to_owned(),
+                thread_id: Some(thread_id.clone()),
+                height: Some(*height),
+            },
+            Self::Unavailable => AckiNackiError::StateUnavailable {
+                account,
+                address: address.to_owned(),
+                thread_id: None,
+                message: "Account state is unavailable, retry later: HTTP 503".to_owned(),
+            },
+            Self::Unknown => AckiNackiError::NetworkError(format!(
+                "Resource not found: /v2/account for {address}"
+            )),
+        }
+    }
+}
 
 /// Mock Acki Nacki blockchain for testing
 #[derive(Debug, Clone)]
@@ -29,6 +78,8 @@ pub struct MockAckiNacki {
     block_number: Arc<Mutex<u64>>,
     /// Whether to simulate failures
     fail_mode: Arc<Mutex<bool>>,
+    next_call_error: Arc<Mutex<Option<AckiNackiError>>>,
+    getter_responses: Arc<Mutex<GetterResponses>>,
     /// What `run_getter` returns; `None` makes it fail.
     getter_response: Arc<Mutex<Option<serde_json::Value>>>,
     /// What `get_internal_children` returns per parent tx; unknown parents
@@ -40,6 +91,10 @@ pub struct MockAckiNacki {
     accounts: Arc<Mutex<HashMap<String, AccountInfo>>>,
     deploys: Arc<Mutex<HashMap<String, TxHash>>>,
     ext_out: Arc<Mutex<HashMap<String, Vec<ExtOutMessage>>>>,
+    /// Accounts every `run_getter` of fails, keyed by address.
+    account_errors: Arc<Mutex<HashMap<String, MockAccountError>>>,
+    /// Every `run_getter`, as it ended, by the account it read.
+    watch: Arc<AccountWatch>,
 }
 
 impl MockAckiNacki {
@@ -50,13 +105,34 @@ impl MockAckiNacki {
             receipts: Arc::new(Mutex::new(HashMap::new())),
             block_number: Arc::new(Mutex::new(1)),
             fail_mode: Arc::new(Mutex::new(false)),
+            next_call_error: Default::default(),
+            getter_responses: Default::default(),
             getter_response: Arc::new(Mutex::new(None)),
             children: Arc::new(Mutex::new(HashMap::new())),
             events: Arc::new(Mutex::new(HashMap::new())),
             accounts: Arc::new(Mutex::new(HashMap::new())),
             deploys: Arc::new(Mutex::new(HashMap::new())),
             ext_out: Arc::new(Mutex::new(HashMap::new())),
+            account_errors: Default::default(),
+            watch: Default::default(),
         }
+    }
+
+    /// This mock with its getters recorded in `watch`, as
+    /// `TvmClientConfig::watch` has a live client do.
+    pub fn recording_in(mut self, watch: Arc<AccountWatch>) -> Self {
+        self.watch = watch;
+        self
+    }
+
+    /// Fail every `run_getter` of the account at `address` (as `to` names
+    /// it) with `error`, or answer again when `None`.
+    pub fn set_account_error(&self, address: &str, error: Option<MockAccountError>) {
+        let mut errors = self.account_errors.lock().unwrap();
+        match error {
+            Some(error) => errors.insert(address.to_owned(), error),
+            None => errors.remove(address),
+        };
     }
 
     pub fn set_deploy(&self, account_id: &str, tx: TxHash) {
@@ -79,7 +155,12 @@ impl MockAckiNacki {
             });
     }
 
-    /// Hash every `call_contract` returns.
+    /// Return this error once, before recording a contract call.
+    pub fn fail_next_call(&self, error: AckiNackiError) {
+        *self.next_call_error.lock().unwrap() = Some(error);
+    }
+
+    /// Hash every successful `call_contract` returns.
     pub const CALL_TX_HASH: TxHash = {
         let mut h = [0u8; 32];
         h[0] = 0xCC;
@@ -102,6 +183,21 @@ impl MockAckiNacki {
             .lock()
             .unwrap()
             .insert(account_id.to_owned(), info);
+    }
+
+    /// Match a getter by contract, method and ABI arguments. Unmatched calls
+    /// fail unless a fallback has been configured.
+    pub fn set_getter(
+        &self,
+        to: &str,
+        function: &str,
+        params: serde_json::Value,
+        output: serde_json::Value,
+    ) {
+        self.getter_responses
+            .lock()
+            .unwrap()
+            .insert((to.into(), function.into(), params.to_string()), output);
     }
 
     /// Set the decoded output every `run_getter` call returns.
@@ -129,6 +225,29 @@ impl MockAckiNacki {
     pub fn transaction_count(&self) -> usize {
         self.transactions.lock().unwrap().len()
     }
+
+    fn getter_answer(
+        &self,
+        to: &str,
+        function: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        if let Some(error) = self.account_errors.lock().unwrap().get(to) {
+            return Err(error.error(to));
+        }
+        if let Some(output) = self.getter_responses.lock().unwrap().get(&(
+            to.into(),
+            function.into(),
+            params.to_string(),
+        )) {
+            return Ok(output.clone());
+        }
+        self.getter_response.lock().unwrap().clone().ok_or_else(|| {
+            AckiNackiError::NetworkError(format!(
+                "MockAckiNacki: no getter response set for {function}"
+            ))
+        })
+    }
 }
 
 impl Default for MockAckiNacki {
@@ -142,8 +261,8 @@ impl IAckiNacki for MockAckiNacki {
     async fn send_transaction(&self, tx: AckiNackiTransaction) -> Result<TxHash> {
         let fail_mode = *self.fail_mode.lock().unwrap();
         if fail_mode {
-            return Err(AckiNackiError::TransactionFailed(
-                "Mock failure mode enabled".to_string(),
+            return Err(AckiNackiError::transaction_failed(
+                "Mock failure mode enabled",
             ));
         }
 
@@ -168,6 +287,9 @@ impl IAckiNacki for MockAckiNacki {
     }
 
     async fn call_contract(&self, call: ContractCallRequest) -> Result<TxHash> {
+        if let Some(error) = self.next_call_error.lock().unwrap().take() {
+            return Err(error);
+        }
         let tx = AckiNackiTransaction::new(
             Self::CALL_TX_HASH,
             call.from.to_string(),
@@ -230,15 +352,20 @@ impl IAckiNacki for MockAckiNacki {
 
     async fn run_getter(
         &self,
-        _to: &str,
+        to: &str,
         function: &str,
-        _params: serde_json::Value,
+        params: serde_json::Value,
     ) -> Result<serde_json::Value> {
-        self.getter_response.lock().unwrap().clone().ok_or_else(|| {
-            AckiNackiError::NetworkError(format!(
-                "MockAckiNacki: no getter response set for {function}"
-            ))
-        })
+        let answer = self.getter_answer(to, function, &params);
+        match &answer {
+            Ok(_) => self.watch.found(to),
+            Err(e) => self.watch.failed(to, e),
+        }
+        answer
+    }
+
+    fn account_watch(&self) -> Option<&AccountWatch> {
+        Some(&self.watch)
     }
 
     async fn get_internal_children(&self, tx_hash: &TxHash) -> Result<Vec<ChildTransaction>> {
@@ -355,9 +482,8 @@ impl TransactionSender for MockTransactionSender {
             }
         }
 
-        Err(last_error.unwrap_or_else(|| {
-            AckiNackiError::TransactionFailed("Max retries exceeded".to_string())
-        }))
+        Err(last_error
+            .unwrap_or_else(|| AckiNackiError::transaction_failed("Max retries exceeded")))
     }
 
     async fn send_and_wait(

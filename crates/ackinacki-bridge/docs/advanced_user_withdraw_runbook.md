@@ -1,10 +1,9 @@
 # Advanced-user Withdraw Runbook — self-deploy path
 
-> **`deploy_bridge_bundle.sh` is gone.** The bridge is deployed on Arbitrum Sepolia (421614)
-> only, against the AAVE market there, with `DeployShellnetE2EBridge`;
+> For a new bridge on Arbitrum Sepolia (421614), follow the
+> [deployment steps](../../bridge-relayer-daemon/docs/live_relayer_bridge_runbook.md#33-deploy).
 > [`tests/e2e/local-net/prover-host/jobs/deploy.sh`](../../../tests/e2e/local-net/prover-host/jobs/deploy.sh)
-> is the worked example, fed by `compute_bridge_anchors`. The Sepolia steps below that name
-> the script describe bridges already deployed and no longer apply to a new one.
+> shows how `DeployShellnetE2EBridge` uses the output of `compute_bridge_anchors`.
 
 Operational guide for advanced users deploying their own
 `AckiNackiBridge` + running their own bundle relayer end-to-end,
@@ -24,7 +23,7 @@ failure origins) beyond the summaries in the default-user README.
 - Full L1 vs L2 timing model (both strides), for choosing an anchor
   level when you deploy your own bridge.
 - The Case 1b self-deploy sequence (Steps L0–L5): emit genesis
-  anchors → `deploy_bridge_bundle.sh` → treasury seed → cold-start
+  anchors → `DeployShellnetE2EBridge` → treasury seed → cold-start
   the daemon → wait for first bundle → run the CLI.
 - Case 2: sequential stress-test loops against your own deploy.
 - Case 3: full incident catalog with cast-decoding, revert selector
@@ -111,11 +110,9 @@ the right choice for iterating on the deploy pipeline itself.
 
 The CLI resolves all network config from the profile pointed to by
 `$BRIDGE_CONFIG` (default: `config/bridge_config`, a symlink to
-`bridge_config.shellnet`). Only `BRIDGE_ADDRESS` is deploy-dependent
-— every other key (`RPC_URL`, `BRIDGE_GQL_ENDPOINT`,
-`BRIDGE_PARAMS_DIR`, `BRIDGE_AGGREGATOR_DIR`, `BRIDGE_VERIFIERS_DIR`,
-`BRIDGE_ANCHOR_LAYER`, `BRIDGE_I_KNOW_THE_WAIT`,
-`USDC_BRIDGE_ACCOUNT_ID`) is deploy-independent.
+`bridge_config.shellnet`). Set `RPC_URL` to an Arbitrum Sepolia endpoint
+and `BRIDGE_ADDRESS` to the address from your deployment. Verify that
+`cast chain-id --rpc-url "$RPC_URL"` prints `421614`.
 
 **Three ways to point the CLI at your self-deployed bridge, cheapest first:**
 
@@ -123,6 +120,7 @@ The CLI resolves all network config from the profile pointed to by
    ```bash
    export BRIDGE_CONFIG=./config/bridge_config           # shellnet defaults
    export BRIDGE_ADDRESS=0xYourDeploy                    # shell env wins
+   export RPC_URL="${ARBITRUM_SEPOLIA_RPC:?set the Arbitrum Sepolia RPC endpoint}"
    ```
 2. **Edit the local profile**  — persistent across shells, one-line sed:
    ```bash
@@ -139,16 +137,9 @@ The CLI resolves all network config from the profile pointed to by
    No rebuild required — `$BRIDGE_CONFIG` is honored at every CLI
    startup.
 
-When you stand up your own bridge with `scripts/deploy_bridge_bundle.sh`,
-the wrapper writes the new address (plus daemon-only settings like
-`BRIDGE_BOOTSTRAP_SEQNO`, `BRIDGE_ANCHOR_LEVEL`) into
-`../bridge-prover-libraries/L{1,2}_config/env`. Those daemon-only
-settings stay there — the CLI does not read them. Only
-`BRIDGE_ADDRESS` needs to migrate into your CLI-side profile.
-
-For wallet creation + Sepolia funding follow the same steps as the
-default README (`cast wallet new`, pk910 or Google Cloud faucet); the
-mechanics are identical.
+Configure the daemon separately in `../bridge-prover-libraries/L{1,2}_config/env`.
+The CLI does not read that file. Fund the submitting wallet with ETH on
+Arbitrum Sepolia for gas.
 
 ## One chain-invariant sanity check
 
@@ -156,17 +147,17 @@ For the dedicated Bridge release (`0:1c…1c`, system dapp `0`),
 regardless of L1 vs L2, run once and confirm:
 
 ```bash
-cast call $BRIDGE_ADDRESS 'expectedWithdrawAcc()(uint256)' --rpc-url $RPC_URL
+cast call $BRIDGE_ADDRESS 'bridgeWithdrawalAccFr()(uint256)' --rpc-url $RPC_URL
 # Must print: 12714425484881778321019559138208868313300233610344846247469852361653206391836
 #   `cast` renders a uint256 in decimal; that value is
 #   1c1c…1c1c as 64 hex, i.e. USDC_BRIDGE_ACCOUNT_ID in the profile.
 #   To compare against the profile line directly:
-#     printf '%064x\n' "$(cast call $BRIDGE_ADDRESS 'expectedWithdrawAcc()(uint256)' --rpc-url $RPC_URL)"
+#     printf '%064x\n' "$(cast call $BRIDGE_ADDRESS 'bridgeWithdrawalAccFr()(uint256)' --rpc-url $RPC_URL)"
 ```
 
 If this returns anything else, every C4 submit will revert on the
 `WITHDRAW_ACC_FR` equality check. Redeploy with the correct
-`WITHDRAW_ACC_FR` exported before `deploy_bridge_bundle.sh`.
+`WITHDRAW_ACC_FR` exported before running `DeployShellnetE2EBridge`.
 
 ---
 
@@ -220,11 +211,13 @@ invocation.
 
 ```bash
 cd crates/ackinacki-bridge
-export BURNER_PRIVATE_KEY=0x…                                # your own Sepolia burner
+export BURNER_PRIVATE_KEY=0x…                                # your own Arbitrum Sepolia burner
 export BRIDGE_CONFIG=./config/bridge_config                  # symlink → bridge_config.shellnet
 # CLI auto-sources this; we ALSO source into the current shell so the
 # sanity loop below can see the values.
 set -a && source "$BRIDGE_CONFIG" && set +a
+export RPC_URL="${ARBITRUM_SEPOLIA_RPC:?set the Arbitrum Sepolia RPC endpoint}"
+cast chain-id --rpc-url "$RPC_URL"  # 421614
 
 for v in \
   RPC_URL BRIDGE_ADDRESS BURNER_PRIVATE_KEY BRIDGE_GQL_ENDPOINT \
@@ -241,7 +234,7 @@ the default-user path):
 - `WITHDRAW_FROM` = `<dapp_id>::<account_id>` of the source AN multisig
 - `WITHDRAW_FROM_KEYS` = path to that multisig owner's `keys.json` (mode `0400`)
 - `WITHDRAW_TO` = EVM recipient (`0x…` or `eip155:<id>:0x…`)
-- `WITHDRAW_TO_CHAIN` = numeric EIP-155 chain id (`11155111` for Sepolia)
+- `WITHDRAW_TO_CHAIN` = numeric EIP-155 chain id (`421614` for Arbitrum Sepolia)
 - `WITHDRAW_AMOUNT` = decimal USDC (e.g. `1.000000`), ≤ 6 fractional digits
 
 `scripts/deploy_msig_and_mint.sh` emits the first two as eval-able
@@ -253,31 +246,27 @@ the default-user path):
 
 **When to use:** You want to exercise the full ecosystem from
 scratch — deploy your own `AckiNackiBridge` + verifier bundle on
-Sepolia and run your own bundle relayer. This is the production
+Arbitrum Sepolia and run your own bundle relayer. This is the production
 shape (L2). For the L1 fast-lane variant see the note at the end of
 this section.
 
 ### Step L0 — Emit L2 genesis anchors
 
 ```bash
-cd crates/bridge-prover-libraries/bridge-prover-lib
-cargo run --release --bin compute_bridge_anchors -- \
-  --level 2 \
-  --at-head \
-  --gql-endpoint https://shellnet.ackinacki.org/graphql
-# Emits GENESIS_ANCHOR_LEVEL=2, GENESIS_LAST_SEEN_BLOCK_SEQ_NO=<W²-aligned>, etc.
+# From the repository root on the owner's machine
+(cd crates/bridge-prover-libraries &&
+  cargo run --release --locked -p bridge-prover-lib --bin compute_bridge_anchors -- \
+    --level 2 --at-head --endpoint https://shellnet.ackinacki.org/graphql)
 ```
 
 ### Step L1 — Deploy with L2 wiring
 
-```bash
-cd crates/bridge-prover-libraries
-set -a && source shellnet.common && set +a
-CONFIRM_NEW_BRIDGE_DEPLOY=DEPLOY_NEW_CONTRACTS PRIVATE_KEY=$BURNER_PRIVATE_KEY LEVEL=2 \
-WITHDRAW_ACC_FR=<AN bridge account field element> \
-PREDECESSOR_BRIDGE=<the bridge whose treasury this one takes over, or 0x0000000000000000000000000000000000000000> \
-  ./scripts/deploy_bridge_bundle.sh
-```
+Export the anchor values printed in Step L0, including `BUNDLE_STRIDE` and
+`GENESIS_SEED_SEQNO`. Follow [§3.3 of the relayer runbook](../../bridge-relayer-daemon/docs/live_relayer_bridge_runbook.md#33-deploy)
+from step 2 to run `DeployShellnetE2EBridge` with the deployment key on the
+owner's machine. Keep that key off the relayer host. Enter the new address
+and seed in `L2_config/env` as described in step 3. Use a separate funded
+relayer key that matches neither `owner()` nor `pendingOwner()`.
 
 Then bind the new bridge on Acki Nacki: the owner of `eccBridge` calls
 `setTrustedL1Bridge(<chain id>, <new bridge>, true)` and
@@ -291,7 +280,7 @@ chain", instead.
 **Post-deploy sanity — verify W²-alignment:**
 
 ```bash
-export BRIDGE=<new_address>
+export BRIDGE="${BRIDGE_ADDRESS:?set the deployed Arbitrum Sepolia bridge address}"
 LAST=$(cast call $BRIDGE 'storedLastSeenBlockSeqNo()(uint64)' --rpc-url $RPC_URL --json | jq -r '.[0]')
 python3 -c "print('L2-aligned:', $LAST % 16384 == 0, 'last_seen:', $LAST)"
 # If False → redeploy (L1 seed consumed by mistake)
@@ -339,8 +328,8 @@ byte for byte. That is right for the pinned shellnet deploy: a mismatched
 verifier means `aggregate-proof` produces calldata your bridge will
 reject, and without the check you find out in stage 5 — after the burn.
 
-If you ran your own `deploy_bridge_bundle.sh`, your verifier is
-legitimately different, and `--allow-verifier-drift` is how you say so.
+If you deployed a different verifier, verify its artifacts against the
+deployed bytecode before using `--allow-verifier-drift`.
 It suppresses **only** the byte-comparisons against the pinned artifacts.
 It does not weaken any other check, and it does not make a wrong
 verifier work.
@@ -395,21 +384,17 @@ treasury holds at least the burn amount. Seed it once, up-front,
 scaled to cover every burn planned for the session (10 USDC is the
 demo default).
 
-`DeployShellnetE2EBridge.s.sol` wires the bridge against **Circle
-canonical Sepolia USDC**
-(`0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238`, see
-`contracts/ethereum/script/DeployShellnetE2EBridge.s.sol:27-32`),
-which is a real `FiatToken` with a minter allowlist — third parties
-cannot self-mint via `cast send`. Fund the burner from Circle's
-public faucet <https://faucet.circle.com> first, then approve + deposit
-via the same commands as README Step 3.
+`DeployShellnetE2EBridge` uses the USDC address in
+`contracts/ethereum/script/ArbitrumSepoliaAave.sol`. Select Arbitrum Sepolia
+at <https://faucet.circle.com>, then follow the
+[treasury funding steps](../../bridge-relayer-daemon/docs/live_withdrawByProof_runbook.md#step-2--seed-the-bridge-treasury-fresh-deploy-only).
 
 **Sanity-check what the fresh deploy wired** (defends against future
 USDC rotations):
 
 ```bash
 cast call $BRIDGE_ADDRESS 'usdc()(address)' --rpc-url $RPC_URL
-# expect: 0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238
+# expect: 0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d
 ```
 
 **If `deposit()` reverts `ERC20: transfer amount exceeds allowance`
@@ -486,8 +471,8 @@ logs. CLI exits 12 (ProofFailed); see [Case 3a](#case-3a--capture-timeout--advan
 Same steps as above with three deltas:
 
 - Step L0: pass `--level 1` instead of `--level 2`.
-- Step L1: run `LEVEL=1 ./scripts/deploy_bridge_bundle.sh` (with the other variables as above) and
-  verify `last_seen % 1024 == 0` instead of `% 16384`.
+- In Step L1, use the printed `BUNDLE_STRIDE=1024`, configure `L1_config/env`
+  with `BRIDGE_ANCHOR_LEVEL=1` and verify `last_seen % 1024 == 0`.
 - Step L5: drop `--anchor-layer 2 --i-know-the-wait`; leave
   `--anchor-layer auto` (or pass `--anchor-layer 1` explicitly).
   L1 has no acknowledged-wait requirement — stride is ~5.7 min
@@ -1162,18 +1147,14 @@ written into the record and is resumed by a re-run with
 `--allow-retry`; if none landed, the next run refuses with exit 3, whose
 text is then the procedure to follow.
 
-For situation 1, reconcile the multisig transaction, its outgoing message
-and the destination Bridge transaction in GQL. A broadcast alone does not
-prove that `initiateWithdrawal` succeeded. The destination for this release
-is the dedicated Bridge `0:1c…1c`, system dapp `0`.
+For situation 1, reconcile the multisig transaction, its outgoing message and the
+destination Bridge transaction in GQL. A broadcast alone does not establish that
+`initiateWithdrawal` succeeded. The destination for this release is the dedicated
+Bridge `0:1c…1c`, dApp 0. Inspect the compute and action results and any bounce.
 
-The signature for `sendTransaction` belongs to the user's multisig:
-`WITHDRAW_FROM_KEYS` / `--from-keys` must match a custodian returned by
-the multisig's `getCustodians`. `initiateWithdrawal` accepts the internal message from the
-funded wallet; it does not require the Bridge admin key. Replacing
-`USDCBridge.shellnet.keys.json` cannot repair a user's withdrawal.
-Inspect the actual compute/action result and bounce before deciding what
-failed, and keep the original withdrawal record for reconciliation.
+`WITHDRAW_FROM_KEYS` / `--from-keys` must match a custodian returned by the
+user's multisig `getCustodians`. That custodian signs `sendTransaction`. Keep
+the Bridge owner's credentials off this machine.
 
 **Do not delete the state file.** Exit 10 means the burn reached the
 wire, and that record is the only local trace of it — deleting it is how
@@ -1190,11 +1171,7 @@ record can exist at exit 10 in the first place — the only production
 writer of `Failed` is the `withdrawByProof` revert path, which is
 exit 13.)
 
-Note that `scripts/deploy_msig_and_mint.sh` validates the key against
-`getOwnerPubkey` before minting, so if you always deploy via that
-wrapper you should not hit this path.
-
-**It is not a recovery step, though.** Running it here deploys a fresh
+**Keep the original multisig when recovering.** Running `scripts/deploy_msig_and_mint.sh` deploys a fresh
 multisig, which is a different `--from`, which is a different dedup
 identity: the record for the burn already on the wire is orphaned and
 nothing will ever resume it. Correct the key file and re-run the same
@@ -1329,10 +1306,10 @@ crates/bridge-prover-libraries/                ← halo2 sub-workspace (shared w
 ├── L1_config/env  L2_config/env               ← daemon env files (BRIDGE_BOOTSTRAP_SEQNO,
 │                                              #   BRIDGE_ANCHOR_LEVEL) —
 │                                              #   the CLI does NOT read these
-├── shellnet.common                            ← shared shellnet-network env (RPC and GraphQL
-│                                              #   endpoints, paths); keys come from .env beside it
-└── scripts/
-    └── deploy_bridge_bundle.sh                ← the self-deploy wrapper (Step L1)
+└── shellnet.common                            ← shared RPC and GraphQL settings and paths
+
+contracts/ethereum/script/
+└── DeployShellnetE2EBridge.s.sol              ← Forge deployment script (Step L1)
 
 crates/bridge-evm-aggregator/                  ← SHPLONK aggregator source (BRIDGE_AGGREGATOR_DIR)
 └── target/release/

@@ -17,7 +17,7 @@ knows a host path, an address or a key.
 | `bridge-deposit-relayer` | `bridge-deposit-relayer` | `deposit-relayer` | `deposit-relayer daemon` |
 | `bridge-eth-lc-relayer` | `bridge-eth-lc-relayer` | `eth-lc-relayer`, `export_step_vk_blob`, `export_shard_snark`, `export_step_snark`, `rotate_tree_n8` | `eth-lc-relayer daemon`, `eth-lc-relayer arbitrum-anchors`; one-shot `lc-keygen` |
 | `bridge-cli` | `bridge-cli` | `ackinacki-bridge`, `aggregate-proof`, `cast`, `forge`, the verifiers | `docker compose run --rm cli …` |
-| (files) | `tools` | every binary above as plain files | `docker build --target tools --output type=local,dest=out .` |
+| (files) | `tools` | every binary above plus `bridge-owner` as plain files | `docker build --target tools --output type=local,dest=out .` |
 
 Every image runs as the unprivileged user `bridge` (UID/GID build args, default 998), on
 `debian:bookworm-slim`, the same glibc as the `rust:1-bookworm` builder. The commit the
@@ -69,7 +69,7 @@ $BRIDGE_OPT/                         # e.g. /opt/bridge-shellnet, root:bridge
   env/eth-lc-relayer.env             # 0640
   env/arbitrum-anchors.env           # 0640
   env/cli.env                        # optional, for `compose run cli`
-  keys/an-owner.keys.json            # bridge:bridge 0600: the light client's owner (eth-lc-relayer)
+  keys/lc-sender.keys.json           # bridge:bridge 0600, unprivileged eth-lc-relayer sender
   keys/deposit-sender.keys.json      # bridge:bridge 0600: finalizeDeposit and proveBlock signer
   keys/deposit-wallet.keys.json      # bridge:bridge 0600, optional: the operator's wallet custodian (deposit-relayer)
   daemon-live/state/                 # relayer-state.json, prover_state.json, prover_bk_set.json
@@ -77,6 +77,7 @@ $BRIDGE_OPT/                         # e.g. /opt/bridge-shellnet, root:bridge
   deposit-relayer/state/             # deposit-relayer-state.json, .lock
   eth-lc-relayer/state/              # eth-lc-relayer-state.json, .lock
   arbitrum-anchors/state/            # arbitrum-anchors-state.json, .lock
+  cli/keys/                          # CLI user keys only, for the optional ops profile
   cli/state/                         # the CLI's deposit and withdrawal records
 $BRIDGE_DATA/                        # e.g. /mnt/data/bridge-shellnet, bridge:bridge
   daemon-live/work/  daemon-live/logs/
@@ -119,13 +120,13 @@ sourced by its entrypoint; the other services get theirs as container environmen
 
 | File | Template | Holds |
 |---|---|---|
-| `docker/.env` (next to the compose file) | `.env.example` | `BRIDGE_NET`, registry and image tag, `BRIDGE_OPT`, `BRIDGE_DATA`, `BRIDGE_UID`/`GID`, `METRICS_LISTEN_ADDR` and the four metrics ports |
+| `docker/.env` (next to the compose file) | `.env.example` | `BRIDGE_NET`, `BUNDLE_SENDER_ADDRESS`, registry and image tag, `BRIDGE_OPT`, `BRIDGE_DATA`, `BRIDGE_UID`/`GID`, `METRICS_LISTEN_ADDR` and the four metrics ports |
 | `$BRIDGE_OPT/env/daemon-live.env` | `env/daemon-live.env.example` | `EXPECTED_BRIDGE_COMMIT`, RPC and GraphQL endpoints, bridge address, EOA and **private key**, every `EXPECTED_*` pin, `PARAMS_MANIFEST_SHA256`, the deployed BK-set commitment |
 | `$BRIDGE_OPT/env/withdraw-live.env` | `env/withdraw-live.env.example` | `EXPECTED_BRIDGE_COMMIT`, RPC and GraphQL endpoints, bridge address, its own EOA and **private key** (`WITHDRAW_ADDRESS`, `WITHDRAW_PRIVATE_KEY`), the withdrawal `EXPECTED_*` pins, `PARAMS_MANIFEST_SHA256` |
 | `$BRIDGE_OPT/env/deposit-relayer.env` | `env/deposit-relayer.env.example` | RPC, bridge address and deploy block, `AN_GRAPHQL_URL`, `AN_TOKEN_BRIDGE`, `AN_SENDER`; optional `AN_WALLET` and `WALLET_MAX_SENDS_PER_DAY` (see [The operator's wallet](#the-operators-wallet-for-the-deposit-relayer)) |
 | `$BRIDGE_OPT/env/eth-lc-relayer.env` | `env/eth-lc-relayer.env.example` | `BEACON_URL`, `ETH_RPC_URL`, `AN_GRAPHQL_URL`, `AN_LIGHT_CLIENT`, `AN_SENDER`, `AN_USDC_BRIDGE` |
 | `$BRIDGE_OPT/env/arbitrum-anchors.env` | `env/arbitrum-anchors.env.example` | `PARENT_RPC_URL`, `ARBITRUM_RPC_URL`, `ARBITRUM_PROOF_RPC_URL`, bridge address and deploy block, `AN_GRAPHQL_URL`, `AN_TOKEN_BRIDGE` |
-| `$BRIDGE_OPT/env/cli.env` (optional) | none | endpoints and addresses for `compose run cli`; never a private key, which goes in as `run -e …` for the one run or as a file under `keys/` |
+| `$BRIDGE_OPT/env/cli.env` (optional) | none | endpoints and addresses for `compose run cli`; never a private key, which goes in as `run -e …` for the one run or as a file under `cli/keys/` |
 
 `METRICS_LISTEN_ADDR` is required and is the host's address on the monitoring network: a
 `ports:` entry without an address publishes the port on every interface, past the host
@@ -136,7 +137,7 @@ The metric names are listed where they are declared: `eth_lc_relayer_*` in
 `src/arbitrum_metrics.rs` next to it, `deposit_relayer_*` in
 `crates/deposit-relayer-daemon/src/metrics.rs`.
 
-Flags without an environment variable (`eth-lc-relayer daemon --owner-hop --rotate-timeout-secs …`)
+Flags without an environment variable (`eth-lc-relayer daemon --rotate-timeout-secs …`)
 are the service's `command:` in the compose file; override it in a `compose.override.yaml`
 next to it.
 
@@ -167,10 +168,20 @@ next to it.
 
    The rotate keys are not an install step: the daemon writes them to `rotate-keys/` during
    its first rotate after an image upgrade, and writes them again when the image changes.
-3. Fill `.env` and the five env files from the templates; the keys into `keys/`.
-   `withdraw-live` gets an EOA of its own, never `daemon-live`'s: two daemons sending from one
-   account take each other's nonces.
-4. `docker compose --profile ops run --rm preflight` checks `daemon-live`, and
+3. Deploy from the EVM owner's machine using the owner's `PRIVATE_KEY`. If a separate
+   deployer signs, call `transferOwnership(newOwner)` immediately and have the new owner
+   call `acceptOwnership()`. Check `owner()` and [review `yieldRecipient()`](../docs/aave-yield.md).
+   Fund separate EOAs for `daemon-live` and `withdraw-live`. Both must differ from the owner
+   and pending owner, and from each other. Fill `.env` and the five env files from the templates.
+   Put only unprivileged AN sender keys and any operator wallet in `keys/`. The optional
+   `cli` container mounts only `cli/keys/` at `/run/keys`. Use `keys/lc-sender.keys.json` for the light client
+   and set `AN_USDC_BRIDGE` to the extended address of `eccBridge`.
+4. Set `BUNDLE_SENDER_ADDRESS` in `.env` to the public `RELAYER_ADDRESS` from `daemon-live.env`.
+   Both services check this address on startup. The bundle signer must match it and the
+   withdrawal payer must differ. Recreate both services when changing this address.
+   Outside Compose, install `sender-checks.sh` next to `preflight.sh` and export the same
+   `BUNDLE_SENDER_ADDRESS` for both roles before running preflight.
+   `docker compose --profile ops run --rm preflight` checks `daemon-live`, and
    `docker compose run --rm withdraw-live preflight` checks `withdraw-live`: no transaction, no
    daemon. Both checks also run on every start of their container.
 5. `docker compose up -d`.
@@ -186,8 +197,137 @@ ran the systemd units moves each state file into its service's `state/` director
 name the daemon expects** (`deposit-relayer-state.json`, `eth-lc-relayer-state.json`,
 `arbitrum-anchors-state.json`): a daemon that finds other JSON files there but not its own
 refuses to start rather than begin from an empty state, and an old `--state` flag or `*_STATE`
-variable fails with the hint. `eth-lc-relayer set-committee` and `submit-rotate` write the
-daemon's state file and take its lock: stop `eth-lc-relayer` first, start it again after.
+variable fails with the hint. `eth-lc-relayer submit-rotate` takes the daemon's state lock.
+Stop it before that command and restart it afterwards.
+
+## Moving owner keys off existing hosts
+
+The relayers check ownership at startup and again when preparing a transaction.
+These reads and the signature are separate operations. Stop the services during
+key rotation and never nominate a live sender as an owner.
+
+1. Stop all services and preserve their state directories and queues. Confirm that the
+   owner's machine can sign for each contract. Check every installed key against **all**
+   AN owners before rotation, including `keys/deposit-sender.keys.json` (shared by
+   `deposit-relayer` and `arbitrum-anchors`), the wallet custodian, CLI keys and overrides.
+   See [Check the AN keys](#check-the-an-keys).
+2. The old bundle preflight required `RELAYER_ADDRESS` to own the EVM bridge. **Before
+   replacing that key**, have the current owner call `transferOwnership(newOwner)`
+   from the owner's machine and the new owner call `acceptOwnership()`. Check that
+   `owner()` is the new owner and `pendingOwner()` is zero. Verify `yieldRecipient()`.
+   It follows the owner on acceptance only if it matched the previous owner. Use
+   `setYieldRecipient` if another destination needs to change.
+3. [Rotate exposed AN owner keys](#rotate-an-owner-keys) on the owner's machine.
+   Remove `keys/an-owner.keys.json` and all old owner copies from service hosts,
+   overrides and backups. Treat the tracked
+   `crates/bridge-prover-libraries/python/contracts/USDCBridge*.keys.json`
+   test fixtures as public. Rotate any owner that still uses one.
+4. [Install fresh sender keys](#generate-an-sender-keys). If the wallet custodian
+   held an owner key, check that the deployed wallet now has a separate custodian.
+   Keep only CLI user keys in `$BRIDGE_OPT/cli/keys/`. Their container paths stay under
+   `/run/keys`. Repeat the AN key check. Remove `--owner-hop`, `--flip-owner` and
+   `--no-flip-owner` from overrides and units.
+5. Assign a funded, dedicated EOA to `RELAYER_ADDRESS` and `RELAYER_PRIVATE_KEY` in
+   `env/daemon-live.env`. Set `BUNDLE_SENDER_ADDRESS` in `.env` to that public address.
+   Use a different funded EOA for `WITHDRAW_ADDRESS` and `WITHDRAW_PRIVATE_KEY`.
+6. Update the images and Compose file together. Run both preflights in
+   [Install](#install), step 4, then recreate the services. If the current committee
+   is missing, complete rotation within two hours of the period boundary or follow
+   [checkpoint recovery](../crates/eth-light-client-relayer/README.md#owner-operations).
+
+### Check the AN keys
+
+Use Bash, Python 3 and a separately installed `tvm-cli` from the repository root.
+The service images omit `tvm-cli`. Use the deployment's trusted env files. The check
+reads the bridge owner, the configured light client and every client returned by
+`getLightClient` for Ethereum mainnet (1), Sepolia (11155111), Hoodi (560048) and
+the parent chains reported by `getL2Verifier` for supported L2s. Run it once per
+bridge with an endpoint serving that bridge and its clients.
+
+```bash
+(
+  set -euo pipefail
+  source docker/.env
+  source "$BRIDGE_OPT/env/deposit-relayer.env"
+  bridge=$AN_TOKEN_BRIDGE
+  source "$BRIDGE_OPT/env/eth-lc-relayer.env"
+  python3 docker/check-an-keys.py "$BRIDGE_OPT" "$AN_GRAPHQL_URL" "$bridge" "$AN_LIGHT_CLIENT"
+)
+```
+
+A nonzero exit means an owner key was found or the check failed. The script compares
+the `public` fields of `*.keys.json` under `keys/` and `cli/keys/`. The latter directory
+is optional. If present, it must be readable by the operator. Check files with
+other names and locations separately. Never install a former owner key as a sender.
+A matching sender or custodian stops the corresponding daemon even if it serves
+another network.
+
+### Recover an incomplete light client deployment
+
+An unreadable light client or a zero owner key blocks AN submissions across the
+bridge. Use the chain and address in the error to check `getLightClient` and
+`getConfig`. Allow time for deployment messages to arrive and confirm the state
+on a second, up-to-date node. A single missing-account response can mean node lag.
+The AN relayers stop only when the account is still missing after its thread has moved
+1,000 blocks on over at least five minutes, or after 10 minutes when the node reports no
+height; their error names the thread and the height the node read.
+
+If deployment failed and the account is absent or uninitialized, fix the cause
+and have the bridge owner repeat `deployLightClient` on the owner's machine.
+Use the same installed client code and `l1ChainId` to derive the same address.
+Supply the intended nonzero `pubkey` and independently verified
+`bootstrapCommittee` and `bootstrapPeriod`. This retries initialization. It cannot
+reset an initialized client. Verify the address, chain, owner and committee with
+`getLightClient`, `getConfig` and `getCommitteeState`. Repeat the key check and
+restart any stopped services.
+
+### Rotate AN owner keys
+
+Run only on the owner's machine. Prepare and back up fresh, verified TVM key pairs
+outside the checkout. Set `AN_GRAPHQL_URL`, `AN_TOKEN_BRIDGE` and `AN_LIGHT_CLIENT`
+to the verified endpoint and contract addresses. Set `OLD_BRIDGE_KEYS`, `NEW_BRIDGE_KEYS`,
+`OLD_LC_KEYS` and `NEW_LC_KEYS` to the corresponding key file paths. The old keys may
+share a path. Run only the calls for the owners being rotated. These transactions
+are independent. After each call confirm the new public key with the getter before
+continuing or retrying.
+
+```bash
+(
+  set -euo pipefail
+  rotate_owner() {
+    local abi=$1 address=$2 old=$3 new=$4 getter=$5 field=$6 public result
+    public=$(jq -er '.public | select(test("^[0-9a-fA-F]{64}$"))' "$new")
+    tvm-cli -j -u "$AN_GRAPHQL_URL" callx --abi "$abi" --addr "$address" \
+      --keys "$old" -m setPubkey "{\"pubkey\":\"0x$public\"}"
+    result=$(tvm-cli -j -u "$AN_GRAPHQL_URL" runx --abi "$abi" --addr "$address" -m "$getter")
+    python3 -c 'import json, sys
+if int(json.loads(sys.argv[1])[sys.argv[2]], 0) != int(sys.argv[3], 16):
+    sys.exit("Owner change unconfirmed. Recheck the getter before retrying.")' "$result" "$field" "$public"
+  }
+  rotate_owner crates/ackinacki-bridge/abi/USDCBridge.abi.json "$AN_TOKEN_BRIDGE" \
+    "$OLD_BRIDGE_KEYS" "$NEW_BRIDGE_KEYS" getOwnerPubkey value0
+  rotate_owner contracts/an/0.81.1_compiled/exchange/EthBeaconLightClient.abi.json "$AN_LIGHT_CLIENT" \
+    "$OLD_LC_KEYS" "$NEW_LC_KEYS" getConfig ownerPubkey
+)
+```
+
+### Generate AN sender keys
+
+Generate senders in a new private directory. The redirected output contains the seed phrase.
+Install the files from the printed directory under `$BRIDGE_OPT/keys/` with mode 0600,
+owned by the service user. Keep the wallet's custodian key paired with its deployed wallet.
+
+```bash
+(
+  set -eu
+  umask 077
+  senders=$(mktemp -d)
+  for name in lc-sender deposit-sender; do
+    tvm-cli -j genphrase --dump "$senders/$name.keys.json" >/dev/null
+  done
+  printf '%s\n' "$senders"
+)
+```
 
 ## The operator's wallet for the deposit relayer
 

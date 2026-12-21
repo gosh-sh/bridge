@@ -211,6 +211,7 @@ pub struct Relayer<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> {
     source: Arc<S>,
     witness: Arc<W>,
     submitter: Arc<A>,
+    sender_check: Option<crate::sender::SenderCheck>,
     state: RelayerState,
     /// Last outstanding id retried in the current round.
     last_outstanding_retry: Option<u64>,
@@ -275,6 +276,7 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
             source,
             witness,
             submitter,
+            sender_check: None,
             state,
             last_outstanding_retry: None,
             outstanding_round_end: None,
@@ -284,6 +286,11 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
             clock: Arc::new(unix_now_secs),
             state_fs: Arc::new(RealStateFs),
         })
+    }
+
+    pub fn with_sender_check(mut self, check: crate::sender::SenderCheck) -> Self {
+        self.sender_check = Some(check);
+        self
     }
 
     /// Reads of the paid path that need neither the wallet nor its keys: the
@@ -357,7 +364,30 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
     /// Alternate forward work with ready outstanding retries. When no new
     /// deposit is available, use that same tick for a retry instead of leaving
     /// the slot idle. Both queues get turns even under continuous arrivals.
+    ///
+    /// An account the sender check's client read that has stayed missing
+    /// while its thread moved on ends the tick with
+    /// [`RelayerError::AccountGone`], whatever the tick itself did.
     pub async fn tick(&mut self) -> Result<TickOutcome, RelayerError> {
+        let outcome = self.step().await;
+        if let Some(check) = &self.sender_check {
+            if let Some(watch) = check.account_watch() {
+                let gone = watch
+                    .after_round(
+                        check.verify(),
+                        RelayerError::stops_daemon,
+                        prom::set_account_unreadable_since,
+                    )
+                    .await?;
+                if let Some(why) = gone {
+                    return Err(RelayerError::AccountGone(why));
+                }
+            }
+        }
+        outcome
+    }
+
+    async fn step(&mut self) -> Result<TickOutcome, RelayerError> {
         let now = self.now();
         let forward = self.state.next_target_at(self.config.start_deposit_id, now);
         if self.retry_outstanding_next {
@@ -446,6 +476,10 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
                 requested: target,
                 got: event.deposit_id,
             });
+        }
+
+        if let Some(check) = &self.sender_check {
+            check.require_chain(event.source_chain_id)?;
         }
 
         // 2. A send from the operator's wallet recorded for this deposit comes first:
@@ -548,6 +582,13 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
             Err(e) => return self.proof_failed(&event, e),
         };
 
+        // The bridge may deploy a light client or rotate either owner after
+        // startup. Recheck before either path signs, including size measurement.
+        if let Some(check) = &self.sender_check {
+            check.require_chain(witness.chain_id)?;
+            check.verify().await?;
+        }
+
         // 5. The gas of the bridge's check decides how the deposit is sent.
         match witness.gas_path() {
             GasPath::External => {},
@@ -600,7 +641,7 @@ impl<S: DepositSource, W: WitnessBuilder, A: AnSubmitter> Relayer<S, W, A> {
                 })
             },
             SubmitOutcome::Rejected {
-                reason,
+                reason, ..
             } => self.an_rejected(&event, reason),
             SubmitOutcome::Pending {
                 reason,
@@ -1985,6 +2026,7 @@ mod tests {
         };
         let rejected = || SubmitOutcome::Rejected {
             reason: "anchor".into(),
+            exit_code: Some(224),
         };
         let script = vec![pending(), pending(), pending(), rejected(), rejected()];
         let cfg = RelayerConfig {

@@ -642,8 +642,10 @@ still needs the set that signed it. `expectedBkSetCommitment(blockSeqNo)` expose
 With rotations at 100, 200 and 300 ahead of the cursor, block 150 needs the set 100 installed and
 is refused with any other, the current one included.
 
-The list grows by one entry per rotation (about 200 000 a year at 22.5 rotations an hour); the
-search reads about 18 entries at that size.
+The list grows by one entry, two storage slots, per rotation, and nothing is removed. Acki Nacki
+mainnet averaged about 49 rotations an hour in samples over the 34 days to 2026-12-21 (15 to 120 per
+sample): about 425 000 entries, or 27 MB of slot values, a year. The search reads about 19 entries
+at that size. Nothing walks the whole list.
 
 `storedLastSeenBlockSeqNo` is **not** advanced by a rotation.
 

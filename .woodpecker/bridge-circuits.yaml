@@ -62,7 +62,7 @@
 when:
   - event: pull_request
   - event: push
-    branch: dev
+    branch: [dev, main]
 
 variables:
   - &rust_image "docker.gosh.sh/rust"

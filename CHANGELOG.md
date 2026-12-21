@@ -31,7 +31,7 @@ assigns it when the release is tagged.
 ### New / Improvements
 
 - `AckiNackiBridge.expectedBkSetCommitment(uint64 blockSeqNo)` returns the BK-set commitment `verifyBlock` requires for a block. The bridge keeps every replaced set, so rotations can be applied any number of bundles ahead, and `daemon-live` keeps running and starts when another sender has applied several.
-- Service images are also pushed from `dev`, as `sha-<12>`; `latest` still comes from `main`, which now moves only at a release. Pull requests go into `dev`.
+- Service images are also pushed from `dev`, as `sha-<12>`; `latest` still comes from `main`, which now moves only at a release or a hotfix. Pull requests go into `dev`.
 
 ## [0.11.0] – 2026-12-21
 

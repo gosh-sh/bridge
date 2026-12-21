@@ -34,7 +34,8 @@ payout path to support the destination's recipient format.
 One Linear issue (or one GitHub issue) → one branch and one pull request → one assignee.
 
 Pull requests go into `dev`. `main` holds releases: `dev` is merged into it with a merge commit, not a
-squash, so that `main...dev` stays the diff of the next release.
+squash, so that `main...dev` stays the diff of the next release. A hotfix goes into `main` by its own pull
+request; merge `main` back into `dev` right after it.
 
 Before a commit to `dev`, bring the component diagrams up to date with it:
 [`docs/bridge-components.md`](docs/bridge-components.md) and its two SVGs.
@@ -230,11 +231,11 @@ cd crates/deposit-relayer-daemon && BRIDGE_DEPLOY_BLOCK=<block> SEPOLIA_RPC_URL=
 
 | Pipeline | Trigger | Checks |
 |---|---|---|
-| `hygiene.yaml` | PRs, pushes to `dev` | `gitleaks` over the whole history (`.gitleaks.toml`, `.gitleaksignore`); `lychee` over the Markdown (`lychee.toml`); English-only text (`scripts/check_english_only.py`, `make english-check`; a `non-english-ok` marker exempts a line) |
-| `solidity.yaml` | PRs, pushes to `dev` | `forge build`, `forge fmt --check`, `forge test --no-match-contract Fork`, then the Arbitrum Sepolia fork suite (`AckiNackiBridgeArbSepoliaAaveForkTest`) against the public RPC |
-| `an-contracts.yaml` | PRs, pushes to `dev` | What the TVM compiler does not check: the voucher ABI, the zerostate encoder and its module tests, `contracts/an/place.json`, the ABIs built into `eth-lc-relayer` and the CLI's `USDCBridge.abi.json` copy against the compiled contracts (`scripts/check_lc_relayer_abis.py`); the bridge's limits and the light client's committees on `tvm-debugger` |
-| `verifier_sources.yaml` | PRs, pushes to `dev`, touching `contracts/ethereum/verifiers/` | Every `*AggregatorVerifier.sol` compiles with `solc` 0.8.19 to its `.bin` byte for byte; EIP-170 |
-| `bridge-circuits.yaml` | PRs, pushes to `dev` | Vendored halo2 circuits under `crates/bridge-circuits/`: fast MockProver step (Circuit 4 + cross-circuit block-id) plus a heavy step (attestation-BLS, layer-hashes movement, poseidon, test-data-gen) serialised with `RUST_TEST_THREADS=1` |
+| `hygiene.yaml` | PRs, pushes to `dev` and `main` | `gitleaks` over the whole history (`.gitleaks.toml`, `.gitleaksignore`); `lychee` over the Markdown (`lychee.toml`); English-only text (`scripts/check_english_only.py`, `make english-check`; a `non-english-ok` marker exempts a line) |
+| `solidity.yaml` | PRs, pushes to `dev` and `main` | `forge build`, `forge fmt --check`, `forge test --no-match-contract Fork`, then the Arbitrum Sepolia fork suite (`AckiNackiBridgeArbSepoliaAaveForkTest`) against the public RPC |
+| `an-contracts.yaml` | PRs, pushes to `dev` and `main` | What the TVM compiler does not check: the voucher ABI, the zerostate encoder and its module tests, `contracts/an/place.json`, the ABIs built into `eth-lc-relayer` and the CLI's `USDCBridge.abi.json` copy against the compiled contracts (`scripts/check_lc_relayer_abis.py`); the bridge's limits and the light client's committees on `tvm-debugger` |
+| `verifier_sources.yaml` | PRs, pushes to `dev` and `main`, touching `contracts/ethereum/verifiers/` | Every `*AggregatorVerifier.sol` compiles with `solc` 0.8.19 to its `.bin` byte for byte; EIP-170 |
+| `bridge-circuits.yaml` | PRs, pushes to `dev` and `main` | Vendored halo2 circuits under `crates/bridge-circuits/`: fast MockProver step (Circuit 4 + cross-circuit block-id) plus a heavy step (attestation-BLS, layer-hashes movement, poseidon, test-data-gen) serialised with `RUST_TEST_THREADS=1` |
 | `images.yaml` | PRs (build only), pushes to `dev` and `main`, tags `v*`, manual on `dev` and `main` | The four service images from `docker/Dockerfile` (every Rust workspace compiles), pushed to the registry from `dev`, `main` (also as `latest`) and tags; `docker/compose.yaml`, alone and with `docker/compose.wallet.yaml`, checked against the example settings |
 | `release.yaml` | tags `v*` | Refuses the tag while `MIN_BRIDGE_VERSION` (`crates/ackinacki-bridge/src/deposit/an_preflight.rs`) is unset or no earlier release has `kzg_bn254_21.srs`; builds `ackinacki-bridge` and `aggregate-proof`; publishes the three assets `crates/ackinacki-bridge/scripts/install.sh` downloads. Runs no test suite |
 | `request_review.yaml`, `notify_review_submitted.yaml` | PRs; cron | Re-requests stale reviews and pings reviewers and authors in Discord |
@@ -243,7 +244,7 @@ cd crates/deposit-relayer-daemon && BRIDGE_DEPLOY_BLOCK=<block> SEPOLIA_RPC_URL=
 Each pipeline's header comment has the detail. A step that names a secret which does not exist, or
 is not ticked for the event, makes Woodpecker refuse the whole pipeline before any step runs.
 
-**The Rust jobs that run on a PR or on `dev`:** `bridge-circuits.yaml` (the vendored circuits),
+**The Rust jobs that run on a PR, on `dev` or on `main`:** `bridge-circuits.yaml` (the vendored circuits),
 `rust-tests.yaml` (`make test-rust`) and `images.yaml`, which compiles every workspace into the
 service images but runs no tests. `forge coverage` has no PR-triggered
 pipeline. Those exist only as GitLab jobs in `.gitlab-ci.yml`, which
@@ -270,7 +271,7 @@ run one on its own:
 Halo2 patches in a temporary workspace. Root workspace tests use the default features.
 
 `crates/bridge-circuits` is different: `bridge-circuits.yaml` runs its fast + heavy `#[test]`
-suites automatically on every PR and every push to `dev`, so that sub-workspace is *not* in the
+suites automatically on every PR and every push to `dev` or `main`, so that sub-workspace is *not* in the
 uncovered set above. What still needs a manual run is the `#[ignore]`d `test_real_prover_*` tests
 gated for CI hygiene — trigger them per-crate when the corresponding circuit constraints change,
 from `crates/bridge-circuits/`. Weight varies by circuit and by case:

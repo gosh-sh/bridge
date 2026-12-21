@@ -24,7 +24,7 @@ when:
         - 'scripts/check_verifier_sources.sh'
         - '.woodpecker/verifier_sources.yaml'
   - event: push
-    branch: dev
+    branch: [dev, main]
     path:
       include:
         - 'contracts/ethereum/verifiers/**'

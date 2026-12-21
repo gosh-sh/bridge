@@ -36,7 +36,8 @@ tvm-sdk#284 co-deploys with this contract (every node on the opcode decider).
    with `bridge-owner set-committee --bundle-dir ./bundle`.
 4. `eth-lc-relayer submit-one --bundle-dir ./bundle …` — `submitUpdate` ACCEPTED,
    `getHead` matches the proven execution hash.
-5. Independent Ethereum node: that hash is canonical and ≥ 64 confirmations.
+5. Independent Ethereum node: that hash is canonical and its block is not above the node's
+   `finalized` block (`scripts/deposit_anchor_params.py` checks both).
 6. Sepolia (or local) `deposit` whose receipt is **in that checkpoint block**
    → `deposit-relayer prove-one` → `finalizeDeposit` ACCEPTED.
 7. For a deposit in a non-checkpoint block of the same epoch:

@@ -43,7 +43,3 @@ axiom-eth = { git = "https://github.com/gosh-sh/axiom-eth", branch = "gosh-stabl
 
 [profile.dev]
 opt-level = 3
-
-# Local sibling checkout containing the C001 fix and raw regression-test entry point.
-[patch."https://github.com/gosh-sh/gosh-halo2-crypto-lib"]
-gosh-bls-verification = { path = "../../../gosh-halo2-crypto-lib/bls-verification" }

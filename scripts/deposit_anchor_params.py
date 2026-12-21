@@ -84,7 +84,8 @@ def anchor_of(path: pathlib.Path) -> tuple[int, int]:
     return chain_id, block_hash
 
 
-def rpc(url: str, method: str, params: list) -> object:
+def rpc(url: str, method: str, params: list, parse):
+    """The call's result as `parse` reads it; `RpcError` if the node gives none it can read."""
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
     req = urllib.request.Request(
         url,
@@ -100,7 +101,17 @@ def rpc(url: str, method: str, params: list) -> object:
         raise RpcError(f"{url}: {method} failed: {exc}") from exc
     if not isinstance(payload, dict) or payload.get("error") or "result" not in payload:
         raise RpcError(f"{url}: {method} returned {payload}")
-    return payload["result"]
+    try:
+        return parse(payload["result"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RpcError(f"{url}: {method}: an answer that cannot be read ({exc!r})") from exc
+
+
+def block_of(result):
+    """(number, hash) of the block a node returned; None where it has no such block."""
+    if result is None:
+        return None
+    return int(result["number"], 16), int(result["hash"], 16)
 
 
 def verify_final(url: str, chain_id: int, block_hash: int) -> list[str]:
@@ -108,7 +119,7 @@ def verify_final(url: str, chain_id: int, block_hash: int) -> list[str]:
     hash_hex = f"0x{block_hash:064x}"
     # The anchor binds the block to `chain_id` and nothing else does: a node of
     # another chain must not vouch for it.
-    node_chain = int(rpc(url, "eth_chainId", []), 16)
+    node_chain = rpc(url, "eth_chainId", [], lambda result: int(result, 16))
     if node_chain != chain_id:
         return [f"the node is on chain {node_chain}, the anchor is for chain {chain_id}"]
 
@@ -116,35 +127,33 @@ def verify_final(url: str, chain_id: int, block_hash: int) -> list[str]:
     # round the chain could replace that block and finalize the replacement
     # between the two reads, and the replaced one would pass.
     try:
-        finalized_block = rpc(url, "eth_getBlockByNumber", ["finalized", False])
+        final = rpc(url, "eth_getBlockByNumber", ["finalized", False], block_of)
+        if final is None:
+            raise RpcError(f"{url}: no `finalized` block")
     except RpcError as exc:
-        finalized_block, why = None, str(exc)
-    else:
-        why = f"{url}: no `finalized` block"
-    if finalized_block is None:
         return [
-            f"the node does not say which block is final ({why}); "
+            f"the node does not say which block is final ({exc}); "
             "pass --rpc with a node that serves the `finalized` tag"
         ]
-    finalized = int(finalized_block["number"], 16)
+    finalized, _ = final
 
-    block = rpc(url, "eth_getBlockByHash", [hash_hex, False])
+    block = rpc(url, "eth_getBlockByHash", [hash_hex, False], block_of)
     if block is None:
         return [
             "node does not know this block hash — it is not canonical there "
             "(a privately mined or reorged-out block looks exactly like this)"
         ]
 
-    number = int(block["number"], 16)
-    at_number = rpc(url, "eth_getBlockByNumber", [hex(number), False])
+    number, _ = block
+    at_number = rpc(url, "eth_getBlockByNumber", [hex(number), False], block_of)
     if at_number is None:
         return [
             f"the node has no block at height {number}, though it knows the hash; "
             "run again, or use another node"
         ]
-    if int(at_number["hash"], 16) != block_hash:
+    if at_number[1] != block_hash:
         return [
-            f"block {number} is canonically {at_number['hash']}, not {hash_hex} — "
+            f"block {number} is canonically 0x{at_number[1]:064x}, not {hash_hex} — "
             "this header was reorged out"
         ]
 
@@ -217,8 +226,6 @@ def main() -> int:
                     problems = verify_final(url, chain_id, block_hash)
                 except RpcError as exc:
                     problems.append(str(exc))
-                except (KeyError, TypeError, ValueError) as exc:
-                    problems.append(f"{url}: an answer that cannot be read ({exc!r})")
 
         if problems:
             rejected += 1

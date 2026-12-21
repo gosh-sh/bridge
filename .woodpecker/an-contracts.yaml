@@ -11,7 +11,8 @@
 #     compiled contracts (scripts/check_lc_relayer_abis.py).
 #
 # The zerostate module's own unit tests (contracts/an/zerostate_init.py) also
-# run here.
+# run here, and so do the tests of the script that checks a block before the
+# bridge owner anchors it (scripts/deposit_anchor_params.py).
 #
 # The tvm step works on the compiled contracts themselves, with the released
 # compilers and tvm-sdk tools (scripts/fetch_an_toolchain.sh pins their hashes):
@@ -59,6 +60,12 @@ steps:
     depends_on: [ ]
     commands:
       - python3 scripts/test_shellnet_owner_key.py
+  anchor-params:
+    # A fake node on 127.0.0.1; nothing leaves the container.
+    image: python:3-alpine
+    depends_on: [ ]
+    commands:
+      - python3 scripts/test_deposit_anchor_params.py
   relayer-abis:
     image: python:3-alpine
     depends_on: [ ]

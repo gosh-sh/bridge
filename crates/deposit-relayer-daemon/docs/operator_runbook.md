@@ -13,7 +13,11 @@ Sections 10 and 11 (the wallet path and the recovery mint) are checked against b
 `crates/deposit-relayer-daemon/src/`, `crates/deposit-receipt/src/lib.rs` and
 `contracts/an/exchange/eccBridge.sol`.
 
-covers: `crates/deposit-relayer-daemon/src/`, `scripts/ursus/deposit-relayer.{service,env.example}`, `crates/deposit-receipt/src/lib.rs`, `contracts/an/exchange/eccBridge.sol`, `docker/compose.wallet.yaml`
+"Anchoring a block by hand" in section 4 is checked against base commit
+`7e5a4d39b9a3b227e660d16e57639101a80860d8` plus this change, pending a merge-commit stamp after merge:
+`scripts/deposit_anchor_params.py` and `setAcceptedBlockHash` in `contracts/an/exchange/eccBridge.sol`.
+
+covers: `crates/deposit-relayer-daemon/src/`, `scripts/deposit_anchor_params.py`, `scripts/ursus/deposit-relayer.{service,env.example}`, `crates/deposit-receipt/src/lib.rs`, `contracts/an/exchange/eccBridge.sol`, `docker/compose.wallet.yaml`
 
 How to run the EVM → Acki Nacki deposit relayer so that it does not get stuck, does not
 skip anyone, and gets back on its feet after a crash, a redeploy or a lost host. It
@@ -287,9 +291,9 @@ the relayer does not control says the block is final:
 | Arbitrum Sepolia (421614) | the batch that carries the block is published on Sepolia and final there | optional |
 
 No number of blocks behind the head replaces the rule: 64 blocks are 16 seconds on Arbitrum One
-and two minutes on Base. Expect to wait 15 to 25 minutes after the deposit: on 2026-12-21
-`finalized` was 15 to 23 minutes behind the head on every chain of the table but Blast, whose
-public nodes gave no answer.
+and two minutes on Base. Expect to wait 13 to 25 minutes after the deposit: in a few readings on
+2026-12-21 `finalized` was 13 to 23 minutes behind the head, depending on the chain and the moment.
+Blast was not measured: its public nodes gave no answer.
 
 `scripts/deposit_anchor_params.py` checks the rule and prints the arguments of the call:
 
@@ -301,7 +305,7 @@ It also takes `witness.json` files. For a block that does not pass it prints `RE
 reason instead of the arguments, and exits 1; for a block that is not final yet, run it again
 later. Without `--rpc` it asks a public node, where it has one for the chain; `RPC_URL` is not
 read. A node that does not serve `finalized` is refused: use another. `--no-verify` prints the
-arguments of an unchecked block: do not send them.
+arguments of a block nobody checked, marked `UNCHECKED`: do not send them.
 
 ## 5. Rejections: what the exit code tells you
 

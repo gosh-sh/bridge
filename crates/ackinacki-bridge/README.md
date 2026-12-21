@@ -1423,8 +1423,8 @@ prints the owner's call to pass on:
 | Preflight | seconds | seconds |
 | Pairing, account check, `approve`, `deposit` | as fast as you confirm in the wallet; pairing, and an `approve` that does not show on chain, give up after `--pair-timeout-s` | the same |
 | EVM confirmation, 12 blocks | ~2.5 min | seconds |
-| Block anchor | by the owner: **from 13–19 min, plus the owner's reaction; no limit by default** | by `eth-lc-relayer arbitrum-anchors` through the verifier: **35–75 min** (the rollup's next assertion on Sepolia, then the Sepolia light client admitting its block; 70 min in one measured run); the owner can anchor it sooner, once the block is finalized (15–25 min) |
-| Deposit block finalized on the EVM side | 13–19 min, inside the anchor wait | 15–25 min, inside the anchor wait |
+| Block anchor | by the owner: **from 13–19 min, plus the owner's reaction; no limit by default** | by `eth-lc-relayer arbitrum-anchors` through the verifier: **35–75 min** (the rollup's next assertion on Sepolia, then the Sepolia light client admitting its block; 70 min in one measured run); the owner can anchor it sooner, once the block is finalized (13–25 min) |
+| Deposit block finalized on the EVM side | 13–19 min, inside the anchor wait | 13–25 min, inside the anchor wait |
 | Receipt proof | seconds: one block header and the block's receipts | the same |
 | `finalizeDeposit` and the credit | under a minute; at most `--credit-timeout-s` | the same |
 | **End to end** | **~17–23 min, plus the owner's reaction** — an estimate summed from the rows above, not a measured run | **~40–80 min** — an estimate from the rows above |

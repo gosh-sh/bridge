@@ -131,10 +131,20 @@ For `set-committee`, `re-anchor-committee` and `re-anchor-checkpoint`, also supp
 --step-prover-bin /owner/bin/export_step_vk_blob
 ```
 
+Task references (authenticated access required): `https://github.com/gosh-sh/bridge-audit/issues/198`
+requires the verifier ceremony-parameter check against the established reference;
+`https://github.com/gosh-sh/bridge-audit/issues/202` requires independent
+authentication of initial/recovery committee and checkpoint proposals before owner-key access.
+The audit repository is private. The concrete owner inputs and enforcement are described here;
+the verifier gate is described in [its README](../../contracts/ethereum/verifiers/README.md).
+
 Install Python 3 and build the matching `export_step_vk_blob` on the owner's machine.
 Explicit relative prover paths such as `./export_step_vk_blob` run that file.
 HTTP Basic credentials require HTTPS and are sent in an authorization header;
 redirects are refused and transport errors omit provider configuration.
+For credentialed providers, use protected `BEACON_URL` and `INDEPENDENT_BEACON_URL`
+environment values instead of literal flags. Both URLs reach the embedded verifier through
+stdin and are absent from its process arguments.
 The helper's `--committee-commitment` mode computes the production Poseidon commitment
 from all 512 public keys and the aggregate key without loading an SRS or proving.
 The public relayer image does not need Python or these owner-side inputs.

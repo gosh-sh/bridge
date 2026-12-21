@@ -5,7 +5,7 @@
 an=(--an-graphql-url "$GQL" --an-keys-path /run/input --an-light-client "$LC" --an-sender "$LC")
 # This operator-supplied input is mounted read-only only in this owner job.
 # Never construct the trusted anchor from the bundle being checked.
-python3 - "$OUT/lc-bootstrap" "$BEACON_URL" "$SEPOLIA_GLOAS_FORK_SLOT" "${an[@]}" <<'PY'
+BEACON_URL="$BEACON_URL" python3 -I -B - "$OUT/lc-bootstrap" "$SEPOLIA_GLOAS_FORK_SLOT" "${an[@]}" <<'PY'
 import json
 import os
 from pathlib import Path
@@ -27,22 +27,23 @@ try:
         raise ValueError()
     for word in (anchor["genesisValidatorsRoot"], committee["beaconRoot"]):
         root(word)
-    if provider_host(sys.argv[2]) == provider_host(trust["independentBeaconUrl"]):
+    beacon = os.environ["BEACON_URL"]
+    if provider_host(beacon) == provider_host(trust["independentBeaconUrl"]):
         raise ValueError()
 except (OSError, ValueError, TypeError):
     sys.exit("lc-bootstrap requires operator-approved /run/lc-beacon-trust.json (anchor and independentBeaconUrl)")
 
-bundle, beacon, slot, *an = sys.argv[1:]
+bundle, slot, *an = sys.argv[1:]
 try:
     with tempfile.TemporaryDirectory(prefix="lc-owner-anchor-") as work:
         anchor = Path(work) / "anchor.json"
         anchor.write_text(json.dumps(trust["anchor"]))
         subprocess.run(["bridge-owner", "set-gloas-fork-slot", "--slot", slot, *an], check=True)
         subprocess.run(["bridge-owner", "set-committee", "--bundle-dir", bundle,
-                        "--trusted-beacon-anchor", str(anchor), "--beacon-url", beacon,
-                        "--independent-beacon-url", trust["independentBeaconUrl"],
+                        "--trusted-beacon-anchor", str(anchor),
                         "--step-prover-bin", os.environ.get("LIGHT_CLIENT_STEP_PROVER_BIN") or "/bin-ci/export_step_vk_blob",
-                        *an], check=True)
+                        *an], check=True, env={**os.environ, "BEACON_URL": beacon,
+                                             "INDEPENDENT_BEACON_URL": trust["independentBeaconUrl"]})
 except subprocess.CalledProcessError as error:
     sys.exit(error.returncode)
 PY

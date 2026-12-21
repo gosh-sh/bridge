@@ -303,13 +303,16 @@ case "$verb" in
       envs+=(-e "$kv")
     done
     trust_mount=()
-    if [ "$n" = lc-bootstrap ]; then
+    if [[ $n = lc-bootstrap || $n = lc-trust-preflight ]]; then
       trust_file=$CI/trust/lc-beacon-trust.json
+      snapshot=$w/lc-public-trust.json
       # Older jobs do not consume this input. The new owner job requires it.
-      if [ -f "$trust_file" ]; then
+      if [ "$n" = lc-trust-preflight ] || [ ! -f "$snapshot" ]; then
+        [ "$n" != lc-trust-preflight ] || [ -f "$trust_file" ] || die "provision trust/lc-beacon-trust.json before deposits"
+        if [ -f "$trust_file" ]; then
         # Read only operator-owned input here, never a candidate output file.
         # Expose a public snapshot rather than the original operator file.
-        python3 - "$trust_file" "$w/lc-public-trust.json" <<'PY'
+        python3 -I -B - "$trust_file" "$w/lc-public-trust.json" <<'PY'
 import json
 from pathlib import Path
 import re
@@ -340,8 +343,9 @@ try:
 except Exception:
     sys.exit("lc-bootstrap requires a public operator-approved beacon trust file")
 PY
-        trust_mount=(-v "$w/lc-public-trust.json:/run/lc-beacon-trust.json:ro")
+        fi
       fi
+      [ ! -f "$snapshot" ] || trust_mount=(-v "$snapshot:/run/lc-beacon-trust.json:ro")
     fi
     docker rm -f "ci-$d-$n" >/dev/null 2>&1 || true
     # A service job runs in the image built for its service, with the job script as the

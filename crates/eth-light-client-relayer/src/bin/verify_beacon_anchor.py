@@ -135,6 +135,37 @@ def verify_checkpoint(fetch, bootstrap, checkpoint):
     require(root(execution_hash) == root(checkpoint["executionBlockHash"]), "checkpoint execution hash mismatch")
 
 
+def verify_network(fetch, network, genesis_root, genesis_time):
+    genesis = fetch("/eth/v1/beacon/genesis")["data"]
+    config = fetch("/eth/v1/config/spec")["data"]
+    require(root(genesis["genesis_validators_root"]) == genesis_root
+            and uint64(genesis["genesis_time"]) == genesis_time
+            and uint64(config["DEPOSIT_CHAIN_ID"]) == network, "beacon provider is on the wrong network")
+
+
+def preflight_anchor(anchor, peers, now):
+    """Check the operator's current committee pin without a bundle, key or write."""
+    fields(anchor, "chainId", "genesisValidatorsRoot", "committee")
+    network = uint64(anchor["chainId"])
+    require(network in GENESIS_TIME, "unsupported beacon chain id")
+    genesis_time = GENESIS_TIME[network]
+    genesis_root = root(anchor["genesisValidatorsRoot"])
+    require(now >= genesis_time, "system clock precedes beacon genesis")
+    slot_now = (now - genesis_time) // 12
+    period = slot_now // SLOTS_PER_PERIOD
+    committee = fields(anchor["committee"], "beaconRoot", "fork")
+    committee_root = root(committee["beaconRoot"])
+    require(len(peers) == 2, "two independent beacon providers are required")
+    materials = []
+    for fetch in peers:
+        verify_network(fetch, network, genesis_root, genesis_time)
+        bootstrap = fetch("/eth/v1/beacon/light_client/bootstrap/" + hex_word(committee_root))
+        materials.append(verify_committee(bootstrap, committee, period, slot_now))
+        finalized_header(fetch, committee_root)
+    require(materials[0] == materials[1], "beacon providers disagree about the committee")
+    return period
+
+
 def verify(anchor, expected, peers, commitment, now):
     allowed = ("chainId", "genesisValidatorsRoot", "committee")
     fields(anchor, *(allowed + (("checkpoint",) if "checkpoint" in anchor else ())))
@@ -170,11 +201,7 @@ def verify(anchor, expected, peers, commitment, now):
     materials = []
     require(len(peers) == 2, "two independent beacon providers are required")
     for fetch in peers:
-        genesis = fetch("/eth/v1/beacon/genesis")["data"]
-        config = fetch("/eth/v1/config/spec")["data"]
-        require(root(genesis["genesis_validators_root"]) == genesis_root
-                and uint64(genesis["genesis_time"]) == genesis_time
-                and uint64(config["DEPOSIT_CHAIN_ID"]) == network, "beacon provider is on the wrong network")
+        verify_network(fetch, network, genesis_root, genesis_time)
         committee_root = root(committee["beaconRoot"])
         bootstrap = fetch("/eth/v1/beacon/light_client/bootstrap/" + hex_word(committee_root))
         materials.append(verify_committee(bootstrap, committee, period, slot_now))
@@ -256,12 +283,21 @@ def provider_host(endpoint):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--trusted-anchor", type=Path, required=True)
-    parser.add_argument("--beacon-url", required=True)
-    parser.add_argument("--independent-beacon-url", required=True)
+    parser.add_argument("--beacon-url")
+    parser.add_argument("--independent-beacon-url")
+    parser.add_argument("--request-stdin", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--step-prover-bin", required=True)
     args = parser.parse_args()
     try:
-        require(provider_host(args.beacon_url) != provider_host(args.independent_beacon_url),
+        request = json.load(sys.stdin)
+        if args.request_stdin:
+            require(args.beacon_url is None and args.independent_beacon_url is None,
+                    "stdin request cannot be combined with provider URL arguments")
+            fields(request, "proposal", "beaconUrl", "independentBeaconUrl")
+            proposal, beacon, independent = request["proposal"], request["beaconUrl"], request["independentBeaconUrl"]
+        else:
+            proposal, beacon, independent = request, args.beacon_url, args.independent_beacon_url
+        require(provider_host(beacon) != provider_host(independent),
                 "beacon providers must use distinct hosts")
 
         def commitment(material):
@@ -270,8 +306,8 @@ def main():
             require(result.returncode == 0, "trusted step prover could not compute the committee commitment")
             return root(result.stdout.decode("ascii").strip())
 
-        print(verify(json.loads(args.trusted_anchor.read_text()), json.load(sys.stdin),
-                     [remote(args.beacon_url), remote(args.independent_beacon_url)], commitment, int(time.time())))
+        print(verify(json.loads(args.trusted_anchor.read_text()), proposal,
+                     [remote(beacon), remote(independent)], commitment, int(time.time())))
     except (ValueError, KeyError, TypeError, OSError, HTTPException, subprocess.TimeoutExpired) as error:
         # URL and OS exceptions can carry operator configuration. Keep them out of logs.
         reason = str(error) if isinstance(error, (ValueError, KeyError, TypeError)) else "could not read provider, anchor or prover"

@@ -33,11 +33,13 @@ class BootstrapJobTests(unittest.TestCase):
                                     str(ROOT / 'crates/eth-light-client-relayer/src/bin'))
                            .replace('/run/lc-beacon-trust.json', str(config)))
             owner = work / "bridge-owner"
-            owner.write_text("#!" + sys.executable + "\n" + '''
+            owner.write_text("#!" + sys.executable + " -I\n" + '''
 import json, os, sys
 from pathlib import Path
 args = sys.argv[1:]
 record = {"args": args}
+record["beacon"] = os.environ.get("BEACON_URL")
+record["independent"] = os.environ.get("INDEPENDENT_BEACON_URL")
 if "--trusted-beacon-anchor" in args:
     record["anchor"] = json.loads(Path(args[args.index("--trusted-beacon-anchor") + 1]).read_text())
 with open(os.environ["TEST_LOG"], "a") as output:
@@ -45,12 +47,19 @@ with open(os.environ["TEST_LOG"], "a") as output:
 sys.exit(int(os.environ["TEST_OWNER_EXIT"]))
 ''')
             owner.chmod(0o700)
+            startup = work / "startup"
+            startup.mkdir()
+            marker = work / "startup-ran"
+            (startup / "sitecustomize.py").write_text(
+                "from pathlib import Path\nPath(" + repr(str(marker)) + ").touch()\n")
             log = work / "calls.jsonl"
             env = {**os.environ, "PATH": str(work) + os.pathsep + os.environ["PATH"],
                    "TEST_WORK": str(work), "TEST_LOG": str(log), "TEST_OWNER_EXIT": str(owner_exit),
                    "TEST_BEACON": beacon,
                    "LC": "0::client", "LIGHT_CLIENT_STEP_PROVER_BIN": prover}
+            env["PYTHONPATH"] = str(startup)
             result = subprocess.run(["bash", str(job)], env=env, text=True, capture_output=True, check=False)
+            self.assertFalse(marker.exists(), "job-writable Python startup must not run")
             records = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
             return result, records
 
@@ -61,10 +70,11 @@ sys.exit(int(os.environ["TEST_OWNER_EXIT"]))
         self.assertEqual(len(calls), 2)
         args = calls[1]["args"]
         self.assertEqual(args[0], "set-committee")
-        for flag, value in [("--beacon-url", "https://primary.invalid"),
-                            ("--independent-beacon-url", "https://independent.invalid"),
-                            ("--step-prover-bin", "./chosen-prover"), ("--an-keys-path", "/run/input")]:
+        for flag, value in [("--step-prover-bin", "./chosen-prover"), ("--an-keys-path", "/run/input")]:
             self.assertEqual(args[args.index(flag) + 1], value)
+        self.assertEqual(calls[1]["beacon"], "https://primary.invalid")
+        self.assertEqual(calls[1]["independent"], "https://independent.invalid")
+        self.assertFalse(any("https://" in arg for arg in args))
         self.assertEqual(calls[1]["anchor"], anchor)
 
     def test_missing_or_incomplete_trust_input_does_not_send_an_owner_write(self):
@@ -131,7 +141,7 @@ with open(os.environ["TEST_DOCKER_LOG"], "a") as output:
             env = {**os.environ, "PATH": str(binaries) + os.pathsep + os.environ["PATH"],
                    "TEST_DOCKER_LOG": str(log)}
             env.pop("SSH_ORIGINAL_COMMAND", None)
-            for job in ("lc-bootstrap", "lc-prove"):
+            for job in ("lc-trust-preflight", "lc-bootstrap", "lc-prove"):
                 result = subprocess.run(["bash", str(dispatcher), "job", "arbitrum-e2e-i0-20260101T000000Z",
                                          sha, job], input="{}", text=True, capture_output=True, env=env, check=False)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -140,18 +150,30 @@ with open(os.environ["TEST_DOCKER_LOG"], "a") as output:
                 mounts = [run[i + 1] for i, arg in enumerate(run[:-1]) if arg == "-v"]
                 snapshot = work / "runs/arbitrum-e2e-i0-20260101T000000Z/lc-public-trust.json"
                 expected = str(snapshot) + ":/run/lc-beacon-trust.json:ro"
-                self.assertEqual(expected in mounts, job == "lc-bootstrap")
+                self.assertEqual(expected in mounts, job != "lc-prove")
                 self.assertFalse(any(str(trust) in mount for mount in mounts))
                 self.assertEqual(json.loads(snapshot.read_text()), json.loads(trust.read_text()))
                 log.unlink()
             trust.write_text(json.dumps({"anchor": ANCHOR,
                 "independentBeaconUrl": "https://operator:private-value@beacon.invalid"}))
+            # Bootstrap keeps the exact public snapshot checked before deposits.
             result = subprocess.run(["bash", str(dispatcher), "job", "arbitrum-e2e-i0-20260101T000000Z",
                                      sha, "lc-bootstrap"], input="{}", text=True, capture_output=True, env=env, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(snapshot.read_text())["independentBeaconUrl"], "https://independent.invalid")
+            self.assertNotIn("private-value", log.read_text())
+            log.unlink()
+            result = subprocess.run(["bash", str(dispatcher), "job", "arbitrum-e2e-i0-20260101T000000Z",
+                                     sha, "lc-trust-preflight"], input="{}", text=True, capture_output=True, env=env, check=False)
             self.assertNotEqual(result.returncode, 0)
             self.assertNotIn("private-value", result.stdout + result.stderr)
             self.assertFalse(log.exists(), "private operator data must not start a container")
             trust.unlink()
+            result = subprocess.run(["bash", str(dispatcher), "job", "arbitrum-e2e-i0-20260101T000000Z",
+                                     sha, "lc-trust-preflight"], input="{}", text=True, capture_output=True, env=env, check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(log.exists(), "missing pin must stop before deposits")
+            snapshot.unlink()
             result = subprocess.run(["bash", str(dispatcher), "job", "arbitrum-e2e-i0-20260101T000000Z",
                                      sha, "lc-bootstrap"], input="{}", text=True, capture_output=True, env=env, check=False)
             self.assertEqual(result.returncode, 0, result.stderr)

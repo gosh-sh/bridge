@@ -249,11 +249,20 @@ prover host and provide Python 3 there. Provision the public operator-approved
 Authenticate the pin independently of the bundle and choose an independently controlled
 provider. This CI file contains only public values: the endpoint must be a credential-free
 HTTPS origin. The installed dispatcher validates it and mounts a public snapshot read-only
-only in `lc-bootstrap`; candidate jobs never receive the original operator file. The owner
+only in `lc-trust-preflight` and `lc-bootstrap`; candidate jobs never receive the original operator file. The owner
 job passes the anchor, both providers and the matching step prover to `set-committee`.
 Keep the pin current for the signing period before running this workflow. Older jobs that
 do not use these arguments continue without the new file; the new owner job refuses a
 missing or malformed file before either owner command. This does not refresh pins automatically.
+
+`test_14` runs the read-only `lc-trust-preflight` before deployments; `test_39` repeats it
+immediately before the first deposit. Both providers must corroborate the pin's network,
+current signing period, finalized header and committee inclusion. Missing, stale or
+unavailable pins stop the scenario before deposits. The last successful preflight fixes
+the public snapshot for that run; bootstrap reuses it even if the operator file changes.
+These gates need no owner key and do not install a committee or replace the later
+bundle/commitment check. Refresh the public pin through the operator's trusted procedure
+before starting another run when the period changes.
 
 The one trusted input is the Sepolia light client's committee:
 `lc-prove` proves the latest finality update from the beacon chain

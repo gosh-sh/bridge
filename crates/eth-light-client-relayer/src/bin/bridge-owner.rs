@@ -38,7 +38,7 @@ struct BeaconTrustArgs {
     trusted_beacon_anchor: PathBuf,
     #[arg(long, env = "BEACON_URL", hide_env_values = true)]
     beacon_url: String,
-    #[arg(long, hide_env_values = true)]
+    #[arg(long, env = "INDEPENDENT_BEACON_URL", hide_env_values = true)]
     independent_beacon_url: String,
     #[arg(long, env = "LIGHT_CLIENT_STEP_PROVER_BIN")]
     step_prover_bin: PathBuf,
@@ -266,35 +266,41 @@ async fn prepare_manual_write(command: &Cmd) -> anyhow::Result<Option<PreparedOw
     }))
 }
 
-async fn verify_beacon_write(
-    trust: &BeaconTrustArgs,
-    proposal: serde_json::Value,
-) -> anyhow::Result<u64> {
+fn beacon_verifier_command(trust: &BeaconTrustArgs) -> tokio::process::Command {
     use std::process::Stdio;
-
-    use tokio::io::AsyncWriteExt;
-
-    let mut child = tokio::process::Command::new("python3")
+    let mut command = tokio::process::Command::new("python3");
+    command
         .arg("-I")
         .arg("-c")
         .arg(include_str!("verify_beacon_anchor.py"))
         .arg("--trusted-anchor")
         .arg(&trust.trusted_beacon_anchor)
-        .arg("--beacon-url")
-        .arg(&trust.beacon_url)
-        .arg("--independent-beacon-url")
-        .arg(&trust.independent_beacon_url)
+        .arg("--request-stdin")
         .arg("--step-prover-bin")
         .arg(&trust.step_prover_bin)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
+        .kill_on_drop(true);
+    command
+}
+
+async fn verify_beacon_write(
+    trust: &BeaconTrustArgs,
+    proposal: serde_json::Value,
+) -> anyhow::Result<u64> {
+    use tokio::io::AsyncWriteExt;
+    let mut child = beacon_verifier_command(trust).spawn()?;
     let mut input = child
         .stdin
         .take()
         .ok_or_else(|| anyhow::anyhow!("no beacon verifier stdin"))?;
-    input.write_all(&serde_json::to_vec(&proposal)?).await?;
+    input
+        .write_all(&serde_json::to_vec(&json!({
+            "proposal": proposal,
+            "beaconUrl": trust.beacon_url,
+            "independentBeaconUrl": trust.independent_beacon_url,
+        }))?)
+        .await?;
     drop(input);
     let output = child.wait_with_output().await?;
     anyhow::ensure!(
@@ -1163,6 +1169,52 @@ mod tests {
         assert!(signing_period(2 * p - 32, None).is_err());
         assert_eq!(signing_period(2 * p - 1, Some(2)).unwrap(), 2);
         assert_eq!(signing_period(2 * p, None).unwrap(), 2);
+    }
+
+    #[test]
+    fn provider_credentials_are_not_in_the_child_process_arguments() {
+        let trust = BeaconTrustArgs {
+            trusted_beacon_anchor: "approved-anchor.json".into(),
+            beacon_url: "https://operator:private-primary@primary.invalid".into(),
+            independent_beacon_url: "https://operator:private-secondary@independent.invalid".into(),
+            step_prover_bin: "./chosen-prover".into(),
+        };
+        let command = beacon_verifier_command(&trust);
+        let args: Vec<_> = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy())
+            .collect();
+        assert!(args.iter().any(|arg| arg == "--request-stdin"));
+        for arg in args {
+            assert!(!arg.contains("private-primary"));
+            assert!(!arg.contains("private-secondary"));
+            assert!(!arg.contains("https://operator:"));
+        }
+    }
+
+    #[test]
+    fn both_provider_urls_accept_protected_environment_inputs() {
+        use clap::CommandFactory;
+        let command = Args::command();
+        for operation in [
+            "set-committee",
+            "re-anchor-committee",
+            "re-anchor-checkpoint",
+        ] {
+            let subcommand = command.find_subcommand(operation).unwrap();
+            for (name, environment) in [
+                ("beacon_url", "BEACON_URL"),
+                ("independent_beacon_url", "INDEPENDENT_BEACON_URL"),
+            ] {
+                let argument = subcommand
+                    .get_arguments()
+                    .find(|arg| arg.get_id() == name)
+                    .unwrap();
+                assert_eq!(argument.get_env(), Some(std::ffi::OsStr::new(environment)));
+                assert!(argument.is_hide_env_values_set());
+            }
+        }
     }
 
     #[test]

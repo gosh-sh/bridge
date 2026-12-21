@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Derive the `eccBridge.setAcceptedBlockHash` arguments for a deposit, and
-check against an RPC that the block really is canonical.
+"""Check against an RPC that a deposit's block is final, and print the
+`eccBridge.setAcceptedBlockHash` arguments that admit it.
 
 `finalizeDeposit` proves the deposit's receipt against a block header, but
 nothing in the receipt shows that block is on the canonical chain — a privately
@@ -10,20 +10,30 @@ deposit (audit finding BC-D01).
 
 Whoever holds that key is asserting canonicality, which means two obligations
 that no contract can enforce: read the hash from a source independent of the
-party that built the receipt proof, and wait out reorg depth. This script exists
-so that discharging them is one command rather than a judgement call:
+party that built the receipt proof, and wait until the block is final. This
+script exists so that discharging them is one command rather than a judgement
+call:
 
-    scripts/deposit_anchor_params.py <witness.json>... [--verify]
-    scripts/deposit_anchor_params.py --chain-id 421614 --block-hash 0x... [--verify]
+    scripts/deposit_anchor_params.py <witness.json>...
+    scripts/deposit_anchor_params.py --chain-id 421614 --block-hash 0x...
 
 A `witness.json` is the `finalizeDeposit` input the deposit relayer's
 `prove-one` and the CLI's work directory hold; its header must hash to its
-`blockHash`. `--verify` resolves the hash over JSON-RPC and fails unless the
-node is on the anchor's chain (`eth_chainId` equals its `chainId`), agrees the
-block is canonical (its number maps back to the same hash) and has it buried at
-least `--min-confirmations` deep. Point `--rpc` at a node you trust
-and that the relayer does not control; verifying against the same endpoint that
-produced the witness proves nothing.
+`blockHash`. The script resolves the hash over JSON-RPC and prints the arguments
+only if the node is on the anchor's chain (`eth_chainId` equals its `chainId`),
+the block is no higher than the node's `finalized` block, and the node has the
+same hash at that height. The rule is the same for every chain: on an L2 a block
+is `finalized` once the batch that carries it is published on the L1 and final
+there. How far a block is behind the head says nothing about that, so a node
+that does not serve `finalized` cannot answer and the anchor is refused.
+
+Point `--rpc` at a node you trust and that the relayer does not control;
+verifying against the same endpoint that produced the witness proves nothing.
+Chains without a default node need `--rpc`; `RPC_URL` is not read, since on a
+relayer's host it is the relayer's own node.
+
+`--no-verify` prints the arguments without asking any node. `--verify` is the
+default and stays for scripts that pass it.
 
 The arguments printed are for the owner's `setAcceptedBlockHash`, the one anchor
 writer a person calls; `eccBridge` has no attester path. `--call` stays for
@@ -32,11 +42,10 @@ rather than copying a peer's output.
 """
 
 import argparse
+import http.client
 import json
-import os
 import pathlib
 import sys
-import urllib.error
 import urllib.request
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "l2-block-proof-bench"))
@@ -46,6 +55,7 @@ USER_AGENT = "curl/8"
 
 # Public RPC per chain id, used only when --rpc is not given. Deliberately
 # third-party: the point of the check is independence from our own pipeline.
+# A chain that is not here needs --rpc.
 DEFAULT_RPC = {
     1: "https://ethereum-rpc.publicnode.com",
     10: "https://optimism-rpc.publicnode.com",
@@ -55,9 +65,9 @@ DEFAULT_RPC = {
     11155111: "https://ethereum-sepolia-rpc.publicnode.com",
 }
 
-# Reorg depth beyond which a block is treated as settled. L1 finality is two
-# epochs (~64 slots); the default is a round number above it, not a guarantee.
-DEFAULT_MIN_CONFIRMATIONS = 64
+
+class RpcError(Exception):
+    """A JSON-RPC call got no result."""
 
 
 def anchor_of(path: pathlib.Path) -> tuple[int, int]:
@@ -86,14 +96,14 @@ def rpc(url: str, method: str, params: list) -> object:
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             payload = json.load(resp)
-    except (urllib.error.URLError, TimeoutError) as exc:
-        raise SystemExit(f"{url}: {method} failed: {exc}") from exc
-    if "error" in payload:
-        raise SystemExit(f"{url}: {method} returned {payload['error']}")
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        raise RpcError(f"{url}: {method} failed: {exc}") from exc
+    if not isinstance(payload, dict) or payload.get("error") or "result" not in payload:
+        raise RpcError(f"{url}: {method} returned {payload}")
     return payload["result"]
 
 
-def verify_canonical(url: str, chain_id: int, block_hash: int, min_confirmations: int) -> list[str]:
+def verify_final(url: str, chain_id: int, block_hash: int) -> list[str]:
     """Return a list of reasons the anchor must not be admitted (empty = admit)."""
     hash_hex = f"0x{block_hash:064x}"
     # The anchor binds the block to `chain_id` and nothing else does: a node of
@@ -101,6 +111,23 @@ def verify_canonical(url: str, chain_id: int, block_hash: int, min_confirmations
     node_chain = int(rpc(url, "eth_chainId", []), 16)
     if node_chain != chain_id:
         return [f"the node is on chain {node_chain}, the anchor is for chain {chain_id}"]
+
+    # `finalized` first, the block at the anchor's height after it. The other way
+    # round the chain could replace that block and finalize the replacement
+    # between the two reads, and the replaced one would pass.
+    try:
+        finalized_block = rpc(url, "eth_getBlockByNumber", ["finalized", False])
+    except RpcError as exc:
+        finalized_block, why = None, str(exc)
+    else:
+        why = f"{url}: no `finalized` block"
+    if finalized_block is None:
+        return [
+            f"the node does not say which block is final ({why}); "
+            "pass --rpc with a node that serves the `finalized` tag"
+        ]
+    finalized = int(finalized_block["number"], 16)
+
     block = rpc(url, "eth_getBlockByHash", [hash_hex, False])
     if block is None:
         return [
@@ -117,16 +144,13 @@ def verify_canonical(url: str, chain_id: int, block_hash: int, min_confirmations
             "this header was reorged out"
         ]
 
-    latest = int(rpc(url, "eth_blockNumber", []), 16)
-    confirmations = latest - number
-    problems = []
-    if confirmations < min_confirmations:
-        problems.append(
-            f"only {confirmations} confirmations (need {min_confirmations}); "
+    print(f"    number={number} finalized={finalized}")
+    if number > finalized:
+        return [
+            f"block {number} is not final yet: the chain is finalized up to {finalized}; "
             "admitting now risks anchoring a block that still reorgs out"
-        )
-    print(f"    number={number} confirmations={confirmations} latest={latest}")
-    return problems
+        ]
+    return []
 
 
 def main() -> int:
@@ -134,19 +158,29 @@ def main() -> int:
     ap.add_argument("inputs", nargs="*", type=pathlib.Path, help="witness.json files")
     ap.add_argument("--chain-id", type=int, help="with --block-hash, instead of a witness")
     ap.add_argument("--block-hash", help="with --chain-id, instead of a witness")
-    ap.add_argument("--verify", action="store_true", help="check canonicality over RPC")
+    check = ap.add_mutually_exclusive_group()
+    check.add_argument(
+        "--verify",
+        action="store_true",
+        default=True,
+        help="check over RPC that the block is canonical and final (the default)",
+    )
+    check.add_argument(
+        "--no-verify",
+        dest="verify",
+        action="store_false",
+        help="print the arguments without checking the block",
+    )
     ap.add_argument(
         "--call",
         choices=("setAcceptedBlockHash",),
         default="setAcceptedBlockHash",
         help="the call to print arguments for; only the owner path exists",
     )
-    ap.add_argument("--rpc", help="JSON-RPC endpoint (default: per-chain public node)")
     ap.add_argument(
-        "--min-confirmations",
-        type=int,
-        default=DEFAULT_MIN_CONFIRMATIONS,
-        help=f"reorg depth required by --verify (default {DEFAULT_MIN_CONFIRMATIONS})",
+        "--rpc",
+        help="JSON-RPC endpoint the relayer does not control; required for a chain without a "
+        f"default public node (there is one for {', '.join(map(str, sorted(DEFAULT_RPC)))})",
     )
     args = ap.parse_args()
 
@@ -168,11 +202,17 @@ def main() -> int:
 
         problems: list[str] = []
         if args.verify:
-            url = args.rpc or DEFAULT_RPC.get(chain_id) or os.environ.get("RPC_URL")
+            url = args.rpc or DEFAULT_RPC.get(chain_id)
             if not url:
-                problems.append(f"no RPC known for chain {chain_id}; pass --rpc")
+                problems.append(
+                    f"no default RPC for chain {chain_id}; "
+                    "pass --rpc with a node the relayer does not control"
+                )
             else:
-                problems = verify_canonical(url, chain_id, block_hash, args.min_confirmations)
+                try:
+                    problems = verify_final(url, chain_id, block_hash)
+                except RpcError as exc:
+                    problems.append(str(exc))
 
         if problems:
             rejected += 1
@@ -187,6 +227,12 @@ def main() -> int:
         }
         print(f"    {args.call} " + json.dumps(call_args))
 
+    if not args.verify:
+        print(
+            f"\nWARNING: {len(anchors)} anchor(s) printed WITHOUT checking that the block is "
+            "canonical and final; run without --no-verify before admitting them",
+            file=sys.stderr,
+        )
     if rejected:
         print(f"\n{rejected} anchor(s) must NOT be admitted", file=sys.stderr)
         return 1

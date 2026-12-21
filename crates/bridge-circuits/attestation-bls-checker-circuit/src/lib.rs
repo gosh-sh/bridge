@@ -7,6 +7,11 @@ mod primary_circuit_profile;
 
 pub mod test_instances;
 
+#[cfg(test)]
+mod c001_fixtures;
+#[cfg(test)]
+mod c001_regression;
+
 use halo2_base::utils::{BigPrimeField, ScalarField};
 use halo2_base::{
     gates::{

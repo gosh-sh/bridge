@@ -35,11 +35,10 @@ library VerifyBlockConfigLib {
     /// @notice Build a `VerifyBlockConfig` with the supplied verifier triple
     ///         and genesis anchors. Used by the Phase 4 verifyBlock suite.
     /// @dev `bundleStride` defaults to `1` so that the Phase 4 unit suite
-    ///      — which rotates and verifies at consecutive single-step seqnos
-    ///      rather than at real production bundle boundaries — keeps its
-    ///      "every verifyBlock covers the previous rotation" semantics.
-    ///      Production deploys use `W·P` / `W²` (see
-    ///      `VerifyBlockConfig.bundleStride` NatSpec).
+    ///      — which verifies one-layer blocks at consecutive single-step
+    ///      seqnos rather than at real production bundle boundaries — is not
+    ///      refused with `NotBundleBoundary`. Production deploys use
+    ///      `W·P` / `W²` (see `VerifyBlockConfig.bundleStride` NatSpec).
     function with(
         IPrimaryVerifier primary,
         IFallbackVerifier fallback_,
@@ -61,8 +60,7 @@ library VerifyBlockConfigLib {
 
     /// @notice Variant of `with` that lets the caller choose the bundle
     ///         stride — needed by the ordering suite to exercise the
-    ///         bundle-aware `PrevSlotStillOwedForBundle` gate at a
-    ///         non-trivial stride.
+    ///         `NotBundleBoundary` rule at a production stride.
     function withStride(
         IPrimaryVerifier primary,
         IFallbackVerifier fallback_,

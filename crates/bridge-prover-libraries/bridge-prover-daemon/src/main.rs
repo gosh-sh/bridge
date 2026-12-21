@@ -245,11 +245,9 @@ async fn main() -> anyhow::Result<()> {
 
     // Single-slot deferred bk-update ack.
     //
-    // The contract's `PrevSlotStillOwedForBundle` gate only reverts a new
-    // rotation when the previous one still owes an unverified bundle
-    // boundary: rotations before that boundary, and the first one past
-    // it, apply back-to-back; a further one waits until verifyBlock
-    // reaches the last boundary at or below the previous rotation.
+    // The contract keeps every set a rotation replaced, so it never holds a
+    // rotation back. The prover does: it holds one set, and takes a rotation
+    // only after it has proven the bundles the outgoing set signs.
     // This slot holds the already-verified rotation artifacts returned
     // by the verifier daemon when `driver.ack_bk_update` refused to
     // rotate `prover_bk_set` because the bundle lane hasn't yet covered
@@ -492,7 +490,7 @@ async fn startup_bk(
                     },
                 }
             };
-            let seed = (head / stride + 1) * stride;
+            let seed = bridge_prover_lib::next_bundle_boundary(head, stride);
             info!(
                 "bootstrap: Auto seed pinned at seq_no={} (chain head at {})",
                 seed, head

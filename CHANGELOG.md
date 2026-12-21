@@ -23,13 +23,43 @@ assigns it when the release is tagged.
 
 ### Breaking Changes
 
+- Deploy the dedicated AN EVM bridge at `0:1c…1c` with constructor `(pubkey)` and the eight-field settlement-only upgrade layout. Use zerostate context v2; update client and EVM proof bindings. Keep Exchange 1.0.4 at `0:1a…1a` and its TIP-3 wallet unchanged.
+- AN deposits pay through `DepositVoucher.pay(uint32 tokenId)` in the bridge -> voucher -> bridge -> voucher -> recipient path. `DepositFinalized` adds `address voucher`; update event consumers and the CLI together. Install the reviewed bridge (candidate code hash `e1579fd5…`), voucher and matching CLI as one first-mainnet-release pair, before enabling deposits.
+- The deposit CLI requires voucher code hash `feea72b3c02af3ab5c78cc924d7aca70f1349acb5c8c0cc37b625715ba37572b` and the seven-field event ABI. Version strings alone do not identify a compatible pair. Do not rotate mainnet vouchers before the first bridge release; follow the source-cutover and code/layout checks in `contracts/an/README.md` for networks with existing EVM deposits.
+- Deploy a new `AckiNackiBridge` and move `relayer` to this release with it. `daemon`, `daemon-bridge`, `daemon-live`, `smoke-fixture`, `submit-verify-block` (without `--dry-run`), `verify-fixture` and `verify-prover-proof` refuse a bridge without `expectedBkSetCommitment(uint64)`. Withdrawals from an older bridge keep working.
+- `verifyBlock` reverts `NotBundleBoundary(numLayers)` (`0x400c4a58`) for a block with fewer layers than a bundle boundary at the bridge's `bundleStride`: at 16384 a block needs at least two, the first block included. Deploy mainnet bridges with a non-zero genesis seed.
+- `applyBkSetUpdate` no longer reverts `PrevSlotStillOwedForBundle` (`0x4613e279`); remove handling of that error. `storedPrevBkSetCommitment()` keeps its selector, but storage slot 16 now holds every replaced BK set: regenerate slot-based readers.
+- `--anchor-level` / `BRIDGE_ANCHOR_LEVEL` of `daemon`, `daemon-bridge` and `smoke-fixture` only checks the bridge's `bundleStride()`; a bridge that cannot report it is refused.
+
+### New / Improvements
+
+- `AckiNackiBridge.expectedBkSetCommitment(uint64 blockSeqNo)` returns the BK-set commitment `verifyBlock` requires for a block. The bridge keeps every replaced set, so rotations can be applied any number of bundles ahead, and `daemon-live` keeps running and starts when another sender has applied several.
+- Service images are also pushed from `dev`, as `sha-<12>`; `latest` still comes from `main`, which now moves only at a release or a hotfix. Pull requests go into `dev`.
+
+### Fixes
+
+- `fetch_lc_fixtures.sh` captures the bootstrap for the finalized beacon header's SSZ root. Regenerate `bootstrap.json` if an earlier capture omitted it.
+
+## [0.11.0] – 2026-12-21
+
+### Breaking Changes
+
+- **Shellnet restarted from a new genesis on 2026-12-18 and runs on a new `AckiNackiBridge`,
+  `0x1f65185F576dE3658992fdbCd27203D11fFEFDa9`**, on Arbitrum Sepolia from block `339633307`, with
+  `eccBridge` 1.23.0 and a new NACKL token; shellnet's `eccBridge` trusts only this bridge. Set
+  `BRIDGE_ADDRESS`, `BRIDGE_DEPLOY_BLOCK` and `FROM_BLOCK` as `README.md` lists them, set the new genesis pins
+  of `daemon-live` (`BRIDGE_BOOTSTRAP_SEQNO`, `EXPECTED_BK_SET_COMMITMENT`, `EXPECTED_GENESIS_PREV_ANCHOR`),
+  and move every relayer's old state away before its first start.
+- Do not deposit to the 0.10.0 bridge `0xBD444F65E30A85bCd13cc4f6331Efe3BD242CD55`: the restarted network does
+  not mint its deposits. Its owner pauses it; never trust it on the new `eccBridge`, which has no record of
+  the deposits already finalized.
 - Build `bridge-owner` on the owner's machine in `crates/eth-light-client-relayer` with `cargo build --release --locked --features live-submit --bin bridge-owner`. Releases and service images omit it.
 - Run `set-committee`, `set-gloas-fork-slot`, `re-anchor-checkpoint` and `flip-owner` with `bridge-owner` instead of `eth-lc-relayer`. Drop `--state-dir` and set `AN_BRIDGE_KEYS_PATH` for a separate bridge owner on `flip-owner`.
 - Remove `--owner-hop`, `--flip-owner` and `--no-flip-owner` from `eth-lc-relayer daemon`. With `--no-rotate`, arrange rotation every sync period (about 27 hours). If the new committee is missing, install it within two hours of the boundary. After trust expires use `bridge-owner re-anchor-checkpoint`.
 - Use an unprivileged `AN_KEYS_PATH` for `eth-lc-relayer daemon`, `submit-one`, `submit-rotate` and `submit-ancestry`. They refuse the light-client and connected bridge owner keys. In Compose replace `keys/an-owner.keys.json` with a fresh `keys/lc-sender.keys.json`.
 - Leave `AN_USDC_BRIDGE` empty on a shadow client. The daemon refuses to start if this variable is set and `getConfig().usdcBridge` is zero.
 - `deposit-relayer daemon`, `finalize-one` and `eth-lc-relayer arbitrum-anchors` reject the `eccBridge` owner and the parent light client's owner. Replace any matching `keys/deposit-sender.keys.json` or `keys/deposit-wallet.keys.json`.
-- AN relayers also reject owners of other Ethereum mainnet, Sepolia and Hoodi light clients on the same bridge. Check every sender against all deployed clients.
+- AN relayers also reject owners of other Ethereum mainnet, Sepolia and Hoodi light clients on the same bridge. Check every sender against all deployed clients with `docker/check-an-keys.py` ([how](docker/README.md#check-the-an-keys)).
 - `deposit-relayer finalize-one` accepts only the deposit chains supported by `prove-one`. The live daemon refuses to sign deposits from a different chain than the one it checked at startup.
 - Remove queries for the `setCommitteeCommitment` and `flipOwner` values of the `function` label on `eth_lc_relayer_an_calls_total`.
 - For the optional Compose `cli` service, move CLI user keys to `$BRIDGE_OPT/cli/keys/` to keep using `/run/keys`.
@@ -40,35 +70,23 @@ assigns it when the release is tagged.
 - AN relayers refuse to send if the bridge or any registered light client has an unreadable or zero owner key. [Check the deployment](docker/README.md#recover-an-incomplete-light-client-deployment).
 - Use `tvm-cli` from `v3.1.2.an` for the Python bridge tests. For shellnet tests and `deploy_msig_and_mint.sh`, set `USDC_BRIDGE_KEY_PATH` on the owner's machine. The tracked keys are public local-network fixtures.
 - Set `BUNDLE_SENDER_ADDRESS` to `RELAYER_ADDRESS` for both preflight roles in Compose and on hosts. Install `sender-checks.sh` alongside `preflight.sh` on hosts.
-
-- Deploy the dedicated AN EVM bridge at `0:1c…1c` with constructor `(pubkey)` and new settlement-only ABI/upgrade layout; update client and EVM proof bindings. Keep Exchange 1.0.4 at `0:1a…1a` and its TIP-3 wallet unchanged. Regenerate voucher identity pins for the new release pair.
-
-- AN deposits now pay through `DepositVoucher.pay(uint32 tokenId)` in four internal messages:
-  bridge -> voucher -> bridge -> voucher -> recipient. `DepositFinalized` adds `address voucher`;
-  update event consumers and the CLI together. Install the rebuilt bridge and voucher code as a
-  pair at the first mainnet bridge release, before enabling deposits. Mainnet currently has
-  Exchange only: no production voucher update is needed before release. Follow the initialization
-  and code-hash checks in `contracts/an/README.md`, Mainnet first-release boundary.
-- `eccBridge` 1.23.0 rejects a zero light-client owner key (232) and unsupported parent chains (227) in `deployLightClient`. Use Ethereum mainnet, Sepolia or Hoodi as the parent.
-- `eccBridge` (candidate code hash `e1579fd5…`) trusts an EVM bridge address under one chain only:
+- Deploy `eccBridge` 1.23.0 (code hash `63da491c…`) for new bridges, and upgrade a 1.19.0 bridge straight to it with `updateCode` and an empty `userCell`; the steps under 1.22.0 and 1.21.0 below apply to 1.23.0. `deployLightClient` rejects a zero owner key (232) and chains other than mainnet, Sepolia and Hoodi (227). Use the parent chain ID for L2s.
+- `eccBridge` 1.22.0 (code hash `2715643a…`) trusts an EVM bridge address under one chain only:
   `setTrustedL1Bridge(chainId, l1Bridge, true)` exits with 228 while `l1Bridge` is trusted under
   another `chainId`. Deploy EVM bridges on different chains at different addresses, trust each
   only under its own chain and never move it to another, and leave no contract at a trusted
   bridge's address on another chain. The new getter
   `getTrustedL1BridgeChain(uint256 l1Bridge)` returns the chain an address is trusted under, or null;
-  the ABI in `contracts/an/0.80.1_compiled/exchange/eccBridge.abi.json` gains it.
-  For the first mainnet release install the reviewed voucher together with the bridge, then
-  `ackinacki-bridge` and `deposit-relayer`: neither build of the relayer reads the other
+  the ABI in `contracts/an/0.80.1_compiled/exchange/eccBridge.abi.json` gains it. Upgrade a 1.19.0,
+  1.20.0 or 1.21.0 bridge with `updateCode` and an empty `userCell` first, then `ackinacki-bridge` (an earlier
+  CLI refuses 1.22.0 at preflight) and `deposit-relayer`: neither build of the relayer reads the other
   bridge version's storage, and a running one keeps the voucher code it has read, so restart it only
-  on the new build. Configure the approved new EVM sources and their anchors; after voucher-code
-  rotation never re-admit an old emitter whose deposits were finalized. Restore `setEvmBridge`,
-  light clients, Arbitrum verifiers, owner-anchor flips and the intended pause only under the
-  source-cutover procedure (`contracts/an/README.md`, Upgrading the bridge).
-- `eccBridge` checks a deposit's receipt for less gas, with the
-  voucher code from the same release candidate. An empty `userCell` retains only the stored
-  voucher code cell; a changed initial-data layout can still change every voucher address.
-  It neither preserves voucher identity by itself nor installs the new `pay` path. Follow
-  the code-and-layout checks in `contracts/an/README.md`.
+  on the new build. Then restore what `updateCode` resets: trusted EVM bridges, each
+  under the chain it was trusted under before, `setEvmBridge`, anchors, light clients, Arbitrum
+  verifiers, owner-anchor flips and the pause (`contracts/an/README.md`, Upgrading the bridge).
+- `eccBridge` 1.21.0, code hash `de0ae85b…`, checks a deposit's receipt for less gas, with the
+  `DepositVoucher` 1.6.0 of 1.19.0: upgrade a 1.19.0 bridge with `updateCode` and an empty `userCell`,
+  which keeps every voucher address (from 1.17.0 or 1.18.0, take the 1.19.0 step of 0.10.0 first).
   acki-nacki places the new `contracts/an/exchange/EthTrieFast.sol` (`contracts/an/place.json`). Upgrade
   `ackinacki-bridge` and `deposit-relayer` with the bridge.
 - `eccBridge` 1.21.0: `setOutstandingByChain` refuses an amount above `2^127 - 1` with 214. An upgrade carries
@@ -78,21 +96,17 @@ assigns it when the release is tagged.
 - `ackinacki-bridge deposit` adds `refused_txs`, `settled_sends`, `accepted_txs` and `accepted_untraced` to the
   `finalize` block of `<state-dir>/<op-id>.json`; an older CLI drops them, and with them the limit on its sends:
   do not resume an operation in `Finalizing` with one.
-- `ackinacki-bridge deposit` requires the matching `pay`-capable voucher code
-  (`feea72b3c02af3ab5c78cc924d7aca70f1349acb5c8c0cc37b625715ba37572b`) and the
-  seven-field `DepositFinalized` ABI. Version checks alone are not sufficient: earlier
-  1.20.0-1.22.0 artifacts with voucher code `ebae00d2...` are not compatible with this deposit
-  CLI. Use the bridge, voucher and CLI from the same approved release. Historical deposit
-  events with the six-field ABI require the CLI that supports that deployment.
-- `ackinacki-bridge` retains the version floor `MIN_BRIDGE_VERSION` 1.20.0 and the known
-  upper version `NEWEST_KNOWN_BRIDGE_VERSION` 1.23.0. These version checks do not replace
-  the deposit voucher-code check above. Upgrade the AN bridge before the matching CLI.
+- `ackinacki-bridge` needs `eccBridge` 1.20.0 (the receipt check of 1.21.0, without its `setOutstandingByChain`
+  bound), 1.21.0, 1.22.0 or 1.23.0 (`MIN_BRIDGE_VERSION` 1.20.0, `NEWEST_KNOWN_BRIDGE_VERSION` 1.23.0):
+  deposit and `withdraw` preflight refuse an older bridge, 1.19.0 included, whose receipt check
+  costs other gas than the CLI estimates. Upgrade the AN bridge before the CLI.
 - `deposit-relayer` upgrade: deposits the previous relayer put in `unprovable_deposit_ids` for the 500,000
   gas credit alone are not revisited; finish them with `prove-one` and `finalize-one` (with `--an-wallet`
   when the witness needs a wallet).
 - `deposit-relayer`: a deposit whose receipt check is over 500,000 and up to 10,000,000 gas, and whose
   message fits a request, no longer goes to `unprovable_deposit_ids`: alert on
-  `deposit_relayer_wallet_deposits` above 0, where it waits while no wallet sends it.
+  `deposit_relayer_wallet_deposits` above 0, where it waits while no wallet sends it;
+  `deposit_relayer_outstanding_deposits` does not count it.
 - `deposit-relayer` `state.json` gains `wallet_deposit_ids`, `wallet_attempts`,
   `wallet_send_times_unix` and, in each entry of `outstanding_deposits`, `wallet_sends` and
   `wallet_last_refusal`: do not downgrade the relayer while a wallet attempt is open or a deposit waits
@@ -118,7 +132,7 @@ assigns it when the release is tagged.
   base64 characters) also ends at exit 35, and gets no mint.
 - `deposit-relayer daemon` `--an-wallet` (`AN_WALLET`, `dapp_id::account_id`) with `--an-wallet-keys`
   (`AN_WALLET_KEYS`) sends such a deposit from an `UpdateCustodianMultisigWallet` (1.x) or
-  `UpdateCustodianMultisigWallet_v2` (2.x) of one custodian, paid from the wallet's balance: keep it funded. `--wallet-max-sends-per-day`
+  `UpdateCustodianMultisigWallet_v2` (2.x) of one custodian, paid from the wallet's balance: keep it funded. In Compose, add `docker/compose.wallet.yaml` (`docker/README.md`). `--wallet-max-sends-per-day`
   (`WALLET_MAX_SENDS_PER_DAY`, default 20, `0` = off) and two sends per deposit cap the spending. Without a
   wallet such a deposit waits in `wallet_deposit_ids` until the daemon starts with one (its waits:
   operator runbook §10).
@@ -154,8 +168,6 @@ assigns it when the release is tagged.
 
 ### Fixes
 
-- `fetch_lc_fixtures.sh` captures the bootstrap for the finalized beacon header's
-  SSZ root. Regenerate `bootstrap.json` if an earlier capture omitted it.
 - `eth-lc-relayer`, `deposit-relayer` and `bridge-owner` no longer let the SDK re-sign expired messages. Check the on-chain result before repeating a one-off call.
 - For `launch_withdraw_e2e_real.sh` on Arbitrum Sepolia, set `RPC_URL`, `BRIDGE_ADDRESS` and `DST_CHAIN_ID=421614` in `L1_config/env` after sourcing `shellnet.common`. Clear `RPC_FAILOVER_URLS` or set it to endpoints on chain 421614. Keep `RELAYER_PRIVATE_KEY` in the untracked `.env`. Before burning, the launcher rejects the owner and pending owner as signers and checks the bridge address against `getEvmBridge(DST_CHAIN_ID)`.
 - The shellnet `launch_withdraw_e2e*.sh` scripts stop the relayer on preparation failure (exit 78) and leave it running if a burn may have been sent. Check the event before retrying.

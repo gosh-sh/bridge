@@ -52,8 +52,7 @@ pub use daemon::{
 };
 pub use error::RelayerError;
 pub use history_consistency::{
-    check_chain_monotonicity, check_chain_monotonicity_with_stride, check_history_consistency,
-    check_startup_drift, HistoryDrift,
+    check_chain_monotonicity, check_history_consistency, check_startup_drift, HistoryDrift,
 };
 pub use live_source::{LiveBlockSource, StatePaths};
 pub use prover_bin::require_executable;

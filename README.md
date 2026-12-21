@@ -20,17 +20,23 @@ mainnet bridge release, follow [Mainnet first-release boundary](contracts/an/REA
 mainnet currently has Exchange only, so no production voucher is updated before
 release. The reviewed bridge/voucher/CLI set is installed together at release.
 
-Arbitrum Sepolia ↔ shellnet, deployed from tag `v0.10.0`.
+Arbitrum Sepolia ↔ shellnet, deployed from tag `v0.11.0`.
 The CLI, relayers and web form take their addresses from configuration.
+The table describes the deployed release. This unreleased split candidate targets
+a dedicated `eccBridge` at `0:1c…1c`; its defaults require the matching deployment
+and do not change the live `0:1a…1a` contract.
+
+**Do not deposit to the `v0.10.0` bridge, `0xBD444F65E30A85bCd13cc4f6331Efe3BD242CD55`:** shellnet
+restarted from a new genesis on 2026-12-18 and does not mint its deposits.
 
 ### Arbitrum Sepolia (chain id 421614)
 
 | | |
 |---|---|
-| `AckiNackiBridge` | `0xBD444F65E30A85bCd13cc4f6331Efe3BD242CD55` |
-| deployment block | `334946818` |
+| `AckiNackiBridge` | `0x1f65185F576dE3658992fdbCd27203D11fFEFDa9` |
+| deployment block | `339633307` |
 | USDC | `0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d` |
-| NACKL | `0x7D99F653f7fbe63D685ab4DfdC935Efa2dA8A318` |
+| NACKL | `0xf29f164c2B530622B77D5CC0A32Ec8237B3eFE57` |
 | AAVE V3 pool | `0xBfC91D59fdAA134A4ED45f7B584cAf96D7792Eff` |
 | aUSDC | `0x460b97BD498E1157530AEb3086301d5225b91216` |
 
@@ -38,8 +44,8 @@ The CLI, relayers and web form take their addresses from configuration.
 
 | | |
 |---|---|
-| `eccBridge` (new EVM bridge) | `0:1c1c…1c1c` |
-| version | `1.19.0`, code hash `46def3aa…` |
+| `eccBridge` | `0:1a1a…1a1a` |
+| version | `1.23.0`, code hash `63da491c…` |
 | Arbitrum block verifier (421614, parent chain Sepolia) | `0:0e0f4d3ce743d49237ff25dc91a58a6f9f1a9515e5bf9da17b1e246da08b1f33` |
 | Sepolia beacon light client | `0:fa76bee8d253174e8412d8f6bc14fd51363014ca806878021c3c6b61483f37f3` |
 | GraphQL | `https://shellnet.ackinacki.org/graphql` |
@@ -47,9 +53,9 @@ The CLI, relayers and web form take their addresses from configuration.
 ### What to set
 
 ```bash
-BRIDGE_ADDRESS=0xBD444F65E30A85bCd13cc4f6331Efe3BD242CD55
-BRIDGE_DEPLOY_BLOCK=334946818
-FROM_BLOCK=334946818
+BRIDGE_ADDRESS=0x1f65185F576dE3658992fdbCd27203D11fFEFDa9
+BRIDGE_DEPLOY_BLOCK=339633307
+FROM_BLOCK=339633307
 RPC_URL=https://arbitrum-sepolia-rpc.publicnode.com
 ```
 

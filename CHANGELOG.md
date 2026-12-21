@@ -10,8 +10,8 @@ here and how versions are assigned.
 
 <!--
 Add entries here, grouped under the headings below, most disruptive first.
-Drop a heading if it has no entries. Do not add a version number — a human
-assigns it when the release is tagged.
+Drop a heading if it has no entries. Do not add a version number — it is
+assigned when the release is cut.
 
 ### Breaking Changes
 ### New / Improvements

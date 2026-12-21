@@ -3,9 +3,8 @@
 //! Check B lets `last_seen` move four bundles between two reads, and the stall
 //! warning scales with the stride, so a wrong stride halts the relayer on an
 //! ordinary lost receipt: at L1's 1024 the bound is 4096, and one L2 bundle
-//! is 16384 seq_nos. There is no default. The bridge reports its own stride
-//! (`bundleStride()`); a bridge deployed before that field cannot, and its
-//! anchor level has to be configured instead.
+//! is 16384 seq_nos. There is no default: the bridge reports its own stride
+//! (`bundleStride()`), and a configured anchor level only checks it.
 
 use thiserror::Error;
 
@@ -16,48 +15,36 @@ pub enum BundleStrideError {
          {configured}"
     )]
     Mismatch { bridge: u64, configured: u64 },
-    #[error(
-        "the bridge cannot report bundleStride() ({reason}) and no anchor level is configured"
-    )]
+    #[error("the bridge cannot report bundleStride() ({reason})")]
     Unknown { reason: String },
-    #[error(
-        "the bridge cannot report bundleStride() ({reason}): it was deployed before the \
-         bundle-aware rotation gate, or the RPC failed"
-    )]
-    PreBundleBridge { reason: String },
 }
 
 /// The stride `daemon`, `daemon-bridge` and `smoke-fixture` run at: the
-/// bridge's own `bundleStride()`, or, for a bridge deployed before that field
-/// (or reporting 0), the stride of the configured anchor level. When both are
-/// known they must agree.
+/// bridge's own `bundleStride()`. A configured anchor level must agree with
+/// it. A bridge reporting 0 has `verifyBlock` disabled.
 pub fn stride_for_submitting(
     bridge: Result<u64, String>,
     configured: Option<u64>,
 ) -> Result<u64, BundleStrideError> {
     match (bridge, configured) {
-        (Ok(bridge), Some(configured)) if bridge != 0 && bridge != configured => {
+        (Ok(0), _) => Err(BundleStrideError::Unknown {
+            reason: "it reports 0: verifyBlock is disabled".to_string(),
+        }),
+        (Ok(bridge), Some(configured)) if bridge != configured => {
             Err(BundleStrideError::Mismatch {
                 bridge,
                 configured,
             })
         },
-        (Ok(bridge), _) if bridge != 0 => Ok(bridge),
-        (_, Some(configured)) => Ok(configured),
-        (Ok(_), None) => Err(BundleStrideError::Unknown {
-            reason: "it reports 0".to_string(),
-        }),
-        (Err(reason), None) => Err(BundleStrideError::Unknown {
+        (Ok(bridge), _) => Ok(bridge),
+        (Err(reason), _) => Err(BundleStrideError::Unknown {
             reason,
         }),
     }
 }
 
-/// `daemon-live` applies rotations, so the bridge must report the stride of
-/// the daemon's anchor level. A bridge deployed before `bundleStride()` still
-/// applies the old rotation gate (`VerifyBlockLagBehindRotation`), which the
-/// daemon does not follow: its rotations would revert until the daemon
-/// aborts, so it is refused at startup instead.
+/// `daemon-live` proves at its own anchor level, so the bridge must report
+/// the stride of that level: `verifyBlock` refuses blocks of a lower order.
 pub fn check_stride_for_rotations(
     bridge: Result<u64, String>,
     daemon_stride: u64,
@@ -68,7 +55,7 @@ pub fn check_stride_for_rotations(
             bridge,
             configured: daemon_stride,
         }),
-        Err(reason) => Err(BundleStrideError::PreBundleBridge {
+        Err(reason) => Err(BundleStrideError::Unknown {
             reason,
         }),
     }
@@ -95,19 +82,20 @@ mod tests {
     }
 
     #[test]
-    fn submitting_to_an_old_bridge_needs_the_anchor_level() {
-        assert_eq!(
+    fn submitting_needs_the_bridge_to_report_its_stride() {
+        // The anchor level is no fallback any more.
+        assert!(matches!(
             stride_for_submitting(Err(OLD_BRIDGE.to_string()), Some(BUNDLE_STRIDE_L2)),
-            Ok(BUNDLE_STRIDE_L2)
-        );
+            Err(BundleStrideError::Unknown { .. })
+        ));
         assert!(matches!(
             stride_for_submitting(Err(OLD_BRIDGE.to_string()), None),
             Err(BundleStrideError::Unknown { .. })
         ));
-        assert_eq!(
+        assert!(matches!(
             stride_for_submitting(Ok(0), Some(BUNDLE_STRIDE_L1)),
-            Ok(BUNDLE_STRIDE_L1)
-        );
+            Err(BundleStrideError::Unknown { .. })
+        ));
         assert!(matches!(
             stride_for_submitting(Ok(0), None),
             Err(BundleStrideError::Unknown { .. })
@@ -126,7 +114,7 @@ mod tests {
     }
 
     #[test]
-    fn rotations_need_a_bundle_aware_bridge_at_the_daemon_level() {
+    fn rotations_need_the_bridge_at_the_daemon_level() {
         assert_eq!(
             check_stride_for_rotations(Ok(BUNDLE_STRIDE_L2), BUNDLE_STRIDE_L2),
             Ok(())
@@ -137,7 +125,7 @@ mod tests {
         ));
         assert!(matches!(
             check_stride_for_rotations(Err(OLD_BRIDGE.to_string()), BUNDLE_STRIDE_L2),
-            Err(BundleStrideError::PreBundleBridge { .. })
+            Err(BundleStrideError::Unknown { .. })
         ));
     }
 }

@@ -243,22 +243,29 @@ contract AckiNackiBridge {
     uint256 public storedBkSetCommitment;
 
     /// @notice Highest AN block sequence number whose BK-set rotation has been
-    ///         applied on-chain via `applyBkSetUpdate`. Selects the set
-    ///         `verifyBlock` must see (`_expectedBkSetFor`) and gates the
-    ///         next rotation (`PrevSlotStillOwedForBundle`). Not only a
-    ///         monotonicity cursor.
+    ///         applied on-chain via `applyBkSetUpdate`. Blocks above it are
+    ///         signed by `storedBkSetCommitment`; blocks at or below it by a
+    ///         retired set (`_expectedBkSetFor`). Not only a monotonicity
+    ///         cursor.
     uint64 public storedLastBkSetUpdateSeqNo;
 
     /// @notice Highest AN block sequence number whose attestation has been
     ///         verified on-chain. Strictly monotonic via `verifyBlock`.
     uint64 public storedLastSeenBlockSeqNo;
 
-    /// @notice Commitment that signed blocks at
-    ///         `blockSeqNo <= storedLastBkSetUpdateSeqNo`. Zero until the
-    ///         first `applyBkSetUpdate`. `verifyBlock` accepts this for
-    ///         those seqnos so a rotation can land before the layer
-    ///         cursor covers N (off-boundary rotations have no bundle at N).
-    uint256 public storedPrevBkSetCommitment;
+    /// @dev A BK set a rotation has replaced, with the rotation block: the
+    ///      last block that set signed.
+    struct RetiredBkSet {
+        uint256 commitment;
+        uint64 lastSeqNo;
+    }
+
+    /// @dev Every set replaced so far, in order. Entry i signed the blocks
+    ///      after entry i-1's `lastSeqNo`, up to and including its own. A
+    ///      rotation may therefore land any number of bundles ahead of the
+    ///      layer cursor: `verifyBlock` still finds the set of every block
+    ///      below it.
+    RetiredBkSet[] internal _retiredBkSets;
 
     /// @notice Immutable genesis seed for the layer-hash chain anchor. Set
     ///         once at construction from `VerifyBlockConfig.genesisPrevMaxLevelLayerHash`
@@ -279,19 +286,17 @@ contract AckiNackiBridge {
     ///      `getLatestPerLayer()` and `_highestActiveLayer()`.
     uint256 public immutable storedPrevMaxLevelLayerHash;
 
-    /// @notice Prover bundle stride in AN seq_nos (same as the daemon's
+    /// @notice Prover bundle stride in AN heights (same as the daemon's
     ///         `AnchorMode::stride()` — `W·P` for L1, `W²` for L2). Set once
     ///         at construction from `VerifyBlockConfig.bundleStride` and
     ///         never mutated post-deploy.
-    /// @dev    Load-bearing: `applyBkSetUpdate` uses it to compute the next
-    ///         bundle boundary the current `storedPrevBkSetCommitment` is
-    ///         still responsible for signing. Overwriting the prev slot
-    ///         before that boundary is covered by `verifyBlock` strands it
-    ///         (no live BK-set can prove the next bundle). Zero when the
-    ///         verifyBlock triple is unwired (`applyBkSetUpdate` is disabled
-    ///         anyway via `BkUpdateDisabled`); otherwise strictly positive.
-    ///         Switching anchor level (L1↔L2) changes the stride and
-    ///         therefore requires a redeploy.
+    /// @dev    Sets the lowest order of block `verifyBlock` accepts: a block
+    ///         must carry at least as many layers as a bundle boundary at
+    ///         this stride (`NotBundleBoundary`). The relayer reads it too.
+    ///         Zero when the verifyBlock triple is unwired (`verifyBlock` is
+    ///         disabled then); otherwise strictly positive. Switching anchor
+    ///         level (L1↔L2) changes the stride and therefore requires a
+    ///         redeploy.
     uint64 public immutable bundleStride;
 
     // ---------------------------------------------------------------------
@@ -571,6 +576,11 @@ contract AckiNackiBridge {
     error LayerHashTailNonZero(uint256 index);
     /// @notice Active layer slot (`i < numLayers`) must be non-zero (QC-A2-3).
     error LayerHashActiveZero(uint256 index);
+    /// @notice `verifyBlock` got a block with fewer layers than a bundle
+    ///         boundary carries at `bundleStride`. A block has layer L only
+    ///         at a height divisible by `HISTORY_PROOF_WINDOW ** L`, so with
+    ///         `bundleStride == 16384` a block needs at least two layers.
+    error NotBundleBoundary(uint8 numLayers);
     /// @notice No skimable liquid USDC above `treasuryBalance` (QC-A1-3).
     error NoExcessUsdc();
     /// @notice `fundTreasury` caller is neither `owner` nor `predecessor`.
@@ -602,23 +612,6 @@ contract AckiNackiBridge {
     /// @notice A zero `newCommitmentL3` would force every later
     ///         `verifyBlock` to attest a zero BK-set commitment.
     error ZeroBkSetCommitment();
-    /// @notice A further `applyBkSetUpdate` is blocked while the current
-    ///         `storedPrevBkSetCommitment` is still owed a `verifyBlock` for
-    ///         the next bundle boundary strictly past
-    ///         `storedLastSeenBlockSeqNo`. Only one outgoing set is kept, so
-    ///         overwriting it before that boundary is covered would strand
-    ///         it: the only set that could sign that boundary disappears.
-    ///         The check looks only at the previous N, not at the incoming
-    ///         one: it reverts iff that next boundary is at or below
-    ///         `storedLastBkSetUpdateSeqNo`. Rotations therefore apply
-    ///         back-to-back (AN can emit several between two prover bundles)
-    ///         until one lands at or past the boundary; the next one then
-    ///         waits until `verifyBlock` reaches the last boundary at or
-    ///         below it, and `daemon-live` does not submit it before. The
-    ///         first field is the previous N (`storedLastBkSetUpdateSeqNo`),
-    ///         the second the next bundle boundary strictly greater than
-    ///         `storedLastSeenBlockSeqNo`.
-    error PrevSlotStillOwedForBundle(uint64 lastBkSetUpdateSeqNo, uint64 nextOwedBoundary);
     /// @notice Circuit 1A/1B range-checks `block_seq_no > last_seen`.
     ///         Passing the live layer cursor after `verifyBlock(N)` as
     ///         `attestationLastSeen` for `applyBkSetUpdate(N)` is
@@ -675,8 +668,8 @@ contract AckiNackiBridge {
     ///         the three verifier addresses set) is rejected at construction.
     error PartialVerifyBlockWiring();
     /// @notice `VerifyBlockConfig.bundleStride` must be strictly positive
-    ///         when the verifyBlock triple is wired — `applyBkSetUpdate`
-    ///         divides by it to compute the next owed bundle boundary.
+    ///         when the verifyBlock triple is wired — at zero `verifyBlock`
+    ///         would accept a block of any order (`NotBundleBoundary`).
     ///         Legitimate values are the daemon's `AnchorMode::stride()`:
     ///         `W·P` for L1 and `W²` for L2. Switching anchor level
     ///         requires a redeploy.
@@ -766,16 +759,14 @@ contract AckiNackiBridge {
         ///         instance[15] (the proof's baked-in `last_seen`) will not
         ///         match `storedLastSeenBlockSeqNo`.
         uint64 genesisLastSeenBlockSeqNo;
-        /// @notice Prover bundle stride in AN seq_nos — `W·P` for L1, `W²`
+        /// @notice Prover bundle stride in AN heights — `W·P` for L1, `W²`
         ///         for L2 (matches `AnchorMode::stride()` on the daemon
         ///         side). Required when verifier addresses are non-zero;
-        ///         `applyBkSetUpdate` uses it to compute the next bundle
-        ///         boundary strictly past `storedLastSeenBlockSeqNo` the
-        ///         current `storedPrevBkSetCommitment` is still responsible
-        ///         for signing. Pass `0` only if `verifyBlock` is disabled
-        ///         (`applyBkSetUpdate` reverts with `BkUpdateDisabled`
-        ///         anyway in that case). Switching anchor level (L1↔L2)
-        ///         requires a redeploy.
+        ///         `verifyBlock` refuses a block with fewer layers than a
+        ///         bundle boundary at this stride carries
+        ///         (`NotBundleBoundary`). Pass `0` only if `verifyBlock` is
+        ///         disabled. Switching anchor level (L1↔L2) requires a
+        ///         redeploy.
         uint64 bundleStride;
         /// @notice Initial `storedLastBkSetUpdateSeqNo`. Highest
         ///         `bkSetUpdates.height` ≤ `genesisLastSeenBlockSeqNo` observed
@@ -910,11 +901,10 @@ contract AckiNackiBridge {
                 if (_vb.genesisBkSetCommitment == 0) revert ZeroBkSetCommitment();
                 _requireCanonicalFr(_vb.genesisBkSetCommitment);
                 _requireCanonicalFr(_vb.genesisPrevMaxLevelLayerHash);
-                // `bundleStride` is only consulted by `applyBkSetUpdate`,
-                // which also requires the verifyBlock triple to be wired
-                // (otherwise it reverts with `BkUpdateDisabled`). Enforce
-                // the pairing at construction so an operator cannot wire
-                // verifyBlock without declaring the stride.
+                // `bundleStride` is only consulted by `verifyBlock`, which
+                // needs the triple wired. Enforce the pairing at
+                // construction so an operator cannot wire verifyBlock
+                // without declaring the stride.
                 if (_vb.bundleStride == 0) revert InvalidBundleStride();
             }
         }
@@ -1208,11 +1198,14 @@ contract AckiNackiBridge {
     ///
     /// Invariants enforced (revert-on-violation):
     ///   - `bkSetCommitment` matches `_expectedBkSetFor(blockSeqNo)`
-    ///     (current set after the last rotation, previous set for
-    ///     `blockSeqNo <= storedLastBkSetUpdateSeqNo`)
+    ///     (current set after the last rotation; for
+    ///     `blockSeqNo <= storedLastBkSetUpdateSeqNo` the retired set that
+    ///     signed that block, `expectedBkSetCommitment(blockSeqNo)`)
     ///   - `blockSeqNo > storedLastSeenBlockSeqNo`              (strictly monotonic)
     ///   - `prevMaxLevelLayerHash == _expectedPrevAnchor(numLayers)` (chain anchor — per-layer pick, guards against fork & replay)
     ///   - `1 <= numLayers <= MAX_LAYER_HASHES`                 (shape)
+    ///   - `HISTORY_PROOF_WINDOW ** (numLayers + 1) > bundleStride`
+    ///     (the block is a bundle boundary: `NotBundleBoundary` otherwise)
     ///   - `layerHashes[i] == 0` for `i >= numLayers`           (tail must be zero — defends against
     ///                                                            silent garbage in unused slots)
     ///   - `primaryVerifier` / `fallbackVerifier` / `layerHashesVerifier` all reject the proofs
@@ -1269,6 +1262,12 @@ contract AckiNackiBridge {
         // ---- Shape & range checks (cheap; before crypto). ----
         if (numLayers == 0 || numLayers > MAX_LAYER_HASHES) {
             revert InvalidNumLayers(numLayers);
+        }
+        // A block carries layer L only at a height divisible by
+        // HISTORY_PROOF_WINDOW ** L, and Circuit 2 binds numLayers to the
+        // block id. blockSeqNo cannot tell: it may run ahead of the height.
+        if (HISTORY_PROOF_WINDOW ** (uint256(numLayers) + 1) <= bundleStride) {
+            revert NotBundleBoundary(numLayers);
         }
         for (uint256 i = numLayers; i < MAX_LAYER_HASHES; i++) {
             if (layerHashes[i] != 0) revert LayerHashTailNonZero(i);
@@ -1435,37 +1434,17 @@ contract AckiNackiBridge {
         if (blockSeqNo <= storedLastBkSetUpdateSeqNo) {
             revert BkUpdateSeqNoNotMonotonic(blockSeqNo, storedLastBkSetUpdateSeqNo);
         }
-        // One outgoing set only. Overwriting `storedPrevBkSetCommitment`
-        // while that set is still owed a `verifyBlock` for an unverified
-        // bundle boundary past the live cursor would strand that boundary
-        // — no live set could later sign it. The check is on the previous
-        // N only: revert iff the next boundary after the cursor is at or
-        // below it. Rotations thus apply back-to-back (AN emits bursts of
-        // rotations between bundles on shellnet) until one lands at or
-        // past that boundary; the next one waits until `verifyBlock`
-        // reaches the last boundary at or below it. `verifyBlock` accepts
-        // `storedPrevBkSetCommitment` for `blockSeqNo <=
-        // storedLastBkSetUpdateSeqNo`, so an off-boundary N is not a
-        // deadlock. The first rotation past the
-        // genesis cursor always proceeds — "first" is literal only on a
-        // chain that was fresh at deploy time (`storedLastBkSetUpdateSeqNo
-        // == 0`); on chains whose GQL retention window still exposed
-        // historical rotations at deploy, `storedLastBkSetUpdateSeqNo`
-        // was seeded by `genesisLastBkSetUpdateSeqNo` to the highest
-        // such pre-bootstrap height, and this branch skips to the first
-        // *post-genesis-cursor* rotation.
-        if (storedLastBkSetUpdateSeqNo != 0) {
-            uint64 nextOwedBoundary = ((storedLastSeenBlockSeqNo / bundleStride) + 1) * bundleStride;
-            if (nextOwedBoundary <= storedLastBkSetUpdateSeqNo) {
-                revert PrevSlotStillOwedForBundle(storedLastBkSetUpdateSeqNo, nextOwedBoundary);
-            }
-        }
+        // Rotations may land any number of bundles ahead of the layer
+        // cursor: every replaced set stays in `_retiredBkSets`, so
+        // `verifyBlock` still finds the set of each block below the newest
+        // rotation. On a chain whose GQL retention window exposed rotations
+        // at deploy, `storedLastBkSetUpdateSeqNo` was seeded by
+        // `genesisLastBkSetUpdateSeqNo`, and the check above skips them.
         // Circuit 1A/1B proves `block_seq_no > last_seen`. After
         // `verifyBlock(N)` the live cursor is N, which cannot be the
         // instance the rotation proof was baked against. The caller
         // supplies that baked word. The layer cursor need not have
-        // covered N — the first rotation, and any later one after the
-        // previous N is covered, may lead the cursor.
+        // covered N.
         if (attestationLastSeen >= blockSeqNo) {
             revert AttestationLastSeenNotBeforeSeqNo(attestationLastSeen, blockSeqNo);
         }
@@ -1529,7 +1508,8 @@ contract AckiNackiBridge {
             revert BkUpdateMerkleMismatch(rootFr, blockId);
         }
 
-        storedPrevBkSetCommitment = storedBkSetCommitment;
+        // `oldCommitmentL2 == storedBkSetCommitment`, checked above.
+        _retiredBkSets.push(RetiredBkSet(oldCommitmentL2, blockSeqNo));
         storedBkSetCommitment = newCommitmentL3;
         storedLastBkSetUpdateSeqNo = blockSeqNo;
 
@@ -1633,14 +1613,22 @@ contract AckiNackiBridge {
         return hi;
     }
 
-    /// @dev Commitment `verifyBlock` must see for `blockSeqNo`. After
-    ///      `applyBkSetUpdate(N)` the outgoing set still signs every
-    ///      block at or before N (including N itself).
+    /// @dev Commitment `verifyBlock` must see for `blockSeqNo`: the current
+    ///      set above the newest rotation, otherwise the first retired set
+    ///      whose rotation block is at or above `blockSeqNo`. A set signs its
+    ///      own rotation block. The search cannot run off the end: the last
+    ///      entry's `lastSeqNo` is `storedLastBkSetUpdateSeqNo`, and
+    ///      `blockSeqNo` is not above it here.
     function _expectedBkSetFor(uint64 blockSeqNo) internal view returns (uint256) {
-        if (storedLastBkSetUpdateSeqNo != 0 && blockSeqNo <= storedLastBkSetUpdateSeqNo) {
-            return storedPrevBkSetCommitment;
+        uint256 lo = 0;
+        uint256 hi = _retiredBkSets.length;
+        if (hi == 0 || blockSeqNo > storedLastBkSetUpdateSeqNo) return storedBkSetCommitment;
+        while (lo < hi) {
+            uint256 mid = (lo + hi) / 2;
+            if (_retiredBkSets[mid].lastSeqNo < blockSeqNo) lo = mid + 1;
+            else hi = mid;
         }
-        return storedBkSetCommitment;
+        return _retiredBkSets[lo].commitment;
     }
 
     /// @dev Expected chain anchor for an incoming block that carries
@@ -1673,6 +1661,17 @@ contract AckiNackiBridge {
     ///         prover's witness builder (`prev_max_level_layer_hash_for`).
     function expectedPrevAnchor(uint8 numLayers) external view returns (uint256) {
         return _expectedPrevAnchor(numLayers);
+    }
+
+    /// @notice The set the latest rotation replaced. Zero before the first.
+    function storedPrevBkSetCommitment() external view returns (uint256) {
+        uint256 n = _retiredBkSets.length;
+        return n == 0 ? 0 : _retiredBkSets[n - 1].commitment;
+    }
+
+    /// @notice The BK-set commitment `verifyBlock` requires for `blockSeqNo`.
+    function expectedBkSetCommitment(uint64 blockSeqNo) external view returns (uint256) {
+        return _expectedBkSetFor(blockSeqNo);
     }
 
     /// @dev Flat membership — true if `anchor` appears in any layer window.

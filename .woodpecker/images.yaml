@@ -1,6 +1,6 @@
 # The service images (docker/Dockerfile, bridge-audit#135): built on every
-# pull request (no push), built and pushed to docker.gosh.sh on a push to main
-# and on a version tag. One image per target, tagged `sha-<12>` always,
+# pull request (no push), built and pushed to docker.gosh.sh on a push to dev
+# or main and on a version tag. One image per target, tagged `sha-<12>` always,
 # `latest` on main, the tag on a release, `br_<branch>` for the cache.
 #
 # Secrets: DOCKER_GOSH_SH_PASSWORD for the registry (the same login the other
@@ -14,7 +14,7 @@
 when:
   - event: pull_request
   - event: push
-    branch: main
+    branch: [dev, main]
   - event: tag
   - event: manual
 
@@ -36,10 +36,10 @@ variables:
       - event: pull_request
   - when_push: &when_push
       - event: push
-        branch: main
+        branch: [dev, main]
       - event: tag
       - event: manual
-        branch: main
+        branch: [dev, main]
   # Each step runs its own BuildKit, so the Dockerfile's cache mounts are
   # not shared between the four builds (bridge-audit#141 is the shared cache).
   - build: &build
@@ -100,7 +100,7 @@ steps:
       repo: docker.gosh.sh/bridge-cli
       dry_run: true
 
-  # ---- main and tags: build and push ---------------------------------------
+  # ---- dev, main and tags: build and push ---------------------------------------
   push-bridge-relayer:
     when: *when_push
     depends_on: [tags]

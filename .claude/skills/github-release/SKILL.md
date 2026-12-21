@@ -19,8 +19,6 @@ If a release pull request is already open, update it instead of starting another
 git fetch origin --tags
 git describe --tags --abbrev=0 --match 'v*' origin/main     # previous release
 git switch -c release-<version> --no-track origin/main
-git log --oneline <previous>..origin/main
-git diff --stat <previous> origin/main
 python3 .claude/skills/github-release/deployment.py         # live addresses, read-only
 ```
 
@@ -32,11 +30,35 @@ python3 .claude/skills/github-release/deployment.py         # live addresses, re
 - **`NOT READY`:** the bridge is not rolled out from `main` yet. Stop, change nothing, and say what the
   script found missing.
 
-## 2. CHANGELOG.md
+## 2. Compare with the previous tag
 
-1. Compare Unreleased with the diff, not with the commit titles: contract functions, errors and
-   versions, verification keys, command-line flags, environment variables, Compose files, metrics,
-   state files. Add what is missing, by the changelog policy in `AGENTS.md`.
+The new section must describe the difference between the previous tag and `main`. Read the diff itself,
+not only the commit titles or what Unreleased already says:
+
+```bash
+PREV=<previous>
+git log --oneline $PREV..origin/main
+git diff --name-status $PREV origin/main -- . ':!*test*' ':!*Cargo.lock'
+# contracts, ABI, verification keys, circuits
+git diff $PREV origin/main -- contracts/an/exchange 'contracts/an/*.abi.json' contracts/an/place.json \
+    contracts/ethereum/src contracts/ethereum/script
+git diff --stat $PREV origin/main -- contracts/ethereum/verifiers crates/bridge-circuits params
+# Compose, env files, scripts, configs
+git diff $PREV origin/main -- docker scripts Makefile .woodpecker/release.yaml '*.env.example' '*/config/*' '*/scripts/*'
+# flags, environment variables, metrics, exit codes
+git diff $PREV origin/main -- '*.rs' ':!*test*' | grep -E '^[-+].*(#\[arg|env = "|env::var|_total"|_seconds"|ExitCode::)'
+# subcommands, state files
+git diff $PREV origin/main -- '*/src/bin/*.rs' '*/state.rs' '*/store.rs'
+```
+
+Match both ways: every change a reader can observe has an entry, and every entry is still true in
+`main`. Put the result in the pull request: which pull requests the range holds, what was added or
+corrected, what was left out and why, and the link
+`https://github.com/gosh-sh/bridge/compare/<previous>...main`.
+
+## 3. CHANGELOG.md
+
+1. Add what the comparison found missing, by the changelog policy in `AGENTS.md`.
 2. Rename `## [Unreleased]` to `## [<version>] – <YYYY-MM-DD>`.
 3. Put the deployment first under Breaking Changes, as in 0.10.0 and 0.11.0: the new
    `AckiNackiBridge`, its block, the `eccBridge` version, and what operators set again. A new
@@ -48,7 +70,7 @@ python3 .claude/skills/github-release/deployment.py         # live addresses, re
 
 Leave the sections of released versions alone.
 
-## 3. README.md, "The current deployment"
+## 4. README.md, "The current deployment"
 
 Update the tag, both address tables, the `eccBridge` version and code hash, and the "What to set"
 block. Then search the current documents for the previous addresses:
@@ -57,7 +79,7 @@ block. Then search the current documents for the previous addresses:
 git grep -n -i '<old bridge address>\|<old deployment block>' -- ':!CHANGELOG.md' ':!docs/archive'
 ```
 
-## 4. Check, push, open
+## 5. Check, push, open
 
 1. Follow "Docs and self-review" in `AGENTS.md`. Ask the reviewer whether any sentence would mislead
    an operator, and whether the new section misses an observable change since the previous tag.
@@ -66,12 +88,12 @@ git grep -n -i '<old bridge address>\|<old deployment block>' -- ':!CHANGELOG.md
    happened. In the body, list every address with the getter or receipt it was read from.
 4. See the pipelines through to green, and fix what fails.
 
-## 5. Report
+## 6. Report
 
 Give the link and the new addresses, and say that the pull request needs a reviewer's approval. Never
 merge around it.
 
-## 6. After the merge
+## 7. After the merge
 
 Ask before tagging: the tag publishes a release. On a yes, take the version's section of
 `CHANGELOG.md` as the notes and tag the merge commit:

@@ -29,7 +29,7 @@
 when:
   - event: pull_request
   - event: push
-    branch: main
+    branch: [dev, main]
 
 steps:
   voucher-abi:

@@ -26,7 +26,7 @@ when:
         - 'scripts/test_verifier_ceremony.py'
         - '.woodpecker/verifier_sources.yaml'
   - event: push
-    branch: main
+    branch: [dev, main]
     path:
       include:
         - 'contracts/ethereum/verifiers/**'

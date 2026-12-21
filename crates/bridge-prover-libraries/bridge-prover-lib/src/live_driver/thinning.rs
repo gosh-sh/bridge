@@ -28,7 +28,7 @@ pub fn find_next_bundle_boundary(
     stride: u64,
 ) -> Option<u64> {
     debug_assert!(stride > 0, "stride must be > 0");
-    let next = ((last_key_seqno / stride) + 1) * stride;
+    let next = crate::next_bundle_boundary(last_key_seqno, stride);
     if next <= latest_seqno {
         Some(next)
     } else {

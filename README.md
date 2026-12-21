@@ -15,17 +15,23 @@ accepted.
 
 ## The current deployment
 
-Arbitrum Sepolia ↔ shellnet, deployed from tag `v0.10.0`.
+Arbitrum Sepolia ↔ shellnet, deployed from tag `v0.11.0`.
 The CLI, relayers and web form take their addresses from configuration.
+
+Shellnet restarted from a new genesis on 2026-12-18, and the bridge is being rolled out on it again.
+A *pending* value below is filled in once that contract is deployed. `eccBridge` answers `1.19.0`
+until it is upgraded, and the CLI refuses deposits and withdrawals until then. **Do not deposit to the
+`v0.10.0` bridge, `0xBD444F65E30A85bCd13cc4f6331Efe3BD242CD55`:** the restarted network does not mint
+its deposits.
 
 ### Arbitrum Sepolia (chain id 421614)
 
 | | |
 |---|---|
-| `AckiNackiBridge` | `0xBD444F65E30A85bCd13cc4f6331Efe3BD242CD55` |
-| deployment block | `334946818` |
+| `AckiNackiBridge` | *pending* |
+| deployment block | *pending* |
 | USDC | `0x75faf114eafb1BDbe2F0316DF893fd58CE46AA4d` |
-| NACKL | `0x7D99F653f7fbe63D685ab4DfdC935Efa2dA8A318` |
+| NACKL | *pending* |
 | AAVE V3 pool | `0xBfC91D59fdAA134A4ED45f7B584cAf96D7792Eff` |
 | aUSDC | `0x460b97BD498E1157530AEb3086301d5225b91216` |
 
@@ -34,17 +40,17 @@ The CLI, relayers and web form take their addresses from configuration.
 | | |
 |---|---|
 | `eccBridge` | `0:1a1a…1a1a` |
-| version | `1.19.0`, code hash `46def3aa…` |
-| Arbitrum block verifier (421614, parent chain Sepolia) | `0:0e0f4d3ce743d49237ff25dc91a58a6f9f1a9515e5bf9da17b1e246da08b1f33` |
-| Sepolia beacon light client | `0:fa76bee8d253174e8412d8f6bc14fd51363014ca806878021c3c6b61483f37f3` |
+| version | `1.23.0`, code hash `63da491c…` |
+| Arbitrum block verifier (421614, parent chain Sepolia) | *pending* |
+| Sepolia beacon light client | *pending* |
 | GraphQL | `https://shellnet.ackinacki.org/graphql` |
 
 ### What to set
 
 ```bash
-BRIDGE_ADDRESS=0xBD444F65E30A85bCd13cc4f6331Efe3BD242CD55
-BRIDGE_DEPLOY_BLOCK=334946818
-FROM_BLOCK=334946818
+BRIDGE_ADDRESS=        # AckiNackiBridge above
+BRIDGE_DEPLOY_BLOCK=   # deployment block above
+FROM_BLOCK=            # deployment block above
 RPC_URL=https://arbitrum-sepolia-rpc.publicnode.com
 ```
 

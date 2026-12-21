@@ -23,16 +23,15 @@ assigns it when the release is tagged.
 
 ### Breaking Changes
 
-- **Shellnet restarted from a new genesis on 2026-12-18 and is rolled out again from this release**, with
-  `eccBridge` 1.23.0 and a new `AckiNackiBridge` on Arbitrum Sepolia. Set `BRIDGE_ADDRESS`,
-  `BRIDGE_DEPLOY_BLOCK` and `FROM_BLOCK` and the Acki Nacki addresses as `README.md` lists them, set the new
-  genesis pins of `daemon-live` (`BRIDGE_BOOTSTRAP_SEQNO`, `EXPECTED_BK_SET_COMMITMENT`,
-  `EXPECTED_GENESIS_PREV_ANCHOR`), and move every relayer's old state away before its first start.
+- **Shellnet restarted from a new genesis on 2026-12-18 and runs on a new `AckiNackiBridge`,
+  `0x1f65185F576dE3658992fdbCd27203D11fFEFDa9`**, on Arbitrum Sepolia from block `339633307`, with
+  `eccBridge` 1.23.0 and a new NACKL token; shellnet's `eccBridge` trusts only this bridge. Set
+  `BRIDGE_ADDRESS`, `BRIDGE_DEPLOY_BLOCK` and `FROM_BLOCK` as `README.md` lists them, set the new genesis pins
+  of `daemon-live` (`BRIDGE_BOOTSTRAP_SEQNO`, `EXPECTED_BK_SET_COMMITMENT`, `EXPECTED_GENESIS_PREV_ANCHOR`),
+  and move every relayer's old state away before its first start.
 - Do not deposit to the 0.10.0 bridge `0xBD444F65E30A85bCd13cc4f6331Efe3BD242CD55`: the restarted network does
   not mint its deposits. Its owner pauses it; never trust it on the new `eccBridge`, which has no record of
-  the deposits already finalized. To move its treasury,
-  deploy the new bridge with `PREDECESSOR_BRIDGE` set to it, then pause the old one and call `migrateTreasury`
-  (`docs/aave-yield.md`); burns it has not paid by then are not paid.
+  the deposits already finalized.
 - Build `bridge-owner` on the owner's machine in `crates/eth-light-client-relayer` with `cargo build --release --locked --features live-submit --bin bridge-owner`. Releases and service images omit it.
 - Run `set-committee`, `set-gloas-fork-slot`, `re-anchor-checkpoint` and `flip-owner` with `bridge-owner` instead of `eth-lc-relayer`. Drop `--state-dir` and set `AN_BRIDGE_KEYS_PATH` for a separate bridge owner on `flip-owner`.
 - Remove `--owner-hop`, `--flip-owner` and `--no-flip-owner` from `eth-lc-relayer daemon`. With `--no-rotate`, arrange rotation every sync period (about 27 hours). If the new committee is missing, install it within two hours of the boundary. After trust expires use `bridge-owner re-anchor-checkpoint`.

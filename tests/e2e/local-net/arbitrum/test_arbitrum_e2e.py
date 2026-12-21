@@ -169,6 +169,11 @@ def test_02_no_sepolia_committee_change_during_the_run():
     committee_left(RUN_SECS)
 
 
+def test_03_beacon_source_is_available_before_the_build(ph):
+    """Authenticate a fresh pin without waiting for a build or sending funds."""
+    print("  " + ph("beacon-preflight").strip())
+
+
 def test_10_local_network_bridge_active(an):
     """The zerostate bridge is up at the version this commit ships."""
     got = an("bridge")

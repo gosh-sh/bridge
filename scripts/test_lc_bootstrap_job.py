@@ -12,6 +12,9 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 JOB = ROOT / "tests/e2e/local-net/prover-host/jobs/lc-bootstrap.sh"
+sys.path.insert(0, str(ROOT / "crates/eth-light-client-relayer/src/bin"))
+from test_verify_beacon_anchor import CHAIN, GENESIS, GENESIS_ROOT, PERIOD, PERIOD_SLOTS, fixture
+
 ANCHOR = {"chainId": 11155111, "genesisValidatorsRoot": "0x" + "11" * 32,
           "committee": {"beaconRoot": "0x" + "22" * 32, "fork": "gloas"}}
 
@@ -129,7 +132,31 @@ class DispatcherTrustMountTests(unittest.TestCase):
             (built / ".complete").touch()
             trust = work / "trust/lc-beacon-trust.json"
             trust.parent.mkdir()
-            trust.write_text(json.dumps({"anchor": ANCHOR, "independentBeaconUrl": "https://independent.invalid"}))
+            profile = {"chainId": CHAIN, "genesisValidatorsRoot": GENESIS_ROOT,
+                       "trustedBeaconUrl": "https://authority.invalid",
+                       "independentBeaconUrl": "https://independent.invalid"}
+            trust.write_text(json.dumps(profile))
+            block_root, bootstrap, finalized = fixture(PERIOD * PERIOD_SLOTS + 90, "gloas", 2945)
+            replies = work / "replies.json"
+            replies.write_text(json.dumps({
+                "/eth/v1/beacon/genesis": {"data": {"genesis_validators_root": GENESIS_ROOT,
+                                                   "genesis_time": str(GENESIS)}},
+                "/eth/v1/config/spec": {"data": {"DEPOSIT_CHAIN_ID": str(CHAIN)}},
+                "/eth/v1/beacon/headers/finalized": finalized,
+                "/eth/v1/beacon/headers/" + block_root: finalized,
+                "/eth/v1/beacon/light_client/bootstrap/" + block_root: bootstrap,
+            }))
+            # Install the real helper and checker; substitute only transport and clock.
+            (binaries / "refresh-lc-trust.py").write_text(
+                (ROOT / "tests/e2e/local-net/prover-host/refresh-lc-trust.py").read_text())
+            (binaries / "verify_beacon_anchor.py").write_text(
+                (ROOT / "crates/eth-light-client-relayer/src/bin/verify_beacon_anchor.py").read_text()
+                + "\nimport os\ndef remote(endpoint):\n"
+                  "    return json.loads(Path(os.environ['TEST_REPLIES']).read_text()).__getitem__\n"
+                  "time.time = lambda: int(os.environ['TEST_NOW'])\n")
+            expected_pin = {"anchor": {"chainId": CHAIN, "genesisValidatorsRoot": GENESIS_ROOT,
+                "committee": {"beaconRoot": block_root, "fork": "gloas"}},
+                "independentBeaconUrl": profile["independentBeaconUrl"]}
             log = work / "docker.jsonl"
             docker = binaries / "docker"
             docker.write_text("#!" + sys.executable + "\n" + '''
@@ -139,8 +166,15 @@ with open(os.environ["TEST_DOCKER_LOG"], "a") as output:
 ''')
             docker.chmod(0o700)
             env = {**os.environ, "PATH": str(binaries) + os.pathsep + os.environ["PATH"],
-                   "TEST_DOCKER_LOG": str(log)}
+                   "TEST_DOCKER_LOG": str(log), "TEST_REPLIES": str(replies),
+                   "TEST_NOW": str(GENESIS + (PERIOD * PERIOD_SLOTS + 200) * 12)}
             env.pop("SSH_ORIGINAL_COMMAND", None)
+            (built / ".complete").unlink()
+            result = subprocess.run(["bash", str(dispatcher), "beacon-preflight"],
+                                    text=True, capture_output=True, env=env, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(log.exists(), "early pin refresh must not need Docker or a build")
+            (built / ".complete").touch()
             for job in ("lc-trust-preflight", "lc-bootstrap", "lc-prove"):
                 result = subprocess.run(["bash", str(dispatcher), "job", "arbitrum-e2e-i0-20260101T000000Z",
                                          sha, job], input="{}", text=True, capture_output=True, env=env, check=False)
@@ -152,10 +186,10 @@ with open(os.environ["TEST_DOCKER_LOG"], "a") as output:
                 expected = str(snapshot) + ":/run/lc-beacon-trust.json:ro"
                 self.assertEqual(expected in mounts, job != "lc-prove")
                 self.assertFalse(any(str(trust) in mount for mount in mounts))
-                self.assertEqual(json.loads(snapshot.read_text()), json.loads(trust.read_text()))
+                self.assertEqual(json.loads(snapshot.read_text()), expected_pin)
                 log.unlink()
-            trust.write_text(json.dumps({"anchor": ANCHOR,
-                "independentBeaconUrl": "https://operator:private-value@beacon.invalid"}))
+            trust.write_text(json.dumps({**profile,
+                "trustedBeaconUrl": "https://operator:private-value@beacon.invalid"}))
             # Bootstrap keeps the exact public snapshot checked before deposits.
             result = subprocess.run(["bash", str(dispatcher), "job", "arbitrum-e2e-i0-20260101T000000Z",
                                      sha, "lc-bootstrap"], input="{}", text=True, capture_output=True, env=env, check=False)
@@ -176,11 +210,8 @@ with open(os.environ["TEST_DOCKER_LOG"], "a") as output:
             snapshot.unlink()
             result = subprocess.run(["bash", str(dispatcher), "job", "arbitrum-e2e-i0-20260101T000000Z",
                                      sha, "lc-bootstrap"], input="{}", text=True, capture_output=True, env=env, check=False)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            calls = [json.loads(line) for line in log.read_text().splitlines()]
-            run = next(call for call in calls if call[0] == "run")
-            self.assertFalse(any("/run/lc-beacon-trust.json" in arg for arg in run),
-                             "older jobs must work without the new trust file")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(log.exists(), "bootstrap must have a successful pre-deposit snapshot")
 
 
 if __name__ == "__main__":

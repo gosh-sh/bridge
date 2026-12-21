@@ -67,6 +67,20 @@ variables:
   - &ssh_opts "-o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o ServerAliveInterval=30 -o ServerAliveCountMax=20 -o TCPKeepAlive=yes"
 
 steps:
+  # The installed dispatcher authenticates a fresh pin before provisioning a network.
+  # This reads no candidate artifact and needs no owner key or prover build.
+  beacon-trust:
+    image: *ansible_image
+    environment:
+      PROVER_HOST: { from_secret: PROVER_HOST }
+      PROVER_HOST_PORT: { from_secret: PROVER_HOST_PORT }
+      PROVER_HOST_USER: { from_secret: PROVER_HOST_USER }
+      PROVER_HOST_SSH_KEY: { from_secret: PROVER_HOST_SSH_KEY }
+    commands:
+      - mkdir -p ~/.ssh && chmod 700 ~/.ssh
+      - echo "$PROVER_HOST_SSH_KEY" | tr '@' '\n' > ~/.ssh/prover_ci && chmod 600 ~/.ssh/prover_ci
+      - ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -i ~/.ssh/prover_ci -p "$PROVER_HOST_PORT" "$PROVER_HOST_USER@$PROVER_HOST" beacon-preflight
+
   # The network this run takes, from the pull request's label: .local-net/env for every step
   # after it (host, CI user, inventory group, lease id). The secrets are all named here, so
   # Woodpecker masks every host in the whole log.
@@ -108,7 +122,7 @@ steps:
       - test -f "$CI_WORKSPACE/$INV" && test -s "$CI_WORKSPACE/$KNOWN_HOSTS"
 
   prepare-host:
-    depends_on: [pick-network, remember-ssh-key, inventory-clone]
+    depends_on: [beacon-trust, pick-network, remember-ssh-key, inventory-clone]
     image: *ansible_image
     environment:
       KNOWN_HOSTS: *known_hosts

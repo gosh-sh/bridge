@@ -8,6 +8,7 @@
 #
 #   ping                        answers "pong <time> networks": a dispatcher that knows the
 #                               local networks i0..i5 (a pull request checks it before `clean`)
+#   beacon-preflight            authenticate a fresh pin without a build, network or owner key
 #   heartbeat <run>             the run is alive: its runner calls this every two minutes, and a
 #                               run silent for half an hour is removed by the next `clean`
 #   clean [<net>]               remove the earlier deployments of one local network: its runs'
@@ -150,6 +151,9 @@ gateway() { docker network inspect "ci-$1" -f '{{(index .IPAM.Config 0).Gateway}
 
 case "$verb" in
   ping) echo "pong $(date -u +%FT%TZ) networks" ;;
+
+  beacon-preflight)
+    python3 -I -B "$CI/bin/refresh-lc-trust.py" "$CI/trust/lc-beacon-trust.json" ;;
 
   heartbeat)
     r=$(run_id "${argv[1]:-}")
@@ -304,48 +308,14 @@ case "$verb" in
     done
     trust_mount=()
     if [[ $n = lc-bootstrap || $n = lc-trust-preflight ]]; then
-      trust_file=$CI/trust/lc-beacon-trust.json
       snapshot=$w/lc-public-trust.json
-      # Older jobs do not consume this input. The new owner job requires it.
-      if [ "$n" = lc-trust-preflight ] || [ ! -f "$snapshot" ]; then
-        [ "$n" != lc-trust-preflight ] || [ -f "$trust_file" ] || die "provision trust/lc-beacon-trust.json before deposits"
-        if [ -f "$trust_file" ]; then
-        # Read only operator-owned input here, never a candidate output file.
-        # Expose a public snapshot rather than the original operator file.
-        python3 -I -B - "$trust_file" "$w/lc-public-trust.json" <<'PY'
-import json
-from pathlib import Path
-import re
-import sys
-from urllib.parse import urlsplit
-
-def require(condition):
-    if not condition:
-        raise ValueError()
-
-try:
-    trust = json.loads(Path(sys.argv[1]).read_text())
-    require(set(trust) == {"anchor", "independentBeaconUrl"})
-    anchor = trust["anchor"]
-    require(set(anchor) == {"chainId", "genesisValidatorsRoot", "committee"})
-    require(type(anchor["chainId"]) is int and anchor["chainId"] == 11155111)
-    committee = anchor["committee"]
-    require(set(committee) == {"beaconRoot", "fork"})
-    require(committee["fork"] in {"altair", "bellatrix", "capella", "deneb", "electra", "fulu", "gloas"})
-    require(all(re.fullmatch(r"0x[0-9a-fA-F]{64}", word)
-                for word in (anchor["genesisValidatorsRoot"], committee["beaconRoot"])))
-    endpoint = trust["independentBeaconUrl"]
-    require(isinstance(endpoint, str) and re.fullmatch(r"https://[a-zA-Z0-9.:-]+/?", endpoint))
-    url = urlsplit(endpoint)
-    require(url.hostname and url.username is None and url.password is None)
-    _port = url.port
-    Path(sys.argv[2]).write_text(json.dumps(trust) + "\n")
-except Exception:
-    sys.exit("lc-bootstrap requires a public operator-approved beacon trust file")
-PY
-        fi
+      if [ "$n" = lc-trust-preflight ]; then
+        # Only installed code reads the operator profile and approved remote source.
+        # Never read candidate output, cache or bundle data on the host.
+        python3 -I -B "$CI/bin/refresh-lc-trust.py" "$CI/trust/lc-beacon-trust.json" "$snapshot"
       fi
-      [ ! -f "$snapshot" ] || trust_mount=(-v "$snapshot:/run/lc-beacon-trust.json:ro")
+      [ -f "$snapshot" ] || die "run lc-trust-preflight before lc-bootstrap"
+      trust_mount=(-v "$snapshot:/run/lc-beacon-trust.json:ro")
     fi
     docker rm -f "ci-$d-$n" >/dev/null 2>&1 || true
     # A service job runs in the image built for its service, with the job script as the

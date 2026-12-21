@@ -122,6 +122,7 @@ reads two repositories; the same pattern and setting serve the dexdo e2e this fo
 | `pick-network` | runner | `pick-network.sh`: the network from the pull request's label (or `LOCAL_NETWORK`); `.local-net/env` with its host, CI user, inventory group and lease id for every later step |
 | `remember-ssh-key` | runner | the CI ssh key from the `LOCAL_NET_SSH_KEY` secret |
 | `inventory-clone` | runner | the private infrastructure repository, for the ansible inventory of the host |
+| `beacon-trust` | runner / prover host | the installed `beacon-preflight` authenticates a fresh pin from the operator-approved source before any network preparation |
 | `prepare-host` | host | the playbooks from the branch head; `dexdo-e2e-prepare.yml` (build-essential, docker group); `install-rust-python.yaml` is NOT needed |
 | `resolve-acki` | host | `resolve-acki-on-host.sh`: pulls `ackinacki-{node,gql-server,block-manager,all-bin}:<acki_image_tag>` where the registry login lives, reads the commit each was built from (OCI label `org.opencontainers.image.revision`) and its digest, requires node and all-bin to be one build, copies `node-helper` + `zerostate-helper` out of that all-bin image; the runner keeps the result in `.acki/env` and `.acki/helpers/` |
 | `acki-clone` | runner | shallow-fetches private gosh-sh/acki-nacki at the resolved commit |
@@ -176,7 +177,7 @@ waited for and the tail of the log.
 
 | Tests | Step |
 |---|---|
-| `test_00`–`02` | Clean this network's earlier deployments (their logs stay, and so do other networks' runs); the shared key signs for `ARBITRUM_SEPOLIA_E2E_ADDRESS`, and the network's deployer has gas and ≥ 2.02 USDC or the shared key can top it up; the Sepolia sync committee does not change within the next 2 hours |
+| `test_00`–`02` | Clean this network's earlier deployments (their logs stay, and so do other networks' runs); the shared key signs for `ARBITRUM_SEPOLIA_E2E_ADDRESS`, and the network's deployer has gas and ≥ 2.02 USDC or the shared key can top it up; the Sepolia sync committee does not change within the next 2 hours; `test_03` authenticates a fresh pin before the prover build |
 | `test_10`–`14` | The zerostate bridge is Active at 1.23.0; the commit is built on the prover host; a history-only GraphQL server is started on the local network (`test_11b`, see below) and serves block 128 from the block manager's history proofs store while its main database holds no block; GraphQL and every node are reachable through the tunnels, and behind `qhistory` the jobs reach that history-only server and not the network's own (`test_12`); the `top-up` job funds the network's deployer from the shared key (`test_13`); the Sepolia committee window still holds for the rest of the run (`test_14`) |
 | `test_20`–`23` | Genesis at the network's start, seq_no 0 (L2 anchoring, as the live relayer runs; zero anchor, the BK set at 0 from GraphQL, which has to serve `blockchain.latestBkSet`); the bridge, oracle and four verifiers have code and the bridge's configuration; `deployL2Verifier` records the verifier; `setTrustedL1Bridge(421614, bridge)`, and the bridge holds the genesis anchor |
 | `test_30`–`32` | The keys of `daemon-live` and `daemon-withdraw-live` get gas and differ from each other and `owner()`. Only derived keys reach the EVM relayer job. The AN daemons use a fresh sender key; the operator's wallet, an `UpdateCustodianMultisigWallet_v2` of one custodian, is deployed and funded; `daemon-live` (from `BRIDGE_BOOTSTRAP_SEQNO=0`), `daemon-withdraw-live`, `arbitrum-anchors` and `deposit-relayer daemon` with that wallet log their start; three empty multisigs: one for the CLI's deposit and one for each of the two deposits behind a burst of logs, so that every credit shows on a recipient of its own |
@@ -228,41 +229,55 @@ the history store for USDC), and its withdrawal verifier itself, an `eth_call` t
 nothing and changes nothing. `test_73c` shows that call refusing a proof with one flipped bit. Both answers are read as one whole ABI word; a revert, a timeout
 or an RPC error fails the step.
 
-Before using the new `lc-bootstrap` job, install the matching `ci-entry` on the
-prover host and provide Python 3 there. Provision the public operator-approved
-`trust/lc-beacon-trust.json` outside the candidate checkout and writable parameter/cache trees:
+Before using the new `lc-bootstrap` job, install these three files from the same
+reviewed commit into the prover host's operator-controlled `<CI directory>/bin/`:
+`prover-host/ci-entry`, `prover-host/refresh-lc-trust.py` (paths relative to this
+README), and `crates/eth-light-client-relayer/src/bin/verify_beacon_anchor.py`
+(relative to the repository root). Python 3 and a working HTTPS CA store are required.
+The installed files must stay outside candidate-writable mounts. A PR cannot update them.
+
+Provision `trust/lc-beacon-trust.json` once, outside the candidate checkout and writable
+parameter/cache trees. This replaces the earlier static `anchor` profile:
 
 ```json
 {
-  "anchor": {
-    "chainId": 11155111,
-    "genesisValidatorsRoot": "0x<independently authenticated 32-byte root>",
-    "committee": {
-      "beaconRoot": "0x<independently authenticated finalized root for the signing period>",
-      "fork": "gloas"
-    }
-  },
+  "chainId": 11155111,
+  "genesisValidatorsRoot": "0x<independently authenticated 32-byte root>",
+  "trustedBeaconUrl": "https://operator-approved-beacon.example",
   "independentBeaconUrl": "https://independent-beacon.example"
 }
 ```
 
-Authenticate the pin independently of the bundle and choose an independently controlled
-provider. This CI file contains only public values: the endpoint must be a credential-free
-HTTPS origin. The installed dispatcher validates it and mounts a public snapshot read-only
-only in `lc-trust-preflight` and `lc-bootstrap`; candidate jobs never receive the original operator file. The owner
-job passes the anchor, both providers and the matching step prover to `set-committee`.
-Keep the pin current for the signing period before running this workflow. Older jobs that
-do not use these arguments continue without the new file; the new owner job refuses a
-missing or malformed file before either owner command. This does not refresh pins automatically.
+`trustedBeaconUrl` is an explicit trust authority for new CI bootstraps: authenticate and
+approve its operator independently of the candidate bundle. `independentBeaconUrl` must
+have a different hostname and be independently controlled. Both URLs must be public,
+credential-free HTTPS origins. Hostname separation alone does not establish independent
+control. There is no implicit default authority or fallback to an old static pin.
 
-`test_14` runs the read-only `lc-trust-preflight` before deployments; `test_39` repeats it
-immediately before the first deposit. Both providers must corroborate the pin's network,
-current signing period, finalized header and committee inclusion. Missing, stale or
-unavailable pins stop the scenario before deposits. The last successful preflight fixes
-the public snapshot for that run; bootstrap reuses it even if the operator file changes.
-These gates need no owner key and do not install a committee or replace the later
-bundle/commitment check. Refresh the public pin through the operator's trusted procedure
-before starting another run when the period changes.
+The installed `refresh-lc-trust.py` obtains the authority's finalized beacon root and
+bootstrap fork, then uses the installed checker to verify both providers' network identity,
+current-period committee inclusion and finalized, execution-validated header at that root.
+The genesis root remains operator-pinned. Requests have a 20-second transport timeout and
+bounded responses; redirects are refused. Provider disagreement, unavailable data, a wrong
+network or a previous-period finalized root stops the run instead of publishing a new pin.
+Immediately after a period boundary, current-period finality must become available before
+starting a run; the existing committee-window gates still apply.
+
+The pipeline's `beacon-trust` step calls the installed `beacon-preflight` verb before
+`prepare-host`, builds, network provisioning and top-ups. `test_03` repeats that check before
+the prover build for direct pytest runs. These checks require no candidate artifacts,
+container, owner key or write. `test_14` runs `lc-trust-preflight` before deployments;
+`test_39` repeats it immediately before the first deposit. Each preflight obtains a fresh
+pin through the installed helper and atomically replaces a public per-run snapshot outside
+candidate-writable mounts. The container then corroborates it against the primary and
+independent providers. The dispatcher never reads a candidate bundle, output or cache to
+establish trust.
+
+Only `lc-trust-preflight` and `lc-bootstrap` receive that snapshot, mounted read-only as
+`/run/lc-beacon-trust.json`. Its existing `anchor`/`independentBeaconUrl` format is unchanged.
+Bootstrap requires and reuses the successful pre-deposit snapshot even if the source profile
+changes later. It passes the anchor, both providers and the matching step prover to the
+owner's existing bundle/commitment check. No recurring manual pin refresh is needed.
 
 The one trusted input is the Sepolia light client's committee:
 `lc-prove` proves the latest finality update from the beacon chain

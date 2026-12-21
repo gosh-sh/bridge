@@ -77,6 +77,22 @@ class PreflightTests(unittest.TestCase):
                 self.assertIn("beacon trust preflight failed", result.stderr)
                 self.assertNotIn("Traceback", result.stderr)
 
+    def test_direct_scenario_authenticates_the_source_before_the_build(self):
+        tree = ast.parse(SCENARIO.read_text())
+        functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+        gate = functions["test_03_beacon_source_is_available_before_the_build"]
+        self.assertLess(gate.lineno, functions["test_11_build_on_prover_host"].lineno)
+        namespace = {}
+        exec(compile(ast.Module(body=[gate], type_ignores=[]), str(SCENARIO), "exec"), namespace)
+        calls = []
+        def unavailable(*args):
+            calls.append(args)
+            raise AssertionError("approved source is unavailable")
+        with self.assertRaisesRegex(AssertionError, "source is unavailable"):
+            namespace[gate.name](unavailable)
+        self.assertEqual(calls, [("beacon-preflight",)])
+
+
     def test_actual_scenario_gates_abort_before_deposits(self):
         tree = ast.parse(SCENARIO.read_text())
         functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}

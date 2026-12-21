@@ -48,6 +48,16 @@ class VerifierCeremonyTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout.count("compiles to"), 4)
 
+    def test_nonstandard_source_characters_are_rejected_even_in_comments(self):
+        for character in ("\x1c", "\x1d", "\x1e", "\v", "\f", "\x85", "\u2028", "\u2029", "\x00", "\x7f"):
+            with self.subTest(character=repr(character)):
+                self.reject(self.original + "\n// generated source comment " + character + "\n")
+
+    def test_standard_ascii_comment_whitespace_is_accepted(self):
+        self.source.write_text(self.original + "\n// generated source comment\t\r\n")
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_each_g1_coordinate_is_checked_at_ecmul(self):
         for coordinate in (1, 2):
             with self.subTest(coordinate=coordinate):

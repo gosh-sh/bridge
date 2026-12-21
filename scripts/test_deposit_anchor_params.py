@@ -100,7 +100,7 @@ class DepositAnchorParams(unittest.TestCase):
     def assert_admitted(self, run, block_hash):
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         call = {"chainId": str(BASE), "blockHash": block_hash, "accepted": True}
-        self.assertIn(f"setAcceptedBlockHash {json.dumps(call)}", run.stdout)
+        self.assertIn(f"    setAcceptedBlockHash {json.dumps(call)}", run.stdout)
 
     def assert_rejected(self, run, reason):
         self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
@@ -124,6 +124,26 @@ class DepositAnchorParams(unittest.TestCase):
         replaced = hash_at(FINALIZED - 5, fork=1)
         node.known[replaced] = FINALIZED - 5
         self.assert_rejected(self.check(node, replaced), "reorged out")
+
+    def test_a_height_the_node_has_no_block_at_is_not_called_a_reorg(self):
+        node = Node()
+        node.answers["eth_getBlockByNumber", hex(FINALIZED)] = {"result": None}
+        run = self.check(node, hash_at(FINALIZED))
+        self.assert_rejected(run, f"no block at height {FINALIZED}.*run again")
+
+    def test_an_unreadable_answer_is_a_rejection_not_a_traceback(self):
+        answers = {
+            ("eth_chainId", None): None,
+            ("eth_getBlockByNumber", "finalized"): {"hash": hash_at(FINALIZED)},
+            ("eth_getBlockByNumber", hex(FINALIZED)): {"number": hex(FINALIZED)},
+        }
+        for call, result in answers.items():
+            with self.subTest(call=call):
+                node = Node()
+                node.answers[call] = {"result": result}
+                run = self.check(node, hash_at(FINALIZED))
+                self.assert_rejected(run, "an answer that cannot be read")
+                self.assertNotIn("Traceback", run.stderr)
 
     def test_an_unknown_hash_is_rejected(self):
         self.assert_rejected(self.check(Node(), hash_at(1, fork=1)), "does not know this block hash")
@@ -171,14 +191,15 @@ class DepositAnchorParams(unittest.TestCase):
     def test_no_verify_prints_the_arguments_with_a_warning(self):
         node = Node()
         run = self.check(node, hash_at(HEAD), "--no-verify")
-        self.assert_admitted(run, hash_at(HEAD))
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertRegex(run.stdout, f'(?m)^    UNCHECKED setAcceptedBlockHash .*"{hash_at(HEAD)}"')
         self.assertIn("WARNING: 1 anchor(s) printed WITHOUT checking", run.stderr)
         self.assertEqual(node.calls, [])
 
     def test_verify_and_no_verify_exclude_each_other(self):
         run = self.check(Node(), hash_at(FINALIZED), "--verify", "--no-verify")
         self.assertEqual(run.returncode, 2, run.stdout)
-        self.assertEqual(run.stdout, "")
+        self.assertIn("not allowed with", run.stderr)
 
     def test_the_confirmation_count_is_gone(self):
         run = self.check(Node(), hash_at(FINALIZED), "--min-confirmations", "64")
@@ -186,24 +207,29 @@ class DepositAnchorParams(unittest.TestCase):
         self.assertIn("--min-confirmations", run.stderr)
 
     def test_witnesses_are_judged_one_by_one(self):
+        """One block is not final, the node fails on another: the final one is still printed."""
         node = Node()
-        headers = {"final": b"a final block", "fresh": b"a fresh block"}
-        hashes = {name: "0x" + keccak256(header).hex() for name, header in headers.items()}
-        node.chain = {FINALIZED: hashes["final"], FINALIZED + 1: hashes["fresh"]}
+        headers = [f"header {n}".encode() for n in range(3)]
+        # The script goes through the anchors by hash: the final one comes last.
+        blocks = sorted(("0x" + keccak256(header).hex(), header) for header in headers)
+        failing, fresh, final = (block_hash for block_hash, _ in blocks)
+        node.chain = {FINALIZED - 1: failing, FINALIZED: final, FINALIZED + 1: fresh}
+        node.answers["eth_getBlockByHash", failing] = {"error": {"code": -32000, "message": "busy"}}
         with tempfile.TemporaryDirectory() as tmp:
             paths = []
-            for name, header in headers.items():
+            for block_hash, header in blocks:
                 witness = {
-                    "chainId": str(BASE), "blockHash": hashes[name], "header": "0x" + header.hex()
+                    "chainId": str(BASE), "blockHash": block_hash, "header": "0x" + header.hex()
                 }
-                paths.append(Path(tmp, f"{name}.json"))
+                paths.append(Path(tmp, f"{block_hash}.json"))
                 paths[-1].write_text(json.dumps(witness))
             run = self.run_script(*paths, "--rpc", node.serve(self))
         self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
-        self.assertEqual(run.stdout.count("REJECT: "), 1)
+        self.assertRegex(run.stdout, "REJECT: .*busy")
+        self.assertRegex(run.stdout, "REJECT: .*not final yet")
         self.assertEqual(run.stdout.count("setAcceptedBlockHash "), 1)
-        self.assertIn(f'"blockHash": "{hashes["final"]}"', run.stdout)
-        self.assertIn("1 anchor(s) must NOT be admitted", run.stderr)
+        self.assertIn(f'"blockHash": "{final}"', run.stdout)
+        self.assertIn("2 anchor(s) must NOT be admitted", run.stderr)
 
 
 if __name__ == "__main__":

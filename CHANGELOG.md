@@ -82,6 +82,10 @@ assigns it when the release is tagged.
   `wallet_last_refusal`: do not downgrade the relayer while a wallet attempt is open or a deposit waits
   for a wallet.
 
+- `scripts/deposit_anchor_params.py` accepts a block only if it is not above the node's `finalized` block, on every chain; 64 confirmations are no longer enough, so expect to wait 15 to 25 minutes. Drop `--min-confirmations`, and use a node that serves `finalized`.
+- `scripts/deposit_anchor_params.py` checks the block without `--verify` too; the flag is still accepted. Only `--no-verify` prints the arguments of an unchecked block.
+- `scripts/deposit_anchor_params.py` no longer reads `RPC_URL`. Pass `--rpc` for World Chain, Mantle and Blast, with a node the relayer does not control.
+
 ### New / Improvements
 
 - `bridge-owner`, `eth-lc-relayer` and `deposit-relayer` use `tvm-sdk` `v3.1.2.an`. On updated nodes account read errors say whether the account is missing or the node lacks its state, with its thread and height. Update log filters that match the old error messages.

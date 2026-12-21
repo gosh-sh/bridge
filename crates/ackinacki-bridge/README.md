@@ -1410,9 +1410,10 @@ Mantle, Base, Arbitrum One, Blast, Sepolia and Arbitrum Sepolia
 ### Deposit timing
 
 The wait for the block anchor dominates. On the shellnet deploy the bridge
-owner anchors blocks by hand, and the owner's procedure
-(`scripts/deposit_anchor_params.py --verify` at the repository root) wants at
-least 64 confirmations: on Sepolia the anchor comes no sooner than ~13 minutes
+owner anchors blocks by hand, and
+[the owner's procedure](../deposit-relayer-daemon/docs/operator_runbook.md#anchoring-a-block-by-hand)
+(`scripts/deposit_anchor_params.py` at the repository root) wants the block
+finalized: on Sepolia the anchor comes no sooner than 13 to 19 minutes
 after the deposit, plus however long the owner takes to act. The status line
 prints the owner's call to pass on:
 `setAcceptedBlockHash(<chainId>, 0x<blockHash>, true)`.
@@ -1422,11 +1423,11 @@ prints the owner's call to pass on:
 | Preflight | seconds | seconds |
 | Pairing, account check, `approve`, `deposit` | as fast as you confirm in the wallet; pairing, and an `approve` that does not show on chain, give up after `--pair-timeout-s` | the same |
 | EVM confirmation, 12 blocks | ~2.5 min | seconds |
-| Block anchor | by the owner: **from ~13 min, plus the owner's reaction; no limit by default** | by `eth-lc-relayer arbitrum-anchors` through the verifier: **35–75 min** (the rollup's next assertion on Sepolia, then the Sepolia light client admitting its block; 70 min in one measured run); the owner can anchor it sooner |
-| Deposit block finalized on the EVM side | ~13 min, inside the anchor wait | inside the anchor wait |
+| Block anchor | by the owner: **from 13–19 min, plus the owner's reaction; no limit by default** | by `eth-lc-relayer arbitrum-anchors` through the verifier: **35–75 min** (the rollup's next assertion on Sepolia, then the Sepolia light client admitting its block; 70 min in one measured run); the owner can anchor it sooner, once the block is finalized (15–25 min) |
+| Deposit block finalized on the EVM side | 13–19 min, inside the anchor wait | 15–25 min, inside the anchor wait |
 | Receipt proof | seconds: one block header and the block's receipts | the same |
 | `finalizeDeposit` and the credit | under a minute; at most `--credit-timeout-s` | the same |
-| **End to end** | **~17 min, plus the owner's reaction** — an estimate summed from the rows above, not a measured run | **~40–80 min** — an estimate from the rows above |
+| **End to end** | **~17–23 min, plus the owner's reaction** — an estimate summed from the rows above, not a measured run | **~40–80 min** — an estimate from the rows above |
 
 On Arbitrum One the assertion comes about once an hour and covers blocks up to
 about an hour before it, so the anchor takes about 2–2.5 hours there.

@@ -6,8 +6,8 @@ The short path for both directions:
   to an address on an EVM chain. About 50 minutes, most of it waiting for
   the bundle that covers your burn.
 - **[Depositing](#depositing-usdc)** moves USDC from an EVM wallet to an Acki
-  Nacki account. About 17 minutes by estimate, plus however long the bridge
-  owner takes to anchor your block.
+  Nacki account. About 17 to 23 minutes by estimate, plus however long the
+  bridge owner takes to anchor your block.
 
 Both start with the same install, section 1. [README.md](README.md) is the
 full reference, and
@@ -193,7 +193,7 @@ the four — a different recipient, or an amount one micro-USDC apart.
 
 Moves USDC from an EVM wallet to an Acki Nacki account, where it arrives as
 eccUSDC. Your wallet signs; the CLI never sees its key. One deposit should
-take **about 17 minutes** — an estimate from its parts, not a timed run —
+take **about 17 to 23 minutes** — an estimate from its parts, not a timed run —
 plus however long the bridge owner takes to anchor your block by hand; the
 receipt proof itself takes seconds.
 
@@ -303,7 +303,7 @@ echo "exit=$?"
 | 3 approve | the spending limit | a block after you confirm |
 | 4 deposit request | **the USDC goes into the bridge** | a block after you confirm |
 | 5 EVM confirmation | 12 confirmations | ~2.5 min |
-| 6 block anchor | **the bridge owner anchors your block by hand** | **from ~13 min** |
+| 6 block anchor | **the bridge owner anchors your block by hand** | **from 13–19 min**, once the block is finalized |
 | 7 proof | the receipt proof, from the block's receipts on the RPC | seconds |
 | 8 finalizeDeposit | a message to the Acki Nacki bridge; it pays the gas | seconds |
 | 9 credit | the eccUSDC reach the recipient, checked by the deposit's identity | seconds |

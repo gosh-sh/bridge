@@ -76,4 +76,6 @@ steps:
     image: *python_image
     depends_on: [ ]
     commands:
+      - apk add --no-cache bash
       - python3 -B crates/eth-light-client-relayer/src/bin/test_verify_beacon_anchor.py
+      - python3 -B scripts/test_lc_bootstrap_job.py

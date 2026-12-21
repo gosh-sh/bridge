@@ -1,14 +1,17 @@
 """Validate manual light-client writes against an independently pinned anchor."""
 
 import argparse
+import base64
 import hashlib
+from http.client import HTTPException
+import ipaddress
 import json
 from pathlib import Path
 import re
 import subprocess
 import sys
 import time
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
@@ -190,23 +193,64 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 def remote(endpoint):
-    opener = build_opener(NoRedirect())
+    url = provider_url(endpoint)
+    try:
+        opener = build_opener(NoRedirect())
+    except (ValueError, TypeError, OSError, HTTPException):
+        raise OSError("could not initialize beacon transport") from None
+    headers = {"Accept": "application/json"}
+    if url.username is not None:
+        credentials = unquote(url.username) + ":" + unquote(url.password or "")
+        headers["Authorization"] = "Basic " + base64.b64encode(credentials.encode()).decode("ascii")
+    # Credentials belong in the header, never the request URL or an exception.
+    address = url._replace(netloc=url.netloc.rsplit("@", 1)[-1]).geturl()
 
     def fetch(path):
-        request = Request(endpoint.rstrip("/") + path, headers={"Accept": "application/json"})
-        with opener.open(request, timeout=20) as response:
-            limit = 1024 * 1024
-            raw = response.read(limit + 1)
-            require(len(raw) <= limit, f"oversized beacon response for {path}")
-            return json.loads(raw)
+        try:
+            request = Request(address.rstrip("/") + path, headers=headers)
+            with opener.open(request, timeout=20) as response:
+                limit = 1024 * 1024
+                raw = response.read(limit + 1)
+        except (ValueError, TypeError, OSError, HTTPException):
+            raise OSError("could not read beacon transport") from None
+        require(len(raw) <= limit, f"oversized beacon response for {path}")
+        return json.loads(raw)
     return fetch
 
 
-def provider_host(endpoint):
-    url = urlsplit(endpoint)
-    require(url.scheme in ("http", "https") and url.hostname and not url.query and not url.fragment,
+def provider_url(endpoint):
+    require(isinstance(endpoint, str) and endpoint.isascii()
+            and not re.search(r"[\x00-\x20\x7f]", endpoint),
+            "expected a percent-encoded beacon HTTP(S) base URL")
+    try:
+        url = urlsplit(endpoint)
+        host, _port = url.hostname, url.port
+    except ValueError:
+        raise ValueError("expected a beacon HTTP(S) base URL") from None
+    require(url.scheme in ("http", "https") and host and not url.query and not url.fragment,
             "expected a beacon HTTP(S) base URL")
-    return url.hostname.rstrip(".").lower()
+    canonical = unquote(host).rstrip(".").lower()
+    if ":" in canonical:
+        require("%" not in host, "expected an IPv6 literal without encoded delimiters")
+        try:
+            ipaddress.ip_address(canonical)
+        except ValueError:
+            raise ValueError("expected a valid beacon provider host") from None
+    else:
+        require(re.fullmatch(r"[a-z0-9._-]+", canonical) is not None, "expected a valid beacon provider host")
+    require(url.username is None or url.scheme == "https", "credentialed beacon URLs require HTTPS")
+    return url
+
+
+def provider_host(endpoint):
+    host = unquote(provider_url(endpoint).hostname).rstrip(".").lower()
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return host
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        return str(address.ipv4_mapped)
+    return address.compressed
 
 
 def main():
@@ -214,7 +258,7 @@ def main():
     parser.add_argument("--trusted-anchor", type=Path, required=True)
     parser.add_argument("--beacon-url", required=True)
     parser.add_argument("--independent-beacon-url", required=True)
-    parser.add_argument("--step-prover-bin", type=Path, required=True)
+    parser.add_argument("--step-prover-bin", required=True)
     args = parser.parse_args()
     try:
         require(provider_host(args.beacon_url) != provider_host(args.independent_beacon_url),
@@ -228,7 +272,7 @@ def main():
 
         print(verify(json.loads(args.trusted_anchor.read_text()), json.load(sys.stdin),
                      [remote(args.beacon_url), remote(args.independent_beacon_url)], commitment, int(time.time())))
-    except (ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired) as error:
+    except (ValueError, KeyError, TypeError, OSError, HTTPException, subprocess.TimeoutExpired) as error:
         # URL and OS exceptions can carry operator configuration. Keep them out of logs.
         reason = str(error) if isinstance(error, (ValueError, KeyError, TypeError)) else "could not read provider, anchor or prover"
         print(f"beacon anchor verification failed: {reason}", file=sys.stderr)

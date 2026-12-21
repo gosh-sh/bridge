@@ -32,7 +32,9 @@ source, `<name>.sol`. The two roles are different and both matter:
 `.woodpecker/verifier_sources.yaml` runs `scripts/check_verifier_sources.sh` on pull requests
 touching this directory. The script checks the Hermez ceremony coordinates at the generated
 ECMUL and pairing inputs, then compares each `.sol` compiled with `solc 0.8.19` against its `.bin`.
-The ceremony gate supports the generated Yul layout and rejects other layouts until reviewed.
+The ceremony gate checks the supported ECMUL and pairing operand layout and its ceremony
+coordinates. It does not validate all statements in the Yul program or establish the verifier's
+complete semantics. Compilation and bytecode equality are separate checks, not a semantic audit.
 
 ```bash
 SOLC=/path/to/solc-0.8.19 scripts/check_verifier_sources.sh contracts/ethereum/verifiers

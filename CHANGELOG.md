@@ -23,6 +23,7 @@ assigns it when the release is tagged.
 
 ### Breaking Changes
 
+- `bridge-owner` requires two beacon providers and an independently trusted anchor before signing initial committee or re-anchor writes.
 - Deploy a new `AckiNackiBridge` and move `relayer` to this release with it. `daemon`, `daemon-bridge`, `daemon-live`, `smoke-fixture`, `submit-verify-block` (without `--dry-run`), `verify-fixture` and `verify-prover-proof` refuse a bridge without `expectedBkSetCommitment(uint64)`. Withdrawals from an older bridge keep working.
 - `verifyBlock` reverts `NotBundleBoundary(numLayers)` (`0x400c4a58`) for a block with fewer layers than a bundle boundary at the bridge's `bundleStride`: at 16384 a block needs at least two, the first block included. Deploy mainnet bridges with a non-zero genesis seed.
 - `applyBkSetUpdate` no longer reverts `PrevSlotStillOwedForBundle` (`0x4613e279`); remove handling of that error. `storedPrevBkSetCommitment()` keeps its selector, but storage slot 16 now holds every replaced BK set: regenerate slot-based readers.
@@ -35,7 +36,7 @@ assigns it when the release is tagged.
 
 ### Fixes
 
-- `bridge-owner` requires two beacon providers and an independently trusted anchor before signing initial committee or re-anchor writes.
+- Owner beacon checks preserve explicit relative prover paths and support HTTP Basic credentials without putting them in request URLs or HTTP error output.
 - The EVM verifier source check rejects incomplete verifier sets, unsupported Yul operand layouts and any coordinates that differ from the Hermez ceremony points.
 
 ## [0.11.0] – 2026-12-21

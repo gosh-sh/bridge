@@ -2,13 +2,21 @@
 """Exercise the owner-write preflight with independent offline beacon fixtures."""
 
 import copy
+import base64
+import contextlib
 import hashlib
+from http.client import InvalidURL
+import io
+import json
+import os
 import unittest
+from unittest.mock import patch
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
+import verify_beacon_anchor as anchor_cli
 from verify_beacon_anchor import provider_host, verify
 
 
@@ -197,6 +205,10 @@ class AnchorTests(unittest.TestCase):
 
     def test_hosts_normalize_and_urls_require_http(self):
         self.assertEqual(provider_host("https://Beacon.example.:8000/beacon"), "beacon.example")
+        self.assertEqual(provider_host("https://%62eacon.example"), "beacon.example")
+        self.assertEqual(provider_host("https://[2001:db8::1]"),
+                         provider_host("https://[2001:0db8:0:0:0:0:0:1]"))
+        self.assertEqual(provider_host("https://[::ffff:192.0.2.1]"), provider_host("https://192.0.2.1"))
         with self.assertRaisesRegex(ValueError, "HTTP"):
             provider_host("file:///tmp/beacon")
 
@@ -214,6 +226,93 @@ class AnchorTests(unittest.TestCase):
         self.assertEqual(result.stdout, "")
         self.assertIn("could not read provider, anchor or prover", result.stderr)
         self.assertNotIn("beacon-a.invalid", result.stderr)
+
+    def run_cli(self, pin, prover="./prover"):
+        argv = ["verify", "--trusted-anchor", str(pin), "--beacon-url", "https://a.invalid",
+                "--independent-beacon-url", "https://b.invalid", "--step-prover-bin", prover]
+        output, errors = io.StringIO(), io.StringIO()
+        with patch.object(sys, "argv", argv), patch.object(sys, "stdin", io.StringIO("{}")), \
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            code = anchor_cli.main()
+        return code, output.getvalue(), errors.getvalue()
+
+    def test_explicit_relative_prover_is_not_replaced_by_path_lookup(self):
+        with tempfile.TemporaryDirectory() as work, contextlib.chdir(work):
+            pin = Path(work) / "anchor.json"
+            pin.write_text("{}")
+            other = Path(work) / "other"
+            other.mkdir()
+            for path, byte in [(Path(work) / "prover", "01"), (other / "prover", "02")]:
+                path.write_text("#!/bin/sh\nprintf '%s\\n' '0x" + byte * 32 + "'\n")
+                path.chmod(0o700)
+            def use_commitment(anchor, expected, peers, commitment, now):
+                return commitment(b"committee")[0]
+            with patch.dict(os.environ, {"PATH": str(other)}), patch.object(anchor_cli, "verify", use_commitment):
+                code, output, errors = self.run_cli(pin)
+            self.assertEqual((code, output, errors), (0, "1\n", ""))
+
+    def test_basic_auth_is_a_header_not_part_of_the_request_url(self):
+        with patch.object(anchor_cli, "build_opener") as build:
+            response = build.return_value.open.return_value.__enter__.return_value
+            response.read.return_value = b'{}'
+            anchor_cli.remote("https://operator:sample%3Avalue@beacon.invalid/base")("/eth/v1/beacon/genesis")
+            request = build.return_value.open.call_args.args[0]
+        self.assertEqual(request.full_url, "https://beacon.invalid/base/eth/v1/beacon/genesis")
+        self.assertEqual(request.get_header("Authorization"),
+                         "Basic " + base64.b64encode(b"operator:sample:value").decode())
+
+    def test_http_errors_are_reported_without_configuration_or_tracebacks(self):
+        with tempfile.TemporaryDirectory() as work:
+            pin = Path(work) / "anchor.json"
+            pin.write_text("{}")
+            with patch.object(anchor_cli, "verify", side_effect=InvalidURL("private-configuration")):
+                code, output, errors = self.run_cli(pin)
+        self.assertEqual(code, 1)
+        self.assertEqual(output, "")
+        self.assertIn("could not read provider, anchor or prover", errors)
+        self.assertNotIn("private-configuration", errors)
+        self.assertNotIn("Traceback", errors)
+
+    def test_malformed_provider_url_has_a_configuration_free_error(self):
+        with self.assertRaisesRegex(ValueError, "^expected a beacon HTTP\\(S\\) base URL$"):
+            provider_host("https://operator:sample@beacon.invalid:invalid-port")
+
+    def test_credentials_require_https_before_a_transport_is_created(self):
+        with patch.object(anchor_cli, "build_opener") as build:
+            with self.assertRaisesRegex(ValueError, "require HTTPS"):
+                anchor_cli.remote("http://operator:sample@beacon.invalid")
+            build.assert_not_called()
+
+    def test_unescaped_provider_urls_are_refused_before_transport_setup(self):
+        for endpoint in ["https://beacon.invalid/bad path", "\nhttps://beacon.invalid",
+                         "https://beacon.invalid/\u00e9"]:
+            with self.subTest(endpoint=endpoint), patch.object(anchor_cli, "build_opener") as build:
+                with self.assertRaisesRegex(ValueError, "percent-encoded"):
+                    anchor_cli.remote(endpoint)
+                build.assert_not_called()
+
+    def test_transport_configuration_errors_do_not_escape_to_cli_output(self):
+        with tempfile.TemporaryDirectory() as work:
+            pin = Path(work) / "anchor.json"
+            pin.write_text("{}")
+            for failure in ("setup", "request"):
+                with self.subTest(failure=failure), patch.object(anchor_cli, "build_opener") as build:
+                    if failure == "setup":
+                        build.side_effect = ValueError("private-proxy-configuration")
+                    else:
+                        build.return_value.open.side_effect = ValueError("private-proxy-configuration")
+                    if failure == "request":
+                        def fetch(anchor, expected, peers, commitment, now):
+                            return peers[0]("/eth/v1/beacon/genesis")
+                    else:
+                        fetch = None
+                    with patch.object(anchor_cli, "verify", fetch):
+                        code, output, errors = self.run_cli(pin)
+                    self.assertEqual(code, 1)
+                    self.assertEqual(output, "")
+                    self.assertIn("could not read provider, anchor or prover", errors)
+                    self.assertNotIn("private-proxy-configuration", errors)
+                    self.assertNotIn("Traceback", errors)
 
 
 if __name__ == "__main__":

@@ -228,7 +228,38 @@ the history store for USDC), and its withdrawal verifier itself, an `eth_call` t
 nothing and changes nothing. `test_73c` shows that call refusing a proof with one flipped bit. Both answers are read as one whole ABI word; a revert, a timeout
 or an RPC error fails the step.
 
-Nothing is accepted by hand. The one trusted input is the Sepolia light client's committee:
+### Independent trust input for committee installation
+
+Before a run, update the prover host's installed `ci-entry` dispatcher and provision
+`trust/lc-beacon-trust.json` in its CI directory, outside the shared parameter and cache
+trees. Keep it operator-controlled. Only `lc-bootstrap` receives this file, mounted
+read-only at `/run/lc-beacon-trust.json`; prover jobs cannot modify it. Its contents are:
+
+```json
+{
+  "independentBeaconUrl": "https://independent-beacon.example",
+  "anchor": {
+    "chainId": 11155111,
+    "genesisValidatorsRoot": "0x<independently verified 32-byte genesis root>",
+    "committee": {
+      "beaconRoot": "0x<independently verified finalized root in the signing period>",
+      "fork": "gloas"
+    }
+  }
+}
+```
+
+Authenticate the anchor through a trusted channel independent of the bundle being checked.
+Use a provider controlled independently of `BEACON_URL`, on a distinct host. Refresh the
+pin when the signing period changes; do not generate it from `lc-prove`'s output. The
+`lc-bootstrap` job forwards the pin, both provider URLs and the matching step prover to
+`bridge-owner set-committee`; the normal independent checks still run before signing.
+Missing or incomplete configuration stops the job before either owner call. The default
+prover is `/bin-ci/export_step_vk_blob`; `LIGHT_CLIENT_STEP_PROVER_BIN` overrides it.
+An empty prover override uses the same default as `lc-prove`. No additional CI secret is
+required. The job and owner-side verification require Python 3.
+
+The one trusted input is the Sepolia light client's committee:
 `lc-prove` proves the latest finality update from the beacon chain
 (`https://lodestar-sepolia.chainsafe.io`, `BEACON_URL` in `prover-host/jobs/common.sh`), and
 `lc-bootstrap` sets the committee that signed it. Once the runner reads it back, `lc-flip`

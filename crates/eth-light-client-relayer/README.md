@@ -136,6 +136,11 @@ The helper's `--committee-commitment` mode computes the production Poseidon comm
 from all 512 public keys and the aggregate key without loading an SRS or proving.
 The public relayer image does not need Python or these owner-side inputs.
 
+Explicit relative prover paths, including `./export_step_vk_blob`, run that file rather
+than searching `PATH`. Beacon URLs may include percent-encoded HTTP Basic credentials;
+the helper requires HTTPS for those credentials, sends them in an authorization header, removes them from the request URL,
+and refuses redirects. Provider HTTP failures produce a configuration-free error.
+
 Authenticate the anchor through an independent trusted channel before saving it.
 It contains `chainId`, `genesisValidatorsRoot` and `committee` with `beaconRoot`
 and `fork`. Checkpoint recovery also requires `checkpoint` with `beaconRoot`,

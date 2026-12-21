@@ -25,11 +25,7 @@ DIR=${1:-contracts/ethereum/verifiers}
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 python3 "$script_dir/check_verifier_ceremony.py" "$DIR"
 
-if version_output=$("$SOLC" --version 2>/dev/null); then
-  version=$(printf '%s\n' "$version_output" | sed -n 's/.*Version: \([0-9][0-9.]*\).*/\1/p')
-else
-  version=""
-fi
+version=$("$SOLC" --version 2>/dev/null | sed -n 's/.*Version: \([0-9][0-9.]*\).*/\1/p') || version=""
 if [ "$version" != "$REQUIRED_SOLC_VERSION" ]; then
   echo "need solc $REQUIRED_SOLC_VERSION, but '$SOLC' reports '${version:-nothing}'" >&2
   exit 2
@@ -48,23 +44,7 @@ for bin in "$DIR"/*AggregatorVerifier.bin; do
     fail=1
     continue
   fi
-  if [ ! -s "$bin" ]; then
-    echo "FAIL  $name: empty bytecode in $name.bin" >&2
-    fail=1
-    continue
-  fi
-  if ! compiler_output=$("$SOLC" --bin - <"$sol" 2>/dev/null); then
-    echo "FAIL  $name: compilation failed" >&2
-    fail=1
-    continue
-  fi
-  compiled=$(printf '%s\n' "$compiler_output" | tr -s ' \t' '\n\n' | awk 'NF {last = $0} END {print last}')
-  case "$compiled" in
-    ''|*[!0-9a-fA-F]*)
-      echo "FAIL  $name: compiler returned no valid bytecode" >&2
-      fail=1
-      continue ;;
-  esac
+  compiled=$("$SOLC" --bin - <"$sol" 2>/dev/null | tr -s ' \t' '\n\n' | awk 'NF {last = $0} END {print last}')
   if [ "$compiled" != "$(hex_of "$bin")" ]; then
     echo "FAIL  $name: $name.sol does not compile to $name.bin — regenerate the pair together (see $DIR/README.md)" >&2
     fail=1

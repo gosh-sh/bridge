@@ -256,21 +256,12 @@ def provider_host(endpoint):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--trusted-anchor", type=Path, required=True)
-    parser.add_argument("--beacon-url")
-    parser.add_argument("--independent-beacon-url")
-    parser.add_argument("--request-stdin", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--beacon-url", required=True)
+    parser.add_argument("--independent-beacon-url", required=True)
     parser.add_argument("--step-prover-bin", required=True)
     args = parser.parse_args()
     try:
-        request = json.load(sys.stdin)
-        if args.request_stdin:
-            require(args.beacon_url is None and args.independent_beacon_url is None,
-                    "stdin request cannot be combined with provider URL arguments")
-            fields(request, "proposal", "beaconUrl", "independentBeaconUrl")
-            proposal, beacon, independent = request["proposal"], request["beaconUrl"], request["independentBeaconUrl"]
-        else:
-            proposal, beacon, independent = request, args.beacon_url, args.independent_beacon_url
-        require(provider_host(beacon) != provider_host(independent),
+        require(provider_host(args.beacon_url) != provider_host(args.independent_beacon_url),
                 "beacon providers must use distinct hosts")
 
         def commitment(material):
@@ -279,8 +270,8 @@ def main():
             require(result.returncode == 0, "trusted step prover could not compute the committee commitment")
             return root(result.stdout.decode("ascii").strip())
 
-        print(verify(json.loads(args.trusted_anchor.read_text()), proposal,
-                     [remote(beacon), remote(independent)], commitment, int(time.time())))
+        print(verify(json.loads(args.trusted_anchor.read_text()), json.load(sys.stdin),
+                     [remote(args.beacon_url), remote(args.independent_beacon_url)], commitment, int(time.time())))
     except (ValueError, KeyError, TypeError, OSError, HTTPException, subprocess.TimeoutExpired) as error:
         # URL and OS exceptions can carry operator configuration. Keep them out of logs.
         reason = str(error) if isinstance(error, (ValueError, KeyError, TypeError)) else "could not read provider, anchor or prover"

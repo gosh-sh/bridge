@@ -11,7 +11,6 @@ is being emptied into — read the rules in it before writing anything new.
 
 | Path | Status |
 |---|---|
-| [`docs/owner-trust-requirements.md`](docs/owner-trust-requirements.md) | **Requirements and acceptance.** Public task context for private audit items 198 and 202, the owner/CI trust boundaries, enforcement points and evidence needed for acceptance. Results remain SHA-specific in the pull request. |
 | [`docs/EVM-contracts-spec.md`](docs/EVM-contracts-spec.md) | **Verified.** The Ethereum contract system as implemented, derived by reading the Solidity sources at commit `a69ba36`, every behavioural claim carrying a `file:line` citation. Safe to act on. |
 | [`docs/EVM-custody-and-accounting.md`](docs/EVM-custody-and-accounting.md) | **Verified.** What the bridge owes versus what it holds, the exact operation order on the deposit and payout paths, and the labelled rules (DEP-#, CUST-#, CEI-#) restated against the code. EVM side only. |
 | [`docs/eth-light-client.md`](docs/eth-light-client.md) | **Verified** against `675cbd5` + PR #42. The Ethereum beacon light client on Acki Nacki: what the contract, relayer and prover are, how a step update, a period rotation and the owner controls work (the retained owner authority in section 3.5 was checked against `98df1a9`), deployment topology with ports and endpoints, configuration, operating numbers. Design and deployment reference; the runbooks stay in `crates/eth-light-client-relayer/deploy/shellnet-shadow/README.md` and `scripts/ursus/`. |

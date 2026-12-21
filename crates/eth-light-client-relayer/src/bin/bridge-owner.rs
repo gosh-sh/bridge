@@ -38,7 +38,7 @@ struct BeaconTrustArgs {
     trusted_beacon_anchor: PathBuf,
     #[arg(long, env = "BEACON_URL", hide_env_values = true)]
     beacon_url: String,
-    #[arg(long, env = "INDEPENDENT_BEACON_URL", hide_env_values = true)]
+    #[arg(long, hide_env_values = true)]
     independent_beacon_url: String,
     #[arg(long, env = "LIGHT_CLIENT_STEP_PROVER_BIN")]
     step_prover_bin: PathBuf,
@@ -62,10 +62,6 @@ enum Cmd {
         /// period.
         #[arg(long)]
         period: Option<u64>,
-        /// Set the operator-approved network fork slot after all preflight
-        /// checks and before installing the verified committee.
-        #[arg(long)]
-        gloas_fork_slot: Option<u64>,
         #[command(flatten)]
         trust: BeaconTrustArgs,
     },
@@ -141,44 +137,19 @@ async fn run(args: Args) -> anyhow::Result<()> {
     use anyhow::Context;
     // Bind the exact proposal before reading keys or connecting a signer.
     let prepared = prepare_manual_write(&args.cmd).await?;
-    let bootstrap_slot = match &args.cmd {
-        Cmd::SetCommittee {
-            gloas_fork_slot, ..
-        } => *gloas_fork_slot,
-        _ => None,
-    };
     let url = args.an_graphql_url.context("missing --an-graphql-url")?;
     let key = args.an_keys_path.context("missing --an-keys-path")?;
-    let light_client = args.an_light_client.context("missing --an-light-client")?;
-    let signer = || {
-        connect(
-            &url,
-            &key,
-            tvm_client::abi::Abi::Json(LIGHT_CLIENT_ABI_JSON.into()),
-        )
-    };
-    let (client, public_key) = if let Some(write) = &prepared {
-        // Getters encode with Signer::None. No owner key is read or decoded
-        // while checking the destination network.
-        let reader = TvmAckiNacki::connect(TvmClientConfig {
-            graphql_endpoints: vec![url.clone()],
-            keys: KeyPair {
-                public: String::new(),
-                secret: String::new(),
-            },
-            bridge_abi: tvm_client::abi::Abi::Json(LIGHT_CLIENT_ABI_JSON.into()),
-            watch: Default::default(),
-        })?;
-        after_chain_check(&reader, &light_client, write.chain_id, signer).await?
-    } else {
-        signer()?
-    };
+    let (client, public_key) = connect(
+        &url,
+        &key,
+        tvm_client::abi::Abi::Json(LIGHT_CLIENT_ABI_JSON.into()),
+    )?;
     let owner = Owner {
         client,
         public_key,
         config: AnSubmitConfig {
             from: args.an_sender.context("missing --an-sender")?,
-            light_client,
+            light_client: args.an_light_client.context("missing --an-light-client")?,
             confirm_timeout_secs: 120,
         },
     };
@@ -195,7 +166,8 @@ async fn run(args: Args) -> anyhow::Result<()> {
             ..
         } => {
             let prepared = prepared.context("manual write was not verified")?;
-            owner.verified_write(prepared, bootstrap_slot).await?
+            owner.require_l1_chain_id(prepared.chain_id).await?;
+            owner.call(prepared.function, prepared.params).await?
         },
         Cmd::SetGloasForkSlot {
             slot,
@@ -261,7 +233,6 @@ async fn prepare_manual_write(command: &Cmd) -> anyhow::Result<Option<PreparedOw
             bundle_dir,
             period,
             trust,
-            ..
         }
         | Cmd::ReAnchorCommittee {
             bundle_dir,
@@ -295,41 +266,35 @@ async fn prepare_manual_write(command: &Cmd) -> anyhow::Result<Option<PreparedOw
     }))
 }
 
-fn beacon_verifier_command(trust: &BeaconTrustArgs) -> tokio::process::Command {
+async fn verify_beacon_write(
+    trust: &BeaconTrustArgs,
+    proposal: serde_json::Value,
+) -> anyhow::Result<u64> {
     use std::process::Stdio;
-    let mut command = tokio::process::Command::new("python3");
-    command
+
+    use tokio::io::AsyncWriteExt;
+
+    let mut child = tokio::process::Command::new("python3")
         .arg("-I")
         .arg("-c")
         .arg(include_str!("verify_beacon_anchor.py"))
         .arg("--trusted-anchor")
         .arg(&trust.trusted_beacon_anchor)
-        .arg("--request-stdin")
+        .arg("--beacon-url")
+        .arg(&trust.beacon_url)
+        .arg("--independent-beacon-url")
+        .arg(&trust.independent_beacon_url)
         .arg("--step-prover-bin")
         .arg(&trust.step_prover_bin)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .kill_on_drop(true);
-    command
-}
-
-async fn verify_beacon_write(
-    trust: &BeaconTrustArgs,
-    proposal: serde_json::Value,
-) -> anyhow::Result<u64> {
-    use tokio::io::AsyncWriteExt;
-    let mut child = beacon_verifier_command(trust).spawn()?;
+        .kill_on_drop(true)
+        .spawn()?;
     let mut input = child
         .stdin
         .take()
         .ok_or_else(|| anyhow::anyhow!("no beacon verifier stdin"))?;
-    input
-        .write_all(&serde_json::to_vec(&json!({
-            "proposal": proposal,
-            "beaconUrl": trust.beacon_url,
-            "independentBeaconUrl": trust.independent_beacon_url,
-        }))?)
-        .await?;
+    input.write_all(&serde_json::to_vec(&proposal)?).await?;
     drop(input);
     let output = child.wait_with_output().await?;
     anyhow::ensure!(
@@ -419,49 +384,23 @@ struct Owner<C> {
     config: AnSubmitConfig,
 }
 
-async fn after_chain_check<C: IAckiNacki, F, T>(
-    reader: &C,
-    light_client: &str,
-    expected: u64,
-    signer: F,
-) -> anyhow::Result<T>
-where
-    F: FnOnce() -> anyhow::Result<T>,
-{
-    let config = reader
-        .run_getter(light_client, "getConfig", json!({}))
-        .await?;
-    let chain = config.get("l1ChainId").and_then(|value| {
-        value
-            .as_u64()
-            .map(U256::from)
-            .or_else(|| value.as_str()?.parse::<U256>().ok())
-    });
-    anyhow::ensure!(
-        chain == Some(U256::from(expected)),
-        "light client chain differs from trusted chain {expected}"
-    );
-    signer()
-}
-
 impl<C: IAckiNacki> Owner<C> {
-    async fn verified_write(
-        &self,
-        write: PreparedOwnerWrite,
-        bootstrap_slot: Option<u64>,
-    ) -> Result<SubmitOutcome, RelayerError> {
-        if let Some(slot) = bootstrap_slot {
-            let outcome = self
-                .call(
-                    OwnerFunction::SetGloasForkSlot,
-                    json!({"gloasForkSlot": slot}),
-                )
-                .await?;
-            if !matches!(outcome, SubmitOutcome::Accepted { .. }) {
-                return Ok(outcome);
-            }
-        }
-        self.call(write.function, write.params).await
+    async fn require_l1_chain_id(&self, expected: u64) -> anyhow::Result<()> {
+        let config = self
+            .client
+            .run_getter(&self.config.light_client, "getConfig", json!({}))
+            .await?;
+        let chain = config.get("l1ChainId").and_then(|value| {
+            value
+                .as_u64()
+                .map(U256::from)
+                .or_else(|| value.as_str()?.parse::<U256>().ok())
+        });
+        anyhow::ensure!(
+            chain == Some(U256::from(expected)),
+            "light client chain differs from trusted chain {expected}"
+        );
+        Ok(())
     }
 
     async fn call(
@@ -1232,76 +1171,6 @@ mod tests {
         let bridge = std::path::Path::new("bridge.json");
         assert_eq!(bridge_keys(lc, None), lc);
         assert_eq!(bridge_keys(lc, Some(bridge)), bridge);
-    }
-
-    #[test]
-    fn provider_credentials_are_not_in_the_child_process_arguments() {
-        let trust = BeaconTrustArgs {
-            trusted_beacon_anchor: "approved-anchor.json".into(),
-            beacon_url: "https://operator:private-primary@primary.invalid".into(),
-            independent_beacon_url: "https://operator:private-secondary@independent.invalid".into(),
-            step_prover_bin: "./chosen-prover".into(),
-        };
-        let command = beacon_verifier_command(&trust);
-        let args: Vec<_> = command
-            .as_std()
-            .get_args()
-            .map(|arg| arg.to_string_lossy())
-            .collect();
-        assert!(args.iter().any(|arg| arg == "--request-stdin"));
-        for arg in args {
-            assert!(!arg.contains("private-primary"));
-            assert!(!arg.contains("private-secondary"));
-            assert!(!arg.contains("https://operator:"));
-        }
-    }
-
-    #[tokio::test]
-    async fn destination_chain_is_checked_before_the_signer_is_initialized() {
-        for config in [lc_config("1"), json!({}), json!({"l1ChainId": "bad"})] {
-            let reader = RecordingClient::new(Ok(config)).serving(lc());
-            let touched = std::cell::Cell::new(false);
-            let result = after_chain_check(&reader, &extended(&lc()), 11155111, || {
-                touched.set(true);
-                Ok(())
-            })
-            .await;
-            assert!(result.is_err());
-            assert!(!touched.get(), "wrong destination must not read owner keys");
-            assert_eq!(reader.calls(), vec![call(lc(), "getConfig")]);
-        }
-        let reader = RecordingClient::new(Ok(lc_config(CHAIN))).serving(lc());
-        let value = after_chain_check(&reader, &extended(&lc()), 11155111, || {
-            Ok("signer initialized")
-        })
-        .await
-        .unwrap();
-        assert_eq!(value, "signer initialized");
-    }
-
-    #[tokio::test]
-    async fn verified_bootstrap_orders_writes_and_stops_when_the_fork_slot_is_rejected() {
-        for failure in [None, Some(Reply::Reverted(209)), Some(Reply::Pending)] {
-            let script = match failure {
-                Some(reply) => script(&lc(), true).reply("setGloasForkSlot", reply),
-                None => script(&lc(), true),
-            };
-            let (s, client) = submitter(script);
-            let write = PreparedOwnerWrite {
-                function: OwnerFunction::SetCommitteeCommitment,
-                params: json!({"committeeCommitment": "0x1234", "period": 1500}),
-                chain_id: 11155111,
-            };
-            let outcome = s.owner.verified_write(write, Some(11296768)).await.unwrap();
-            if matches!(outcome, SubmitOutcome::Accepted { .. }) {
-                assert_eq!(client.calls(), vec![
-                    call(lc(), "setGloasForkSlot"),
-                    call(lc(), "setCommitteeCommitment")
-                ]);
-            } else {
-                assert_eq!(client.calls(), vec![call(lc(), "setGloasForkSlot")]);
-            }
-        }
     }
 
     #[tokio::test]

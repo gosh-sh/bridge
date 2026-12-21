@@ -29,20 +29,7 @@ try:
         root(word)
     if provider_host(sys.argv[2]) == provider_host(trust["independentBeaconUrl"]):
         raise ValueError()
-    bundle_path = Path(sys.argv[1])
-    selected = json.loads((bundle_path / "finality_update.json").read_text())
-    selected = selected.get("data", selected)
-    with (bundle_path / "step_public_inputs.bin").open("rb") as inputs:
-        slot_word = inputs.read(32)
-    if len(slot_word) != 32:
-        raise ValueError()
-    attested = int.from_bytes(slot_word, "little")
-    signature = int(selected["signature_slot"])
-    if (attested != int(selected["attested_header"]["beacon"]["slot"])
-            or not 0 < attested < signature < 2**64):
-        raise ValueError()
-    period = signature // 8192
-except (OSError, ValueError, TypeError, KeyError):
+except (OSError, ValueError, TypeError):
     sys.exit("lc-bootstrap requires operator-approved /run/lc-beacon-trust.json (anchor and independentBeaconUrl)")
 
 bundle, beacon, slot, *an = sys.argv[1:]
@@ -50,9 +37,8 @@ try:
     with tempfile.TemporaryDirectory(prefix="lc-owner-anchor-") as work:
         anchor = Path(work) / "anchor.json"
         anchor.write_text(json.dumps(trust["anchor"]))
+        subprocess.run(["bridge-owner", "set-gloas-fork-slot", "--slot", slot, *an], check=True)
         subprocess.run(["bridge-owner", "set-committee", "--bundle-dir", bundle,
-                        "--period", str(period),
-                        "--gloas-fork-slot", slot,
                         "--trusted-beacon-anchor", str(anchor), "--beacon-url", beacon,
                         "--independent-beacon-url", trust["independentBeaconUrl"],
                         "--step-prover-bin", os.environ.get("LIGHT_CLIENT_STEP_PROVER_BIN") or "/bin-ci/export_step_vk_blob",

@@ -305,11 +305,43 @@ case "$verb" in
     trust_mount=()
     if [ "$n" = lc-bootstrap ]; then
       trust_file=$CI/trust/lc-beacon-trust.json
-      [ -f "$trust_file" ] || die "provision trust/lc-beacon-trust.json before lc-bootstrap"
-      # Use the installed, trusted refresher, never /src from the candidate PR.
-      # It validates the public profile and creates a per-run public snapshot.
-      python3 "$CI/bin/refresh-lc-trust.py" "$trust_file" "$w/lc-public-trust.json" "$w/out/lc-bootstrap/step_public_inputs.bin"
-      trust_mount=(-v "$w/lc-public-trust.json:/run/lc-beacon-trust.json:ro")
+      # Older jobs do not consume this input. The new owner job requires it.
+      if [ -f "$trust_file" ]; then
+        # Read only operator-owned input here, never a candidate output file.
+        # Expose a public snapshot rather than the original operator file.
+        python3 - "$trust_file" "$w/lc-public-trust.json" <<'PY'
+import json
+from pathlib import Path
+import re
+import sys
+from urllib.parse import urlsplit
+
+def require(condition):
+    if not condition:
+        raise ValueError()
+
+try:
+    trust = json.loads(Path(sys.argv[1]).read_text())
+    require(set(trust) == {"anchor", "independentBeaconUrl"})
+    anchor = trust["anchor"]
+    require(set(anchor) == {"chainId", "genesisValidatorsRoot", "committee"})
+    require(type(anchor["chainId"]) is int and anchor["chainId"] == 11155111)
+    committee = anchor["committee"]
+    require(set(committee) == {"beaconRoot", "fork"})
+    require(committee["fork"] in {"altair", "bellatrix", "capella", "deneb", "electra", "fulu", "gloas"})
+    require(all(re.fullmatch(r"0x[0-9a-fA-F]{64}", word)
+                for word in (anchor["genesisValidatorsRoot"], committee["beaconRoot"])))
+    endpoint = trust["independentBeaconUrl"]
+    require(isinstance(endpoint, str) and re.fullmatch(r"https://[a-zA-Z0-9.:-]+/?", endpoint))
+    url = urlsplit(endpoint)
+    require(url.hostname and url.username is None and url.password is None)
+    _port = url.port
+    Path(sys.argv[2]).write_text(json.dumps(trust) + "\n")
+except Exception:
+    sys.exit("lc-bootstrap requires a public operator-approved beacon trust file")
+PY
+        trust_mount=(-v "$w/lc-public-trust.json:/run/lc-beacon-trust.json:ro")
+      fi
     fi
     docker rm -f "ci-$d-$n" >/dev/null 2>&1 || true
     # A service job runs in the image built for its service, with the job script as the

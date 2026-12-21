@@ -181,7 +181,7 @@ waited for and the tail of the log.
 | `test_20`–`23` | Genesis at the network's start, seq_no 0 (L2 anchoring, as the live relayer runs; zero anchor, the BK set at 0 from GraphQL, which has to serve `blockchain.latestBkSet`); the bridge, oracle and four verifiers have code and the bridge's configuration; `deployL2Verifier` records the verifier; `setTrustedL1Bridge(421614, bridge)`, and the bridge holds the genesis anchor |
 | `test_30`–`32` | The keys of `daemon-live` and `daemon-withdraw-live` get gas and differ from each other and `owner()`. Only derived keys reach the EVM relayer job. The AN daemons use a fresh sender key; the operator's wallet, an `UpdateCustodianMultisigWallet_v2` of one custodian, is deployed and funded; `daemon-live` (from `BRIDGE_BOOTSTRAP_SEQNO=0`), `daemon-withdraw-live`, `arbitrum-anchors` and `deposit-relayer daemon` with that wallet log their start; three empty multisigs: one for the CLI's deposit and one for each of the two deposits behind a burst of logs, so that every credit shows on a recipient of its own |
 | `test_40`–`44` | `deposit send` (job `cli-deposit`): sent, Deposit event, the bridge on the AAVE market of 421614 (`aavePool()`, `aUSDC()`) and part of the 2 USDC supplied to it (`suppliedPrincipal() > 0`) — as soon as the network is up; the two deposits through `EventBurst` (`test_41a` never fails: with the CLI's USDC already in the bridge, what goes wrong there is kept for `test_80`, and the withdrawal takes back what was really deposited); then the withdrawals, alongside them: a second multisig gets the deposited USDC, the bridge's USDC liabilities once `burst-deposit` has ended (2.02 USDC when all three deposits were made), which the owner mints with `mintAndSendBridged` for 421614; `withdraw send` (job `cli-withdraw-send`, logs `cli-withdraw-send-usdc`, `-nackl`) burns that USDC and the 5 NACKL; daemon-withdraw-live finds both |
-| `test_50`–`55` | While the deposit waits for its assertion: the light client's step proving key is generated once (`lc-keygen`) and its VK is `EthBeaconLightClient`'s `VK_BLOB`; `eth-lc-relayer prove-one` proves the latest Sepolia finality update; `deployLightClient` deployed the light client without a committee; `bridge-owner` uses separate light-client and bridge owner keys for `set-committee --gloas-fork-slot` and `flip-owner`; the owner's anchors are off for 11155111 (`flip-owner`) and 421614, and the light client's owner rotation is off; `eth-lc-relayer daemon` gets its first checkpoint accepted |
+| `test_50`–`55` | While the deposit waits for its assertion: the light client's step proving key is generated once (`lc-keygen`) and its VK is `EthBeaconLightClient`'s `VK_BLOB`; `eth-lc-relayer prove-one` proves the latest Sepolia finality update; `deployLightClient` deployed the light client without a committee; `bridge-owner` uses separate light-client and bridge owner keys for `set-gloas-fork-slot`, `set-committee` and `flip-owner`; the owner's anchors are off for 11155111 (`flip-owner`) and 421614, and the light client's owner rotation is off; `eth-lc-relayer daemon` gets its first checkpoint accepted |
 | `test_60`–`65` | The light client accepts a span (`submitAncestry`). The verifier anchors both the USDC and NACKL blocks, which can fall in different Arbitrum assertions. The 30-minute credit timeout starts once both blocks are accepted. The deposit relayer credits both deposits. For each one, `deposit proof --tx-hash` (job `cli-deposit-proof`, logs `cli-deposit-proof-usdc`, `-nackl`) builds the receipt proof and ends `already_finalized`. The multisig holds 2 USDC. |
 | `test_70`–`74` | `verifyBlock` covering both burns (the first bundle, 16384); daemon-withdraw-live proves and pays the USDC burn out of what the USDC deposits brought, pulling what it needs back from AAVE (`WithdrawnFromAave`, nothing left booked as supplied), then the NACKL burn; `withdraw proof --tx-hash` of each (job `cli-withdraw`, logs `cli-withdraw-usdc`, `-nackl`) builds the Circuit 4 proof and ends `already_paid`; 2.02 USDC back on the network's deployer |
 | `test_73`, `73a`–`73d` | The USDC proof of `cli-withdraw` reads the blocks of its witness from the history-only server (`HISTORY=usdc`: `--proof-gql-endpoint http://qhistory/graphql`), the NACKL proof from the network's own; the burn is captured from the network's own in both. Each run leaves its proof as `withdraw-proof-<token>.json`, and the file is that run's own and pays what the burn withdrew: the nullifier the run reported, its token, anchor layer 2, the amount, the recipient, chain 421614 and this run's bridge (`73a`). The bridge would pay both but for their spent nullifiers: each names the Acki Nacki bridge it trusts (`bridgeWithdrawalDappFr`, `bridgeWithdrawalAccFr`), ends at a root its layer-2 window holds (`isKnownLayerAnchor`), and its `bridgeWithdrawalVerifier()` accepts it in a direct `verifyWithdrawal` call (`73b`) and answers false to the USDC proof with one bit flipped past its public inputs (`73c`); the CLI's log names `qhistory` for USDC and no proof endpoint for NACKL (`73d`) |
@@ -228,54 +228,32 @@ the history store for USDC), and its withdrawal verifier itself, an `eth_call` t
 nothing and changes nothing. `test_73c` shows that call refusing a proof with one flipped bit. Both answers are read as one whole ABI word; a revert, a timeout
 or an RPC error fails the step.
 
-### Independent trust input for committee installation
-
-Before a run, install the reviewed `ci-entry` and `refresh-lc-trust.py` in the prover
-host's trusted `bin/` directory. Provision `trust/lc-beacon-trust.json` outside the
-candidate checkout and the shared parameter/cache trees:
+Before using the new `lc-bootstrap` job, install the matching `ci-entry` on the
+prover host and provide Python 3 there. Provision the public operator-approved
+`trust/lc-beacon-trust.json` outside the candidate checkout and writable parameter/cache trees:
 
 ```json
 {
-  "chainId": 11155111,
-  "genesisValidatorsRoot": "0x<independently authenticated 32-byte genesis root>",
-  "trustedBeaconUrl": "https://operator-approved-consensus-node.example",
+  "anchor": {
+    "chainId": 11155111,
+    "genesisValidatorsRoot": "0x<independently authenticated 32-byte root>",
+    "committee": {
+      "beaconRoot": "0x<independently authenticated finalized root for the signing period>",
+      "fork": "gloas"
+    }
+  },
   "independentBeaconUrl": "https://independent-beacon.example"
 }
 ```
 
-The operator explicitly approves `trustedBeaconUrl` as an authoritative, independently
-trusted consensus source. It must not be selected by the candidate PR, inferred from its
-bundle, or replaced by an ad hoc agreement between untrusted peers. Authenticate that
-source and the fixed network/genesis identity once through the operator's trusted channel.
-Both endpoints in this CI profile must be credential-free HTTPS origins with no private
-path, query or extra secret fields. Private provider credentials belong only in the
-trusted owner environment, outside this public CI input.
-
-The installed dispatcher refreshes a finalized, execution-validated root
-from that approved source on every bootstrap run. `lc-prove` preserves the exact public
-update and committee supplied to its native prover. Its signature slot selects the signing
-period, which `lc-bootstrap` passes explicitly through `--period`; the attested slot must
-match the bundle. This public slot is only a header selector, never a trusted root. If proving crosses a period boundary,
-the dispatcher authenticates that previous-period header through the approved source
-within the owner's existing 600-slot grace window; stale and future selectors fail.
-There is no per-period hand edit. For a current-period bundle, if
-finality has not reached the current period just after a boundary, it waits up to 900 seconds;
-wrong-network, TLS and malformed-response errors fail closed. The runner permits 1200 seconds
-for this trusted refresh before waiting for the owner job itself.
-
-Only a strictly public per-run snapshot is mounted read-only in `lc-bootstrap` at
-`/run/lc-beacon-trust.json`. The original operator profile is never mounted in candidate
-jobs. Prover jobs receive no trust-file mount. Update the installed dispatcher/refresher
-before using this workflow; candidate scripts do not establish or refresh their own trust.
-
-The job forwards that pin, both providers and the matching step prover to
-`bridge-owner set-committee --gloas-fork-slot 11296768`. The native owner command authenticates
-the exact committee proposal and checks the target chain before reading its key or sending
-either transaction. It then sets the operator-approved network fork slot and installs the
-already verified committee. Failure of the fork-slot transaction stops the sequence.
-The default prover is `/bin-ci/export_step_vk_blob`; an empty `LIGHT_CLIENT_STEP_PROVER_BIN`
-uses the same default as `lc-prove`. No additional CI secret is required. Python 3 is
-required on the dispatcher host and in the owner job.
+Authenticate the pin independently of the bundle and choose an independently controlled
+provider. This CI file contains only public values: the endpoint must be a credential-free
+HTTPS origin. The installed dispatcher validates it and mounts a public snapshot read-only
+only in `lc-bootstrap`; candidate jobs never receive the original operator file. The owner
+job passes the anchor, both providers and the matching step prover to `set-committee`.
+Keep the pin current for the signing period before running this workflow. Older jobs that
+do not use these arguments continue without the new file; the new owner job refuses a
+missing or malformed file before either owner command. This does not refresh pins automatically.
 
 The one trusted input is the Sepolia light client's committee:
 `lc-prove` proves the latest finality update from the beacon chain

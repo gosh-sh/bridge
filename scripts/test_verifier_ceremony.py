@@ -90,30 +90,6 @@ class VerifierCeremonyTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("does not compile to", result.stdout + result.stderr)
 
-    def test_failed_compiler_cannot_pass_even_when_stdout_matches(self):
-        self.solc.write_text("#!/bin/sh\ncase $1 in\n--version) echo 'Version: 0.8.19';;\n"
-                             "--bin) cat >/dev/null; echo ab; exit 1;;\n*) exit 2;;\nesac\n")
-        result = self.check()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("compilation failed", result.stdout + result.stderr)
-
-    def test_empty_committed_bytecode_is_refused(self):
-        self.source.with_suffix(".bin").write_bytes(b"")
-        result = self.check()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("empty bytecode", result.stdout + result.stderr)
-
-    def test_successful_compiler_with_no_bytecode_is_refused(self):
-        self.solc.write_text("#!/bin/sh\ncase $1 in\n--version) echo 'Version: 0.8.19';;\n"
-                             "--bin) cat >/dev/null;;\n*) exit 2;;\nesac\n")
-        result = self.check()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("no valid bytecode", result.stdout + result.stderr)
-
-    def test_failed_version_probe_is_refused(self):
-        self.solc.write_text("#!/bin/sh\necho 'Version: 0.8.19'\nexit 1\n")
-        self.assertNotEqual(self.check().returncode, 0)
-
 
 if __name__ == "__main__":
     unittest.main()

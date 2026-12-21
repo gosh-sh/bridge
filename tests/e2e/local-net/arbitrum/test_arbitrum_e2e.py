@@ -714,7 +714,7 @@ def test_53_light_client_committee_set_once(run, an, ctx):
     run.finish("lc-prove", LC_PROOF_SECS)
     proved = kv(run.get("lc.env"))
     assert int(proved["LC_COMMITMENT"], 16) != 0, proved
-    run.job("lc-bootstrap", stdin=ctx["lc_keys"], LC=ctx["lc"], timeout=1200)
+    run.job("lc-bootstrap", stdin=ctx["lc_keys"], LC=ctx["lc"])
     run.finish("lc-bootstrap", 900)
     committee = Attempts(lambda: an("lc", ctx["lc"]),
                          lambda state: state if int(state["LC_COMMITTEE"], 16) == int(proved["LC_COMMITMENT"], 16)

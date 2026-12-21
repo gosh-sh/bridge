@@ -93,10 +93,9 @@ While working on a branch:
 - add to the existing groups under `## [Unreleased]` rather than starting a
   second copy of them
 
-At release time a human asks for the GitHub release and approves the tag. An agent asked for one
-follows [`.claude/skills/github-release/SKILL.md`](.claude/skills/github-release/SKILL.md): it takes
-the next version number unless given one and renames `## [Unreleased]` to
-`## [<version>] – <YYYY-MM-DD>`.
+At release time a human — not an agent — picks the real version number, bumps it
+in every affected manifest, renames `## [Unreleased]` to
+`## [<version>] – <YYYY-MM-DD>`, and tags the commit.
 
 Sections of already released versions are history. Do not rewrite them, do not
 move entries out of them, and do not append new entries to them.

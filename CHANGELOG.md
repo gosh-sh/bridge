@@ -19,17 +19,26 @@ assigns it when the release is tagged.
 ### Fixes
 -->
 
-## [Unreleased]
+## [0.11.0] – 2026-12-21
 
 ### Breaking Changes
 
+- **Shellnet restarted from a new genesis on 2026-12-18 and runs on a new `AckiNackiBridge`,
+  `0x1f65185F576dE3658992fdbCd27203D11fFEFDa9`**, on Arbitrum Sepolia from block `339633307`, with
+  `eccBridge` 1.23.0 and a new NACKL token; shellnet's `eccBridge` trusts only this bridge. Set
+  `BRIDGE_ADDRESS`, `BRIDGE_DEPLOY_BLOCK` and `FROM_BLOCK` as `README.md` lists them, set the new genesis pins
+  of `daemon-live` (`BRIDGE_BOOTSTRAP_SEQNO`, `EXPECTED_BK_SET_COMMITMENT`, `EXPECTED_GENESIS_PREV_ANCHOR`),
+  and move every relayer's old state away before its first start.
+- Do not deposit to the 0.10.0 bridge `0xBD444F65E30A85bCd13cc4f6331Efe3BD242CD55`: the restarted network does
+  not mint its deposits. Its owner pauses it; never trust it on the new `eccBridge`, which has no record of
+  the deposits already finalized.
 - Build `bridge-owner` on the owner's machine in `crates/eth-light-client-relayer` with `cargo build --release --locked --features live-submit --bin bridge-owner`. Releases and service images omit it.
 - Run `set-committee`, `set-gloas-fork-slot`, `re-anchor-checkpoint` and `flip-owner` with `bridge-owner` instead of `eth-lc-relayer`. Drop `--state-dir` and set `AN_BRIDGE_KEYS_PATH` for a separate bridge owner on `flip-owner`.
 - Remove `--owner-hop`, `--flip-owner` and `--no-flip-owner` from `eth-lc-relayer daemon`. With `--no-rotate`, arrange rotation every sync period (about 27 hours). If the new committee is missing, install it within two hours of the boundary. After trust expires use `bridge-owner re-anchor-checkpoint`.
 - Use an unprivileged `AN_KEYS_PATH` for `eth-lc-relayer daemon`, `submit-one`, `submit-rotate` and `submit-ancestry`. They refuse the light-client and connected bridge owner keys. In Compose replace `keys/an-owner.keys.json` with a fresh `keys/lc-sender.keys.json`.
 - Leave `AN_USDC_BRIDGE` empty on a shadow client. The daemon refuses to start if this variable is set and `getConfig().usdcBridge` is zero.
 - `deposit-relayer daemon`, `finalize-one` and `eth-lc-relayer arbitrum-anchors` reject the `eccBridge` owner and the parent light client's owner. Replace any matching `keys/deposit-sender.keys.json` or `keys/deposit-wallet.keys.json`.
-- AN relayers also reject owners of other Ethereum mainnet, Sepolia and Hoodi light clients on the same bridge. Check every sender against all deployed clients.
+- AN relayers also reject owners of other Ethereum mainnet, Sepolia and Hoodi light clients on the same bridge. Check every sender against all deployed clients with `docker/check-an-keys.py` ([how](docker/README.md#check-the-an-keys)).
 - `deposit-relayer finalize-one` accepts only the deposit chains supported by `prove-one`. The live daemon refuses to sign deposits from a different chain than the one it checked at startup.
 - Remove queries for the `setCommitteeCommitment` and `flipOwner` values of the `function` label on `eth_lc_relayer_an_calls_total`.
 - For the optional Compose `cli` service, move CLI user keys to `$BRIDGE_OPT/cli/keys/` to keep using `/run/keys`.
@@ -40,8 +49,7 @@ assigns it when the release is tagged.
 - AN relayers refuse to send if the bridge or any registered light client has an unreadable or zero owner key. [Check the deployment](docker/README.md#recover-an-incomplete-light-client-deployment).
 - Use `tvm-cli` from `v3.1.2.an` for the Python bridge tests. For shellnet tests and `deploy_msig_and_mint.sh`, set `USDC_BRIDGE_KEY_PATH` on the owner's machine. The tracked keys are public local-network fixtures.
 - Set `BUNDLE_SENDER_ADDRESS` to `RELAYER_ADDRESS` for both preflight roles in Compose and on hosts. Install `sender-checks.sh` alongside `preflight.sh` on hosts.
-
-- Deploy `eccBridge` 1.23.0 (code hash `63da491c…`) for new bridges. `deployLightClient` rejects a zero owner key (232) and chains other than mainnet, Sepolia and Hoodi (227). Use the parent chain ID for L2s.
+- Deploy `eccBridge` 1.23.0 (code hash `63da491c…`) for new bridges, and upgrade a 1.19.0 bridge straight to it with `updateCode` and an empty `userCell`; the steps under 1.22.0 and 1.21.0 below apply to 1.23.0. `deployLightClient` rejects a zero owner key (232) and chains other than mainnet, Sepolia and Hoodi (227). Use the parent chain ID for L2s.
 - `eccBridge` 1.22.0 (code hash `2715643a…`) trusts an EVM bridge address under one chain only:
   `setTrustedL1Bridge(chainId, l1Bridge, true)` exits with 228 while `l1Bridge` is trusted under
   another `chainId`. Deploy EVM bridges on different chains at different addresses, trust each
@@ -69,14 +77,15 @@ assigns it when the release is tagged.
   do not resume an operation in `Finalizing` with one.
 - `ackinacki-bridge` needs `eccBridge` 1.20.0 (the receipt check of 1.21.0, without its `setOutstandingByChain`
   bound), 1.21.0, 1.22.0 or 1.23.0 (`MIN_BRIDGE_VERSION` 1.20.0, `NEWEST_KNOWN_BRIDGE_VERSION` 1.23.0):
-  deposit and `withdraw` preflight refuse an older bridge, shellnet's 1.19.0 included, whose receipt check
+  deposit and `withdraw` preflight refuse an older bridge, 1.19.0 included, whose receipt check
   costs other gas than the CLI estimates. Upgrade the AN bridge before the CLI.
 - `deposit-relayer` upgrade: deposits the previous relayer put in `unprovable_deposit_ids` for the 500,000
   gas credit alone are not revisited; finish them with `prove-one` and `finalize-one` (with `--an-wallet`
   when the witness needs a wallet).
 - `deposit-relayer`: a deposit whose receipt check is over 500,000 and up to 10,000,000 gas, and whose
   message fits a request, no longer goes to `unprovable_deposit_ids`: alert on
-  `deposit_relayer_wallet_deposits` above 0, where it waits while no wallet sends it.
+  `deposit_relayer_wallet_deposits` above 0, where it waits while no wallet sends it;
+  `deposit_relayer_outstanding_deposits` does not count it.
 - `deposit-relayer` `state.json` gains `wallet_deposit_ids`, `wallet_attempts`,
   `wallet_send_times_unix` and, in each entry of `outstanding_deposits`, `wallet_sends` and
   `wallet_last_refusal`: do not downgrade the relayer while a wallet attempt is open or a deposit waits
@@ -102,7 +111,7 @@ assigns it when the release is tagged.
   base64 characters) also ends at exit 35, and gets no mint.
 - `deposit-relayer daemon` `--an-wallet` (`AN_WALLET`, `dapp_id::account_id`) with `--an-wallet-keys`
   (`AN_WALLET_KEYS`) sends such a deposit from an `UpdateCustodianMultisigWallet` (1.x) or
-  `UpdateCustodianMultisigWallet_v2` (2.x) of one custodian, paid from the wallet's balance: keep it funded. `--wallet-max-sends-per-day`
+  `UpdateCustodianMultisigWallet_v2` (2.x) of one custodian, paid from the wallet's balance: keep it funded. In Compose, add `docker/compose.wallet.yaml` (`docker/README.md`). `--wallet-max-sends-per-day`
   (`WALLET_MAX_SENDS_PER_DAY`, default 20, `0` = off) and two sends per deposit cap the spending. Without a
   wallet such a deposit waits in `wallet_deposit_ids` until the daemon starts with one (its waits:
   operator runbook §10).

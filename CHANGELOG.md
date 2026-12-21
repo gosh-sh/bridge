@@ -33,6 +33,11 @@ assigns it when the release is tagged.
 - `AckiNackiBridge.expectedBkSetCommitment(uint64 blockSeqNo)` returns the BK-set commitment `verifyBlock` requires for a block. The bridge keeps every replaced set, so rotations can be applied any number of bundles ahead, and `daemon-live` keeps running and starts when another sender has applied several.
 - Service images are also pushed from `dev`, as `sha-<12>`; `latest` still comes from `main`, which now moves only at a release or a hotfix. Pull requests go into `dev`.
 
+### Fixes
+
+- `bridge-owner` requires two beacon providers and an independently trusted anchor before signing initial committee or re-anchor writes.
+- The EVM verifier source check rejects incomplete verifier sets, unsupported Yul operand layouts and any coordinates that differ from the Hermez ceremony points.
+
 ## [0.11.0] – 2026-12-21
 
 ### Breaking Changes
@@ -161,9 +166,6 @@ assigns it when the release is tagged.
 
 ### Fixes
 
-- `bridge-owner` requires two beacon providers and an independently trusted anchor before signing initial committee or re-anchor writes.
-
-- The EVM verifier source check rejects incomplete verifier sets, unsupported Yul operand layouts and any coordinates that differ from the Hermez ceremony points.
 - `eth-lc-relayer`, `deposit-relayer` and `bridge-owner` no longer let the SDK re-sign expired messages. Check the on-chain result before repeating a one-off call.
 - For `launch_withdraw_e2e_real.sh` on Arbitrum Sepolia, set `RPC_URL`, `BRIDGE_ADDRESS` and `DST_CHAIN_ID=421614` in `L1_config/env` after sourcing `shellnet.common`. Clear `RPC_FAILOVER_URLS` or set it to endpoints on chain 421614. Keep `RELAYER_PRIVATE_KEY` in the untracked `.env`. Before burning, the launcher rejects the owner and pending owner as signers and checks the bridge address against `getEvmBridge(DST_CHAIN_ID)`.
 - The shellnet `launch_withdraw_e2e*.sh` scripts stop the relayer on preparation failure (exit 78) and leave it running if a burn may have been sent. Check the event before retrying.

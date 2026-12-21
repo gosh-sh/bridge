@@ -314,6 +314,27 @@ class AnchorTests(unittest.TestCase):
                     self.assertNotIn("private-proxy-configuration", errors)
                     self.assertNotIn("Traceback", errors)
 
+    def test_owner_request_reads_private_urls_from_stdin(self):
+        proposal = {"period": PERIOD, "commitment": "0x1234"}
+        request = {"proposal": proposal, "beaconUrl": "https://operator:primary-value@a.invalid",
+                   "independentBeaconUrl": "https://operator:secondary-value@b.invalid"}
+        with tempfile.TemporaryDirectory() as work:
+            pin = Path(work) / "anchor.json"
+            pin.write_text("{}")
+            argv = ["verify", "--trusted-anchor", str(pin), "--request-stdin", "--step-prover-bin", "./unused"]
+            output, errors = io.StringIO(), io.StringIO()
+            with patch.object(sys, "argv", argv), patch.object(sys, "stdin", io.StringIO(json.dumps(request))), \
+                    patch.object(anchor_cli, "remote") as remote, patch.object(anchor_cli, "verify", return_value=CHAIN) as verify_call, \
+                    contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+                result = anchor_cli.main()
+            self.assertEqual(result, 0)
+            self.assertEqual(verify_call.call_args.args[1], proposal)
+            self.assertEqual([call.args[0] for call in remote.call_args_list],
+                             [request["beaconUrl"], request["independentBeaconUrl"]])
+            self.assertEqual(output.getvalue(), str(CHAIN) + "\n")
+            self.assertEqual(errors.getvalue(), "")
+            self.assertFalse(any("primary-value" in arg or "secondary-value" in arg for arg in argv))
+
 
 if __name__ == "__main__":
     unittest.main()

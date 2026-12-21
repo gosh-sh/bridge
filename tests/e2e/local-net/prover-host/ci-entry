@@ -306,7 +306,10 @@ case "$verb" in
     if [ "$n" = lc-bootstrap ]; then
       trust_file=$CI/trust/lc-beacon-trust.json
       [ -f "$trust_file" ] || die "provision trust/lc-beacon-trust.json before lc-bootstrap"
-      trust_mount=(-v "$trust_file:/run/lc-beacon-trust.json:ro")
+      # Use the installed, trusted refresher, never /src from the candidate PR.
+      # It validates the public profile and creates a per-run public snapshot.
+      python3 "$CI/bin/refresh-lc-trust.py" "$trust_file" "$w/lc-public-trust.json" "$w/out/lc-bootstrap/step_public_inputs.bin"
+      trust_mount=(-v "$w/lc-public-trust.json:/run/lc-beacon-trust.json:ro")
     fi
     docker rm -f "ci-$d-$n" >/dev/null 2>&1 || true
     # A service job runs in the image built for its service, with the job script as the

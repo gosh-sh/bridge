@@ -9,6 +9,8 @@ import sys
 import tempfile
 import unittest
 
+from test_lc_trust_refresh import TrustedBeaconTLS
+
 
 ROOT = Path(__file__).resolve().parents[1]
 JOB = ROOT / "tests/e2e/local-net/prover-host/jobs/lc-bootstrap.sh"
@@ -17,9 +19,16 @@ ANCHOR = {"chainId": 11155111, "genesisValidatorsRoot": "0x" + "11" * 32,
 
 
 class BootstrapJobTests(unittest.TestCase):
-    def run_job(self, trust, owner_exit=0, beacon="https://primary.invalid", prover="./chosen-prover"):
+    def run_job(self, trust, owner_exit=0, beacon="https://primary.invalid", prover="./chosen-prover",
+                attested=20 * 8192 + 64, signature=None):
         with tempfile.TemporaryDirectory() as work:
             work = Path(work)
+            bundle = work / "out/lc-bootstrap"
+            bundle.mkdir(parents=True)
+            (bundle / "step_public_inputs.bin").write_bytes(attested.to_bytes(32, "little"))
+            (bundle / "finality_update.json").write_text(json.dumps({"data": {
+                "attested_header": {"beacon": {"slot": str(attested)}},
+                "signature_slot": str(signature if signature is not None else attested + 1)}}))
             config = work / "trust.json"
             if trust is not None:
                 config.write_text(json.dumps(trust))
@@ -58,14 +67,25 @@ sys.exit(int(os.environ["TEST_OWNER_EXIT"]))
         anchor = ANCHOR
         result, calls = self.run_job({"anchor": anchor, "independentBeaconUrl": "https://independent.invalid"})
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(len(calls), 2)
-        args = calls[1]["args"]
+        self.assertEqual(len(calls), 1)
+        args = calls[0]["args"]
         self.assertEqual(args[0], "set-committee")
         for flag, value in [("--beacon-url", "https://primary.invalid"),
                             ("--independent-beacon-url", "https://independent.invalid"),
-                            ("--step-prover-bin", "./chosen-prover"), ("--an-keys-path", "/run/input")]:
+                            ("--step-prover-bin", "./chosen-prover"), ("--an-keys-path", "/run/input"),
+                            ("--gloas-fork-slot", "11296768")]:
             self.assertEqual(args[args.index(flag) + 1], value)
-        self.assertEqual(calls[1]["anchor"], anchor)
+        self.assertEqual(calls[0]["anchor"], anchor)
+
+    def test_last_epoch_bundles_pass_the_actual_signing_period_to_the_owner(self):
+        attested = 21 * 8192 - 2
+        for signature in (attested + 1, 21 * 8192):
+            result, calls = self.run_job({"anchor": ANCHOR,
+                "independentBeaconUrl": "https://independent.invalid"},
+                attested=attested, signature=signature)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            args = calls[0]["args"]
+            self.assertEqual(args[args.index("--period") + 1], str(signature // 8192))
 
     def test_missing_or_incomplete_trust_input_does_not_send_an_owner_write(self):
         for config in [None, {}, {"anchor": {}}, {"anchor": {}, "independentBeaconUrl": ""},
@@ -95,7 +115,7 @@ sys.exit(int(os.environ["TEST_OWNER_EXIT"]))
     def test_empty_prover_override_uses_the_same_default_as_lc_prove(self):
         result, calls = self.run_job({"anchor": ANCHOR, "independentBeaconUrl": "https://independent.invalid"}, prover="")
         self.assertEqual(result.returncode, 0, result.stderr)
-        args = calls[1]["args"]
+        args = calls[0]["args"]
         self.assertEqual(args[args.index("--step-prover-bin") + 1], "/bin-ci/export_step_vk_blob")
 
     def test_failed_owner_command_does_not_continue_or_echo_its_arguments(self):
@@ -113,13 +133,22 @@ class DispatcherTrustMountTests(unittest.TestCase):
             binaries.mkdir()
             dispatcher = binaries / "ci-entry"
             dispatcher.write_text((ROOT / "tests/e2e/local-net/prover-host/ci-entry").read_text())
+            (binaries / "refresh-lc-trust.py").write_text((ROOT / "tests/e2e/local-net/prover-host/refresh-lc-trust.py").read_text())
             sha = "a" * 40
             built = work / "build" / sha / "out"
             built.mkdir(parents=True)
             (built / ".complete").touch()
             trust = work / "trust/lc-beacon-trust.json"
             trust.parent.mkdir()
-            trust.write_text(json.dumps({"anchor": ANCHOR, "independentBeaconUrl": "https://independent.invalid"}))
+            source = TrustedBeaconTLS()
+            self.addCleanup(source.close)
+            inputs = work / "runs/arbitrum-e2e-i0-20260101T000000Z/out/lc-bootstrap/step_public_inputs.bin"
+            inputs.parent.mkdir(parents=True)
+            slot = int(source.data["/eth/v1/beacon/headers/finalized"]["data"]["header"]["message"]["slot"])
+            inputs.write_bytes(slot.to_bytes(32, "little"))
+            inputs.with_name("finality_update.json").write_text(json.dumps({"data": {
+                "attested_header": {"beacon": {"slot": str(slot)}}, "signature_slot": str(slot + 1)}}))
+            trust.write_text(json.dumps(source.profile()))
             log = work / "docker.jsonl"
             docker = binaries / "docker"
             docker.write_text("#!" + sys.executable + "\n" + '''
@@ -129,7 +158,7 @@ with open(os.environ["TEST_DOCKER_LOG"], "a") as output:
 ''')
             docker.chmod(0o700)
             env = {**os.environ, "PATH": str(binaries) + os.pathsep + os.environ["PATH"],
-                   "TEST_DOCKER_LOG": str(log)}
+                   "TEST_DOCKER_LOG": str(log), "SSL_CERT_FILE": str(source.cert), "NO_PROXY": "localhost,127.0.0.1"}
             env.pop("SSH_ORIGINAL_COMMAND", None)
             for job in ("lc-bootstrap", "lc-prove"):
                 result = subprocess.run(["bash", str(dispatcher), "job", "arbitrum-e2e-i0-20260101T000000Z",
@@ -138,10 +167,19 @@ with open(os.environ["TEST_DOCKER_LOG"], "a") as output:
                 calls = [json.loads(line) for line in log.read_text().splitlines()]
                 run = next(call for call in calls if call[0] == "run")
                 mounts = [run[i + 1] for i, arg in enumerate(run[:-1]) if arg == "-v"]
-                expected = str(trust) + ":/run/lc-beacon-trust.json:ro"
+                snapshot = work / "runs/arbitrum-e2e-i0-20260101T000000Z/lc-public-trust.json"
+                expected = str(snapshot) + ":/run/lc-beacon-trust.json:ro"
                 self.assertEqual(expected in mounts, job == "lc-bootstrap")
-                self.assertFalse(any(str(trust) in mount and not mount.endswith(":ro") for mount in mounts))
+                self.assertFalse(any(str(trust) in mount for mount in mounts))
+                self.assertEqual(json.loads(snapshot.read_text())["anchor"]["committee"]["beaconRoot"], source.root_word)
+                self.assertNotIn("trustedBeaconUrl", json.loads(snapshot.read_text()))
                 log.unlink()
+            trust.write_text(json.dumps({**source.profile(), "independentBeaconUrl": "https://operator:private-value@beacon.invalid"}))
+            result = subprocess.run(["bash", str(dispatcher), "job", "arbitrum-e2e-i0-20260101T000000Z",
+                                     sha, "lc-bootstrap"], input="{}", text=True, capture_output=True, env=env, check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("private-value", result.stdout + result.stderr)
+            self.assertFalse(log.exists(), "private profile fields must not reach a candidate container")
             trust.unlink()
             result = subprocess.run(["bash", str(dispatcher), "job", "arbitrum-e2e-i0-20260101T000000Z",
                                      sha, "lc-bootstrap"], input="{}", text=True, capture_output=True, env=env, check=False)

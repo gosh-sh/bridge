@@ -33,7 +33,8 @@ tvm-sdk#284 co-deploys with this contract (every node on the opcode decider).
    on **n14** (~k=19, tens of GB). `COMMITTEE_JSON_PATH` is filled by the
    relayer from `light_client/updates`. Synthetic OsRng committee is a bug.
    Verify the signing committee independently, then bootstrap on the owner's machine
-   with `bridge-owner set-committee --bundle-dir ./bundle`.
+   with `bridge-owner set-committee --bundle-dir ./bundle` and all
+   [required owner trust arguments](../../crates/eth-light-client-relayer/README.md#owner-operations).
 4. `eth-lc-relayer submit-one --bundle-dir ./bundle …` — `submitUpdate` ACCEPTED,
    `getHead` matches the proven execution hash.
 5. Independent Ethereum node: that hash is canonical and ≥ 64 confirmations.

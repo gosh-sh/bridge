@@ -36,7 +36,8 @@ assigns it when the release is tagged.
 
 ### Fixes
 
-- Owner beacon checks preserve explicit relative prover paths and support HTTP Basic credentials without putting them in request URLs or HTTP error output.
+- Owner beacon checks preserve explicit relative prover paths and support HTTP Basic credentials without putting them in request URLs, child-process arguments or HTTP error output. Supply credentialed providers through `BEACON_URL` and `INDEPENDENT_BEACON_URL`.
+- `bridge-owner set-committee --gloas-fork-slot <slot>` completes committee and destination-network checks before reading owner keys or sending either bootstrap transaction.
 - The EVM verifier source check rejects incomplete verifier sets, unsupported Yul operand layouts and any coordinates that differ from the Hermez ceremony points.
 
 ## [0.11.0] – 2026-12-21

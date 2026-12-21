@@ -136,6 +136,10 @@ The helper's `--committee-commitment` mode computes the production Poseidon comm
 from all 512 public keys and the aggregate key without loading an SRS or proving.
 The public relayer image does not need Python or these owner-side inputs.
 
+For credentialed providers, supply `BEACON_URL` and `INDEPENDENT_BEACON_URL` through the
+owner's protected environment, not literal command-line flags. Provider URLs reach the
+embedded Python verifier over its private stdin pipe and are absent from its argv.
+
 Explicit relative prover paths, including `./export_step_vk_blob`, run that file rather
 than searching `PATH`. Beacon URLs may include percent-encoded HTTP Basic credentials;
 the helper requires HTTPS for those credentials, sends them in an authorization header, removes them from the request URL,
@@ -152,9 +156,13 @@ Before reading owner keys, the command binds the exact proposal, checks both
 providers' network/genesis and finalized headers, verifies the committee's SSZ
 branch against the pinned root, and recomputes its Poseidon commitment. The
 current signing period and the 600-slot recovery window are checked against
-the clock. After connecting, `getConfig().l1ChainId` must match the verified
-network before the owner call. A failed check sends nothing. The original
+the clock. An unsigned `getConfig().l1ChainId` must match the verified network before
+the owner key is read. A failed check sends nothing. The original
 verified values are used for signing; the checkpoint file is not read again.
+For initial bootstrap, `set-committee --gloas-fork-slot <operator-approved-slot>` performs
+those checks before either write, then sets the fork slot and installs the bound committee.
+The option does not infer a fork schedule; the operator still supplies the correct network slot.
+
 `re-anchor-committee` uses the contract's existing owner recovery operation;
 its on-chain trust-window restrictions still apply.
 

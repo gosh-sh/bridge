@@ -183,9 +183,9 @@ class Run:
         self.name = ("arbitrum-e2e-" + (f"{NET}-" if NET else "")
                      + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
 
-    def job(self, name, stdin="", **args):
+    def job(self, name, stdin="", timeout=600, **args):
         stop_if_lease_lost(f"job {name}")
-        return self.ph("job", self.name, self.sha, name, *[f"{k}={v}" for k, v in args.items()], stdin=stdin)
+        return self.ph("job", self.name, self.sha, name, *[f"{k}={v}" for k, v in args.items()], stdin=stdin, timeout=timeout)
 
     def wait(self, name, secs):
         """The job's exit code, or None while it runs; 125 when its container is gone."""

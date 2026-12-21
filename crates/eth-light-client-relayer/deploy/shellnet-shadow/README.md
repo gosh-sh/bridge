@@ -87,7 +87,7 @@ set -a; source "$ETH_LC_ROOT/config/eth-lc-relayer.env"; set +a
 ```
 
 Copy the bundle to the owner machine, independently verify the signing committee and run
-`bridge-owner set-committee --bundle-dir <bundle>`. On the service host run
+`bridge-owner set-committee --bundle-dir <bundle>` with all [owner trust arguments](../../README.md#owner-operations). On the service host run
 `eth-lc-relayer submit-one --bundle-dir "$ETH_LC_ROOT/bundles/bootstrap"` and check
 `getHead` with `$K/status.sh`.
 

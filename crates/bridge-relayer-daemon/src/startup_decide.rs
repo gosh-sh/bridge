@@ -555,6 +555,7 @@ mod tests {
             bk_set_commitment: [0u8; 32],
             last_bk_set_update_seq_no: 0,
             prev_bk_set_commitment: [0u8; 32],
+            next_bundle_bk_set_commitment: None,
             genesis_prev_max_level_layer_hash: [0u8; 32],
             layer_windows,
         }
@@ -572,6 +573,7 @@ mod tests {
             bk_set_commitment: s.stored_bk_set_commitment,
             last_bk_set_update_seq_no: s.stored_last_bk_set_update_seq_no,
             prev_bk_set_commitment: [0u8; 32],
+            next_bundle_bk_set_commitment: None,
             genesis_prev_max_level_layer_hash: [0u8; 32],
             layer_windows,
         }
@@ -1227,6 +1229,7 @@ mod tests {
             bk_set_commitment: [0u8; 32],
             last_bk_set_update_seq_no: 0,
             prev_bk_set_commitment: [0u8; 32],
+            next_bundle_bk_set_commitment: None,
             genesis_prev_max_level_layer_hash: [0u8; 32],
             layer_windows,
         };

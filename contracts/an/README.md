@@ -1,7 +1,7 @@
 # Acki Nacki contracts
 
 The TVM side of the bridge, deployed on Acki Nacki. These are the contracts in
-`exchange/` — `eccBridge` at version 1.23.0, `DepositVoucher` at 1.6.0,
+`exchange/` — `eccBridge` at version 1.24.0, `DepositVoucher` at 1.6.0,
 `EthBeaconLightClient` at 1.8.1 and `ArbitrumBlockVerifier` at 1.0.0:
 
 - `eccBridge`, which walks receipts with the `EthTrieFast` library (CI checks it against the `EthTrie` reference) — premined into the zerostate. Mints USDC on a proven
@@ -630,6 +630,31 @@ layouts still require a separately reviewed migration.
 
 Do not downgrade format-2 state to older builds that only understand the old
 registry formats. Install the matching encoder and bridge artifacts together.
+
+#### Coordinated upgrade to 1.24.0
+
+The persistent storage layout differs from released `eccBridge` 1.23.0.
+`deposit-relayer` reads `_depositVoucherCode` with its built-in bridge ABI;
+its released binary must not run against the new layout. Released CLI
+`deposit` commands refuse version 1.24.0 until the CLI is updated.
+
+1. Stop every `deposit-relayer` instance and CLI deposit/finalize/resume job.
+   Retain their operation state. Build the replacement relayer and
+   `ackinacki-bridge` CLI from the same commit as the new bridge, but keep
+   them stopped while the old bridge is deployed.
+2. Upgrade the bridge with the matching encoder and artifacts. Complete the
+   token, trusted-bridge and light-client configuration described here.
+   Check that `getVersion` reports `1.24.0` and that the configured voucher
+   code hash matches the matching build.
+3. Install and start the matching relayer and CLI binaries, then resume
+   saved deposit operations. Do not mix the released 1.23.0-layout relayer
+   with the new bridge, or the new-layout relayer with the old bridge.
+
+The CLI keeps support for older compatible getter interfaces; it uses its
+bundled voucher code after checking `getDepositVoucherCodeHash`, rather than
+reading the bridge storage. The relayer's storage ABI requires the coordinated
+order above. An operator must stop old relayers explicitly: those binaries
+have no bridge-version gate.
 
 `mintAndSendBridged(recipient, value, nonce, chainId)` is the owner's mint for
 a deposit whose confirmation aborted; *An aborted confirmation* above says when

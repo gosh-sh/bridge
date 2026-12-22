@@ -56,7 +56,7 @@ interface IShellAccumulator {
 ///
 ///         Deployed at fixed address in zerostate.
 contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
-    string constant version = "1.23.0";
+    string constant version = "1.24.0";
 
     uint32 constant WITHDRAWAL_WINDOW_HOURS = 25;
 

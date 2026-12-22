@@ -1385,7 +1385,7 @@ mod tests {
         .account;
         assert_eq!(
             getter(boc.clone(), "getVersion", json!({})).await["value0"],
-            "1.23.0"
+            "1.24.0"
         );
         assert_eq!(
             getter(
@@ -1516,9 +1516,29 @@ mod tests {
         // sold 0.80.1 build with owner-only treasury backing credits.
         assert_eq!(
             &hash[..8],
-            "b5eb21ba",
+            "7510236a",
             "full code hash {hash} — put the first eight hex digits in CHANGELOG"
         );
+    }
+
+    #[tokio::test]
+    async fn registry_layout_version_refuses_released_cli_deposit_checks() {
+        use crate::deposit::an_preflight::{
+            version_verdict, BridgeVersion, MIN_BRIDGE_VERSION, NEWEST_KNOWN_BRIDGE_VERSION,
+        };
+        let ctx = Arc::new(ClientContext::new(ClientConfig::default()).unwrap());
+        let (id, boc) = deployed_usdc_bridge(false).await;
+        let answer = crate::preflight::call_bridge_getter(
+            &ctx, &format!("0:{id}"), &boc, "getVersion", json!({}),
+        ).await.unwrap();
+        let version = BridgeVersion::parse(answer["value0"].as_str().unwrap()).unwrap();
+        let released = version_verdict(
+            version, Some(BridgeVersion(1, 20, 0)), BridgeVersion(1, 23, 0), false,
+        ).expect_err("the released deposit CLI must refuse the changed storage-layout version");
+        assert!(released.contains("newer than"), "{released}");
+        assert!(version_verdict(
+            version, MIN_BRIDGE_VERSION, NEWEST_KNOWN_BRIDGE_VERSION, false,
+        ).unwrap().is_empty());
     }
 
     /// A signed body cannot be replayed by changing unsigned envelope fields.

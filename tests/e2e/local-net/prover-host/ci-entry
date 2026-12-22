@@ -309,12 +309,13 @@ case "$verb" in
     trust_mount=()
     if [[ $n = lc-bootstrap || $n = lc-trust-preflight ]]; then
       snapshot=$w/lc-public-trust.json
-      if [ "$n" = lc-trust-preflight ]; then
+      if [ "$n" = lc-trust-preflight ] || [ ! -f "$snapshot" ]; then
+        # Legacy branches bootstrap directly, without a preflight job.
         # Only installed code reads the operator profile and approved remote source.
         # Never read candidate output, cache or bundle data on the host.
         python3 -I -B "$CI/bin/refresh-lc-trust.py" "$CI/trust/lc-beacon-trust.json" "$snapshot"
       fi
-      [ -f "$snapshot" ] || die "run lc-trust-preflight before lc-bootstrap"
+      [ -f "$snapshot" ] || die "beacon trust snapshot was not created"
       trust_mount=(-v "$snapshot:/run/lc-beacon-trust.json:ro")
     fi
     docker rm -f "ci-$d-$n" >/dev/null 2>&1 || true

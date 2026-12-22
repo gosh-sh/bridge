@@ -23,7 +23,7 @@ assigns it when the release is tagged.
 
 ### Breaking Changes
 
-- Deposit clients now require `eccBridge` 1.24.0. The deposit relayer checks `getVersion` before decoding voucher storage and refuses any other version; upgrade the bridge and matching clients together before restarting deposits.
+- Deposit relayers now require `eccBridge` 1.24.0. The deposit relayer checks `getVersion` before decoding voucher storage and refuses any other version; upgrade the bridge and matching clients together before restarting deposits.
 
 - `production-preflight` also requires the owner-approved `network_reads` mapping and checks node account code/keys, BK versions and the complete ECC[3] export before artifact gates. Supply AN and EVM endpoints through `AN_NODE_URL` and `EVM_RPC_URL`; the expected EVM chain ID is checked before proceeding. `shellnet_e2e.sh` retains artifact-only test gates.
 
@@ -44,6 +44,8 @@ assigns it when the release is tagged.
 - Service images are also pushed from `dev`, as `sha-<12>`; `latest` still comes from `main`, which now moves only at a release or a hotfix. Pull requests go into `dev`.
 
 ### Fixes
+
+- The getter-only CLI retains support for `eccBridge` 1.20.0 through 1.24.0, including withdrawals and deposit resumes; the storage-decoding deposit relayer requires 1.24.0.
 
 - Deposit relayer includes `getVersion` in its restricted client ABI so the bridge compatibility check can run before deposit finalization.
 

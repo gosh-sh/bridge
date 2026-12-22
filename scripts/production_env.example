@@ -12,7 +12,8 @@ WIRE_WITHDRAW_BY_PROOF=false         # Phase 2 only — requires BridgeWithdrawa
 START_PAUSED=true
 
 # Genesis anchors (must match first block you will verify) — printed by
-# compute_bridge_anchors; its GENESIS_SEED_SEQNO goes into
+# compute_bridge_anchors as candidates; independently approve them through the
+# bootstrap checkpoint below. Its GENESIS_SEED_SEQNO goes into
 # GENESIS_LAST_SEEN_BLOCK_SEQNO (left unset it defaults to 0, which bricks the deploy)
 GENESIS_BK_SET_COMMITMENT=0x...
 GENESIS_PREV_MAX_LEVEL_LAYER_HASH=0x...
@@ -49,3 +50,12 @@ BRIDGE_ADDRESS=0x...                 # after deploy
 # AN_RELEASE_APPROVAL_SHA256=<independently approved SHA-256>
 # AN_RELEASE_EVIDENCE=/path/to/reviewer-approved-evidence.json
 # AN_RELEASE_EVIDENCE_SHA256=<independently reviewed SHA-256>
+
+# --- Independent owner bootstrap gate (DeployRealBridge --ffi) ---
+# Full schema and trust procedure: live_relayer_bridge_runbook.md, section 3.3.
+# Build the trusted verifier from this reviewed checkout; use absolute paths.
+# BRIDGE_BOOTSTRAP_VERIFIER=/absolute/path/to/verify_bridge_bootstrap
+# BRIDGE_BOOTSTRAP_CHECKPOINT=/absolute/path/to/approved-checkpoint.json
+# BRIDGE_BOOTSTRAP_CHECKPOINT_SHA256=<independently-approved-sha256>
+# BRIDGE_BOOTSTRAP_GRAPHQL=https://primary.example/graphql
+# BRIDGE_BOOTSTRAP_INDEPENDENT_GRAPHQL=https://independent.example/graphql

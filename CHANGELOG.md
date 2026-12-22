@@ -23,6 +23,8 @@ assigns it when the release is tagged.
 
 ### Breaking Changes
 
+- Owner deployments through `DeployRealBridge` now require `--ffi`, a trusted `verify_bridge_bootstrap` executable, an independently approved AN checkpoint and two independent public GraphQL providers through `BRIDGE_BOOTSTRAP_*`. The checkpoint must match all five genesis inputs before the script reads the deployment key.
+
 - `make production-preflight` now requires independently pinned AN release approval and reviewed evidence through `AN_RELEASE_APPROVAL`, `AN_RELEASE_APPROVAL_SHA256`, `AN_RELEASE_EVIDENCE` and `AN_RELEASE_EVIDENCE_SHA256`. Run `scripts/production_preflight.sh --an-evidence-only` to check the records offline before deployment and the first deposit.
 
 - AN `eccBridge` 1.24.0 changes its persistent storage layout. Stop deposit relayers and CLI deposit jobs, upgrade the bridge with its matching encoder, then install matching `deposit-relayer` and `ackinacki-bridge` binaries before resuming. The former USDC counters migrate into the token registry; do not downgrade format-2 state.

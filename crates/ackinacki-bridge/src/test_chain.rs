@@ -350,7 +350,7 @@ fn with_bridged_totals(boc: &str, minted: u128, burned: u128) -> String {
         if token.name == "_bridgeTokens" {
             let field = contract.fields().iter().find(|field| field.name == token.name)
                 .expect("the registry field is in the shipped ABI");
-            token.value = tvm_abi::Tokenizer::tokenize_parameter(
+            token.value = tvm_abi::token::Tokenizer::tokenize_parameter(
                 &field.kind,
                 &json!({"11155111": {"3": {
                     "evmToken": "0", "maxTvl": "0", "dailyLimit": "0",

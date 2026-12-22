@@ -9,8 +9,28 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "${ROOT}"
 
+# Require the independently approved target and reviewed source evidence before
+# any artifact checks, builds or downstream commands. Never derive these pins
+# from the supplied files here.
+case "${1:-}" in
+  ""|--an-evidence-only) ;;
+  *) echo "Usage: $0 [--an-evidence-only]" >&2; exit 2 ;;
+esac
+if (( $# > 1 )); then
+  echo "Usage: $0 [--an-evidence-only]" >&2
+  exit 2
+fi
+python3 scripts/production_an_evidence.py \
+  --approval "${AN_RELEASE_APPROVAL:?set AN_RELEASE_APPROVAL}" \
+  --approval-sha256 "${AN_RELEASE_APPROVAL_SHA256:?set independently approved AN_RELEASE_APPROVAL_SHA256}" \
+  --evidence "${AN_RELEASE_EVIDENCE:?set AN_RELEASE_EVIDENCE}" \
+  --evidence-sha256 "${AN_RELEASE_EVIDENCE_SHA256:?set independently reviewed AN_RELEASE_EVIDENCE_SHA256}"
+if [[ "${1:-}" == --an-evidence-only ]]; then
+  exit 0
+fi
+
 VERIFIERS="${ROOT}/contracts/ethereum/verifiers"
-LOG_DIR="${ROOT}/logs/production_preflight_$(date +%Y%m%d_%H%M%S)"
+LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bridge-production-preflight.XXXXXX")"
 mkdir -p "${LOG_DIR}"
 
 exec > >(tee -a "${LOG_DIR}/preflight.log") 2>&1

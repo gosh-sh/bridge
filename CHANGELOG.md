@@ -23,6 +23,8 @@ assigns it when the release is tagged.
 
 ### Breaking Changes
 
+- `make production-preflight` now requires independently pinned AN release approval and reviewed evidence through `AN_RELEASE_APPROVAL`, `AN_RELEASE_APPROVAL_SHA256`, `AN_RELEASE_EVIDENCE` and `AN_RELEASE_EVIDENCE_SHA256`. Run `scripts/production_preflight.sh --an-evidence-only` to check the records offline before deployment and the first deposit.
+
 - AN `eccBridge` 1.24.0 changes its persistent storage layout. Stop deposit relayers and CLI deposit jobs, upgrade the bridge with its matching encoder, then install matching `deposit-relayer` and `ackinacki-bridge` binaries before resuming. The former USDC counters migrate into the token registry; do not downgrade format-2 state.
 
 - AN `eccBridge` (code hash `7510236a…`) replaces `setOutstandingByChain` with owner-only `fundTreasury(chainId, tokenId, amount, nonce)`. Use the updated ABI and the next mint nonce (`getNonces().mintNonce + 1`) to credit new, confirmed EVM treasury backing; retain the same nonce when retrying an uncertain submission.

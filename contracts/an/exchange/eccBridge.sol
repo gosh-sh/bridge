@@ -894,7 +894,9 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
     ///         The owner matches each funded amount to the bound EVM bridge
     ///         and credits it once, in the registered token's base units.
     ///         This credits withdrawal inventory without issuing ECC.
-    function fundTreasury(uint256 chainId, uint32 tokenId, uint128 amount)
+    ///         Shares the next mint nonce with owner mint operations. Preserve
+    ///         the same nonce when retrying a call whose outcome is unknown.
+    function fundTreasury(uint256 chainId, uint32 tokenId, uint128 amount, uint64 nonce)
         public onlyOwnerPubkey(_ownerPubkey) accept saveMsg
     {
         require(chainId != 0 && tokenId != NACKL_ECC_ID, ERR_TOKEN_CONFIG);
@@ -907,7 +909,9 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
                 && _tokenOutstanding(chainId, tokenId) <= MAX_CONFIGURED_BACKING - amount,
                 ERR_OVERFLOW);
 
+        require(nonce == _mintNonce + 1, ERR_INVALID_NONCE);
         ensureBalance();
+        _mintNonce = nonce;
         _creditToken(chainId, tokenId, amount);
     }
 

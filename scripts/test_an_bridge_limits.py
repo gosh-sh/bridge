@@ -289,9 +289,11 @@ class BridgeLimits(unittest.TestCase):
     def outstanding_fixture(self, chain, amount):
         self.call("testSetOutstandingFixture", {"chainId": str(chain), "amount": str(amount)})
 
-    def fund(self, amount, chain=1, token_id=3, *, signed=True, expect=0, header=None):
+    def fund(self, amount, chain=1, token_id=3, *, signed=True, expect=0, header=None, nonce=None):
+        if nonce is None:
+            nonce = int(self.call("getNonces")["response"]["mintNonce"]) + 1
         return self.call("fundTreasury", {"chainId": str(chain), "tokenId": str(token_id),
-                                         "amount": str(amount)},
+                                         "amount": str(amount), "nonce": str(nonce)},
                          signed=signed, expect=expect, header=header)
 
     def bridged(self, token_id=3):
@@ -1003,6 +1005,22 @@ class BridgeLimits(unittest.TestCase):
         bridged = self.call("getTotalBridged", {"tokenId": 3})["response"]
         self.assertEqual(int(bridged["burned"]), 1_000_000)
 
+    def test_fund_treasury_resigned_retry_is_rejected_and_nonce_survives_upgrade(self):
+        self.seed(0)
+        nonce = int(self.call("getNonces")["response"]["mintNonce"]) + 1
+        self.fund(TRANSFER, nonce=nonce)
+        before = (self.bridged(), int(self.limits(1)["outstanding"]))
+        self.fund(TRANSFER, nonce=nonce, expect=215)
+        self.fund(TRANSFER, nonce=nonce + 2, expect=215)
+        self.assertEqual((self.bridged(), int(self.limits(1)["outstanding"])), before)
+        self.call("updateCode", {"newcode": self.bridge_code, "userCell": ""}, signed=True)
+        self.bind(1)
+        self.fund(TRANSFER, nonce=nonce, expect=215)
+        self.assertEqual((self.bridged(), int(self.limits(1)["outstanding"])), before)
+        self.fund(TRANSFER, nonce=nonce + 1)
+        self.assertEqual(self.bridged(), (2 * TRANSFER, 0))
+        self.assertEqual(int(self.limits(1)["outstanding"]), 2 * TRANSFER)
+
     def test_fund_treasury_keeps_headroom_for_the_largest_voucher_confirmation(self):
         # The voucher confirmation adds the deposit to this counter after its voucher is spent:
         # a counter near 2^128 would abort it there, with nothing paid and nothing to retry.
@@ -1040,11 +1058,13 @@ class BridgeLimits(unittest.TestCase):
         self.withdraw(TRANSFER)
         balances = self.call("getNonces")["response"]
         header = {"time": int(time.time() * 1000), "expire": int(time.time()) + 240}
-        result = self.fund(TRANSFER + 1, header=header)
+        first_nonce = int(balances["mintNonce"]) + 1
+        result = self.fund(TRANSFER + 1, header=header, nonce=first_nonce)
         self.assertEqual(result["messages"], [])
         self.fund(2 * TRANSFER)
         self.assertEqual(self.bridged(), (5 * TRANSFER + 1, TRANSFER))
-        self.assertEqual(self.call("getNonces")["response"], balances)
+        expected_nonces = {**balances, "mintNonce": str(first_nonce + 1)}
+        self.assertEqual(self.call("getNonces")["response"], expected_nonces)
         self.assertEqual(int(self.limits(1)["outstanding"]), 3 * TRANSFER + 1)
         self.assertEqual(int(self.limits(2)["outstanding"]), TRANSFER)
         self.call("updateCode", {"newcode": self.bridge_code, "userCell": ""}, signed=True)
@@ -1052,7 +1072,7 @@ class BridgeLimits(unittest.TestCase):
         self.assertEqual(int(self.limits(1)["outstanding"]), 3 * TRANSFER + 1)
         self.assertEqual(int(self.limits(2)["outstanding"]), TRANSFER)
         self.assertEqual(self.window(), (DAILY, TRANSFER))
-        self.fund(TRANSFER + 1, header=header, expect=400)
+        self.fund(TRANSFER + 1, header=header, nonce=first_nonce, expect=400)
         self.bind(1)
         self.assertEqual(self.withdraw(3 * TRANSFER + 1)["messages"], [])
         self.assertEqual(int(self.limits(1)["outstanding"]), 0)

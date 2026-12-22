@@ -578,7 +578,7 @@ an upgrade every withdrawal is refused with 239 until the owner calls
 
 For USDC already in circulation as ECC on Acki Nacki, first confirm that the
 bound EVM bridge received new USDC through its `fundTreasury(amount)`. Then
-the AN owner calls `fundTreasury(chainId, tokenId, amount)` with that exact
+the AN owner calls `fundTreasury(chainId, tokenId, amount, nonce)` with that exact
 increment and token id 3. Amounts are in base units (micro-USDC). The call
 increases the global credited inventory and the selected chain's outstanding
 by the same amount. The burned counter, withdrawal window, settlement nonce,
@@ -586,9 +586,14 @@ and circulating ECC supply stay unchanged.
 
 Use one AN credit per EVM top-up. The owner reconciles the EVM receipt against
 the AN accounting before crediting it. Message replay protection rejects an
-identical signed message within its expiration window. A freshly signed call
-for the same EVM receipt credits the amount again. Deposits are already
-credited through voucher confirmation.
+identical signed message within its expiration window. Set `nonce` to
+`getNonces().mintNonce + 1` for a new credit; it shares the sequence with owner
+mint operations. Persist that nonce with the EVM receipt before signing. If
+submission times out, reconcile the nonce and balances, and retry with the
+same nonce, including when signing a fresh message. A successful credit
+consumes it, so a re-signed retry fails with 215, including after an upgrade.
+Never allocate a fresh nonce merely to retry the same receipt: that denotes
+a new credit. Deposits are already credited through voucher confirmation.
 
 The call requires a bound payout bridge and the token's registration on the
 same chain. NACKL uses lock accounting and is ineligible. Zero amounts fail

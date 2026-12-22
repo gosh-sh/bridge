@@ -51,6 +51,13 @@ BRIDGE_ADDRESS=0x...                 # after deploy
 # AN_RELEASE_EVIDENCE=/path/to/reviewer-approved-evidence.json
 # AN_RELEASE_EVIDENCE_SHA256=<independently reviewed SHA-256>
 
+# Supplied endpoints; no automatic shellnet/mainnet mode or network fallback.
+# AN_NODE_URL above is used when an account source's node_url is null.
+# EVM_RPC_URL=https://your-evm-rpc.example
+# Expected EVM chain ID is owner-approved in network_reads.evm.chain_id.
+# Include network_reads (accounts, BK API endpoints, supply export, EVM chain).
+# TVM_CLI=/absolute/path/to/trusted/tvm-cli   # read-only local BOC/ABI decoder
+
 # --- Independent owner bootstrap gate (DeployRealBridge --ffi) ---
 # Full schema and trust procedure: live_relayer_bridge_runbook.md, section 3.3.
 # Build the trusted verifier from this reviewed checkout; use absolute paths.

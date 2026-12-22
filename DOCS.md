@@ -11,7 +11,7 @@ is being emptied into — read the rules in it before writing anything new.
 
 | Path | Status |
 |---|---|
-| [`scripts/production_an_evidence.md`](scripts/production_an_evidence.md) | AN release approval/evidence schema and mandatory offline gate before production preflight and first deposit; operator-reviewed records are required. |
+| [`scripts/production_an_evidence.md`](scripts/production_an_evidence.md) | AN release approval/evidence and network-read schema; configurable AN/EVM endpoints, operator-reviewed target records and live checks before owner deployment. |
 | [`docs/EVM-contracts-spec.md`](docs/EVM-contracts-spec.md) | **Verified.** The Ethereum contract system as implemented, derived by reading the Solidity sources at commit `a69ba36`, every behavioural claim carrying a `file:line` citation. Safe to act on. |
 | [`docs/EVM-custody-and-accounting.md`](docs/EVM-custody-and-accounting.md) | **Verified.** What the bridge owes versus what it holds, the exact operation order on the deposit and payout paths, and the labelled rules (DEP-#, CUST-#, CEI-#) restated against the code. EVM side only. |
 | [`docs/eth-light-client.md`](docs/eth-light-client.md) | **Verified** against `675cbd5` + PR #42. The Ethereum beacon light client on Acki Nacki: what the contract, relayer and prover are, how a step update, a period rotation and the owner controls work (the retained owner authority in section 3.5 was checked against `98df1a9`), deployment topology with ports and endpoints, configuration, operating numbers. Design and deployment reference; the runbooks stay in `crates/eth-light-client-relayer/deploy/shellnet-shadow/README.md` and `scripts/ursus/`. |

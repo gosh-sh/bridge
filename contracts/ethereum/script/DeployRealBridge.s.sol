@@ -92,8 +92,13 @@ contract DeployRealBridge is BridgeBootstrap {
     }
 
     function deploy() public returns (AckiNackiBridge bridge) {
-        require(block.chainid == ArbitrumSepoliaAave.CHAIN_ID, "DeployRealBridge: Arbitrum Sepolia (421614) only");
-        require(!vm.envOr("USE_AXIOM_ORACLE", false), "Axiom oracle not supported on Arbitrum Sepolia");
+        require(
+            block.chainid == ArbitrumSepoliaAave.CHAIN_ID,
+            "DeployRealBridge: Arbitrum Sepolia (421614) only"
+        );
+        require(
+            !vm.envOr("USE_AXIOM_ORACLE", false), "Axiom oracle not supported on Arbitrum Sepolia"
+        );
         WireInputs memory w = _readWireInputs();
         _verifyBridgeBootstrap(
             BootstrapInput({
@@ -168,10 +173,18 @@ contract DeployRealBridge is BridgeBootstrap {
         w.predecessor = PredecessorEnv.read();
     }
 
-    function _deployBridge(address oracleAddr, WireInputs memory w) internal returns (DeployResult memory r) {
+    function _deployBridge(address oracleAddr, WireInputs memory w)
+        internal
+        returns (DeployResult memory r)
+    {
         AckiNackiBridge.VerifyBlockConfig memory vb = _buildVerifyBlockConfig(w);
         AckiNackiBridge.BridgeWithdrawConfig memory bw = _buildWithdrawConfig(
-            w.withdrawDappFr, w.withdrawAccFr, w.altDstChainId, w.altDstHostChainId, w.usdcTokenId, w.predecessor
+            w.withdrawDappFr,
+            w.withdrawAccFr,
+            w.altDstChainId,
+            w.altDstHostChainId,
+            w.usdcTokenId,
+            w.predecessor
         );
 
         if (w.wireVerifyBlock) {
@@ -183,17 +196,24 @@ contract DeployRealBridge is BridgeBootstrap {
 
         console.log("Deploying AckiNackiBridge (Shplonk verifiers only)...");
         AckiNackiBridge bridge = new AckiNackiBridge(
-            oracleAddr, ArbitrumSepoliaAave.USDC, ArbitrumSepoliaAave.POOL, ArbitrumSepoliaAave.AUSDC, vb, bw
+            oracleAddr,
+            ArbitrumSepoliaAave.USDC,
+            ArbitrumSepoliaAave.POOL,
+            ArbitrumSepoliaAave.AUSDC,
+            vb,
+            bw
         );
         r.bridgeAddr = address(bridge);
 
         console.log("AckiNackiBridge deployed at:", r.bridgeAddr);
     }
 
-    function _logSummary(string memory oracleType, address oracleAddr, DeployResult memory r, WireInputs memory w)
-        internal
-        pure
-    {
+    function _logSummary(
+        string memory oracleType,
+        address oracleAddr,
+        DeployResult memory r,
+        WireInputs memory w
+    ) internal pure {
         console.log("\n=== Deployment Complete ===");
         console.log("Oracle type:", oracleType);
         console.log("Oracle:", oracleAddr);
@@ -230,7 +250,8 @@ contract DeployRealBridge is BridgeBootstrap {
         }
 
         console.log("Deploying production verifyBlock triple (1A/1B/2 Shplonk)...");
-        ShplonkDeployLib.VerifyBlockVerifiers memory v = ShplonkDeployLib.deployVerifyBlockProductionFromEnv();
+        ShplonkDeployLib.VerifyBlockVerifiers memory v =
+            ShplonkDeployLib.deployVerifyBlockProductionFromEnv();
 
         // `BUNDLE_STRIDE` MUST match the daemon's `AnchorMode::stride()`
         // for this deployment — `W·P` for L1, `W²` for L2. Required for
@@ -260,7 +281,8 @@ contract DeployRealBridge is BridgeBootstrap {
         address predecessor
     ) internal returns (AckiNackiBridge.BridgeWithdrawConfig memory bw) {
         console.log("Deploying Shplonk BridgeWithdrawalAggregatorVerifier...");
-        IBridgeWithdrawalVerifier w = ShplonkDeployLib.deployWithdrawalAdapter(ShplonkDeployLib.withdrawalBinPath());
+        IBridgeWithdrawalVerifier w =
+            ShplonkDeployLib.deployWithdrawalAdapter(ShplonkDeployLib.withdrawalBinPath());
         console.log("  BridgeWithdrawalAggregatorVerifier:", address(w));
 
         return AckiNackiBridge.BridgeWithdrawConfig({

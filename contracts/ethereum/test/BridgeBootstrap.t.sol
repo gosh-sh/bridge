@@ -31,7 +31,9 @@ contract BootstrapHarness is BridgeBootstrap {
         answer = value;
     }
 
-    function check(uint256 commitment, uint256 anchor, uint64 seed, uint64 stride, uint64 cursor) external {
+    function check(uint256 commitment, uint256 anchor, uint64 seed, uint64 stride, uint64 cursor)
+        external
+    {
         _verifyBridgeBootstrap(BootstrapInput(commitment, anchor, seed, stride, cursor));
     }
 
@@ -40,7 +42,8 @@ contract BootstrapHarness is BridgeBootstrap {
     }
 
     function _bootstrapCommand() internal view override returns (string[] memory) {
-        return BootstrapCommands.make(string.concat(vm.projectRoot(), "/script/BridgeBootstrap.sol"));
+        return
+            BootstrapCommands.make(string.concat(vm.projectRoot(), "/script/BridgeBootstrap.sol"));
     }
 
     function _bootstrapFFI(string[] memory command) internal override returns (bytes memory) {
@@ -74,7 +77,9 @@ contract BootstrapProductionHarness is DeployRealBridge {
     }
 
     function _bootstrapCommand() internal view override returns (string[] memory) {
-        return BootstrapCommands.make(string.concat(vm.projectRoot(), "/script/nonexistent-bootstrap-verifier-test"));
+        return BootstrapCommands.make(
+            string.concat(vm.projectRoot(), "/script/nonexistent-bootstrap-verifier-test")
+        );
     }
 
     function _bootstrapFFI(string[] memory) internal pure override returns (bytes memory) {
@@ -91,12 +96,16 @@ contract BridgeBootstrapTest is Test {
     }
 
     function testExactVerifiedTuplePasses() public {
-        harness.setAnswer(abi.encode(uint256(11), uint256(12), uint64(1024), uint64(1024), uint64(512)));
+        harness.setAnswer(
+            abi.encode(uint256(11), uint256(12), uint64(1024), uint64(1024), uint64(512))
+        );
         harness.check(11, 12, 1024, 1024, 512);
     }
 
     function testEveryDeploymentWordMustMatchVerifiedTuple() public {
-        harness.setAnswer(abi.encode(uint256(11), uint256(12), uint64(1024), uint64(1024), uint64(512)));
+        harness.setAnswer(
+            abi.encode(uint256(11), uint256(12), uint64(1024), uint64(1024), uint64(512))
+        );
         vm.expectRevert("Bootstrap checkpoint differs from deployment inputs");
         harness.check(10, 12, 1024, 1024, 512);
         vm.expectRevert("Bootstrap checkpoint differs from deployment inputs");
@@ -113,7 +122,11 @@ contract BridgeBootstrapTest is Test {
         harness.setAnswer("");
         vm.expectRevert("Bootstrap verifier returned an invalid tuple");
         harness.check(11, 12, 1024, 1024, 512);
-        harness.setAnswer(abi.encode(uint256(11), uint256(12), uint64(1024), uint64(1024), uint64(512), uint256(0)));
+        harness.setAnswer(
+            abi.encode(
+                uint256(11), uint256(12), uint64(1024), uint64(1024), uint64(512), uint256(0)
+            )
+        );
         vm.expectRevert("Bootstrap verifier returned an invalid tuple");
         harness.check(11, 12, 1024, 1024, 512);
     }

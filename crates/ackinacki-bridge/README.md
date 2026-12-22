@@ -250,7 +250,7 @@ command itself:
 1. `$BRIDGE_CONFIG` points at a profile file for endpoints and state dirs.
    Set `BRIDGE_ADDRESS` for the new paired deployment;
    the shipped profile leaves it unset. Deposits require `deposit(address,uint256,bytes32)`
-   on EVM and `eccBridge` 1.20.0 through 1.23.0 on AN; a new deployment uses 1.23.0, and a bridge of 1.19.0 or
+   on EVM and `eccBridge` 1.24.0 on AN; a new deployment uses 1.24.0, and a bridge of 1.23.0 or
    older is refused.
 2. The working directory is `crates/ackinacki-bridge/`, because every path
    in every shipped profile is relative to it.
@@ -1668,14 +1668,15 @@ version is the build constant `MIN_BRIDGE_VERSION`
 (`src/deposit/an_preflight.rs`). Preflight reads the bridge's `getVersion()`
 and refuses an older bridge with exit 2. `--resume` refuses it as well, with
 the exit code of the operation's stage, since the deposit may be on chain
-already. The minimum is `1.20.0`, the bridge the CLI's gas estimate for the
-receipt proof is fitted to; 1.19.0 and older check a receipt at another cost,
+already. The minimum is `1.24.0`, whose storage layout this build decodes.
+Upgrade the bridge and matching clients together before resuming deposits;
+1.20.0 through 1.23.0 use an incompatible storage layout. Historically, 1.19.0 and older check a receipt at another cost,
 1.18.0 and older also answer the limit getters this build reads
 (`getWithdrawalWindow`, six-field token configs, `getDepositLimits` as
 `(maxTvl, dailyLimit, outstanding)`) in another shape, and the oldest expect a
 Halo2 proof this CLI no longer makes. `withdraw` preflight refuses an older
 bridge as well. A bridge newer than the newest this build was checked against
-(`NEWEST_KNOWN_BRIDGE_VERSION`, `1.23.0`) is refused by a released CLI too,
+(`NEWEST_KNOWN_BRIDGE_VERSION`, `1.24.0`) is refused by a released CLI too,
 since its `finalizeDeposit` may take other arguments. A source build with `--features dev-unfixed-bridge`
 turns the refusal of a newer bridge into a warning.
 

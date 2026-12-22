@@ -63,6 +63,11 @@ pub enum RelayerError {
     #[error("acki nacki rejected finalizeDeposit: {0}")]
     AnRejected(String),
 
+    /// The bridge's storage version could not be verified. No deposit may
+    /// be submitted through the voucher pre-check fallback until it is known.
+    #[error("bridge storage version check failed: {0}")]
+    BridgeStorageVersion(String),
+
     /// Any I/O error while reading or writing `state.json`. Terminal —
     /// without persistence we can't safely resume after a crash.
     #[error("relayer state I/O error: {0}")]

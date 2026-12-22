@@ -28,8 +28,9 @@ abstract contract BridgeBootstrap is Script {
         (uint256 commitment, uint256 anchor, uint64 seed, uint64 stride, uint64 cursor) =
             abi.decode(result, (uint256, uint256, uint64, uint64, uint64));
         require(
-            commitment == expected.bkCommitment && anchor == expected.prevAnchor && seed == expected.seedSeqNo
-                && stride == expected.bundleStride && cursor == expected.lastUpdateSeqNo,
+            commitment == expected.bkCommitment && anchor == expected.prevAnchor
+                && seed == expected.seedSeqNo && stride == expected.bundleStride
+                && cursor == expected.lastUpdateSeqNo,
             "Bootstrap checkpoint differs from deployment inputs"
         );
     }

@@ -45,6 +45,8 @@ assigns it when the release is tagged.
 
 ### Fixes
 
+- Deposit relayer includes `getVersion` in its restricted client ABI so the bridge compatibility check can run before deposit finalization.
+
 - `bridge-owner` requires two beacon providers and an independently trusted anchor before signing initial committee or re-anchor writes.
 - Owner beacon checks preserve explicit relative prover paths and support HTTPS Basic authentication without exposing credentials in child arguments, request URLs or transport errors. Supply credentialed providers through `BEACON_URL` and `INDEPENDENT_BEACON_URL`.
 - The EVM verifier source check rejects incomplete verifier sets, unsupported Yul operand layouts and any coordinates that differ from the Hermez ceremony points.

@@ -757,6 +757,7 @@ impl<C: IAckiNacki> SdkWalletRead<C> {
     async fn voucher_code(&self) -> Result<String, RelayerError> {
         self.voucher_code
             .get_or_try_init(|| async {
+                voucher::check_bridge_storage_version(self.client.as_ref(), &self.bridge).await?;
                 let data = self
                     .client
                     .get_account_info_strict(&self.bridge)

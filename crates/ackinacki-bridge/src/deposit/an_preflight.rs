@@ -34,12 +34,13 @@ impl std::fmt::Display for BridgeVersion {
     }
 }
 
-/// The oldest bridge this build works with: it reads the limit getters
+/// The oldest bridge this build works with uses the 1.24.0 storage layout.
+/// It reads the limit getters
 /// `getWithdrawalWindow`, six-field token configs and `getDepositLimits` as
 /// `(maxTvl, dailyLimit, outstanding)`, and the bridge's `finalizeDeposit`
 /// checks the deposit's receipt proof, `(chainId, header, txIndex,
 /// receiptProof, logIndex)`, at the gas cost the CLI's estimate is fitted to.
-pub const MIN_BRIDGE_VERSION: Option<BridgeVersion> = Some(BridgeVersion(1, 20, 0));
+pub const MIN_BRIDGE_VERSION: Option<BridgeVersion> = Some(BridgeVersion(1, 24, 0));
 /// The newest bridge this build was checked against.
 pub const NEWEST_KNOWN_BRIDGE_VERSION: BridgeVersion = BridgeVersion(1, 24, 0);
 
@@ -745,6 +746,29 @@ mod tests {
         .await
         .unwrap();
         assert!(ui.warnings().iter().any(|w| w.contains("voucher")));
+    }
+
+    #[test]
+    fn storage_layout_requires_124_even_for_development_builds() {
+        for minor in 20..24 {
+            for development in [false, true] {
+                assert!(version_verdict(
+                    BridgeVersion(1, minor, 0),
+                    MIN_BRIDGE_VERSION,
+                    NEWEST_KNOWN_BRIDGE_VERSION,
+                    development
+                )
+                .is_err());
+            }
+        }
+        assert!(version_verdict(
+            BridgeVersion(1, 24, 0),
+            MIN_BRIDGE_VERSION,
+            NEWEST_KNOWN_BRIDGE_VERSION,
+            false
+        )
+        .unwrap()
+        .is_empty());
     }
 
     #[test]

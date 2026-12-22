@@ -111,6 +111,25 @@ pub fn voucher_account_id(
     .hash)
 }
 
+/// Refuse storage layouts this build cannot decode before reading their data.
+pub async fn check_bridge_storage_version<C: acki_nacki_interface::IAckiNacki>(
+    client: &C,
+    bridge: &acki_nacki_interface::ExtendedAddress,
+) -> Result<(), RelayerError> {
+    let answer = client
+        .run_getter(&bridge.to_string(), "getVersion", json!({}))
+        .await
+        .map_err(|e| RelayerError::BridgeStorageVersion(format!("getVersion failed: {e}")))?;
+    if answer.get("value0").and_then(|v| v.as_str()) != Some("1.24.0") {
+        return Err(RelayerError::BridgeStorageVersion(
+            "deposit relayer requires eccBridge 1.24.0 storage; upgrade the bridge and matching \
+             clients before restarting"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// `_depositVoucherCode` out of the bridge's account data (base64 BOC).
 pub fn voucher_code_from_bridge_data(
     ctx: &Arc<ClientContext>,

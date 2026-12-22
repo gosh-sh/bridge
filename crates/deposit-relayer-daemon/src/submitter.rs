@@ -315,6 +315,7 @@ impl<C: IAckiNacki> AnInterfaceSubmitter<C> {
             .get_or_try_init(|| async {
                 let bridge = ExtendedAddress::parse(&self.config.token_bridge)
                     .map_err(RelayerError::from)?;
+                voucher::check_bridge_storage_version(self.client.as_ref(), &bridge).await?;
                 let data = self
                     .client
                     .get_account_info(&bridge)
@@ -1067,6 +1068,7 @@ impl<C: IAckiNacki> AnSubmitter for AnInterfaceSubmitter<C> {
         };
         match self.voucher_active(check, event).await {
             Ok(active) => Ok(active),
+            Err(e @ RelayerError::BridgeStorageVersion(_)) => Err(e),
             Err(e) => {
                 warn!(
                     deposit_id = event.deposit_id,
@@ -1975,6 +1977,35 @@ mod tests {
         } else {
             sub.with_voucher_check(Abi::Json("{}".to_string())).unwrap()
         }
+    }
+
+    #[tokio::test]
+    async fn voucher_storage_version_refusal_is_not_a_submit_fallback() {
+        use acki_nacki_interface::MockAckiNacki;
+        for answer in [json!({"value0":"1.23.0"}), serde_json::Value::Null] {
+            let client = Arc::new(MockAckiNacki::new());
+            client.set_getter_response(answer);
+            let sub = voucher_submitter(client, false);
+            assert!(
+                sub.is_finalized(&event(1)).await.is_err(),
+                "unknown storage version must not become permission to submit"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn voucher_storage_version_refuses_old_bridge_before_decoding() {
+        use acki_nacki_interface::MockAckiNacki;
+        let client = Arc::new(MockAckiNacki::new());
+        client.set_getter_response(json!({"value0": "1.23.0"}));
+        let sub = voucher_submitter(client, false);
+        let error = sub
+            .voucher_code(sub.voucher_check.as_ref().unwrap())
+            .await
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("requires eccBridge 1.24.0 storage"));
     }
 
     #[tokio::test]

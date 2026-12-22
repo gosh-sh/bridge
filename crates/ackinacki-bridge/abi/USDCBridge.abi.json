@@ -251,7 +251,8 @@
 			"inputs": [
 				{"name":"chainId","type":"uint256"},
 				{"name":"tokenId","type":"uint32"},
-				{"name":"amount","type":"uint128"}
+				{"name":"amount","type":"uint128"},
+				{"name":"nonce","type":"uint64"}
 			],
 			"outputs": [
 			]

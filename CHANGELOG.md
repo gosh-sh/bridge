@@ -47,6 +47,8 @@ assigns it when the release is tagged.
 
 ### Fixes
 
+- `verify_bridge_bootstrap` refuses non-genesis seed history that does not match the layer-history leaf of the approved block ID before owner deployment.
+
 - The getter-only CLI retains support for `eccBridge` 1.20.0 through 1.24.0, including withdrawals and deposit resumes; the storage-decoding deposit relayer requires 1.24.0.
 
 - Deposit relayer includes `getVersion` in its restricted client ABI so the bridge compatibility check can run before deposit finalization.

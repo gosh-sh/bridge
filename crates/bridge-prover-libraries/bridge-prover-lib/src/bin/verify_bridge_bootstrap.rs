@@ -11,7 +11,7 @@ use bridge_gql_fetcher::{
 };
 use bridge_prover_lib::{
     bk_set_history::{genesis_bk_for_seed, BuildPolicy},
-    block_id_tree::BlockIdMerkleTree,
+    block_id_tree::{build_layer_hashes_preimage, BlockIdMerkleTree},
     bootstrap::expected_seed_bk_commitment,
     prover_bk_set::ProverBkSet,
     AnchorMode,
@@ -289,6 +289,17 @@ fn validate_block(
         "outgoing BK set differs from trusted checkpoint"
     );
     if checkpoint.seed_seqno != 0 {
+        let count = block.history_proofs.len();
+        ensure!(
+            (1..=10).contains(&count) && block.history_proofs.keys().copied().eq(1..=count as u8),
+            "seed history must contain consecutive layers 1 through at most 10"
+        );
+        let roots: Vec<_> = block.history_proofs.values().copied().collect();
+        let preimage = build_layer_hashes_preimage(count, &roots);
+        ensure!(
+            bridge_poseidon::poseidon_hash_bytes(&preimage) == leaves[0],
+            "seed history does not match block ID leaf"
+        );
         let anchor = block
             .history_proofs
             .get(&checkpoint.anchor_level)
@@ -415,6 +426,20 @@ mod tests {
 
     use super::*;
 
+    fn history_leaf(roots: &[[u8; 32]]) -> [u8; 32] {
+        // Independent encoding of the registered preimage for these unit fixtures.
+        let mut preimage = [0; 331];
+        preimage[0] = roots.len() as u8;
+        for level in 1..=10 {
+            let offset = 1 + (level - 1) * 33;
+            preimage[offset] = level as u8;
+            if let Some(root) = roots.get(level - 1) {
+                preimage[offset + 1..offset + 33].copy_from_slice(root);
+            }
+        }
+        bridge_poseidon::poseidon_hash_bytes(&preimage)
+    }
+
     fn fixture(
         seed: u64,
         rotation: bool,
@@ -436,11 +461,12 @@ mod tests {
         // A distinct canonical incoming-set value tests L3 selection independently
         // of the set that actually signs this rotation block.
         leaves[3][0] = 9;
-        let root = BlockIdMerkleTree::from_leaves(leaves).root;
         let mut anchor = [0; 32];
         if seed != 0 {
             anchor[0] = 4;
         }
+        leaves[0] = history_leaf(&[anchor]);
+        let root = BlockIdMerkleTree::from_leaves(leaves).root;
         let big = |mut x: [u8; 32]| {
             x.reverse();
             hex::encode(x)
@@ -556,6 +582,57 @@ mod tests {
         let mut wrong = block.clone();
         wrong.block_merkle_tree_leaves.as_mut().unwrap()[4][0] = 1;
         assert!(validate_block(&checkpoint, &wrong, &keys).is_err());
+    }
+
+    #[test]
+    fn seed_history_must_match_the_block_id_leaf() {
+        let (mut checkpoint, mut block, keys, _) = fixture(1024, false);
+        let leaves = block.block_merkle_tree_leaves.as_mut().unwrap();
+        leaves[0] = [0; 32];
+        block.block_id = BlockIdMerkleTree::from_leaves(*leaves).root;
+        block.id = hex::encode(block.block_id);
+        checkpoint.attested_block_id = block.id.clone();
+        let error = validate_block(&checkpoint, &block, &keys).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("history does not match block ID leaf"));
+    }
+
+    #[test]
+    fn consecutive_history_supports_both_anchor_levels_and_ten_layers() {
+        for (count, level) in [(1, 1), (2, 2), (10, 2)] {
+            let (mut checkpoint, mut block, keys, _) = fixture(16384, false);
+            let roots: Vec<[u8; 32]> = (1..=count)
+                .map(|index| {
+                    let mut root = [0; 32];
+                    root[0] = index;
+                    root
+                })
+                .collect();
+            block.history_proofs = (1..=count).zip(roots.iter().copied()).collect();
+            let leaves = block.block_merkle_tree_leaves.as_mut().unwrap();
+            leaves[0] = history_leaf(&roots);
+            block.block_id = BlockIdMerkleTree::from_leaves(*leaves).root;
+            block.id = hex::encode(block.block_id);
+            checkpoint.attested_block_id = block.id.clone();
+            checkpoint.anchor_level = level;
+            let mut anchor = roots[level as usize - 1];
+            anchor.reverse();
+            checkpoint.prev_max_level_layer_hash = hex::encode(anchor);
+            checkpoint.validate(421614).unwrap();
+            validate_block(&checkpoint, &block, &keys).unwrap();
+        }
+    }
+
+    #[test]
+    fn malformed_history_shape_is_refused_without_panicking() {
+        let (checkpoint, block, keys, _) = fixture(1024, false);
+        for levels in [vec![], vec![0], vec![1, 3], (1..=11).collect()] {
+            let mut invalid = block.clone();
+            invalid.history_proofs = levels.into_iter().map(|level| (level, [0; 32])).collect();
+            let error = validate_block(&checkpoint, &invalid, &keys).unwrap_err();
+            assert!(error.to_string().contains("consecutive layers"));
+        }
     }
 
     #[test]

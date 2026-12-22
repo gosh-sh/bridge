@@ -41,3 +41,18 @@ USE_AXIOM_ORACLE=false               # true for mainnet-style deploy
 # --- AN (Phase 3–4) ---
 AN_NODE_URL=http://127.0.0.1:11000
 BRIDGE_ADDRESS=0x...                 # after deploy
+
+# --- AN release gate (required before production-preflight) ---
+# Public JSON records and independently obtained pins; see production_an_evidence.md.
+# Export these variables before invoking make production-preflight.
+# AN_RELEASE_APPROVAL=/path/to/owner-approved-target.json
+# AN_RELEASE_APPROVAL_SHA256=<independently approved SHA-256>
+# AN_RELEASE_EVIDENCE=/path/to/reviewer-approved-evidence.json
+# AN_RELEASE_EVIDENCE_SHA256=<independently reviewed SHA-256>
+
+# Supplied endpoints; no automatic shellnet/mainnet mode or network fallback.
+# AN_NODE_URL above is used when an account source's node_url is null.
+# EVM_RPC_URL=https://your-evm-rpc.example
+# Expected EVM chain ID is owner-approved in network_reads.evm.chain_id.
+# Include network_reads (accounts, BK API endpoints, supply export, EVM chain).
+# TVM_CLI=/absolute/path/to/trusted/tvm-cli   # read-only local BOC/ABI decoder

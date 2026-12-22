@@ -12,9 +12,8 @@ echo "=== Shellnet E2E ==="
 echo "RPC:    ${RPC_URL:-<unset>}"
 echo "Bridge: ${BRIDGE:-<unset>}"
 
-echo "[1/3] Production preflight (Phase 0 gates)"
-chmod +x scripts/production_preflight.sh
-./scripts/production_preflight.sh
+echo "[1/3] Artifact preflight (test-network Phase 0 gates)"
+bash scripts/artifact_preflight.sh
 
 echo "[2/3] Bridge-relayer verify-fixture (SHPLONK calldata auto-detected)"
 if [[ -n "$RPC_URL" && -n "$BRIDGE" ]]; then

@@ -175,7 +175,8 @@ with open(os.environ["TEST_DOCKER_LOG"], "a") as output:
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertFalse(log.exists(), "early pin refresh must not need Docker or a build")
             (built / ".complete").touch()
-            for job in ("lc-trust-preflight", "lc-bootstrap", "lc-prove"):
+            # Legacy dev branches call bootstrap directly; newer branches preflight first.
+            for job in ("lc-bootstrap", "lc-trust-preflight", "lc-bootstrap", "lc-prove"):
                 result = subprocess.run(["bash", str(dispatcher), "job", "arbitrum-e2e-i0-20260101T000000Z",
                                          sha, job], input="{}", text=True, capture_output=True, env=env, check=False)
                 self.assertEqual(result.returncode, 0, result.stderr)

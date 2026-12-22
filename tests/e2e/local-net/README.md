@@ -275,7 +275,7 @@ establish trust.
 
 Only `lc-trust-preflight` and `lc-bootstrap` receive that snapshot, mounted read-only as
 `/run/lc-beacon-trust.json`. Its existing `anchor`/`independentBeaconUrl` format is unchanged.
-Bootstrap requires and reuses the successful pre-deposit snapshot even if the source profile
+Bootstrap reuses the successful pre-deposit snapshot even if the source profile
 changes later. It passes the anchor, both providers and the matching step prover to the
 owner's existing bundle/commitment check. No recurring manual pin refresh is needed.
 
@@ -431,3 +431,13 @@ ansible-playbook -i /path/to/infrastructure/ansible/inventory/bridge/e2e/local-n
   -e target=bridge_e2e_<network> -e acki_dir=/opt/acki-nacki-bridge -e dexdo_deploy_dir=/opt/acki-nacki-bridge/.no-dexdo -e full_cleanup=true
 ssh USER@HOST "bash -s -- release bridge-manual-0" < tests/e2e/local-net/host-lease.sh
 ```
+
+The shared dispatcher supports both current-dev branches and branches with early trust
+preflights. A legacy branch that calls `lc-bootstrap` directly gets a fresh authenticated
+snapshot from the installed helper if its run has none. Branches with preflights keep
+reusing their checked snapshot. Neither path reads candidate output on the host.
+
+For the shared-host cutover, provision the source profile and install the matching helper
+and checker first, then replace `ci-entry` before launching the new workflow. The new
+dispatcher handles old and new callers together; the old dispatcher cannot run the new
+`beacon-preflight` verb. Use the same installed source profile for both caller versions.

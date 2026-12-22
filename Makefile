@@ -256,7 +256,7 @@ aggregator-fmt: ## Check bridge-evm-aggregator formatting
 relayer-clippy: ## Run clippy on bridge-relayer-daemon (via bridge-prover-libraries workspace)
 	@cd crates/bridge-prover-libraries && cargo clippy -p bridge-relayer-daemon --all-targets --no-deps -- -D warnings
 
-production-preflight: ## Phase 0 gates before Sepolia/shellnet deploy (gates live in scripts/production_preflight.sh)
+production-preflight: ## Owner release gates using supplied AN/EVM endpoints and reviewed target records
 	@chmod +x scripts/production_preflight.sh
 	@./scripts/production_preflight.sh
 

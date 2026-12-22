@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Validate operator-reviewed AN release evidence against independent approval.
 
-This is an offline release gate, not a network collector or a finality verifier.
+Offline records can be checked separately. The owner release entry point also
+reads network accounts, BK versions and the approved full-network supply export.
+These observations do not authenticate finality or operator custody.
 The two file digests must arrive through independent owner/reviewer channels.
 """
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -162,11 +165,15 @@ def validate_state(state, forbidden):
         receipt(bk["receipt"])
 
 
-def validate(approval_path, approval_pin, evidence_path, evidence_pin):
+def validate(approval_path, approval_pin, evidence_path, evidence_pin, *, network=False, codec_name="tvm-cli"):
     approval = load_pinned(approval_path, approval_pin)
     evidence = load_pinned(evidence_path, evidence_pin)
-    object_fields(approval, ("schema_version", "approval_id", "known_public_identifiers", "state"), "approval")
-    object_fields(evidence, ("schema_version", "review_id", "state", "files"), "evidence")
+    approval_fields = {"schema_version", "approval_id", "known_public_identifiers", "state"}
+    require(isinstance(approval, dict) and set(approval) in (approval_fields, approval_fields | {"network_reads"}),
+            "approval: missing or unknown fields")
+    evidence_fields = {"schema_version", "review_id", "state", "files"}
+    require(isinstance(evidence, dict) and set(evidence) in (evidence_fields, evidence_fields | {"network_reads"}),
+            "evidence: missing or unknown fields")
     require(type(approval["schema_version"]) is int and approval["schema_version"] == 1,
             "unsupported approval schema")
     require(type(evidence["schema_version"]) is int and evidence["schema_version"] == 1,
@@ -192,6 +199,20 @@ def validate(approval_path, approval_pin, evidence_path, evidence_pin):
         path = Path(evidence_path).resolve().parent / files[name]
         require(path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == sha,
                 "source evidence file missing or changed")
+    if network or "network_reads" in approval or "network_reads" in evidence:
+        require(isinstance(approval.get("network_reads"), dict)
+                and isinstance(evidence.get("network_reads"), dict),
+                "network read plan requires independent review")
+        require(normalized(approval["network_reads"]) == normalized(evidence["network_reads"]),
+                "network read plan differs from independent review")
+        export = approval["network_reads"].get("supply_export")
+        object_fields(export, ("url", "sha256"), "supply export source")
+        require(export["sha256"] == evidence["state"]["receipts"][evidence["state"]["supply"]["receipt"]],
+                "supply export must be the independently reviewed supply receipt")
+    if network:
+        from production_an_observe import check_network
+        output = check_network(approval, approval_path, codec_name)
+        print(f"AN network observations: PASS; public receipts at {output}")
     return approval["approval_id"], evidence["review_id"]
 
 
@@ -201,14 +222,18 @@ def main():
     parser.add_argument("--approval-sha256", required=True)
     parser.add_argument("--evidence", required=True)
     parser.add_argument("--evidence-sha256", required=True)
+    parser.add_argument("--check-network", action="store_true", help="also read node accounts, BK versions and the approved supply export")
+    parser.add_argument("--tvm-cli", default=os.environ.get("TVM_CLI", "tvm-cli"))
     args = parser.parse_args()
     try:
         approval, review = validate(args.approval, args.approval_sha256,
-                                    args.evidence, args.evidence_sha256)
+                                    args.evidence, args.evidence_sha256,
+                                    network=args.check_network, codec_name=args.tvm_cli)
     except (InvalidEvidence, OSError, ValueError, TypeError, KeyError) as error:
         print(f"AN evidence: FAIL: {error}", file=sys.stderr)
         return 1
-    print(f"AN evidence: PASS (approval={approval}, review={review}); offline records only")
+    scope = "records and network observations checked" if args.check_network else "offline records only"
+    print(f"AN evidence: PASS (approval={approval}, review={review}); {scope}")
     return 0
 
 

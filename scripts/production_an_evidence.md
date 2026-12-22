@@ -1,6 +1,6 @@
 # AN release evidence gate
 
-Verified against the PR206 base `b299fc8e1074e3e627611ec8a01b1b9d1591048e` and the adjacent gate implementation. This procedure addresses the release-record requirement in [bridge-audit #211](https://github.com/gosh-sh/bridge-audit/issues/211). It does not declare any network ready and does not close that issue without real operator evidence.
+Verified against the PR206 base `b299fc8e1074e3e627611ec8a01b1b9d1591048e` and the adjacent gate implementation. This procedure addresses the release-record requirement in `gosh-sh/bridge-audit#211` (private audit tracker). It does not declare any network ready and does not close that issue without real operator evidence.
 
 ## Release procedure
 

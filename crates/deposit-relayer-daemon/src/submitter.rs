@@ -2157,6 +2157,7 @@ mod tests {
     #[tokio::test]
     async fn voucher_precheck_failure_falls_back_to_proving() {
         let client = Arc::new(acki_nacki_interface::MockAckiNacki::new());
+        client.set_getter_response(json!({"value0": "1.24.0"}));
         let sub = voucher_submitter(client, false);
         assert!(!sub.is_finalized(&shellnet_deposit()).await.unwrap());
     }

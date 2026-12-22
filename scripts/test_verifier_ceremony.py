@@ -4,6 +4,7 @@
 import os
 from pathlib import Path
 import re
+import runpy
 import subprocess
 import tempfile
 import unittest
@@ -47,6 +48,16 @@ class VerifierCeremonyTest(unittest.TestCase):
         result = self.check()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout.count("compiles to"), 4)
+
+    def test_raw_source_and_cli_accept_standard_line_endings(self):
+        check_source = runpy.run_path(str(ROOT / "scripts/check_verifier_ceremony.py"))["check_source"]
+        for ending in ("\n", "\r\n", "\r"):
+            with self.subTest(ending=repr(ending)):
+                source = self.original.replace("\n", ending)
+                check_source(source)
+                self.source.write_bytes(source.encode("utf-8"))
+                result = self.check()
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_nonstandard_source_characters_are_rejected_even_in_comments(self):
         for character in ("\x1c", "\x1d", "\x1e", "\v", "\f", "\x85", "\u2028", "\u2029", "\x00", "\x7f"):

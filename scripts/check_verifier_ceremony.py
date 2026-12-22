@@ -67,9 +67,9 @@ def check_source(source):
     if any(ord(character) >= 127 or (ord(character) < 32 and character not in "\t\r\n")
            for character in source):
         raise ValueError("unsupported verifier source character")
-    # Match the generated statements after stripping line comments and whitespace.
+    # Recognize LF, CRLF and CR before stripping line comments and whitespace.
     # Block comments and other wrappers are outside the supported format.
-    code = [token for line in source.split("\n") if (token := re.sub(r"\s+", "", line.split("//", 1)[0]))]
+    code = [token for line in source.splitlines() if (token := re.sub(r"\s+", "", line.split("//", 1)[0]))]
     if code[:4] != WRAPPER or any("/*" in line or "*/" in line for line in code):
         raise ValueError("unsupported verifier wrapper")
     calls = {}

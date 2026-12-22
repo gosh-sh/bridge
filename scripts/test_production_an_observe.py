@@ -164,6 +164,38 @@ class NetworkObservationTests(unittest.TestCase):
         with self.assertRaisesRegex(InvalidEvidence, "downgrade"):
             observe.StateRedirect().redirect_request(request, None, 302, "Found", {}, "http://other.example/version")
 
+    def test_redirect_cannot_replace_the_approved_origin(self):
+        sources = [
+            ("https://node.example/v2/version", "https://other.example/v2/version"),
+            ("https://node.example/v2/version", "https://node.example:444/v2/version"),
+            ("http://node.example:8600/v2/version", "http://other.example:8600/v2/version"),
+            ("http://node.example:8600/v2/version", "http://node.example:8601/v2/version"),
+            ("http://node.example/v2/version", "https://node.example/v2/version"),
+        ]
+        for status in (301, 302, 303, 307, 308):
+            for source, target in sources:
+                with self.subTest(status=status, source=source, target=target):
+                    request = observe.urllib.request.Request(source)
+                    with self.assertRaisesRegex(InvalidEvidence, "approved origin"):
+                        observe.StateRedirect().redirect_request(
+                            request, None, status, "Redirect", {}, target)
+
+    def test_same_origin_redirects_keep_working_with_normalized_default_ports(self):
+        sources = [
+            ("https://node.example/v2/version", "https://node.example:443/v2/version/"),
+            ("https://node.example:443/v2/version", "https://node.example/v2/version/"),
+            ("https://NODE.EXAMPLE/v2/version", "https://node.example/v2/version/"),
+            ("http://node.example/v2/version", "http://node.example:80/v2/version/"),
+            ("http://node.example:80/v2/version", "http://node.example/v2/version/"),
+            ("http://node.example:8600/v2/version", "http://node.example:8600/v2/version/"),
+        ]
+        for status in (301, 302, 303, 307, 308):
+            for source, target in sources:
+                with self.subTest(status=status, source=source, target=target):
+                    redirected = observe.StateRedirect().redirect_request(
+                        observe.urllib.request.Request(source), None, status, "Redirect", {}, target)
+                    self.assertEqual(redirected.full_url, target)
+
     def test_read_only_codec_has_no_signing_command_or_inherited_secrets(self):
         with patch.object(observe.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b'{}')) as run:
             observe.codec_json("/trusted/tvm-cli", ["account", "--boc", "/public/account.boc"], self.root)

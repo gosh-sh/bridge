@@ -43,6 +43,8 @@ assigns it when the release is tagged.
 
 ### Fixes
 
+- `production-preflight` refuses AN, BK, supply-export and EVM RPC redirects that change the configured scheme, host or port; configure the final origin explicitly.
+
 - `deposit-relayer` requires `eccBridge` 1.24.0 before reading its storage or sending deposits, including `finalize-one` and wallet sends. Upgrade the bridge and relayer together; stop already released relayers explicitly.
 
 ## [0.11.0] – 2026-12-21

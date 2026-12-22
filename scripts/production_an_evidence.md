@@ -94,8 +94,11 @@ Both independently pinned JSON records bind the same `network_reads` object with
 | `evm` | `{chain_id}` for the expected EVM network; transport URL comes from `EVM_RPC_URL` |
 
 Supply HTTP or HTTPS endpoints appropriate to the independently approved
-network. HTTPS uses normal certificate verification and redirects cannot
-downgrade it to HTTP. Use plain HTTP only over the operator-authenticated
+network. HTTPS uses normal certificate verification. Redirects must retain the
+configured origin: the same scheme, hostname and effective port (443 for HTTPS,
+80 for HTTP when omitted). Redirects to another host or port, and HTTP/HTTPS
+scheme changes, are refused. Configure the final origin explicitly when it
+changes. Use plain HTTP only over the operator-authenticated
 network/tunnel. AN source URLs in the public approval file must not contain
 credentials; supply credentialed EVM RPC paths/queries through `EVM_RPC_URL`. `node_url` is the node API base, without a query
 or fragment. Accounts are fetched with the SDK's `GET /v2/account?account_id=…&dapp_id=…`

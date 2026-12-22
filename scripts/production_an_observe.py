@@ -25,12 +25,21 @@ def source_url(url):
     return parsed
 
 
+def source_origin(parsed):
+    port = parsed.port
+    if port is None:
+        port = 443 if parsed.scheme == "https" else 80
+    return parsed.scheme, parsed.hostname, port
+
+
 class StateRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, request, fp, code, message, headers, new_url):
         previous = source_url(request.full_url)
         target = source_url(new_url)
         require(not (previous.scheme == "https" and target.scheme == "http"),
                 "state source redirect would downgrade HTTPS")
+        require(source_origin(previous) == source_origin(target),
+                "state source redirect would change the approved origin")
         return super().redirect_request(request, fp, code, message, headers, new_url)
 
 

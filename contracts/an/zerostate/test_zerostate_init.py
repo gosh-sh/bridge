@@ -199,14 +199,18 @@ class InitializeTest(unittest.TestCase):
             ctx["get_code"](ctx["artefact"](zerostate_init.VOUCHER_TVC)),
         )
 
-    def test_compiled_encoder_abi_lists_every_function_in_its_source(self):
+    def test_compiled_encoder_abi_lists_every_public_function_in_its_source(self):
         here = pathlib.Path(__file__).resolve().parent
         source = (here / "BridgeZerostateData.sol").read_text()
         abi = json.loads((here / "BridgeZerostateData.abi.json").read_text())
-        self.assertEqual(
-            sorted(re.findall(r"^\s*function (\w+)\(", source, re.M)),
-            sorted(f["name"] for f in abi["functions"]),
-        )
+        functions = re.findall(r"^\s*function (\w+)\([^;{}]*?\)\s+(public|external|private|internal)\b",
+                               source, re.M | re.S)
+        self.assertEqual(len(functions), len(re.findall(r"^\s*function \w+\(", source, re.M)))
+        exported = {name for name, visibility in functions if visibility in ("public", "external")}
+        hidden = {name for name, visibility in functions if visibility in ("private", "internal")}
+        actual = {f["name"] for f in abi["functions"]}
+        self.assertEqual(sorted(exported), sorted(actual))
+        self.assertFalse(hidden & actual)
 
     def test_update_code_carries_the_encoded_cell_and_the_bridge_code(self):
         update = self.run_initialize()[1]

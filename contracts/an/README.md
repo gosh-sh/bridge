@@ -606,17 +606,30 @@ A chain whose existing outstanding counter disagrees with custody needs
 separate reconciliation. Compare it with
 `EVM treasuryBalance - unconfirmed deposits - unpaid burns`. Using
 `fundTreasury` to repair a chain-only deficit would credit the global
-inventory again. Historical nine- or eleven-field bridge layouts require a
-reviewed migration.
+inventory again. Historical nine-field layouts require a separately reviewed migration.
+The eleven-field layouts are handled by the migration below.
 
 ### Deployment
 
 Deploy the bridge as a fresh pair with initial accounting encoded by
-`BridgeZerostateData`. Its eleven-field upgrade tuple is unchanged. Set the
-initial USDC backing during zerostate generation when the EVM treasury
-already holds it; `usdcChainId` assigns the unburned inventory to that chain.
-Historical nine-field layouts still require a separately reviewed migration.
-Upgrades within the current format retain chain balances and replay hashes.
+`BridgeZerostateData`. All per-chain token counters, including USDC, live in
+`_bridgeTokens[chainId][tokenId].outstanding`; there is no separate USDC table.
+Set the initial USDC backing when the EVM treasury already holds it;
+`usdcChainId` assigns the unburned inventory to that chain's token record.
+The zerostate registry uses format 2 and is not enabled for deposits until
+the initializer registers its paired token and limit.
+
+The eleven-field upgrade envelope remains compatible. New writes carry all
+counters in the registry and leave the old dictionary slot empty. When loading
+pre-registry or format-1 state, the old USDC dictionary is authoritative:
+its values replace the previously unused USDC registry values. A missing old
+entry means zero. Counters for lanes not yet registered are preserved in
+inactive token records; registration preserves them. Other token counters,
+nonces, locks, windows and replay hashes are retained. Historical nine-field
+layouts still require a separately reviewed migration.
+
+Do not downgrade format-2 state to older builds that only understand the old
+registry formats. Install the matching encoder and bridge artifacts together.
 
 `mintAndSendBridged(recipient, value, nonce, chainId)` is the owner's mint for
 a deposit whose confirmation aborted; *An aborted confirmation* above says when

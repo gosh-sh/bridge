@@ -11,6 +11,13 @@ abstract contract eccBridgeModifiers is eccBridgeErrors {
         bool depositsEnabled;
     }
 
+    struct WithdrawalBucket {
+        uint32 hour;
+        uint128 amount;
+    }
+
+    uint8 constant REGISTRY_FORMAT = 2;
+
     uint64 constant MIN_BALANCE = 100 vmshell;
 
     uint32 constant USDC_ECC_ID = 3;

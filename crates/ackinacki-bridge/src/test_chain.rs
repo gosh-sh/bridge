@@ -329,7 +329,8 @@ pub(crate) async fn deployed_bridge_artifact(
 /// Write `_totalMintedBridgeByToken[3]` / `_totalBurnedBridgeByToken[3]` into
 /// a deployed USDCBridge account so `getTotalBridged` answers those totals.
 /// The contract has no owner setter for them; tests decode the storage
-/// fields, replace those two maps, and pack the same layout back.
+/// fields, replace those two maps, seed the USDC registry counter, and pack
+/// the same layout back. Registration later preserves the seeded counter.
 fn with_bridged_totals(boc: &str, minted: u128, burned: u128) -> String {
     let mut account = Account::construct_from_base64(boc).expect("the executor returns an account");
     let data = account.get_data().expect("a deployed bridge has data");
@@ -346,17 +347,18 @@ fn with_bridged_totals(boc: &str, minted: u128, burned: u128) -> String {
         if token.name == "_totalBurnedBridgeByToken" {
             token.value = u32_u128_map(burned);
         }
-        if token.name == "_outstandingByChain" {
-            let mut map = std::collections::BTreeMap::new();
-            map.insert(
-                "11155111".to_string(),
-                tvm_abi::TokenValue::Uint(tvm_abi::Uint::new(minted.saturating_sub(burned), 128)),
-            );
-            token.value = tvm_abi::TokenValue::Map(
-                tvm_abi::ParamType::Uint(256),
-                tvm_abi::ParamType::Uint(128),
-                map,
-            );
+        if token.name == "_bridgeTokens" {
+            let field = contract.fields().iter().find(|field| field.name == token.name)
+                .expect("the registry field is in the shipped ABI");
+            token.value = tvm_abi::Tokenizer::tokenize_parameter(
+                &field.kind,
+                &json!({"11155111": {"3": {
+                    "evmToken": "0", "maxTvl": "0", "dailyLimit": "0",
+                    "outstanding": minted.saturating_sub(burned).to_string(),
+                    "depositsEnabled": false
+                }}}),
+                &token.name,
+            ).expect("the initial USDC registry counter matches the shipped ABI");
         }
     }
     let builder = tvm_abi::TokenValue::pack_values_into_chain(
@@ -1514,7 +1516,7 @@ mod tests {
         // sold 0.80.1 build with owner-only treasury backing credits.
         assert_eq!(
             &hash[..8],
-            "4d143ee1",
+            "b5eb21ba",
             "full code hash {hash} — put the first eight hex digits in CHANGELOG"
         );
     }

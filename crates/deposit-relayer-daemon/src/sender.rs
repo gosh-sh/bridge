@@ -34,6 +34,7 @@ pub fn deposit_client_abi() -> Abi {
         .push(config.clone());
     acki_nacki_interface::bridge::sender_abi(bridge, &[
         "getConfig",
+        "getVersion",
         "getOwnerPubkey",
         "getLightClient",
         "getL2Verifier",

@@ -755,6 +755,7 @@ impl<C: IAckiNacki> SdkWalletRead<C> {
     }
 
     async fn voucher_code(&self) -> Result<String, RelayerError> {
+        voucher::require_bridge_storage_version(self.client.as_ref(), &self.bridge).await?;
         self.voucher_code
             .get_or_try_init(|| async {
                 let data = self
@@ -1455,6 +1456,8 @@ impl<C: IAckiNacki + 'static> WalletIo for SdkWalletIo<C> {
     /// expiring [`WALLET_MESSAGE_LIFETIME_SECS`] from now. The id is the signed
     /// message's hash.
     async fn sign(&self, witness: &DepositWitness, value: u64) -> Result<SignedSend, RelayerError> {
+        voucher::require_bridge_storage_version(self.read.client.as_ref(), &self.read.bridge)
+            .await?;
         let ctx = &self.read.ctx;
         let bridge = &self.read.bridge;
         let version = self.version().ok_or_else(|| {

@@ -17,6 +17,10 @@ pub enum RelayerError {
     #[error("sender check failed for good: {0}")]
     AccountGone(String),
 
+    /// The built-in ABI cannot decode the deployed bridge's storage layout.
+    #[error("incompatible bridge storage: {0}")]
+    BridgeStorageVersion(String),
+
     /// No `Deposit` event for this `deposit_id` is visible on Ethereum yet
     /// (not emitted, or not buried under enough confirmations). Recoverable:
     /// the relayer waits and retries.
@@ -101,7 +105,10 @@ impl From<acki_nacki_interface::AckiNackiError> for RelayerError {
 impl RelayerError {
     /// The errors the daemon stops on instead of trying again.
     pub fn stops_daemon(&self) -> bool {
-        matches!(self, Self::OwnerKey { .. } | Self::AccountGone(_))
+        matches!(
+            self,
+            Self::OwnerKey { .. } | Self::AccountGone(_) | Self::BridgeStorageVersion(_)
+        )
     }
 
     pub fn other(msg: impl Into<String>) -> Self {

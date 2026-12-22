@@ -650,11 +650,17 @@ its released binary must not run against the new layout. Released CLI
    saved deposit operations. Do not mix the released 1.23.0-layout relayer
    with the new bridge, or the new-layout relayer with the old bridge.
 
-The CLI keeps support for older compatible getter interfaces; it uses its
-bundled voucher code after checking `getDepositVoucherCodeHash`, rather than
-reading the bridge storage. The relayer's storage ABI requires the coordinated
-order above. An operator must stop old relayers explicitly: those binaries
-have no bridge-version gate.
+The CLI supports the compatible getter interfaces of 1.20.0 through 1.24.0;
+it uses its bundled voucher code after checking `getDepositVoucherCodeHash`,
+rather than reading the bridge storage. This `deposit-relayer` build requires
+`eccBridge` 1.24.0: it checks `getVersion` at live daemon startup, before
+decoding bridge storage, and before sending or signing deposits. An unreadable
+version prevents the operation; a different version or contract name stops
+the daemon with `incompatible bridge storage`. This also applies to
+`finalize-one` and the wallet path, including cached voucher code.
+The relayer's storage ABI still requires the coordinated order above. Stop
+old relayers explicitly: already released binaries have no bridge-version gate
+and cannot be protected by installing a new binary elsewhere.
 
 `mintAndSendBridged(recipient, value, nonce, chainId)` is the owner's mint for
 a deposit whose confirmation aborted; *An aborted confirmation* above says when
@@ -758,12 +764,14 @@ the new EVM bridge (`setTrustedL1Bridge`), whose deposits were never finalized
 under the old code, and never trust again an EVM bridge whose deposits were.
 Finish every deposit of the old EVM bridge before the upgrade.
 
-**1.20.0 through 1.23.0 keep the 1.6.0 voucher.** From 1.19.0, `updateCode` with an
+**1.20.0 through 1.24.0 keep the 1.6.0 voucher.** From 1.19.0, `updateCode` with an
 empty `userCell` keeps the voucher code, and every past deposit keeps its
 voucher. An upgrade from 1.17.0 or 1.18.0 straight to any of these versions
 follows the 1.19.0 rule above. 1.22.0 binds each trusted address to one chain,
 and `updateCode` drops that binding together with the allowlist: trust each EVM
-bridge again under its own chain.
+bridge again under its own chain. For 1.24.0, also follow the
+[coordinated client upgrade](#coordinated-upgrade-to-1240)
+before resuming deposits.
 
 Before resuming deposits after an upgrade, reconcile `getDepositLimits(chainId)`
 and `getTotalBridged(tokenId)` against custody and transfers in flight.

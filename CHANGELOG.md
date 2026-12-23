@@ -26,6 +26,7 @@ assigns it when the release is tagged.
 - Deploy the dedicated AN EVM bridge at `0:1c…1c` with constructor `(pubkey)` and the eight-field settlement-only upgrade layout. Use zerostate context v2; update client and EVM proof bindings. Keep Exchange 1.0.4 at `0:1a…1a` and its TIP-3 wallet unchanged.
 - AN deposits pay through `DepositVoucher.pay(uint32 tokenId)` in the bridge -> voucher -> bridge -> voucher -> recipient path. `DepositFinalized` adds `address voucher`; update event consumers and the CLI together. Install the reviewed bridge (candidate code hash `9e027794…`), voucher and matching CLI as one first-mainnet-release pair, before enabling deposits.
 - The deposit CLI requires voucher code hash `feea72b3c02af3ab5c78cc924d7aca70f1349acb5c8c0cc37b625715ba37572b` and the seven-field event ABI. Version strings alone do not identify a compatible pair. Do not rotate mainnet vouchers before the first bridge release; follow the source-cutover and code/layout checks in `contracts/an/README.md` for networks with existing EVM deposits.
+- `bridge-owner set-committee`, `re-anchor-committee` and `re-anchor-checkpoint` now require two beacon URLs run by different operators and the matching `export_step_vk_blob` before reading the owner key. Install Python 3 and supply `BEACON_URL`, `INDEPENDENT_BEACON_URL` and `--step-prover-bin` on the owner machine.
 
 - Owner deployments through `DeployRealBridge` now require `--ffi`, a trusted `verify_bridge_bootstrap` executable, an independently approved AN checkpoint and two independent public GraphQL providers through `BRIDGE_BOOTSTRAP_*`. The checkpoint must match all five genesis inputs before the script reads the deployment key.
 
@@ -50,6 +51,7 @@ assigns it when the release is tagged.
 ### Fixes
 
 - `fetch_lc_fixtures.sh` captures the bootstrap for the finalized beacon header's SSZ root. Regenerate `bootstrap.json` if an earlier capture omitted it.
+- CI checks verifier ceremony constants against the established reference before accepting regenerated Ethereum verifiers.
 
 - `verify_bridge_bootstrap` refuses non-genesis seed history that does not match the layer-history leaf of the approved block ID before owner deployment.
 

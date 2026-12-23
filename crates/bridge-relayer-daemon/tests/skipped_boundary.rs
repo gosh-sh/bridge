@@ -14,8 +14,8 @@
 //! Replaced:
 //! * the contract: `MockBridgeClient` at stride 16 384, plus the binding of the
 //!   attestation proof to `storedLastSeenBlockSeqNo`;
-//! * proofs: a Circuit 2 proof is valid iff the chain folds to the block's top
-//!   root; an attestation proof carries the `last_seen` it was made for;
+//! * proofs: a chain that does not fold to the block's top root gets no Circuit
+//!   2 proof; an attestation proof carries the `last_seen` it was made for;
 //! * the live driver, which needs proving keys: `DriverSource` restates
 //!   `LiveBlockSource::fetch` and `do_ack_bundle`, and the driver's target pick
 //!   and `ack_bundle`;
@@ -47,10 +47,10 @@ use bridge_prover_lib::{
     BUNDLE_STRIDE_L2, THINNING_FACTOR_P,
 };
 use bridge_relayer_daemon::{
-    bridge::VerifierDecision, startup_decide, AnBlockData, BkSetUpdateData,
-    BkSetUpdateSubmitOutcome, BlockSource, BridgeClient, BridgeOnChainState, DecideInputs,
-    EmptyBkUpdateSource, FinalizationType, MockBridgeClient, Relayer, RelayerConfig, RelayerError,
-    StartupDecision, SubmitOutcome, TickOutcome,
+    startup_decide, AnBlockData, BkSetUpdateData, BkSetUpdateSubmitOutcome, BlockSource,
+    BridgeClient, BridgeOnChainState, DecideInputs, EmptyBkUpdateSource, FinalizationType,
+    MockBridgeClient, Relayer, RelayerConfig, RelayerError, StartupDecision, SubmitOutcome,
+    TickOutcome,
 };
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
@@ -193,9 +193,9 @@ fn u(x: [u8; 32]) -> U256 {
     U256::from_le_bytes(x)
 }
 
-/// verifyBlock arguments. `c2_ok` stands for the Circuit 2 proof,
-/// `proven_last_seen` for the `last_seen` the attestation proof was built for.
-fn block(hc: &Chain, seq: u64, prev: U256, c2_ok: bool, proven_last_seen: u64) -> AnBlockData {
+/// verifyBlock arguments. `proven_last_seen` is the `last_seen` the attestation
+/// proof was built for.
+fn block(hc: &Chain, seq: u64, prev: U256, proven_last_seen: u64) -> AnBlockData {
     let proofs = hc.history_proofs(seq);
     let mut layer_hashes = [U256::ZERO; 10];
     for (l, r) in &proofs {
@@ -210,7 +210,7 @@ fn block(hc: &Chain, seq: u64, prev: U256, c2_ok: bool, proven_last_seen: u64) -
         layer_hashes,
         prev_max_level_layer_hash: prev,
         attestation_proof: Bytes::from(proven_last_seen.to_le_bytes().to_vec()),
-        layer_hashes_proof: Bytes::from(vec![c2_ok as u8]),
+        layer_hashes_proof: Bytes::new(),
     }
 }
 
@@ -221,7 +221,7 @@ fn next_bundle(hc: &Chain, seq: u64) -> AnBlockData {
         0 => U256::from(GENESIS),
         _ => u(hc.root(2, last_seen)),
     };
-    block(hc, seq, prev, true, last_seen)
+    block(hc, seq, prev, last_seen)
 }
 
 /// Another sender's `verifyBlock(T1)`: anchored at `expectedPrevAnchor(2) =
@@ -230,7 +230,7 @@ fn next_bundle(hc: &Chain, seq: u64) -> AnBlockData {
 fn other_sender_t1(hc: &Chain) -> AnBlockData {
     let reached = fold_links(hc.root(2, T0), &[hc.step_to(T), hc.step_to(T1)]);
     assert_eq!(reached, hc.root(2, T1));
-    block(hc, T1, u(hc.root(2, T0)), true, T0)
+    block(hc, T1, u(hc.root(2, T0)), T0)
 }
 
 // ───────────────────────── contract ─────────────────────────
@@ -243,14 +243,12 @@ struct AttestingBridge {
 
 impl AttestingBridge {
     fn new() -> Self {
-        let verifier: VerifierDecision =
-            Arc::new(|b: &AnBlockData| b.layer_hashes_proof.as_ref() == [1u8]);
         AttestingBridge {
             inner: MockBridgeClient::with_genesis_stride(
                 U256::from(BK),
                 U256::from(GENESIS),
                 BUNDLE_STRIDE_L2,
-                verifier,
+                Arc::new(|_| true),
             ),
         }
     }
@@ -260,7 +258,7 @@ impl AttestingBridge {
         assert!(matches!(out, SubmitOutcome::Verified { .. }), "{out:?}");
     }
 
-    /// The contract state as `read_full_state` reads it: four scalars and the
+    /// The contract state as `read_full_state` reads it: its scalars and the
     /// windows the accepted blocks appended to (the contract stores no
     /// heights).
     fn full_state(&self) -> EthBridgeContractState {
@@ -384,9 +382,13 @@ impl DriverSource {
             .take(r.num_steps as usize)
             .map(|l| (l.siblings, l.position))
             .collect();
-        let c2_ok = fold_links(r.prev_hash, &links) == proofs[&(proofs.len() as u8)];
+        if fold_links(r.prev_hash, &links) != proofs[&(proofs.len() as u8)] {
+            return Err(RelayerError::other(format!(
+                "the chain does not lead to the top root of {n}"
+            )));
+        }
         let last_seen = state.stored_last_seen_block_seq_no;
-        Ok(block(&self.hc, n, u(r.prev_hash), c2_ok, last_seen))
+        Ok(block(&self.hc, n, u(r.prev_hash), last_seen))
     }
 }
 

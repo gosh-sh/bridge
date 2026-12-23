@@ -2,9 +2,9 @@
 # (`test.sh --rust` = `cargo test --workspace`): `crates/eth-frontend`,
 # `crates/acki-nacki-interface`, `crates/deposit-chain-ids`.
 #
-# Only the root workspace is covered here. Every other Rust crate is excluded
-# from it (see the `exclude` list in `Cargo.toml`): the relayers, the withdraw
-# CLI, the provers and the aggregator still run only through `make test-all`
+# The root workspace and the live-submit bridge-owner tests are covered here.
+# Other Rust crates are excluded from the root (see Cargo.toml): their complete
+# suites, the withdraw CLI, provers and aggregator run through `make test-all`
 # on a developer host. `crates/bridge-circuits` has its own pipeline,
 # `bridge-circuits.yaml`.
 #
@@ -30,3 +30,16 @@ steps:
       CARGO_TERM_COLOR: always
     commands:
       - make test-rust
+
+  owner-tests:
+    image: *rust_image
+    depends_on: [ ]
+    environment:
+      CARGO_HOME: .cargo_home
+      CARGO_TERM_COLOR: always
+      CARGO_BUILD_JOBS: "2"
+      RUST_TEST_THREADS: "1"
+    commands:
+      - apt-get update && apt-get install -y --no-install-recommends python3
+      - cd crates/eth-light-client-relayer
+      - cargo test --locked --features live-submit --bin bridge-owner

@@ -23,6 +23,8 @@ assigns it when the release is tagged.
 
 ### Breaking Changes
 
+- `bridge-owner set-committee`, `re-anchor-committee` and `re-anchor-checkpoint` now require two beacon URLs run by different operators and the matching `export_step_vk_blob` before reading the owner key. Install Python 3 and supply `BEACON_URL`, `INDEPENDENT_BEACON_URL` and `--step-prover-bin` on the owner machine.
+
 - Owner deployments through `DeployRealBridge` now require `--ffi`, a trusted `verify_bridge_bootstrap` executable, an independently approved AN checkpoint and two independent public GraphQL providers through `BRIDGE_BOOTSTRAP_*`. The checkpoint must match all five genesis inputs before the script reads the deployment key.
 
 - `production-preflight` also requires the owner-approved `network_reads` mapping and checks node account code/keys, BK versions and the complete ECC[3] export before artifact gates. Supply AN and EVM endpoints through `AN_NODE_URL` and `EVM_RPC_URL`; the expected EVM chain ID is checked before proceeding. `shellnet_e2e.sh` retains artifact-only test gates.
@@ -44,6 +46,8 @@ assigns it when the release is tagged.
 - Service images are also pushed from `dev`, as `sha-<12>`; `latest` still comes from `main`, which now moves only at a release or a hotfix. Pull requests go into `dev`.
 
 ### Fixes
+
+- CI checks verifier ceremony constants against the established reference before accepting regenerated Ethereum verifiers.
 
 - `verify_bridge_bootstrap` refuses non-genesis seed history that does not match the layer-history leaf of the approved block ID before owner deployment.
 

@@ -29,13 +29,19 @@ source, `<name>.sol`. The two roles are different and both matter:
 - the `.sol` is what `aggregate-proof` compares every proof's regenerated verifier against. It does
   not compile anything, so neither the withdrawal CLI nor the relayer needs `solc`.
 
-Nothing at run time checks that a `.sol` compiles to its `.bin`. `scripts/check_verifier_sources.sh`
-does, with `solc 0.8.19`, and `.woodpecker/verifier_sources.yaml` runs it on every pull request that
-touches this directory:
+`.woodpecker/verifier_sources.yaml` runs `scripts/check_verifier_sources.sh` on pull requests
+touching this directory. The script checks the Hermez ceremony coordinates at the generated
+ECMUL and pairing inputs, then compares each `.sol` compiled with `solc 0.8.19` against its `.bin`.
+The ceremony gate checks the supported ECMUL and pairing operand layout and its reference
+coordinates. It does not validate all statements in the Yul program or establish the
+verifier's complete semantics. Compilation and bytecode equality are separate checks.
 
 ```bash
 SOLC=/path/to/solc-0.8.19 scripts/check_verifier_sources.sh contracts/ethereum/verifiers
 ```
+
+The point reference is the [published Hermez PPoT file](https://github.com/iden3/snarkjs#bn128-bn254---deprecated)
+and the coordinates use the [EIP-197 encoding](https://eips.ethereum.org/EIPS/eip-197).
 
 **Regenerate the pair together.** `export-inner-aggregator` writes both files from one run; never
 replace one of them alone. A `snark-verifier` upgrade can change the generated source without
@@ -116,3 +122,6 @@ Override SHPLONK paths via env: `SHPLONK_BIN_PRIMARY`, `SHPLONK_BIN_FALLBACK`, `
 Hashes are pinned in `SHA256SUMS`. Gate: `./scripts/check_shplonk_artefacts.sh` then `forge test --match-contract ShplonkArtefactPairing` (all four pairs). CREATE `extcodehash` pins are in `ShplonkDeployLib`.
 
 M2 multiply spike fixtures live under `test/fixtures/r15_spike/` for Foundry only — **not** valid production verifiers.
+
+The source gate accepts printable ASCII with tabs, carriage returns and newlines.
+It rejects other control characters and Unicode separators before processing comments.

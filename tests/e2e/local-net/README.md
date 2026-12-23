@@ -380,3 +380,13 @@ ansible-playbook -i /path/to/infrastructure/ansible/inventory/bridge/e2e/local-n
   -e target=bridge_e2e_<network> -e acki_dir=/opt/acki-nacki-bridge -e dexdo_deploy_dir=/opt/acki-nacki-bridge/.no-dexdo -e full_cleanup=true
 ssh USER@HOST "bash -s -- release bridge-manual-0" < tests/e2e/local-net/host-lease.sh
 ```
+
+### Independent beacon checks for owner bootstrap
+
+The candidate checkout's `prover-host/jobs/lc-bootstrap.sh` passes the existing
+`BEACON_URL` (ChainSafe by default) and the PublicNode Sepolia beacon API to
+`bridge-owner set-committee`. They are different operators; keep that independence
+when configuring providers. Before reading the owner key, the CLI checks network
+genesis constants, the same finalized block and committee on both nodes, and the
+bundle's committee commitment. No server-side trust profile or dispatcher update
+is required. Two operators returning the same false data remains an accepted risk.

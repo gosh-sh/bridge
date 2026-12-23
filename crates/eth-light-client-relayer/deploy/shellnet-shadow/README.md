@@ -156,3 +156,9 @@ emitted, `getCommitteeState` shows the new period).
   instead of mixing heads.
 - `prove-one` keeps `prover-stdout.log` / `prover-stderr.log` next to the
   bundle; a failed daemon prove carries the stderr tail in its error.
+
+Manual `bridge-owner set-committee`, `re-anchor-committee` and
+`re-anchor-checkpoint` require the [two-provider beacon checks](../../README.md#owner-operations)
+on the owner's machine, including two provider URLs run by different
+operators and the matching step prover. Keep Python and these owner-side inputs off
+the relayer service host; they are not daemon configuration.

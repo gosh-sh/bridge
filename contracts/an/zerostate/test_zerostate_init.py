@@ -87,6 +87,11 @@ class InitializeTest(unittest.TestCase):
         configured = patch.object(zerostate_init, "L1_BRIDGE", "0x" + "42" * 20)
         configured.start()
         self.addCleanup(configured.stop)
+        settings = patch.dict(os.environ)
+        settings.start()
+        self.addCleanup(settings.stop)
+        for name in ("INITIAL_USDC_BACKING", "USDC_TOKEN", "USDC_DAILY_LIMIT"):
+            os.environ.pop(f"BRIDGE_ZS_{name}", None)
         fd, self.encoder_tvc = tempfile.mkstemp(suffix=".tvc")
         with os.fdopen(fd, "wb") as f:
             f.write(ENCODER_TVC_CONTENT)
@@ -183,6 +188,9 @@ class InitializeTest(unittest.TestCase):
         self.assertEqual(params["mintedValues"], [])
         self.assertEqual(params["burnedKeys"], [])
         self.assertEqual(params["burnedValues"], [])
+        abi = json.loads(pathlib.Path(__file__).with_name("BridgeZerostateData.abi.json").read_text())
+        encoder = next(func for func in abi["functions"] if func["name"] == "getBridgeData")
+        self.assertEqual(set(params), {arg["name"] for arg in encoder["inputs"]})
         # Specifically the voucher's code, not the bridge's and not the
         # light client's — a swap here silently ships a bridge that cannot
         # deploy vouchers.
@@ -191,20 +199,79 @@ class InitializeTest(unittest.TestCase):
             ctx["get_code"](ctx["artefact"](zerostate_init.VOUCHER_TVC)),
         )
 
-    def test_compiled_encoder_abi_lists_every_function_in_its_source(self):
+    def test_compiled_encoder_abi_lists_every_public_function_in_its_source(self):
         here = pathlib.Path(__file__).resolve().parent
         source = (here / "BridgeZerostateData.sol").read_text()
         abi = json.loads((here / "BridgeZerostateData.abi.json").read_text())
-        self.assertEqual(
-            sorted(re.findall(r"^\s*function (\w+)\(", source, re.M)),
-            sorted(f["name"] for f in abi["functions"]),
-        )
+        functions = re.findall(r"^\s*function (\w+)\([^;{}]*?\)\s+(public|external|private|internal)\b",
+                               source, re.M | re.S)
+        self.assertEqual(len(functions), len(re.findall(r"^\s*function \w+\(", source, re.M)))
+        exported = {name for name, visibility in functions if visibility in ("public", "external")}
+        hidden = {name for name, visibility in functions if visibility in ("private", "internal")}
+        actual = {f["name"] for f in abi["functions"]}
+        self.assertEqual(sorted(exported), sorted(actual))
+        self.assertFalse(hidden & actual)
 
     def test_update_code_carries_the_encoded_cell_and_the_bridge_code(self):
         update = self.run_initialize()[1]
         self.assertIn(CELL, update)
         self.assertIn("code-of:/placed/contracts/an/0.80.1_compiled/exchange/eccBridge.tvc", update)
         self.assertIn("--sign ./config/BlockKeeperContractRoot.keys.json", update)
+
+    def test_initial_usdc_backing_seeds_the_paired_withdrawal_lane(self):
+        os.environ.update(BRIDGE_ZS_INITIAL_USDC_BACKING="1250001",
+                          BRIDGE_ZS_USDC_TOKEN="0x" + "fd" * 20,
+                          BRIDGE_ZS_USDC_DAILY_LIMIT="2000000")
+        with patch.object(zerostate_init, "L1_CHAIN_ID", "42161"):
+            commands = self.run_initialize()
+        params = params_argument(commands[0])
+        self.assertEqual(params["mintedKeys"], ["3"])
+        self.assertEqual(params["mintedValues"], ["1250001"])
+        self.assertEqual(params["burnedKeys"], [])
+        self.assertEqual(params["burnedValues"], [])
+        self.assertEqual(params["usdcChainId"], "42161")
+        registrations = [cmd for cmd in commands if "-m setBridgeToken" in cmd]
+        self.assertEqual(len(registrations), 1)
+        self.assertEqual(params_argument(registrations[0]), {
+            "chainId": "42161", "evmToken": "0x" + "fd" * 20, "tokenId": "3",
+            "maxTvl": "0", "dailyLimit": "2000000", "depositsEnabled": False,
+        })
+        self.assertIn("--sign ./config/USDCBridge.keys.json", registrations[0])
+        self.assertIn("add contract", commands[-1])
+
+    def test_invalid_funded_zerostate_parameters_fail_before_mutation(self):
+        valid = {"BRIDGE_ZS_INITIAL_USDC_BACKING": str(2**127 - 1),
+                 "BRIDGE_ZS_USDC_TOKEN": "0x" + "fd" * 20,
+                 "BRIDGE_ZS_USDC_DAILY_LIMIT": str(2**128 - 1)}
+        with patch.dict(os.environ, valid):
+            params = params_argument(self.run_initialize()[0])
+            self.assertEqual(params["mintedValues"], [str(2**127 - 1)])
+            for name, value in (
+                ("BRIDGE_ZS_INITIAL_USDC_BACKING", "-1"),
+                ("BRIDGE_ZS_INITIAL_USDC_BACKING", str(2**127)),
+                ("BRIDGE_ZS_USDC_TOKEN", ""),
+                ("BRIDGE_ZS_USDC_TOKEN", "0x" + "00" * 20),
+                ("BRIDGE_ZS_USDC_DAILY_LIMIT", "0"),
+                ("BRIDGE_ZS_USDC_DAILY_LIMIT", str(2**128)),
+            ):
+                with self.subTest(name=name, value=value), patch.dict(os.environ, {name: value}):
+                    run = FakeRun()
+                    with self.assertRaisesRegex(SystemExit, name):
+                        zerostate_init.initialize(self.context(run))
+                    self.assertEqual(run.commands, [])
+            run = FakeRun()
+            with patch.object(zerostate_init, "L1_CHAIN_ID", "0"):
+                with self.assertRaisesRegex(SystemExit, "BRIDGE_ZS_L1_CHAIN_ID"):
+                    zerostate_init.initialize(self.context(run))
+            self.assertEqual(run.commands, [])
+
+    def test_empty_zerostate_keeps_the_node_placeholder_context(self):
+        with patch.object(zerostate_init, "L1_CHAIN_ID", "0"):
+            commands = self.run_initialize()
+        self.assertEqual(len(commands), 7)
+        params = params_argument(commands[0])
+        self.assertEqual(params["usdcChainId"], "0")
+        self.assertEqual(params["mintedValues"], [])
 
     def test_owner_calls_are_signed_with_the_bridge_key(self):
         commands = self.run_initialize()

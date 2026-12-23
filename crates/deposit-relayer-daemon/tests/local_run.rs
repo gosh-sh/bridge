@@ -450,13 +450,17 @@ async fn wallet(keys: &KeyPair, grams: u64, shell: u128, min_balance: u64, targe
 async fn signed_send(wallet_boc: &str, keys: &KeyPair, w: &DepositWitness) -> SignedSend {
     let account = tvm_block::Account::construct_from_base64(wallet_boc).unwrap();
     let id = account.get_addr().unwrap().address().as_hex_string();
-    let read = SdkWalletRead::new(
-        Arc::new(MockAckiNacki::new()),
-        ctx(),
-        address(BRIDGE_ACCOUNT),
-        bridge_abi(),
-    )
-    .unwrap();
+    let client = Arc::new(MockAckiNacki::new());
+    client.set_getter(
+        &address(BRIDGE_ACCOUNT).to_string(),
+        "getVersion",
+        json!({}),
+        json!({
+            "value0": deposit_relayer_daemon::voucher::BRIDGE_STORAGE_VERSION,
+            "value1": "eccBridge"
+        }),
+    );
+    let read = SdkWalletRead::new(client, ctx(), address(BRIDGE_ACCOUNT), bridge_abi()).unwrap();
     SdkWalletIo::new(read, address(&id), keys.clone())
         .unwrap()
         .with_version(WalletVersion::V2)

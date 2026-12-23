@@ -15,6 +15,7 @@
 				{"name":"mintedValues","type":"uint128[]"},
 				{"name":"burnedKeys","type":"uint32[]"},
 				{"name":"burnedValues","type":"uint128[]"},
+				{"name":"usdcChainId","type":"uint256"},
 				{"name":"depositVoucherCode","type":"cell"}
 			],
 			"outputs": [

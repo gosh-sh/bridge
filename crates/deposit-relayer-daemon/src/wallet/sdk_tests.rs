@@ -48,6 +48,9 @@ struct Script {
     /// By account id; an account missing here does not exist.
     accounts: HashMap<String, Answer<AccountInfo>>,
     getter: Option<Value>,
+    /// When absent, the deployed bridge matches this build. `Null` models
+    /// a getter whose output cannot establish a compatible layout.
+    bridge_version: Option<Value>,
     /// Accounts whose answer has a state that cannot be read: the lenient
     /// reading takes it for "not active", the strict one refuses it.
     unreadable_accounts: HashSet<String>,
@@ -128,6 +131,11 @@ impl IAckiNacki for FakeClient {
         params: Value,
     ) -> acki_nacki_interface::Result<Value> {
         self.record(format!("run_getter {to} {function} {params}"));
+        if function == "getVersion" {
+            return Ok(self.script().bridge_version.clone().unwrap_or_else(
+                || json!({"value0": voucher::BRIDGE_STORAGE_VERSION, "value1": "eccBridge"}),
+            ));
+        }
         self.script().getter.clone().ok_or_else(|| net("no getter"))
     }
 
@@ -899,10 +907,36 @@ async fn a_reader_is_built_without_a_wallet_or_keys() {
     );
     let read = with_voucher_code(reader(&client));
     assert!(read.voucher_active(&shellnet_identity()).await.unwrap());
-    assert_eq!(client.calls(), [format!("get_account_info {VOUCHER}")]);
+    assert_eq!(client.calls(), [
+        format!("run_getter {} getVersion {{}}", bridge()),
+        format!("get_account_info {VOUCHER}"),
+    ]);
     // A bridge ABI the paid path cannot work with is refused at once.
     let abi = Abi::Json(r#"{"ABI version": 2, "functions": [], "fields": []}"#.to_owned());
     assert!(SdkWalletRead::new(client, ctx(), bridge(), abi).is_err());
+}
+
+#[tokio::test]
+async fn incompatible_storage_is_refused_before_reading_or_signing_from_a_wallet() {
+    for version in ["1.23.0", "1.25.0"] {
+        let client = Arc::new(FakeClient::default());
+        client.script().bridge_version = Some(json!({"value0": version, "value1": "eccBridge"}));
+        let read = with_voucher_code(reader(&client));
+        assert!(matches!(
+            read.voucher_active(&shellnet_identity()).await,
+            Err(RelayerError::BridgeStorageVersion(_))
+        ));
+        let io = io(&client, &Arc::new(FakeNode::default()));
+        let (_, witness) = event(2, 600);
+        assert!(matches!(
+            io.sign(&witness, 1_000_000_000).await,
+            Err(RelayerError::BridgeStorageVersion(_))
+        ));
+        assert!(client
+            .calls()
+            .iter()
+            .all(|call| call.contains("getVersion")));
+    }
 }
 
 #[tokio::test]
@@ -1042,6 +1076,7 @@ async fn the_callback_details_come_from_the_callback_message() {
     // Followed from the voucher's own account, from its deploy; the token is
     // the one the bridge registers for the callback's EVM token.
     assert_eq!(client.calls(), [
+        format!("run_getter {} getVersion {{}}", bridge()),
         format!("get_last_deploy_strict {VOUCHER}"),
         format!("get_internal_children {}", hex::encode(tx(2))),
         format!("get_message {}", "ca".repeat(32)),

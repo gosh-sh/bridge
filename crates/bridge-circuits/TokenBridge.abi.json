@@ -247,10 +247,12 @@
 			]
 		},
 		{
-			"name": "setOutstandingByChain",
+			"name": "fundTreasury",
 			"inputs": [
 				{"name":"chainId","type":"uint256"},
-				{"name":"amount","type":"uint128"}
+				{"name":"tokenId","type":"uint32"},
+				{"name":"amount","type":"uint128"},
+				{"name":"nonce","type":"uint64"}
 			],
 			"outputs": [
 			]
@@ -587,7 +589,6 @@
 		{"init":false,"name":"_mintAccumulatorNonce","type":"uint64"},
 		{"init":false,"name":"_totalMintedBridgeByToken","type":"map(uint32,uint128)"},
 		{"init":false,"name":"_totalBurnedBridgeByToken","type":"map(uint32,uint128)"},
-		{"init":false,"name":"_outstandingByChain","type":"map(uint256,uint128)"},
 		{"components":[{"name":"evmToken","type":"uint256"},{"name":"maxTvl","type":"uint128"},{"name":"dailyLimit","type":"uint128"},{"name":"outstanding","type":"uint128"},{"name":"depositsEnabled","type":"bool"}],"init":false,"name":"_bridgeTokens","type":"map(uint256,map(uint32,tuple))"},
 		{"init":false,"name":"_bridgeTokenIds","type":"map(uint256,map(uint256,uint32))"},
 		{"init":false,"name":"_depositVoucherCode","type":"cell"},

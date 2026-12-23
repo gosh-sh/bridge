@@ -37,10 +37,12 @@ class ShellnetOwnerKey(unittest.TestCase):
                         BRIDGE_AGGREGATOR_DIR=".", BRIDGE_VERIFIERS_DIR=".", BRIDGE_PARAMS_DIR=".")
         self.executable("target/release/relayer", """
             test -z "${USDC_BRIDGE_KEY_PATH+x}" || exit 1
-            echo $$ > running
             echo 'waiting for WithdrawalInitiated'
+            echo $$ > running
             exec /bin/sleep 10
         """)
+        # The launcher reads the log as soon as `running` has a PID, so a fake
+        # relayer logs before it writes `running`.
         self.executable("sleep", """
             for _ in {1..100}; do
                 if test -s running; then exit 0; fi
@@ -118,8 +120,8 @@ class ShellnetOwnerKey(unittest.TestCase):
         key.write_text(json.dumps({"public": "ab" * 32, "secret": "cd" * 32}))
         self.env["USDC_BRIDGE_KEY_PATH"] = str(key)
         self.executable("target/release/relayer", """
-            echo $$ > running
             echo 'signer is the bridge owner' >&2
+            echo $$ > running
             exit 1
         """)
         self.driver.write_text("from pathlib import Path\nPath('burn-started').touch()\n")

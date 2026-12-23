@@ -24,8 +24,18 @@ assigns it when the release is tagged.
 ### Breaking Changes
 
 - Deploy the dedicated AN EVM bridge at `0:1c…1c` with constructor `(pubkey)` and the eight-field settlement-only upgrade layout. Use zerostate context v2; update client and EVM proof bindings. Keep Exchange 1.0.4 at `0:1a…1a` and its TIP-3 wallet unchanged.
-- AN deposits pay through `DepositVoucher.pay(uint32 tokenId)` in the bridge -> voucher -> bridge -> voucher -> recipient path. `DepositFinalized` adds `address voucher`; update event consumers and the CLI together. Install the reviewed bridge (candidate code hash `e1579fd5…`), voucher and matching CLI as one first-mainnet-release pair, before enabling deposits.
+- AN deposits pay through `DepositVoucher.pay(uint32 tokenId)` in the bridge -> voucher -> bridge -> voucher -> recipient path. `DepositFinalized` adds `address voucher`; update event consumers and the CLI together. Install the reviewed bridge (candidate code hash `9e027794…`), voucher and matching CLI as one first-mainnet-release pair, before enabling deposits.
 - The deposit CLI requires voucher code hash `feea72b3c02af3ab5c78cc924d7aca70f1349acb5c8c0cc37b625715ba37572b` and the seven-field event ABI. Version strings alone do not identify a compatible pair. Do not rotate mainnet vouchers before the first bridge release; follow the source-cutover and code/layout checks in `contracts/an/README.md` for networks with existing EVM deposits.
+
+- Owner deployments through `DeployRealBridge` now require `--ffi`, a trusted `verify_bridge_bootstrap` executable, an independently approved AN checkpoint and two independent public GraphQL providers through `BRIDGE_BOOTSTRAP_*`. The checkpoint must match all five genesis inputs before the script reads the deployment key.
+
+- `production-preflight` also requires the owner-approved `network_reads` mapping and checks node account code/keys, BK versions and the complete ECC[3] export before artifact gates. Supply AN and EVM endpoints through `AN_NODE_URL` and `EVM_RPC_URL`; the expected EVM chain ID is checked before proceeding. `shellnet_e2e.sh` retains artifact-only test gates.
+
+- `make production-preflight` now requires independently pinned AN release approval and reviewed evidence through `AN_RELEASE_APPROVAL`, `AN_RELEASE_APPROVAL_SHA256`, `AN_RELEASE_EVIDENCE` and `AN_RELEASE_EVIDENCE_SHA256`. Run `scripts/production_preflight.sh --an-evidence-only` to check the records offline before deployment and the first deposit.
+
+- AN `eccBridge` 1.24.0 changes its persistent storage layout. Stop deposit relayers and CLI deposit jobs, upgrade the bridge with its matching encoder, then install matching `deposit-relayer` and `ackinacki-bridge` binaries before resuming. The former USDC counters migrate into the token registry; do not downgrade format-2 state.
+
+- AN `eccBridge` (code hash `9e027794…`) replaces `setOutstandingByChain` with owner-only `fundTreasury(chainId, tokenId, amount, nonce)`. Use the updated ABI and the next mint nonce (`getNonces().mintNonce + 1`) to credit new, confirmed EVM treasury backing; retain the same nonce when retrying an uncertain submission.
 - Deploy a new `AckiNackiBridge` and move `relayer` to this release with it. `daemon`, `daemon-bridge`, `daemon-live`, `smoke-fixture`, `submit-verify-block` (without `--dry-run`), `verify-fixture` and `verify-prover-proof` refuse a bridge without `expectedBkSetCommitment(uint64)`. Withdrawals from an older bridge keep working.
 - `verifyBlock` reverts `NotBundleBoundary(numLayers)` (`0x400c4a58`) for a block with fewer layers than a bundle boundary at the bridge's `bundleStride`: at 16384 a block needs at least two, the first block included. Deploy mainnet bridges with a non-zero genesis seed.
 - `applyBkSetUpdate` no longer reverts `PrevSlotStillOwedForBundle` (`0x4613e279`); remove handling of that error. `storedPrevBkSetCommitment()` keeps its selector, but storage slot 16 now holds every replaced BK set: regenerate slot-based readers.
@@ -33,12 +43,19 @@ assigns it when the release is tagged.
 
 ### New / Improvements
 
+- AN zerostate supports immediate USDC withdrawals against initial backing. Set `BRIDGE_ZS_INITIAL_USDC_BACKING`, `BRIDGE_ZS_USDC_TOKEN`, and `BRIDGE_ZS_USDC_DAILY_LIMIT` when generating a funded [zerostate](contracts/an/README.md#the-zerostate-module).
 - `AckiNackiBridge.expectedBkSetCommitment(uint64 blockSeqNo)` returns the BK-set commitment `verifyBlock` requires for a block. The bridge keeps every replaced set, so rotations can be applied any number of bundles ahead, and `daemon-live` keeps running and starts when another sender has applied several.
 - Service images are also pushed from `dev`, as `sha-<12>`; `latest` still comes from `main`, which now moves only at a release or a hotfix. Pull requests go into `dev`.
 
 ### Fixes
 
 - `fetch_lc_fixtures.sh` captures the bootstrap for the finalized beacon header's SSZ root. Regenerate `bootstrap.json` if an earlier capture omitted it.
+
+- `verify_bridge_bootstrap` refuses non-genesis seed history that does not match the layer-history leaf of the approved block ID before owner deployment.
+
+- `production-preflight` refuses AN, BK, supply-export and EVM RPC redirects that change the configured scheme, host or port; configure the final origin explicitly.
+
+- `deposit-relayer` requires `eccBridge` 1.24.0 before reading its storage or sending deposits, including `finalize-one` and wallet sends. Upgrade the bridge and relayer together; stop already released relayers explicitly.
 
 ## [0.11.0] – 2026-12-21
 
@@ -111,6 +128,10 @@ assigns it when the release is tagged.
   `wallet_send_times_unix` and, in each entry of `outstanding_deposits`, `wallet_sends` and
   `wallet_last_refusal`: do not downgrade the relayer while a wallet attempt is open or a deposit waits
   for a wallet.
+
+- `scripts/deposit_anchor_params.py` accepts a block only if it is not above the node's `finalized` block, on every chain; 64 confirmations are no longer enough, so expect to wait 13 to 25 minutes. Drop `--min-confirmations`, and use a node that serves `finalized`.
+- `scripts/deposit_anchor_params.py` checks the block without `--verify` too; the flag is still accepted. Only `--no-verify` prints the arguments of an unchecked block, marked `UNCHECKED`.
+- `scripts/deposit_anchor_params.py` no longer reads `RPC_URL`. Pass `--rpc` for World Chain, Mantle and Blast, with a node the relayer does not control.
 
 ### New / Improvements
 

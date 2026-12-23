@@ -19,6 +19,8 @@
 #   TVM_CLI_SHA256 / TVM_DEBUGGER_SHA256  sha256 of the two x86_64 tarballs of that release
 #   SOLD_VERSION / SOLD_SHA256  gosh-sh/TVM-Solidity-Compiler release + sha256 of its tarball
 #   BRIDGE_ZS_L1_CHAIN_ID  default 11155111 (zerostate_init.py default)
+#   BRIDGE_ZS_INITIAL_USDC_BACKING  initial backing in micro-USDC, default zero
+#   BRIDGE_ZS_USDC_TOKEN and BRIDGE_ZS_USDC_DAILY_LIMIT  required with positive backing
 #   DISABLE_BLACKLIST     presence skips the blacklist indexer (acki-nacki ci_test does the same)
 set -Eeuo pipefail
 ACKI=${ACKI_DIR:?ACKI_DIR}; BRIDGE=${BRIDGE_REPO:?BRIDGE_REPO}; BSHA=${BRIDGE_SHA:?BRIDGE_SHA}

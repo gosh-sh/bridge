@@ -6,8 +6,8 @@ The short path for both directions:
   to an address on an EVM chain. About 50 minutes, most of it waiting for
   the bundle that covers your burn.
 - **[Depositing](#depositing-usdc)** moves USDC from an EVM wallet to an Acki
-  Nacki account. About 17 minutes by estimate, plus however long the bridge
-  owner takes to anchor your block.
+  Nacki account. About 17 to 23 minutes by estimate, plus however long the
+  bridge owner takes to anchor your block.
 
 Both start with the same install, section 1. [README.md](README.md) is the
 full reference, and
@@ -193,7 +193,7 @@ the four — a different recipient, or an amount one micro-USDC apart.
 
 Moves USDC from an EVM wallet to an Acki Nacki account, where it arrives as
 eccUSDC. Your wallet signs; the CLI never sees its key. One deposit should
-take **about 17 minutes** — an estimate from its parts, not a timed run —
+take **about 17 to 23 minutes** — an estimate from its parts, not a timed run —
 plus however long the bridge owner takes to anchor your block by hand; the
 receipt proof itself takes seconds.
 
@@ -238,11 +238,15 @@ approval, deposit or burn is requested.
 `--network` takes Sepolia and Arbitrum Sepolia in this version; Ethereum
 mainnet is not a deposit network at all. An Arbitrum Sepolia deposit waits
 35–75 minutes for its block to be anchored. The new EVM deployment must expose `deposit(address,uint256,bytes32)`
-and be paired with an AN bridge at version 1.20.0 through 1.23.0, which finalizes a
+and be paired with an AN bridge at version 1.20.0 through 1.24.0, which finalizes a
 deposit from its receipt proof and whose limit getters this CLI reads; a new
-deployment uses 1.23.0. Older deployment addresses are incompatible. The RPC,
+deployment uses 1.24.0. Older deployment addresses are incompatible. The RPC,
 Acki Nacki endpoint and state directory come from the profile. When reusing a
 profile, replace its old deployment values before running this build.
+
+The standalone `deposit-relayer` requires exactly `eccBridge` 1.24.0 for its
+storage ABI. Before upgrading an existing deployment, stop old relayers and
+follow the [coordinated upgrade](../../contracts/an/README.md#coordinated-upgrade-to-1240).
 
 ## 10. Dry run
 
@@ -303,7 +307,7 @@ echo "exit=$?"
 | 3 approve | the spending limit | a block after you confirm |
 | 4 deposit request | **the USDC goes into the bridge** | a block after you confirm |
 | 5 EVM confirmation | 12 confirmations | ~2.5 min |
-| 6 block anchor | **the bridge owner anchors your block by hand** | **from ~13 min** |
+| 6 block anchor | **the bridge owner anchors your block by hand** | **from 13–19 min**, once the block is finalized |
 | 7 proof | the receipt proof, from the block's receipts on the RPC | seconds |
 | 8 finalizeDeposit | a message to the Acki Nacki bridge; it pays the gas | seconds |
 | 9 credit | the eccUSDC reach the recipient, checked by the deposit's identity | seconds |

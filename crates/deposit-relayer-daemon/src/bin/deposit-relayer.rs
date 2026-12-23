@@ -593,7 +593,8 @@ async fn finalize_one(bundle_dir: PathBuf, an_cfg: AnConfig) -> anyhow::Result<(
         .await?
     } else {
         let (tvm, sender) = live_client(&an_cfg)?;
-        let submitter = AnInterfaceSubmitter::new(tvm.clone(), an_cfg.to_submit_config());
+        let submitter = AnInterfaceSubmitter::new(tvm.clone(), an_cfg.to_submit_config())
+            .with_voucher_check(bridge_abi())?;
         send_one(
             &witness,
             tvm,
@@ -1082,6 +1083,11 @@ async fn run_daemon(
             );
         }
         let (tvm, sender) = live_client(&an_cfg)?;
+        deposit_relayer_daemon::voucher::require_bridge_storage_version(
+            tvm.as_ref(),
+            &an_cfg.token_bridge_address()?,
+        )
+        .await?;
         let paid = live_paid_path(
             tvm.clone(),
             &an_cfg,

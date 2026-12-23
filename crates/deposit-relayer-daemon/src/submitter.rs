@@ -309,12 +309,21 @@ impl<C: IAckiNacki> AnInterfaceSubmitter<C> {
         self
     }
 
+    async fn require_bridge_storage_version(&self) -> Result<(), RelayerError> {
+        if self.voucher_check.is_some() {
+            let bridge = ExtendedAddress::parse(&self.config.token_bridge)?;
+            voucher::require_bridge_storage_version(self.client.as_ref(), &bridge).await?;
+        }
+        Ok(())
+    }
+
     async fn voucher_code(&self, check: &VoucherCheck) -> Result<String, RelayerError> {
         check
             .code
             .get_or_try_init(|| async {
                 let bridge = ExtendedAddress::parse(&self.config.token_bridge)
                     .map_err(RelayerError::from)?;
+                voucher::require_bridge_storage_version(self.client.as_ref(), &bridge).await?;
                 let data = self
                     .client
                     .get_account_info(&bridge)
@@ -380,6 +389,7 @@ impl<C: IAckiNacki> AnInterfaceSubmitter<C> {
         witness: &DepositWitness,
     ) -> Result<SubmitOutcome, RelayerError> {
         check_gas_credit(witness)?;
+        self.require_bridge_storage_version().await?;
         let call = self.finalize_call(witness)?;
 
         let sent = match self.client.call_contract(call).await {
@@ -1065,8 +1075,12 @@ impl<C: IAckiNacki> AnSubmitter for AnInterfaceSubmitter<C> {
         let Some(check) = &self.voucher_check else {
             return Ok(false);
         };
+        // A failed compatibility read must not become permission to send.
+        // Keep it outside the optional voucher lookup's retry fallback.
+        self.require_bridge_storage_version().await?;
         match self.voucher_active(check, event).await {
             Ok(active) => Ok(active),
+            Err(e) if e.stops_daemon() => Err(e),
             Err(e) => {
                 warn!(
                     deposit_id = event.deposit_id,
@@ -1965,6 +1979,12 @@ mod tests {
         with_code: bool,
     ) -> AnInterfaceSubmitter<acki_nacki_interface::MockAckiNacki> {
         let dapp = "1c".repeat(32);
+        client.set_getter(
+            &format!("{dapp}::{dapp}"),
+            "getVersion",
+            json!({}),
+            json!({"value0": voucher::BRIDGE_STORAGE_VERSION, "value1": "eccBridge"}),
+        );
         let sub = AnInterfaceSubmitter::new(client, AnSubmitConfig {
             from: format!("{dapp}::{}", "ff".repeat(32)),
             token_bridge: format!("{dapp}::{dapp}"),
@@ -1977,6 +1997,63 @@ mod tests {
         } else {
             sub.with_voucher_check(Abi::Json("{}".to_string())).unwrap()
         }
+    }
+
+    #[tokio::test]
+    async fn voucher_storage_version_refusal_is_not_a_submit_fallback() {
+        use acki_nacki_interface::MockAckiNacki;
+        for answer in [json!({"value0":"1.23.0"}), serde_json::Value::Null] {
+            let client = Arc::new(MockAckiNacki::new());
+            let sub = voucher_submitter(client.clone(), false);
+            client.set_getter(&sub.config.token_bridge, "getVersion", json!({}), answer);
+            assert!(
+                sub.is_finalized(&event(1)).await.is_err(),
+                "unknown storage version must not become permission to submit"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn voucher_storage_version_refuses_old_bridge_before_decoding() {
+        use acki_nacki_interface::MockAckiNacki;
+        let client = Arc::new(MockAckiNacki::new());
+        let sub = voucher_submitter(client.clone(), false);
+        client.set_getter(
+            &sub.config.token_bridge,
+            "getVersion",
+            json!({}),
+            json!({"value0": "1.23.0"}),
+        );
+        let error = sub
+            .voucher_code(sub.voucher_check.as_ref().unwrap())
+            .await
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("requires eccBridge 1.24.0 storage"));
+    }
+
+    #[tokio::test]
+    async fn incompatible_storage_never_falls_back_to_an_external_send() {
+        let client = Arc::new(acki_nacki_interface::MockAckiNacki::new());
+        // The cached code must not bypass a later layout check.
+        let sub = voucher_submitter(client.clone(), true);
+        client.set_getter(
+            &sub.config.token_bridge,
+            "getVersion",
+            json!({}),
+            json!({"value0": "1.23.0", "value1": "eccBridge"}),
+        );
+        let ev = shellnet_deposit();
+        assert!(matches!(
+            sub.is_finalized(&ev).await,
+            Err(RelayerError::BridgeStorageVersion(_))
+        ));
+        assert!(matches!(
+            sub.submit_witness(&witness(&ev)).await,
+            Err(RelayerError::BridgeStorageVersion(_))
+        ));
+        assert_eq!(client.transaction_count(), 0);
     }
 
     #[tokio::test]

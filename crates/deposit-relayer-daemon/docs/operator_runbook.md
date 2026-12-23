@@ -13,7 +13,11 @@ Sections 10 and 11 (the wallet path and the recovery mint) are checked against b
 `crates/deposit-relayer-daemon/src/`, `crates/deposit-receipt/src/lib.rs` and
 `contracts/an/exchange/eccBridge.sol`.
 
-covers: `crates/deposit-relayer-daemon/src/`, `scripts/ursus/deposit-relayer.{service,env.example}`, `crates/deposit-receipt/src/lib.rs`, `contracts/an/exchange/eccBridge.sol`, `docker/compose.wallet.yaml`
+"Anchoring a block by hand" in section 4 is checked against base commit
+`7e5a4d39b9a3b227e660d16e57639101a80860d8` plus this change, pending a merge-commit stamp after merge:
+`scripts/deposit_anchor_params.py` and `setAcceptedBlockHash` in `contracts/an/exchange/eccBridge.sol`.
+
+covers: `crates/deposit-relayer-daemon/src/`, `scripts/deposit_anchor_params.py`, `scripts/ursus/deposit-relayer.{service,env.example}`, `crates/deposit-receipt/src/lib.rs`, `contracts/an/exchange/eccBridge.sol`, `docker/compose.wallet.yaml`
 
 How to run the EVM → Acki Nacki deposit relayer so that it does not get stuck, does not
 skip anyone, and gets back on its feet after a crash, a redeploy or a lost host. It
@@ -254,12 +258,12 @@ Inspect the light-client relayer and block coverage: some blocks can remain
 uncovered rather than merely delayed (`docs/eth-light-client.md`, §3.4).
 For an anchor wait nothing has been built yet: compare the logged `block_number`
 and `block_hash` using `eth_getBlockByNumber` (hex block number, `false`) on
-an independent RPC for the logged `chain_id`. Check the returned hash matches
-and the block has the required finality. Confirm that manual admission is
+an independent RPC for the logged `chain_id`, and check the returned hash
+matches. Confirm that manual admission is
 needed, rather than normal delivery still being in progress, before the
-anchor writer admits a missing hash with
-`setAcceptedBlockHash(chainId, blockHash, true)` while owner anchors are
-enabled, otherwise through the light client. The deposit daemon never
+anchor writer admits a missing hash: the owner by hand
+([Anchoring a block by hand](#anchoring-a-block-by-hand)) while owner anchors are
+enabled, otherwise the light client. The deposit daemon never
 admits hashes itself.
 
 For pending submissions, if the submit did land, the next tick sees the
@@ -268,6 +272,40 @@ builds the proof and submits again once the anchor is present, and a duplicate
 cannot mint. Pending submissions need no manual action unless the pending status
 persists (alert in §7). If it does, check the AN endpoint and `isPaused()`
 on the bridge.
+
+### Anchoring a block by hand
+
+While owner anchors are on for a chain, the bridge owner can admit a block with
+`setAcceptedBlockHash(chainId, blockHash, true)`. The bridge does not check the block, and taking
+the hash back does not undo a deposit already finalized against it. Admit a hash only when a node
+the relayer does not control says the block is final:
+
+- the block's number is not above the number of the node's `finalized` block, and
+- the node has the same hash at that height.
+
+| Source chain | What `finalized` means there | `--rpc` |
+|---|---|---|
+| Sepolia (11155111); Ethereum (1), for a parent block of Arbitrum One | the beacon chain finalized the block | optional |
+| OP Mainnet (10), Base (8453), Arbitrum One (42161) | the batch that carries the block is published on Ethereum and final there | optional |
+| World Chain (480), Mantle (5000), Blast (81457) | the same | required |
+| Arbitrum Sepolia (421614) | the batch that carries the block is published on Sepolia and final there | optional |
+
+No number of blocks behind the head replaces the rule: 64 blocks are 16 seconds on Arbitrum One
+and two minutes on Base. Expect to wait 13 to 25 minutes after the deposit: in a few readings on
+2026-12-21 `finalized` was 13 to 23 minutes behind the head, depending on the chain and the moment.
+Blast was not measured: its public nodes gave no answer.
+
+`scripts/deposit_anchor_params.py` checks the rule and prints the arguments of the call:
+
+```bash
+scripts/deposit_anchor_params.py --chain-id <chainId> --block-hash 0x<blockHash> [--rpc <url>]
+```
+
+It also takes `witness.json` files. For a block that does not pass it prints `REJECT` with the
+reason instead of the arguments, and exits 1; for a block that is not final yet, run it again
+later. Without `--rpc` it asks a public node, where it has one for the chain; `RPC_URL` is not
+read. A node that does not serve `finalized` is refused: use another. `--no-verify` prints the
+arguments of a block nobody checked, marked `UNCHECKED`: do not send them.
 
 ## 5. Rejections: what the exit code tells you
 
@@ -279,7 +317,7 @@ deposit, so parking will not help; fix the setting, and parked deposits then fin
 | Exit | Where | Cause | Fix |
 |---|---|---|---|
 | 222 `ERR_UNSUPPORTED_SRC_CHAIN` | `finalizeDeposit` | `(chainId, source contract)` not allowlisted | owner: `setTrustedL1Bridge(chainId, l1Bridge, true)`. If that exits with 228, `l1Bridge` is trusted under another chain (`getTrustedL1BridgeChain`): when that trust is right, the deposit came from a contract at the same address on another chain and is not finalized while the trust stands (the EVM bridge has no refund); revoke it only if it was set by mistake |
-| 224 `ERR_UNKNOWN_BLOCK` | `finalizeDeposit` | the deposit's block hash is not an accepted anchor | confirm with `scripts/deposit_anchor_params.py --verify`, then the chain's anchor writer admits it: `setAcceptedBlockHash` while owner anchors are on for that chain, the light client for Ethereum, the Arbitrum block verifier (`eth-lc-relayer arbitrum-anchors`) for Arbitrum |
+| 224 `ERR_UNKNOWN_BLOCK` | `finalizeDeposit` | the deposit's block hash is not an accepted anchor | the chain's anchor writer admits it: `setAcceptedBlockHash` while owner anchors are on for that chain, once `scripts/deposit_anchor_params.py` says the block is final ([Anchoring a block by hand](#anchoring-a-block-by-hand)), the light client for Ethereum, the Arbitrum block verifier (`eth-lc-relayer arbitrum-anchors`) for Arbitrum |
 | 204 / 230 | `finalizeDeposit` | zero amount / zero recipient was proven | genuinely bad deposit; leave it parked |
 | 214 `ERR_OVERFLOW` | `finalizeDeposit` | the proven amount does not fit a uint64 | genuinely bad deposit; leave it parked |
 | 244 `ERR_NOT_DEPOSIT_LOG` | `finalizeDeposit` | the log at `logIndex` of the proven receipt is not a `Deposit` with 3 topics and 4 data words | the EVM bridge emitting it is not the one this AN bridge reads; the relayer refuses such a log itself, so this points at a relayer bug or a mismatched deployment |
@@ -421,8 +459,8 @@ bridge operator.
 The proofs wait in the state file until the bridge accepts the parent-chain block
 that holds the assertion. That is the parent chain's light client: run
 `eth-lc-relayer` with `--submit-ancestry`, since an assertion is rarely in a
-checkpoint block. While owner anchors are on, the owner can accept the block by hand
-instead.
+checkpoint block. While owner anchors are on, the owner can
+[accept the block by hand](#anchoring-a-block-by-hand) instead.
 
 A restart loses nothing that is in the state file. A batch that lands while the
 relayer is down costs a delay: the next batch covers the same blocks, as long as

@@ -250,8 +250,10 @@ command itself:
 1. `$BRIDGE_CONFIG` points at a profile file for endpoints and state dirs.
    Set `BRIDGE_ADDRESS` for the new paired deployment;
    the shipped profile leaves it unset. Deposits require `deposit(address,uint256,bytes32)`
-   on EVM and `eccBridge` 1.20.0 through 1.23.0 on AN; a new deployment uses 1.23.0, and a bridge of 1.19.0 or
-   older is refused.
+   on EVM and `eccBridge` 1.20.0 through 1.24.0 on AN; a new deployment uses 1.24.0, and a bridge of 1.19.0 or
+   older is refused. The standalone `deposit-relayer` requires exactly 1.24.0
+   for its storage ABI; follow the [coordinated upgrade](../../contracts/an/README.md#coordinated-upgrade-to-1240)
+   before moving an existing deployment to 1.24.0.
 2. The working directory is `crates/ackinacki-bridge/`, because every path
    in every shipped profile is relative to it.
 
@@ -447,12 +449,11 @@ on ECC[3] via `USDCBridge.mintAndSend`, then prints two eval-able env
 lines on stdout. Everything else (tvm-cli output, tracer logs) goes
 to stderr, so the `eval` line does not pollute the shell.
 
-`mintAndSend` does not add bridged inventory. `initiateWithdrawal` refuses
-a burn that would take `getTotalBridged` burned above minted (exit 233).
-This step still funds the multisig; withdraw only after a deposit has
-been finalized on this bridge for at least the amount (read
-`getTotalBridged(3)` minted − burned), or preflight and the burn both
-refuse.
+`mintAndSend` funds the multisig through Exchange. To withdraw, check that
+`getTotalBridged(3)` minted minus burned and the destination chain's
+outstanding both cover the amount. Deposits, funded zerostate, and confirmed
+treasury top-ups can add withdrawal capacity. See
+[Crediting treasury backing](../../contracts/an/README.md#crediting-treasury-backing).
 
 The script shells out to `tvm-cli`, which is platform-specific and is
 not shipped here. Confirm the one it will pick actually runs on this
@@ -1410,9 +1411,10 @@ Mantle, Base, Arbitrum One, Blast, Sepolia and Arbitrum Sepolia
 ### Deposit timing
 
 The wait for the block anchor dominates. On the shellnet deploy the bridge
-owner anchors blocks by hand, and the owner's procedure
-(`scripts/deposit_anchor_params.py --verify` at the repository root) wants at
-least 64 confirmations: on Sepolia the anchor comes no sooner than ~13 minutes
+owner anchors blocks by hand, and
+[the owner's procedure](../deposit-relayer-daemon/docs/operator_runbook.md#anchoring-a-block-by-hand)
+(`scripts/deposit_anchor_params.py` at the repository root) wants the block
+finalized: on Sepolia the anchor comes no sooner than 13 to 19 minutes
 after the deposit, plus however long the owner takes to act. The status line
 prints the owner's call to pass on:
 `setAcceptedBlockHash(<chainId>, 0x<blockHash>, true)`.
@@ -1422,11 +1424,11 @@ prints the owner's call to pass on:
 | Preflight | seconds | seconds |
 | Pairing, account check, `approve`, `deposit` | as fast as you confirm in the wallet; pairing, and an `approve` that does not show on chain, give up after `--pair-timeout-s` | the same |
 | EVM confirmation, 12 blocks | ~2.5 min | seconds |
-| Block anchor | by the owner: **from ~13 min, plus the owner's reaction; no limit by default** | by `eth-lc-relayer arbitrum-anchors` through the verifier: **35–75 min** (the rollup's next assertion on Sepolia, then the Sepolia light client admitting its block; 70 min in one measured run); the owner can anchor it sooner |
-| Deposit block finalized on the EVM side | ~13 min, inside the anchor wait | inside the anchor wait |
+| Block anchor | by the owner: **from 13–19 min, plus the owner's reaction; no limit by default** | by `eth-lc-relayer arbitrum-anchors` through the verifier: **35–75 min** (the rollup's next assertion on Sepolia, then the Sepolia light client admitting its block; 70 min in one measured run); the owner can anchor it sooner, once the block is finalized (13–25 min) |
+| Deposit block finalized on the EVM side | 13–19 min, inside the anchor wait | 13–25 min, inside the anchor wait |
 | Receipt proof | seconds: one block header and the block's receipts | the same |
 | `finalizeDeposit` and the credit | under a minute; at most `--credit-timeout-s` | the same |
-| **End to end** | **~17 min, plus the owner's reaction** — an estimate summed from the rows above, not a measured run | **~40–80 min** — an estimate from the rows above |
+| **End to end** | **~17–23 min, plus the owner's reaction** — an estimate summed from the rows above, not a measured run | **~40–80 min** — an estimate from the rows above |
 
 On Arbitrum One the assertion comes about once an hour and covers blocks up to
 about an hour before it, so the anchor takes about 2–2.5 hours there.
@@ -1675,7 +1677,7 @@ receipt proof is fitted to; 1.19.0 and older check a receipt at another cost,
 `(maxTvl, dailyLimit, outstanding)`) in another shape, and the oldest expect a
 Halo2 proof this CLI no longer makes. `withdraw` preflight refuses an older
 bridge as well. A bridge newer than the newest this build was checked against
-(`NEWEST_KNOWN_BRIDGE_VERSION`, `1.23.0`) is refused by a released CLI too,
+(`NEWEST_KNOWN_BRIDGE_VERSION`, `1.24.0`) is refused by a released CLI too,
 since its `finalizeDeposit` may take other arguments. A source build with `--features dev-unfixed-bridge`
 turns the refusal of a newer bridge into a warning.
 

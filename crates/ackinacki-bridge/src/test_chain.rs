@@ -344,7 +344,8 @@ pub(crate) async fn deployed_bridge_artifact(
 /// Write `_totalMintedBridgeByToken[3]` / `_totalBurnedBridgeByToken[3]` into
 /// a deployed USDCBridge account so `getTotalBridged` answers those totals.
 /// The contract has no owner setter for them; tests decode the storage
-/// fields, replace those two maps, and pack the same layout back.
+/// fields, replace those two maps, seed the USDC registry counter, and pack
+/// the same layout back. Registration later preserves the seeded counter.
 fn with_bridged_totals(boc: &str, minted: u128, burned: u128) -> String {
     let mut account = Account::construct_from_base64(boc).expect("the executor returns an account");
     let data = account.get_data().expect("a deployed bridge has data");
@@ -361,17 +362,22 @@ fn with_bridged_totals(boc: &str, minted: u128, burned: u128) -> String {
         if token.name == "_totalBurnedBridgeByToken" {
             token.value = u32_u128_map(burned);
         }
-        if token.name == "_outstandingByChain" {
-            let mut map = std::collections::BTreeMap::new();
-            map.insert(
-                "11155111".to_string(),
-                tvm_abi::TokenValue::Uint(tvm_abi::Uint::new(minted.saturating_sub(burned), 128)),
-            );
-            token.value = tvm_abi::TokenValue::Map(
-                tvm_abi::ParamType::Uint(256),
-                tvm_abi::ParamType::Uint(128),
-                map,
-            );
+        if token.name == "_bridgeTokens" {
+            let field = contract
+                .fields()
+                .iter()
+                .find(|field| field.name == token.name)
+                .expect("the registry field is in the shipped ABI");
+            token.value = tvm_abi::token::Tokenizer::tokenize_parameter(
+                &field.kind,
+                &json!({"11155111": {"3": {
+                    "evmToken": "0", "maxTvl": "0", "dailyLimit": "0",
+                    "outstanding": minted.saturating_sub(burned).to_string(),
+                    "depositsEnabled": false
+                }}}),
+                &token.name,
+            )
+            .expect("the initial USDC registry counter matches the shipped ABI");
         }
     }
     let builder = tvm_abi::TokenValue::pack_values_into_chain(
@@ -1382,7 +1388,7 @@ mod tests {
         .account;
         assert_eq!(
             getter(boc.clone(), "getVersion", json!({})).await["value0"],
-            "1.23.0"
+            "1.24.0"
         );
         assert_eq!(
             getter(
@@ -1622,13 +1628,48 @@ mod tests {
             .get_code_hash()
             .expect("an Active bridge has a code hash")
             .as_hex_string();
-        // sold 0.80.1 build of dedicated eccBridge 1.23.0 with the owner and chain checks
-        // in deployLightClient.
+        // sold 0.80.1 build of dedicated eccBridge 1.24.0 with the owner and chain
+        // checks in deployLightClient.
         assert_eq!(
             &hash[..8],
-            "e1579fd5",
+            "9e027794",
             "full code hash {hash} — put the first eight hex digits in CHANGELOG"
         );
+    }
+
+    #[tokio::test]
+    async fn registry_layout_version_refuses_released_cli_deposit_checks() {
+        use crate::deposit::an_preflight::{
+            version_verdict, BridgeVersion, MIN_BRIDGE_VERSION, NEWEST_KNOWN_BRIDGE_VERSION,
+        };
+        let ctx = Arc::new(ClientContext::new(ClientConfig::default()).unwrap());
+        let (id, boc) = deployed_usdc_bridge(false).await;
+        let answer = crate::preflight::call_bridge_getter(
+            &ctx,
+            &format!("0:{id}"),
+            &boc,
+            "getVersion",
+            json!({}),
+        )
+        .await
+        .unwrap();
+        let version = BridgeVersion::parse(answer["value0"].as_str().unwrap()).unwrap();
+        let released = version_verdict(
+            version,
+            Some(BridgeVersion(1, 20, 0)),
+            BridgeVersion(1, 23, 0),
+            false,
+        )
+        .expect_err("the released deposit CLI must refuse the changed storage-layout version");
+        assert!(released.contains("newer than"), "{released}");
+        assert!(version_verdict(
+            version,
+            MIN_BRIDGE_VERSION,
+            NEWEST_KNOWN_BRIDGE_VERSION,
+            false,
+        )
+        .unwrap()
+        .is_empty());
     }
 
     /// A signed body cannot be replayed by changing unsigned envelope fields.

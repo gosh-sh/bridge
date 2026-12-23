@@ -9,6 +9,7 @@
 
 use std::sync::Arc;
 
+use acki_nacki_interface::{ExtendedAddress, IAckiNacki};
 use alloy::primitives::U256;
 use serde_json::json;
 use tvm_client::{
@@ -26,6 +27,32 @@ use crate::error::RelayerError;
 /// used.
 const VOUCHER_ABI: &str =
     include_str!("../../../contracts/an/0.81.0_compiled/exchange/DepositVoucher.abi.json");
+
+/// The bridge storage layout decoded by this build's embedded ABI.
+/// Getter compatibility alone does not make another storage layout readable.
+pub const BRIDGE_STORAGE_VERSION: &str = "1.24.0";
+
+/// Check the deployed layout before reading storage or sending a deposit.
+/// An unreadable version propagates as a read error; a different layout stops
+/// the daemon and requires a coordinated bridge/relayer upgrade.
+pub async fn require_bridge_storage_version<C: IAckiNacki>(
+    client: &C,
+    bridge: &ExtendedAddress,
+) -> Result<(), RelayerError> {
+    let answer = client
+        .run_getter(&bridge.to_string(), "getVersion", json!({}))
+        .await?;
+    if answer.get("value0").and_then(serde_json::Value::as_str) != Some(BRIDGE_STORAGE_VERSION)
+        || answer.get("value1").and_then(serde_json::Value::as_str) != Some("eccBridge")
+    {
+        return Err(RelayerError::BridgeStorageVersion(format!(
+            "{bridge} getVersion answered {answer}; this deposit-relayer requires eccBridge \
+             {BRIDGE_STORAGE_VERSION} storage. Stop deposits and install bridge and relayer \
+             binaries from the same commit before resuming"
+        )));
+    }
+    Ok(())
+}
 
 /// Proof-bound deposit identity, as `finalizeDeposit` hashes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,6 +161,59 @@ pub fn voucher_code_from_bridge_data(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_version_matches_the_shipped_bridge() {
+        let source = include_str!("../../../contracts/an/exchange/eccBridge.sol");
+        assert!(source.contains(&format!(
+            "string constant version = \"{BRIDGE_STORAGE_VERSION}\";"
+        )));
+    }
+
+    #[tokio::test]
+    async fn incompatible_and_unreadable_versions_are_refused() {
+        use acki_nacki_interface::MockAckiNacki;
+
+        let client = MockAckiNacki::new();
+        let bridge =
+            ExtendedAddress::parse(&format!("{}::{}", "1a".repeat(32), "1a".repeat(32))).unwrap();
+        for answer in [
+            json!({"value0": "1.23.0", "value1": "eccBridge"}),
+            json!({"value0": "1.25.0", "value1": "eccBridge"}),
+            json!({"value0": BRIDGE_STORAGE_VERSION, "value1": "another contract"}),
+            json!({"value0": BRIDGE_STORAGE_VERSION}),
+            json!({"value0": 124, "value1": "eccBridge"}),
+            json!(null),
+        ] {
+            client.set_getter(&bridge.to_string(), "getVersion", json!({}), answer);
+            let err = require_bridge_storage_version(&client, &bridge)
+                .await
+                .unwrap_err();
+            assert!(matches!(&err, RelayerError::BridgeStorageVersion(_)));
+            assert!(err.stops_daemon());
+        }
+        client.set_getter(
+            &bridge.to_string(),
+            "getVersion",
+            json!({}),
+            json!({"value0": BRIDGE_STORAGE_VERSION, "value1": "eccBridge"}),
+        );
+        require_bridge_storage_version(&client, &bridge)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_version_read_is_propagated_without_sending() {
+        let client = acki_nacki_interface::MockAckiNacki::new();
+        let bridge =
+            ExtendedAddress::parse(&format!("{}::{}", "1a".repeat(32), "1a".repeat(32))).unwrap();
+        assert!(matches!(
+            require_bridge_storage_version(&client, &bridge).await,
+            Err(RelayerError::An(_))
+        ));
+        assert_eq!(client.transaction_count(), 0);
+    }
 
     /// Current production voucher code; expected address is derived
     /// independently by the Solidity `testVoucher` hook in

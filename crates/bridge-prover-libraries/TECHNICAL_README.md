@@ -493,6 +493,10 @@ the test wallet. Finalize a deposit that covers `WITHDRAWAL_AMOUNT` before burni
 at the dedicated `eccBridge` (`getTotalBridged(3)`, minted minus burned). Shellnet
 withdrawals use the funded multisig's signature. The helper sends the internal message
 with bounce so a 233 revert returns the ECC.
+A finalized deposit, initial zerostate backing, or a confirmed `fundTreasury`
+call can supply withdrawal capacity. Verify both `getTotalBridged(3)` minted
+minus burned and destination-chain outstanding cover `WITHDRAWAL_AMOUNT`
+before burning. Treasury funding does not issue ECC.
 
 Phases printed are identical to Step 5 of the local-devnet runbook; exit code 0 only if the daemon's `result.json` shows `verified && anchor_matched && proof_valid`.
 

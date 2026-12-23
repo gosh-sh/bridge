@@ -123,6 +123,7 @@ test-all: ## Run every Rust crate outside crates/bridge-circuits + the Solidity 
 	done; \
 	run . python3 scripts/test_an_interface_sdk.py; \
 	run . python3 scripts/test_shellnet_owner_key.py; \
+	run . python3 scripts/test_deposit_anchor_params.py; \
 	run docker/relayer bash test-sender-checks.sh; \
 	run contracts/ethereum forge test; \
 	if [ -n "$$failed" ]; then echo "$(YELLOW)Failed:$$failed$(NC)"; exit 1; fi; \
@@ -256,7 +257,7 @@ aggregator-fmt: ## Check bridge-evm-aggregator formatting
 relayer-clippy: ## Run clippy on bridge-relayer-daemon (via bridge-prover-libraries workspace)
 	@cd crates/bridge-prover-libraries && cargo clippy -p bridge-relayer-daemon --all-targets --no-deps -- -D warnings
 
-production-preflight: ## Phase 0 gates before Sepolia/shellnet deploy (gates live in scripts/production_preflight.sh)
+production-preflight: ## Owner release gates using supplied AN/EVM endpoints and reviewed target records
 	@chmod +x scripts/production_preflight.sh
 	@./scripts/production_preflight.sh
 

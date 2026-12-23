@@ -23,6 +23,12 @@ assigns it when the release is tagged.
 
 ### Breaking Changes
 
+- Owner deployments through `DeployRealBridge` now require `--ffi`, a trusted `verify_bridge_bootstrap` executable, an independently approved AN checkpoint and two independent public GraphQL providers through `BRIDGE_BOOTSTRAP_*`. The checkpoint must match all five genesis inputs before the script reads the deployment key.
+
+- `production-preflight` also requires the owner-approved `network_reads` mapping and checks node account code/keys, BK versions and the complete ECC[3] export before artifact gates. Supply AN and EVM endpoints through `AN_NODE_URL` and `EVM_RPC_URL`; the expected EVM chain ID is checked before proceeding. `shellnet_e2e.sh` retains artifact-only test gates.
+
+- `make production-preflight` now requires independently pinned AN release approval and reviewed evidence through `AN_RELEASE_APPROVAL`, `AN_RELEASE_APPROVAL_SHA256`, `AN_RELEASE_EVIDENCE` and `AN_RELEASE_EVIDENCE_SHA256`. Run `scripts/production_preflight.sh --an-evidence-only` to check the records offline before deployment and the first deposit.
+
 - AN `eccBridge` 1.24.0 changes its persistent storage layout. Stop deposit relayers and CLI deposit jobs, upgrade the bridge with its matching encoder, then install matching `deposit-relayer` and `ackinacki-bridge` binaries before resuming. The former USDC counters migrate into the token registry; do not downgrade format-2 state.
 
 - AN `eccBridge` (code hash `7510236a…`) replaces `setOutstandingByChain` with owner-only `fundTreasury(chainId, tokenId, amount, nonce)`. Use the updated ABI and the next mint nonce (`getNonces().mintNonce + 1`) to credit new, confirmed EVM treasury backing; retain the same nonce when retrying an uncertain submission.
@@ -38,6 +44,10 @@ assigns it when the release is tagged.
 - Service images are also pushed from `dev`, as `sha-<12>`; `latest` still comes from `main`, which now moves only at a release or a hotfix. Pull requests go into `dev`.
 
 ### Fixes
+
+- `verify_bridge_bootstrap` refuses non-genesis seed history that does not match the layer-history leaf of the approved block ID before owner deployment.
+
+- `production-preflight` refuses AN, BK, supply-export and EVM RPC redirects that change the configured scheme, host or port; configure the final origin explicitly.
 
 - `deposit-relayer` requires `eccBridge` 1.24.0 before reading its storage or sending deposits, including `finalize-one` and wallet sends. Upgrade the bridge and relayer together; stop already released relayers explicitly.
 

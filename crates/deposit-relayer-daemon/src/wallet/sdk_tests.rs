@@ -385,6 +385,38 @@ fn shellnet_identity() -> DepositIdentity {
     }
 }
 
+#[tokio::test]
+async fn voucher_storage_version_is_checked_before_data_and_not_cached_on_refusal() {
+    let client = Arc::new(FakeClient::default());
+    let read = reader(&client);
+    for value in [
+        json!({"value0":"1.20.0"}),
+        json!({"value0":"1.21.0"}),
+        json!({"value0":"1.22.0"}),
+        json!({"value0":"1.23.0"}),
+        json!({"value0":"1.25.0"}),
+        json!({}),
+    ] {
+        client.script().bridge_version = Some(value);
+        let error = read.voucher_code().await.unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("requires eccBridge 1.24.0 storage"));
+        assert!(read.voucher_code.get().is_none());
+    }
+    assert!(client
+        .calls()
+        .iter()
+        .all(|call| call.starts_with("run_getter ")));
+    client.script().bridge_version = Some(json!({"value0":"1.24.0", "value1":"eccBridge"}));
+    let error = read.voucher_code().await.unwrap_err();
+    assert!(error.to_string().contains("has no data"));
+    assert!(client
+        .calls()
+        .iter()
+        .any(|call| call.starts_with("get_account_info ")));
+}
+
 fn with_voucher_code(read: SdkWalletRead<FakeClient>) -> SdkWalletRead<FakeClient> {
     read.voucher_code
         .set(VOUCHER_CODE.trim().to_owned())

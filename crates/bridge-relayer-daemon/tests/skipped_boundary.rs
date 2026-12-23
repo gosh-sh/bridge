@@ -27,12 +27,7 @@
 
 use std::{
     collections::BTreeMap,
-    io::{BufRead, BufReader, Read, Write},
-    net::{TcpListener, TcpStream},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, OnceLock,
-    },
+    sync::{Arc, OnceLock},
 };
 
 use alloy::primitives::{Bytes, U256};
@@ -48,8 +43,8 @@ use bridge_prover_lib::{
     chain_proof_builder::build_tree_and_proof,
     live_driver::thinning::find_next_bundle_boundary,
     poseidon_dense::PoseidonHasher,
-    real_chain_builder::build_real_chain,
-    BUNDLE_STRIDE_L2,
+    real_chain_builder::{build_real_chain, l1_anchor_boundaries, l2_anchor_boundaries},
+    BUNDLE_STRIDE_L2, THINNING_FACTOR_P,
 };
 use bridge_relayer_daemon::{
     bridge::VerifierDecision, startup_decide, AnBlockData, BkSetUpdateData,
@@ -57,11 +52,14 @@ use bridge_relayer_daemon::{
     EmptyBkUpdateSource, FinalizationType, MockBridgeClient, Relayer, RelayerConfig, RelayerError,
     StartupDecision, SubmitOutcome, TickOutcome,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
+#[path = "../src/test_endpoint.rs"]
+mod test_endpoint;
+
 const W: u64 = 128;
-const W2: u64 = W * W;
+const W2: u64 = BUNDLE_STRIDE_L2;
 
 const T0: u64 = 2 * W2; // last boundary on the contract
 const T: u64 = 3 * W2; // the boundary the operator is proving
@@ -70,17 +68,22 @@ const T2: u64 = 5 * W2; // the operator's next boundary
 const BK: u64 = 0xBE5E7;
 const GENESIS: u64 = 0x5EED;
 
+/// A Merkle opening: the siblings bottom-up and the position of the leaf.
+type Link = (Vec<[u8; 32]>, usize);
+
 // ───────────────────────── chain ─────────────────────────
 
 /// The layer roots of a chain up to `T2`. Below the first W³ boundary a block
 /// carries at most two layers.
 struct Chain {
-    /// `R2(W²), R2(2·W²), …`
-    l2: Vec<[u8; 32]>,
+    /// Per boundary `W², 2·W², …`: the layer-2 root and its opening at leaf 1,
+    /// where the layer-2 root of the previous boundary sits.
+    l2: Vec<([u8; 32], Vec<[u8; 32]>)>,
 }
 
 impl Chain {
     fn get() -> Arc<Chain> {
+        // Shared by the tests: a layer-2 tree takes most of a second to build.
         static CHAIN: OnceLock<Arc<Chain>> = OnceLock::new();
         CHAIN
             .get_or_init(|| {
@@ -88,20 +91,29 @@ impl Chain {
                     l2: vec![],
                 };
                 for t in (W2..=T2).step_by(W2 as usize) {
-                    let (root, _) = build_tree_and_proof(&chain.l2_leaves(t), 1);
-                    chain.l2.push(root);
+                    let tree = build_tree_and_proof(&chain.l2_leaves(t), 1);
+                    chain.l2.push(tree);
                 }
                 Arc::new(chain)
             })
             .clone()
     }
 
+    fn l2(&self, t: u64) -> &([u8; 32], Vec<[u8; 32]>) {
+        &self.l2[(t / W2) as usize - 1]
+    }
+
     fn root(&self, layer: u8, t: u64) -> [u8; 32] {
         match layer {
             1 => U256::from(t).to_le_bytes(),
-            2 => self.l2[(t / W2) as usize - 1],
+            2 => self.l2(t).0,
             _ => panic!("no layer {layer} below W³"),
         }
+    }
+
+    /// The step along layer 2 from `R2(t - W²)` to `R2(t)`.
+    fn step_to(&self, t: u64) -> Link {
+        (self.l2(t).1.clone(), 1)
     }
 
     /// The layer-2 tree at `t`: the layer-3 root before `t` (none yet), the
@@ -118,17 +130,19 @@ impl Chain {
 
     /// The `history_proofs` of the block at `h`: a root per layer.
     fn history_proofs(&self, h: u64) -> BTreeMap<u8, [u8; 32]> {
-        let layers = match h {
-            _ if h.is_multiple_of(W2) => 2,
-            _ if h.is_multiple_of(W) => 1,
-            _ => 0,
+        let layers = if h.is_multiple_of(W2) {
+            2
+        } else if h.is_multiple_of(W) {
+            1
+        } else {
+            0
         };
         (1..=layers).map(|l| (l, self.root(l, h))).collect()
     }
 }
 
-/// The root a chain of `(siblings, position)` links leads to from `start`.
-fn fold_links(start: [u8; 32], links: &[(Vec<[u8; 32]>, usize)]) -> [u8; 32] {
+/// The root a chain of links leads to from `start`.
+fn fold_links(start: [u8; 32], links: &[Link]) -> [u8; 32] {
     let hasher = PoseidonHasher::new();
     let mut node = start;
     for (siblings, position) in links {
@@ -144,74 +158,39 @@ fn fold_links(start: [u8; 32], links: &[(Vec<[u8; 32]>, usize)]) -> [u8; 32] {
 }
 
 /// Serves `blockByHeight` for the blocks of `chain` on 127.0.0.1.
-fn spawn_gql(chain: Arc<Chain>) -> GqlClient {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/graphql", listener.local_addr().unwrap());
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let chain = chain.clone();
-            std::thread::spawn(move || serve_block(stream.unwrap(), &chain));
-        }
-    });
-    create_client(&url).unwrap()
-}
-
-fn serve_block(mut stream: TcpStream, chain: &Chain) {
-    let mut reader = BufReader::new(&stream);
-    let mut body_len = 0;
-    loop {
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        match line.trim_end().split_once(':') {
-            Some((name, value)) if name.eq_ignore_ascii_case("content-length") => {
-                body_len = value.trim().parse().unwrap()
-            },
-            None if line.trim_end().is_empty() => break,
-            _ => {},
-        }
-    }
-    let mut body = vec![0u8; body_len];
-    reader.read_exact(&mut body).unwrap();
-    let body = String::from_utf8(body).unwrap();
-    let (_, height) = body.split_once("height: ").expect("a blockByHeight query");
-    let height = height.split(')').next().unwrap().parse().unwrap();
-
-    let hash = format!("{height:064x}");
-    let history_proofs: Vec<_> = chain
-        .history_proofs(height)
-        .iter()
-        .map(|(layer, root)| json!({ "layer": layer, "root_hash": hex::encode(root) }))
-        .collect();
-    let answer = json!({ "data": { "blockchain": { "blockByHeight": {
-        "id": hash,
-        "block_id": hash,
-        "thread_id": DEFAULT_THREAD_ID_HEX,
-        "height": height,
-        "envelope_hash": hash,
-        "tracked_ext_out_messages_root": hash,
-        "tracked_ext_out_message_hashes": [],
-        "history_proofs": history_proofs,
-        "block_merkle_tree_leaves": null,
-    }}}})
-    .to_string();
-    write!(
-        stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: \
-         close\r\n\r\n{answer}",
-        answer.len()
-    )
-    .unwrap();
+async fn spawn_gql(chain: Arc<Chain>) -> GqlClient {
+    let respond = move |request: &Value| {
+        let query = request["query"].as_str().expect("a GraphQL query");
+        let (_, height) = query.split_once("height: ").expect("a blockByHeight query");
+        let height = height.split(')').next().unwrap().parse().unwrap();
+        let hash = format!("{height:064x}");
+        let history_proofs: Vec<_> = chain
+            .history_proofs(height)
+            .iter()
+            .map(|(layer, root)| json!({ "layer": layer, "root_hash": hex::encode(root) }))
+            .collect();
+        let block = json!({
+            "id": hash,
+            "block_id": hash,
+            "thread_id": DEFAULT_THREAD_ID_HEX,
+            "height": height,
+            "envelope_hash": hash,
+            "tracked_ext_out_messages_root": hash,
+            "tracked_ext_out_message_hashes": [],
+            "history_proofs": history_proofs,
+            "block_merkle_tree_leaves": null,
+        });
+        Some((
+            200,
+            json!({ "data": { "blockchain": { "blockByHeight": block } } }),
+        ))
+    };
+    let (url, _) = test_endpoint::endpoint(Arc::new(respond)).await;
+    create_client(url.as_str()).unwrap()
 }
 
 fn u(x: [u8; 32]) -> U256 {
     U256::from_le_bytes(x)
-}
-
-fn layers_of(hc: &Chain, seq: u64) -> Vec<([u8; 32], u8)> {
-    hc.history_proofs(seq)
-        .into_iter()
-        .map(|(l, r)| (r, l))
-        .collect()
 }
 
 /// verifyBlock arguments. `c2_ok` stands for the Circuit 2 proof,
@@ -235,18 +214,23 @@ fn block(hc: &Chain, seq: u64, prev: U256, c2_ok: bool, proven_last_seen: u64) -
     }
 }
 
+/// The operator's bundle at `seq`, one stride after the one before it.
+fn next_bundle(hc: &Chain, seq: u64) -> AnBlockData {
+    let last_seen = seq - W2;
+    let prev = match last_seen {
+        0 => U256::from(GENESIS),
+        _ => u(hc.root(2, last_seen)),
+    };
+    block(hc, seq, prev, true, last_seen)
+}
+
 /// Another sender's `verifyBlock(T1)`: anchored at `expectedPrevAnchor(2) =
 /// R2(T0)`, attestation proven against `last_seen = T0`, Circuit 2 chain
-/// `R2(T0) -> R2(T) -> R2(T1)` through leaf 1 of the two L2 trees.
+/// `R2(T0) -> R2(T) -> R2(T1)` along layer 2.
 fn other_sender_t1(hc: &Chain) -> AnBlockData {
-    let link = |t: u64| {
-        let (root, siblings) = build_tree_and_proof(&hc.l2_leaves(t), 1);
-        assert_eq!(root, hc.root(2, t));
-        (siblings, 1usize)
-    };
-    let folds = fold_links(hc.root(2, T0), &[link(T), link(T1)]) == hc.root(2, T1);
-    assert!(folds, "two-link chain through R2(T) folds to R2(T1)");
-    block(hc, T1, u(hc.root(2, T0)), folds, T0)
+    let reached = fold_links(hc.root(2, T0), &[hc.step_to(T), hc.step_to(T1)]);
+    assert_eq!(reached, hc.root(2, T1));
+    block(hc, T1, u(hc.root(2, T0)), true, T0)
 }
 
 // ───────────────────────── contract ─────────────────────────
@@ -271,6 +255,11 @@ impl AttestingBridge {
         }
     }
 
+    async fn accept(&self, b: &AnBlockData) {
+        let out = self.submit_block(b).await.unwrap();
+        assert!(matches!(out, SubmitOutcome::Verified { .. }), "{out:?}");
+    }
+
     /// The contract state as `read_full_state` reads it: four scalars and the
     /// windows the accepted blocks appended to (the contract stores no
     /// heights).
@@ -288,7 +277,7 @@ impl AttestingBridge {
             last_seen = b.block_seq_no;
         }
         for w in windows.iter_mut() {
-            w.heights.iter_mut().for_each(|x| *x = 0);
+            w.heights.fill(0);
         }
         EthBridgeContractState {
             last_seen_block_seq_no: last_seen,
@@ -344,151 +333,129 @@ impl BridgeClient for AttestingBridge {
 struct DriverSource {
     hc: Arc<Chain>,
     gql: GqlClient,
+    driver: Mutex<Driver>,
+}
+
+struct Driver {
     /// `LiveProverDriver.state`.
-    state: Mutex<BridgeState>,
+    state: BridgeState,
     /// `LiveBlockSource.pending_bundle`.
-    pending: Mutex<Option<AnBlockData>>,
+    pending: Option<AnBlockData>,
     /// Chain head the driver sees.
-    head: AtomicU64,
+    head: u64,
     /// Another sender's verifyBlock that lands while the driver proves.
-    race: Mutex<Option<(Arc<AttestingBridge>, AnBlockData)>>,
+    race: Option<(Arc<AttestingBridge>, AnBlockData)>,
     /// Boundaries the driver proved, in order.
-    proved: std::sync::Mutex<Vec<u64>>,
+    proved: Vec<u64>,
+}
+
+impl Driver {
+    /// `LiveProverDriver::ack_bundle`: a no-op at or below the cursor.
+    fn ack(&mut self, hc: &Chain, n: u64) {
+        if n > self.state.stored_last_seen_block_seq_no {
+            append(&mut self.state, hc, n);
+        }
+    }
 }
 
 impl DriverSource {
-    fn new(hc: Arc<Chain>, gql: GqlClient, state: BridgeState, head: u64) -> Self {
-        DriverSource {
-            hc,
-            gql,
-            state: Mutex::new(state),
-            pending: Mutex::new(None),
-            head: AtomicU64::new(head),
-            race: Mutex::new(None),
-            proved: std::sync::Mutex::new(vec![]),
-        }
+    async fn new(hc: &Arc<Chain>, state: BridgeState, head: u64) -> Arc<Self> {
+        Arc::new(DriverSource {
+            hc: hc.clone(),
+            gql: spawn_gql(hc.clone()).await,
+            driver: Mutex::new(Driver {
+                state,
+                pending: None,
+                head,
+                race: None,
+                proved: vec![],
+            }),
+        })
     }
 
-    fn proved(&self) -> Vec<u64> {
-        self.proved.lock().unwrap().clone()
-    }
-
-    async fn prove(&self, n: u64) -> Result<AnBlockData, RelayerError> {
-        let st = self.state.lock().await.clone();
+    async fn prove(&self, state: &BridgeState, n: u64) -> Result<AnBlockData, RelayerError> {
         let proofs = self.hc.history_proofs(n);
-        let r = build_real_chain(&self.gql, &st, &proofs, n, W)
+        let r = build_real_chain(&self.gql, state, &proofs, n, W)
             .await
             .map_err(|e| RelayerError::other(format!("build_real_chain: {e:#}")))?;
-        let links: Vec<(Vec<[u8; 32]>, usize)> = r
+        let links: Vec<Link> = r
             .chain_links
-            .iter()
+            .into_iter()
             .take(r.num_steps as usize)
-            .map(|l| (l.siblings.clone(), l.position))
+            .map(|l| (l.siblings, l.position))
             .collect();
-        let top = proofs[&(proofs.len() as u8)];
-        let c2_ok = fold_links(r.prev_hash, &links) == top;
-        println!(
-            "    [driver] proved {n}: {} link(s), Circuit 2 relation {c2_ok}, last_seen {}",
-            r.num_steps, st.stored_last_seen_block_seq_no
-        );
-        self.proved.lock().unwrap().push(n);
-        Ok(block(
-            &self.hc,
-            n,
-            u(r.prev_hash),
-            c2_ok,
-            st.stored_last_seen_block_seq_no,
-        ))
-    }
-
-    /// `LiveProverDriver::ack_bundle`: a no-op at or below the cursor.
-    async fn ack(&self, n: u64) {
-        let mut st = self.state.lock().await;
-        if n <= st.stored_last_seen_block_seq_no {
-            return;
-        }
-        st.append_bundle(&layers_of(&self.hc, n), n, n).unwrap();
+        let c2_ok = fold_links(r.prev_hash, &links) == proofs[&(proofs.len() as u8)];
+        let last_seen = state.stored_last_seen_block_seq_no;
+        Ok(block(&self.hc, n, u(r.prev_hash), c2_ok, last_seen))
     }
 }
 
 #[async_trait]
 impl BlockSource for DriverSource {
     async fn fetch(&self, target: u64) -> Result<Option<AnBlockData>, RelayerError> {
-        {
-            let mut pending = self.pending.lock().await;
-            if let Some(p) = pending.as_ref() {
-                if p.block_seq_no >= target {
-                    return Ok(Some(p.clone()));
-                }
-                println!(
-                    "    [source] stale pending bundle {} (target {target}): dropped",
-                    p.block_seq_no
-                );
-                *pending = None;
+        let mut driver = self.driver.lock().await;
+        if let Some(p) = &driver.pending {
+            if p.block_seq_no >= target {
+                return Ok(Some(p.clone()));
             }
+            driver.pending = None;
         }
-        let last = self.state.lock().await.stored_last_seen_block_seq_no;
-        let head = self.head.load(Ordering::SeqCst);
-        let Some(n) = find_next_bundle_boundary(last, head, BUNDLE_STRIDE_L2) else {
+        let last = driver.state.stored_last_seen_block_seq_no;
+        let Some(n) = find_next_bundle_boundary(last, driver.head, BUNDLE_STRIDE_L2) else {
             return Ok(None);
         };
-        let b = self.prove(n).await?;
-        if let Some((bridge, other)) = self.race.lock().await.take() {
-            let out = bridge.submit_block(&other).await?;
-            assert!(
-                matches!(out, SubmitOutcome::Verified { .. }),
-                "other sender: {out:?}"
-            );
-            println!(
-                "    [other sender] verifyBlock({}) accepted",
-                other.block_seq_no
-            );
+        let b = self.prove(&driver.state, n).await?;
+        driver.proved.push(n);
+        if let Some((bridge, other)) = driver.race.take() {
+            bridge.accept(&other).await;
         }
-        if b.block_seq_no < target {
-            println!("    [source] pre-target bundle {n} (target {target}): acked and dropped");
-            self.ack(n).await;
+        if n < target {
+            driver.ack(&self.hc, n);
             return Ok(None);
         }
-        *self.pending.lock().await = Some(b.clone());
+        driver.pending = Some(b.clone());
         Ok(Some(b))
     }
 
     async fn ack_last_bundle(&self, seq_no: u64) -> Result<(), RelayerError> {
-        let b = self
+        let mut driver = self.driver.lock().await;
+        let b = driver
             .pending
-            .lock()
-            .await
             .take()
             .ok_or_else(|| RelayerError::other("no pending bundle to ack"))?;
         assert_eq!(b.block_seq_no, seq_no);
-        self.ack(seq_no).await;
+        driver.ack(&self.hc, seq_no);
         Ok(())
     }
 
     async fn driver_snapshot(&self) -> Option<BridgeState> {
-        Some(self.state.lock().await.clone())
+        Some(self.driver.lock().await.state.clone())
     }
 }
 
 // ───────────────────────── helpers ─────────────────────────
 
+/// Appends the bundle at `n` to a local state, as an ack does.
+fn append(state: &mut BridgeState, hc: &Chain, n: u64) {
+    let layers: Vec<_> = hc
+        .history_proofs(n)
+        .into_iter()
+        .map(|(layer, root)| (root, layer))
+        .collect();
+    state.append_bundle(&layers, n, n).unwrap();
+}
+
 /// The contract after `T0 - W²` and `T0`, and the driver state that acked both.
 async fn deployed_and_at_t0(hc: &Chain) -> (Arc<AttestingBridge>, BridgeState) {
     let bridge = Arc::new(AttestingBridge::new());
     let mut local = BridgeState::new(W as usize);
-    local.stored_bk_set_commitment = U256::from(BK).to_le_bytes();
+    local
+        .initialize_bk_set_commitment(U256::from(BK).to_le_bytes())
+        .unwrap();
     local.anchor_level = 2;
-    let mut prev = U256::from(GENESIS);
-    let mut last_seen = 0;
     for seq in [T0 - W2, T0] {
-        let out = bridge
-            .submit_block(&block(hc, seq, prev, true, last_seen))
-            .await
-            .unwrap();
-        assert!(matches!(out, SubmitOutcome::Verified { .. }), "{out:?}");
-        local.append_bundle(&layers_of(hc, seq), seq, seq).unwrap();
-        prev = u(hc.root(2, seq));
-        last_seen = seq;
+        bridge.accept(&next_bundle(hc, seq)).await;
+        append(&mut local, hc, seq);
     }
     (bridge, local)
 }
@@ -520,34 +487,26 @@ fn decide(local: &BridgeState, chain: &EthBridgeContractState) -> StartupDecisio
     })
 }
 
-fn describe(o: &Result<TickOutcome, RelayerError>) -> String {
-    match o {
-        Ok(TickOutcome::Verified {
-            seq_no, ..
-        }) => format!("Verified({seq_no})"),
-        Ok(TickOutcome::NotYetAvailable {
-            target_seq_no,
-        }) => {
-            format!("NotYetAvailable(target {target_seq_no})")
-        },
-        Ok(TickOutcome::BridgeReverted {
-            target_seq_no,
+/// Why startup stops on `local`.
+#[track_caller]
+fn stop_reason(local: &BridgeState, chain: &EthBridgeContractState) -> String {
+    match decide(local, chain) {
+        StartupDecision::Stop {
             reason,
-        }) => {
-            format!("BridgeReverted(target {target_seq_no}): {reason}")
-        },
-        Ok(o) => format!("{o:?}"),
-        Err(e) => format!("Err: {e}"),
+        } => reason,
+        d => panic!("expected Stop, got {d:?}"),
     }
 }
 
-async fn tick(
-    relayer: &mut Relayer<DriverSource, EmptyBkUpdateSource, AttestingBridge>,
-    i: u32,
-) -> Result<TickOutcome, RelayerError> {
-    let o = relayer.tick().await;
-    println!("tick {i}: {}", describe(&o));
-    o
+/// The state startup rebuilds from the contract in place of `local`.
+#[track_caller]
+fn resurrected(local: &BridgeState, chain: &EthBridgeContractState) -> BridgeState {
+    match decide(local, chain) {
+        StartupDecision::Resurrect {
+            fresh_state,
+        } => *fresh_state,
+        d => panic!("expected Resurrect, got {d:?}"),
+    }
 }
 
 // ───────────────────────── tests ─────────────────────────
@@ -560,24 +519,20 @@ async fn tick(
 #[tokio::test(flavor = "multi_thread")]
 async fn running_daemon_resumes_after_a_skipped_boundary() {
     let hc = Chain::get();
-    let gql = spawn_gql(hc.clone());
     let (bridge, local) = deployed_and_at_t0(&hc).await;
-    let source = Arc::new(DriverSource::new(hc.clone(), gql, local, T1));
-    *source.race.lock().await = Some((bridge.clone(), other_sender_t1(&hc)));
+    let source = DriverSource::new(&hc, local, T1).await;
+    source.driver.lock().await.race = Some((bridge.clone(), other_sender_t1(&hc)));
     let dir = tempfile::tempdir().unwrap();
     let remembered = bridge.read_state().await.unwrap();
     let mut relayer = relayer_on(source.clone(), bridge.clone(), remembered, &dir);
 
     // 1: the driver proves T; the other sender's T1 lands meanwhile; the
     // pre-submit check refuses T without sending it.
-    match &tick(&mut relayer, 1).await {
-        Ok(TickOutcome::BridgeReverted {
-            reason, ..
-        }) => {
-            assert!(reason.contains("expectedPrevAnchor(2)"), "{reason}")
-        },
-        o => panic!("tick 1: {}", describe(o)),
-    }
+    let o = relayer.tick().await.unwrap();
+    assert!(
+        matches!(&o, TickOutcome::BridgeReverted { reason, .. } if reason.contains("expectedPrevAnchor(2)")),
+        "{o:?}"
+    );
     assert_eq!(
         bridge.read_state().await.unwrap().last_seen_block_seq_no,
         T1
@@ -590,68 +545,47 @@ async fn running_daemon_resumes_after_a_skipped_boundary() {
     // 2 and 3: Check B passes (two bundles); the pending T is stale, the
     // driver proves T, then T1, and acks each as already on the contract.
     for i in 2..=3 {
-        let o = tick(&mut relayer, i).await;
+        let o = relayer.tick().await.unwrap();
         assert!(
-            matches!(o, Ok(TickOutcome::NotYetAvailable { target_seq_no }) if target_seq_no == T1 + 1),
-            "tick {i}: {}",
-            describe(&o)
+            matches!(o, TickOutcome::NotYetAvailable { target_seq_no } if target_seq_no == T1 + 1),
+            "tick {i}: {o:?}"
         );
     }
-    {
-        let st = source.state.lock().await;
-        assert_eq!(st.stored_last_seen_block_seq_no, T1);
-        assert_eq!(st.prev_max_level_layer_hash_for(2), hc.root(2, T1));
-    }
+    let local = source.driver_snapshot().await.unwrap();
+    assert_eq!(local.stored_last_seen_block_seq_no, T1);
+    assert_eq!(local.prev_max_level_layer_hash_for(2), hc.root(2, T1));
 
     // 4: T2 does not exist yet.
-    let o = tick(&mut relayer, 4).await;
-    assert!(
-        matches!(o, Ok(TickOutcome::NotYetAvailable { .. })),
-        "{}",
-        describe(&o)
-    );
+    let o = relayer.tick().await.unwrap();
+    assert!(matches!(o, TickOutcome::NotYetAvailable { .. }), "{o:?}");
 
     // 5: T2 is produced; the driver proves it from R2(T1) against last_seen T1.
-    source.head.store(T2, Ordering::SeqCst);
-    let o = tick(&mut relayer, 5).await;
+    source.driver.lock().await.head = T2;
+    let o = relayer.tick().await.unwrap();
     assert!(
-        matches!(o, Ok(TickOutcome::Verified { seq_no, .. }) if seq_no == T2),
-        "tick 5: {}",
-        describe(&o)
+        matches!(o, TickOutcome::Verified { seq_no, .. } if seq_no == T2),
+        "{o:?}"
     );
     assert_eq!(
         bridge.inner.accepted_count(),
         4,
         "T0-W², T0, the other sender's T1, T2"
     );
-    assert_eq!(source.proved(), vec![T, T, T1, T2]);
+    assert_eq!(source.driver.lock().await.proved, [T, T, T1, T2]);
     assert_eq!(relayer.state().attempts_since_progress, 0);
 
     // Restart on the same state: the cursors match, the windows do not.
     let chain_now = bridge.full_state();
-    let local_now = source.state.lock().await.clone();
+    let local_now = source.driver_snapshot().await.unwrap();
     for layer in [1, 2] {
         let root = hc.root(layer, T);
         assert!(local_now.window(layer).contains_hash(&root));
         assert!(!chain_now.layer_windows[layer as usize - 1].contains_hash(&root));
     }
-    match decide(&local_now, &chain_now) {
-        StartupDecision::Stop {
-            reason,
-        } => {
-            println!("restart on the same state: Stop: {reason}");
-            assert!(reason.contains("per-layer windows diverge"), "{reason}");
-        },
-        d => panic!("restart: {d:?}"),
-    }
-    match decide(&BridgeState::new(W as usize), &chain_now) {
-        StartupDecision::Resurrect {
-            fresh_state,
-        } => {
-            assert_eq!(fresh_state.stored_last_seen_block_seq_no, T2)
-        },
-        d => panic!("restart without state: {d:?}"),
-    }
+    let reason = stop_reason(&local_now, &chain_now);
+    assert!(reason.contains("per-layer windows diverge"), "{reason}");
+    let fresh = resurrected(&BridgeState::new(W as usize), &chain_now);
+    assert_eq!(fresh.stored_last_seen_block_seq_no, T2);
 }
 
 /// The daemon was down during the skip. On a restart it resurrects from the
@@ -667,70 +601,43 @@ async fn restart_after_a_skipped_boundary() {
     let before = decide(&local_t0, &bridge.full_state());
     assert!(matches!(before, StartupDecision::WarmResume), "{before:?}");
     // The attestation has to be proven against the bridge's cursor, T0.
-    let mut stale = other_sender_t1(&hc);
+    let t1 = other_sender_t1(&hc);
+    let mut stale = t1.clone();
     stale.attestation_proof = Bytes::from((T0 - W2).to_le_bytes().to_vec());
     let out = bridge.submit_block(&stale).await.unwrap();
     assert!(
         matches!(&out, SubmitOutcome::Reverted { reason } if reason.contains("AttestationProofRejected")),
         "{out:?}"
     );
-    let out = bridge.submit_block(&other_sender_t1(&hc)).await.unwrap();
-    assert!(matches!(out, SubmitOutcome::Verified { .. }), "{out:?}");
+    bridge.accept(&t1).await;
     let chain_t1 = bridge.full_state();
 
     let mut local_t = local_t0.clone();
-    local_t.append_bundle(&layers_of(&hc, T), T, T).unwrap();
+    append(&mut local_t, &hc, T);
     let mut local_t1 = local_t.clone();
-    local_t1.append_bundle(&layers_of(&hc, T1), T1, T1).unwrap();
+    append(&mut local_t1, &hc, T1);
 
-    for (label, local) in [("cursor T0", &local_t0), ("cursor T", &local_t)] {
-        match decide(local, &chain_t1) {
-            StartupDecision::Resurrect {
-                fresh_state,
-            } => {
-                println!(
-                    "restart, {label}: Resurrect at {}",
-                    fresh_state.stored_last_seen_block_seq_no
-                )
-            },
-            d => panic!("restart, {label}: {d:?}"),
-        }
+    for behind in [&local_t0, &local_t] {
+        let fresh = resurrected(behind, &chain_t1);
+        assert_eq!(fresh.stored_last_seen_block_seq_no, T1);
     }
-    match decide(&local_t1, &chain_t1) {
-        StartupDecision::Stop {
-            reason,
-        } => {
-            println!("restart, cursor T1 with the roots of T: Stop: {reason}");
-            assert!(reason.contains("per-layer windows diverge"), "{reason}");
-        },
-        d => panic!("restart, cursor T1: {d:?}"),
-    }
+    let reason = stop_reason(&local_t1, &chain_t1);
+    assert!(reason.contains("per-layer windows diverge"), "{reason}");
     // The state moved aside: the same restart resurrects.
-    let StartupDecision::Resurrect {
-        fresh_state,
-    } = decide(&BridgeState::new(W as usize), &chain_t1)
-    else {
-        panic!("restart without state")
-    };
-    assert_eq!(fresh_state.prev_max_level_layer_hash_for(2), hc.root(2, T1));
+    let fresh = resurrected(&BridgeState::new(W as usize), &chain_t1);
+    assert_eq!(fresh.prev_max_level_layer_hash_for(2), hc.root(2, T1));
 
     // The daemon still remembers the contract at T0: its first tick checks the
     // jump of two bundles against that snapshot.
-    let source = Arc::new(DriverSource::new(
-        hc.clone(),
-        spawn_gql(hc.clone()),
-        *fresh_state,
-        T2,
-    ));
+    let source = DriverSource::new(&hc, fresh, T2).await;
     let dir = tempfile::tempdir().unwrap();
     let mut relayer = relayer_on(source.clone(), bridge.clone(), remembered, &dir);
-    let o = tick(&mut relayer, 1).await;
+    let o = relayer.tick().await.unwrap();
     assert!(
-        matches!(o, Ok(TickOutcome::Verified { seq_no, .. }) if seq_no == T2),
-        "{}",
-        describe(&o)
+        matches!(o, TickOutcome::Verified { seq_no, .. } if seq_no == T2),
+        "{o:?}"
     );
-    assert_eq!(source.proved(), vec![T2]);
+    assert_eq!(source.driver.lock().await.proved, [T2]);
 }
 
 fn partial_witness(event_seq: u64) -> PrivateWitness {
@@ -791,22 +698,15 @@ async fn anchor_for(gql: &GqlClient, mirror: &BridgeState, event_seq: u64) -> St
 #[tokio::test(flavor = "multi_thread")]
 async fn witness_builder_finds_no_anchor_under_the_skipped_root() {
     let hc = Chain::get();
-    let gql = spawn_gql(hc.clone());
+    let gql = spawn_gql(hc.clone()).await;
 
     let (skipped, _) = deployed_and_at_t0(&hc).await;
-    assert!(matches!(
-        skipped.submit_block(&other_sender_t1(&hc)).await.unwrap(),
-        SubmitOutcome::Verified { .. }
-    ));
+    skipped.accept(&other_sender_t1(&hc)).await;
     let skipped = BridgeState::from_contract(skipped.full_state(), W as usize, 2).unwrap();
 
     let (honest, _) = deployed_and_at_t0(&hc).await;
-    for (seq, prev, last_seen) in [(T, hc.root(2, T0), T0), (T1, hc.root(2, T), T)] {
-        let out = honest
-            .submit_block(&block(&hc, seq, u(prev), true, last_seen))
-            .await
-            .unwrap();
-        assert!(matches!(out, SubmitOutcome::Verified { .. }), "{out:?}");
+    for seq in [T, T1] {
+        honest.accept(&next_bundle(&hc, seq)).await;
     }
     let honest = BridgeState::from_contract(honest.full_state(), W as usize, 2).unwrap();
 
@@ -814,7 +714,6 @@ async fn witness_builder_finds_no_anchor_under_the_skipped_root() {
     let under_t1 = T1 - 5000;
 
     let r = anchor_for(&gql, &skipped, under_t).await;
-    println!("burn at {under_t}, skipped T: {r}");
     assert!(r.contains("resolving anchor layer"), "{r}");
     assert!(r.contains(&format!("L2: T_2={T}")), "{r}");
     // `daemon-withdraw-live` parks a claim on this text, on its retry with
@@ -828,25 +727,19 @@ async fn witness_builder_finds_no_anchor_under_the_skipped_root() {
 
     // The path the builder does not try: the burn's L1 root, up to R2(T), then
     // along layer 2 to R2(T1).
-    let l1_boundary = under_t.next_multiple_of(W);
-    let l1_position = (2 + (W - 1) - (T - l1_boundary) / W) as usize;
-    let links = [(T, l1_position), (T1, 1)].map(|(t, position)| {
-        let (_, siblings) = build_tree_and_proof(&hc.l2_leaves(t), position);
-        (siblings, position)
-    });
-    let reached = fold_links(hc.root(1, l1_boundary), &links);
+    let (l1_boundary, l2_boundary, position) = l2_anchor_boundaries(under_t, W);
+    assert_eq!(l2_boundary, T);
+    let (_, siblings) = build_tree_and_proof(&hc.l2_leaves(T), position);
+    let up = (siblings, position);
+    let reached = fold_links(hc.root(1, l1_boundary), &[up, hc.step_to(T1)]);
     assert_eq!(reached, hc.root(2, T1));
     assert!(skipped.window(2).contains_hash(&reached));
 
-    for (label, mirror, seq) in [
-        ("skipped T", &skipped, under_t1),
-        ("T accepted", &honest, under_t),
-    ] {
+    for (mirror, seq) in [(&skipped, under_t1), (&honest, under_t)] {
         // Not L1: the root of the burn's L1 anchor is not on the bridge.
-        let l1_anchor = hc.root(1, seq.next_multiple_of(1024));
-        assert!(!mirror.window(1).contains_hash(&l1_anchor));
+        let (_, l1_anchor, _) = l1_anchor_boundaries(seq, W, THINNING_FACTOR_P);
+        assert!(!mirror.window(1).contains_hash(&hc.root(1, l1_anchor)));
         let r = anchor_for(&gql, mirror, seq).await;
-        println!("burn at {seq}, {label}: {r}");
         assert!(!r.contains("resolving anchor layer"), "{r}");
         assert!(r.contains("events_tree_proof"), "{r}");
     }

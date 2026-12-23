@@ -56,10 +56,9 @@ interface IShellAccumulator {
 ///
 ///         Deployed at fixed address in zerostate.
 contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
-    string constant version = "1.23.0";
+    string constant version = "1.24.0";
 
     uint32 constant WITHDRAWAL_WINDOW_HOURS = 25;
-    uint8 constant REGISTRY_FORMAT = 1;
 
     struct LegacyBridgeTokenConfig {
         uint256 evmToken;
@@ -68,11 +67,6 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
         uint128 maxWithdrawal;
         uint128 outstanding;
         bool depositsEnabled;
-    }
-
-    struct WithdrawalBucket {
-        uint32 hour;
-        uint128 amount;
     }
 
     event UsdcMigrated(address from, uint128 value);
@@ -154,7 +148,6 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
     // provenance fence: owner/TIP-3 ECC can still consume deposit headroom.
     mapping(uint32 => uint128) _totalMintedBridgeByToken;
     mapping(uint32 => uint128) _totalBurnedBridgeByToken;
-    mapping(uint256 => uint128) _outstandingByChain;
     mapping(uint256 => mapping(uint32 => BridgeTokenConfig)) _bridgeTokens;
     mapping(uint256 => mapping(uint256 => uint32)) _bridgeTokenIds;
 
@@ -370,7 +363,7 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
 
         gosh.mintecc(uint64(value), USDC_ECC_ID);
         _totalMintedBridgeByToken[USDC_ECC_ID] += value;
-        _outstandingByChain[chainId] += value;
+        _bridgeTokens[chainId][USDC_ECC_ID].outstanding += value;
 
         mapping(uint32 => varuint32) ecc;
         ecc[USDC_ECC_ID] = varuint32(value);
@@ -523,11 +516,7 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
         } else {
             gosh.burnecc(uint64(amount), tokenId);
             _totalBurnedBridgeByToken[tokenId] += amount;
-            if (tokenId == USDC_ECC_ID) {
-                _outstandingByChain[dstChainId] -= amount;
-            } else {
-                _bridgeTokens[dstChainId][tokenId].outstanding -= amount;
-            }
+            _bridgeTokens[dstChainId][tokenId].outstanding -= amount;
         }
 
         address addrExtern = address.makeAddrExtern(WithdrawalInitiatedEmit, bitCntAddress);
@@ -848,16 +837,11 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
 
     function _creditToken(uint256 chainId, uint32 tokenId, uint128 amount) private {
         _totalMintedBridgeByToken[tokenId] += amount;
-        if (tokenId == USDC_ECC_ID) {
-            _outstandingByChain[chainId] += amount;
-        } else {
-            _bridgeTokens[chainId][tokenId].outstanding += amount;
-        }
+        _bridgeTokens[chainId][tokenId].outstanding += amount;
     }
 
     function _tokenOutstanding(uint256 chainId, uint32 tokenId) private view returns (uint128) {
-        return tokenId == USDC_ECC_ID ? _outstandingByChain[chainId]
-                                     : _bridgeTokens[chainId][tokenId].outstanding;
+        return _bridgeTokens[chainId][tokenId].outstanding;
     }
 
     function getTokenDepositConfig(uint256 chainId, uint256 evmToken) external view returns (
@@ -890,46 +874,29 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
                 _windowUsed(_withdrawalWindow[chainId][tokenId], uint32(block.timestamp / 3600)));
     }
 
-    /// @notice States how much of one chain's principal this bridge still
-    ///         accounts for, which is the ceiling `initiateWithdrawal` pays out
-    ///         to that chain. `confirmDeposit` raises the counter, a withdrawal
-    ///         spends it, and `onCodeUpgrade` carries it between builds that
-    ///         both have it. What leaves it empty is a migration from a build
-    ///         that had none, while the principal stays locked on the source
-    ///         chain. This is how the owner states what is locked there.
-    ///
-    ///         The figure to write is the principal L1 holds less the deposits
-    ///         not yet credited here and the burns L1 has not yet paid out —
-    ///         not L1's balance, which still carries both. The deposit room is
-    ///         bounded on the EVM bridge, not here. Writing more than that
-    ///         figure buys withdrawal room the EVM treasury does not hold.
-    ///         Writing less is the safe direction: it only refuses
-    ///         withdrawals, which return the ECC.
-    ///
-    ///         It moves this counter alone. A withdrawal is still bounded by
-    ///         bridged minted less bridged burned, so where that inventory is
-    ///         empty too — a fresh deployment — this pays nothing out on its
-    ///         own: the withdrawal is refused with `ERR_BURN_EXCEEDS_BRIDGED`
-    ///         instead. It recovers a deployment that carried its inventory
-    ///         across an upgrade but not its per-chain counter. It is no new
-    ///         authority: `mintAndSend` has no ceiling at all, and a call that
-    ///         writes a counter without minting is weaker than one that mints.
-    ///         See `contracts/an/README.md`, *Restoring a chain's outstanding
-    ///         amount*.
-    /// @param chainId — EIP-155 chain id of the destination L1/L2.
-    /// @param amount  — principal outstanding to that chain, in token units,
-    ///                  at most `2^127 - 1` (`ERR_OVERFLOW`, 214). A deposit
-    ///                  is added to this counter after its voucher is spent,
-    ///                  and that addition must not overflow: one deposit is
-    ///                  below `2^64`, so no reachable number of deposits fills
-    ///                  the room the bound leaves, while every sum deposits can
-    ///                  make fits under it.
-    function setOutstandingByChain(uint256 chainId, uint128 amount)
+    /// @notice Credits new EVM treasury backing for ECC already in circulation.
+    ///         The owner matches each funded amount to the bound EVM bridge
+    ///         and credits it once, in the registered token's base units.
+    ///         This credits withdrawal inventory without issuing ECC.
+    ///         Shares the next mint nonce with owner mint operations. Preserve
+    ///         the same nonce when retrying a call whose outcome is unknown.
+    function fundTreasury(uint256 chainId, uint32 tokenId, uint128 amount, uint64 nonce)
         public onlyOwnerPubkey(_ownerPubkey) accept saveMsg
     {
-        require(amount <= type(uint128).max >> 1, ERR_OVERFLOW);
+        require(chainId != 0 && tokenId != NACKL_ECC_ID, ERR_TOKEN_CONFIG);
+        require(_evmBridgeByChain[chainId] != 0, ERR_NO_EVM_BRIDGE);
+        uint256 evmToken = _bridgeTokens[chainId][tokenId].evmToken;
+        require(_requireDepositToken(chainId, evmToken, false) == tokenId, ERR_TOKEN_CONFIG);
+        require(amount > 0, ERR_ZERO_AMOUNT);
+        require(amount <= MAX_CONFIGURED_BACKING
+                && _totalMintedBridgeByToken[tokenId] <= MAX_CONFIGURED_BACKING - amount
+                && _tokenOutstanding(chainId, tokenId) <= MAX_CONFIGURED_BACKING - amount,
+                ERR_OVERFLOW);
+
+        require(nonce == _mintNonce + 1, ERR_INVALID_NONCE);
         ensureBalance();
-        _outstandingByChain[chainId] = amount;
+        _mintNonce = nonce;
+        _creditToken(chainId, tokenId, amount);
     }
 
     /// @notice Admits a block hash the light client proved final on the source
@@ -1257,10 +1224,12 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
             userCell.toSlice().empty() ? _depositVoucherCode : userCell,
             _bridgeTokens, _bridgeTokenIds,
             abi.encode(_nacklLockedTo, REGISTRY_FORMAT, _withdrawalWindow));
+        // Reserved wire slot for legacy decoders; all live counters are in registryState.
+        mapping(uint256 => uint128) legacyOutstanding;
         TvmCell migrationCell = abi.encode(
             _ownerPubkey, _usdcWallet, _totalMinted, _mintNonce, _mintAccumulatorNonce,
             _totalMintedBridgeByToken, _totalBurnedBridgeByToken, _depositVoucherCode,
-            registryState, _outstandingByChain, _messages
+            registryState, legacyOutstanding, _messages
         );
         tvm.commit();
         tvm.setcode(newcode);
@@ -1280,7 +1249,7 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
     ///                  mapping(uint32 => uint128) totalBurnedBridgeByToken,
     ///                  TvmCell depositVoucherCode,
     ///                  TvmCell userCell,
-    ///                  mapping(uint256 => uint128) outstandingByChain,
+    ///                  mapping(uint256 => uint128) legacyOutstanding,
     ///                  mapping(uint32 => mapping(uint256 => bool)) messages)
     ///         `depositVoucherCode` supplies the zerostate voucher code.
     ///         A non-empty `userCell` contains abi.encode(voucherCode,
@@ -1294,6 +1263,9 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
     ///         For an upgrade from 1.15.0,
     ///         construct it with BridgeZerostateData.getTokenUpgradeData;
     ///         subsequent updateCode calls construct it automatically.
+    ///         Registry format 2 stores every outstanding counter in bridgeTokens;
+    ///         the legacy dictionary slot is empty. Formats 0 and 1 migrate the
+    ///         legacy USDC dictionary into token records, including unregistered lanes.
     ///
     ///         `_trustedL1Bridge` is deliberately absent from the tuple. After
     ///         an upgrade the allowlist starts empty (deposits fail closed)
@@ -1312,7 +1284,7 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
          mapping(uint32 => uint128) totalBurnedBridgeByToken,
          TvmCell depositVoucherCode,
          TvmCell userCell,
-         mapping(uint256 => uint128) outstandingByChain,
+         mapping(uint256 => uint128) legacyOutstanding,
          mapping(uint32 => mapping(uint256 => bool)) messages)
             = abi.decode(cell, (uint256, address, uint128, uint64, uint64,
                                 mapping(uint32 => uint128), mapping(uint32 => uint128),
@@ -1326,9 +1298,9 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
         _mintAccumulatorNonce = mintAccumulatorNonce;
         _totalBurnedBridgeByToken = totalBurnedBridgeByToken;
         _totalMintedBridgeByToken = totalMintedBridgeByToken;
-        _outstandingByChain = outstandingByChain;
         _messages = messages;
         _depositVoucherCode = depositVoucherCode;
+        uint8 format = 0;
         if (!userCell.toSlice().empty()) {
             TvmSlice registry = userCell.toSlice();
             TvmSlice tokens = registry;
@@ -1336,7 +1308,6 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
             (_depositVoucherCode, legacy, _bridgeTokenIds) = registry.load(
                 TvmCell, mapping(uint256 => mapping(uint32 => LegacyBridgeTokenConfig)),
                 mapping(uint256 => mapping(uint256 => uint32)));
-            uint8 format = 0;
             if (registry.refs() != 0) {
                 TvmSlice extra = registry.load(TvmCell).toSlice();
                 _nacklLockedTo = extra.load(mapping(uint256 => mapping(uint160 => uint128)));
@@ -1345,12 +1316,27 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
                         mapping(uint256 => mapping(uint32 => mapping(uint8 => WithdrawalBucket))));
                 }
             }
-            if (format == REGISTRY_FORMAT) {
+            require(format <= REGISTRY_FORMAT, ERR_TOKEN_CONFIG);
+            if (format == 1 || format == REGISTRY_FORMAT) {
                 (, _bridgeTokens) = tokens.load(TvmCell,
                     mapping(uint256 => mapping(uint32 => BridgeTokenConfig)));
             } else {
                 _bridgeTokens = _upgradeLegacyTokens(legacy);
             }
+        }
+        if (format < REGISTRY_FORMAT) {
+            // Legacy USDC registry values were unused; the separate wire table is authoritative.
+            for ((uint256 chainId, mapping(uint32 => BridgeTokenConfig) configs) : _bridgeTokens) {
+                if (configs.exists(USDC_ECC_ID)) {
+                    _bridgeTokens[chainId][USDC_ECC_ID].outstanding = legacyOutstanding[chainId];
+                }
+            }
+            // Preserve counters even when the owner has not registered that lane yet.
+            for ((uint256 chainId, uint128 amount) : legacyOutstanding) {
+                _bridgeTokens[chainId][USDC_ECC_ID].outstanding = amount;
+            }
+        } else {
+            require(legacyOutstanding.empty(), ERR_TOKEN_CONFIG);
         }
         // `_lightClients`, `_lightClientL1ChainId` and `_ownerAnchorsDisabled`
         // are absent from the tuple: after an upgrade the owner writer is
@@ -1391,8 +1377,8 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
         return _totalMinted;
     }
 
-    /// @notice Returns total ECC minted/burned via the cross-chain bridge path
-    ///         for a specific tokenId. `initiateWithdrawal` uses these as an
+    /// @notice Returns total bridge inventory credited and ECC burned for a
+    ///         specific tokenId. `initiateWithdrawal` uses these as an
     ///         inventory cap (`ERR_BURN_EXCEEDS_BRIDGED` when burned would
     ///         exceed minted).
     function getTotalBridged(uint32 tokenId) external view returns (uint128 minted, uint128 burned) {
@@ -1403,7 +1389,7 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
         uint128 maxTvl, uint128 dailyLimit, uint128 outstanding
     ) {
         BridgeTokenConfig config = _bridgeTokens[chainId][USDC_ECC_ID];
-        return (config.maxTvl, config.dailyLimit, _outstandingByChain[chainId]);
+        return (config.maxTvl, config.dailyLimit, config.outstanding);
     }
 
     function getNacklLockedTo(uint256 chainId, uint160 evmBridge) external view returns (uint128) {

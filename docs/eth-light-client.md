@@ -270,8 +270,7 @@ flowchart TD
   check a new signing committee and run `bridge-owner set-committee --bundle-dir <bundle>`.
   Supply `--period` for the final epoch. After expiry use checkpoint recovery.
   The [owner CLI preflight](../crates/eth-light-client-relayer/README.md#owner-operations)
-  requires independently authenticated beacon pins and two independently controlled
-  providers. It verifies network identity, finalized headers, the committee SSZ branch
+  requires two beacon providers run by different operators. It verifies network identity, finalized headers, the committee SSZ branch
   and the production Poseidon commitment before reading the owner's key.
 - **Recovery checkpoint:** `reAnchorCheckpoint(committeeCommitment, period, finalizedSlot,
   finalizedBeaconRoot, executionBlockHash)` atomically installs an owner-verified finalized
@@ -332,13 +331,14 @@ On the owner machine, independently verify the checkpoint tuple, and write a fil
 The numbers above illustrate the format; use the current period and a finalized slot no more
 than two hours old. Get the current committee from the same canonical chain; at a period
 boundary it may differ from the finalized header's committee. Check independent full-node
-sources before signing and save independently authenticated pins in the trusted-anchor
-manifest. The CLI corroborates the exact tuple against both providers and that manifest;
-it does not obtain the manifest's trust from those responses:
+sources before signing. Both providers must run under different operators. The first
+selects a finalized committee block and the second confirms that same block and committee.
+Both also confirm the exact block, slot and execution hash in the checkpoint file.
+Network genesis roots are fixed in the checker; no separate anchor manifest is needed.
+The remaining risk that both operators lie together is accepted:
 
 ```bash
 bridge-owner re-anchor-checkpoint --checkpoint verified.json \
-  --trusted-beacon-anchor /owner/verified-anchor.json \
   --beacon-url https://primary-beacon.example \
   --independent-beacon-url https://independent-beacon.example \
   --step-prover-bin /owner/bin/export_step_vk_blob \

@@ -2,7 +2,8 @@
 
 New deployments use Arbitrum Sepolia (421614) and its Aave market.
 [The local-network deployment job](../../../tests/e2e/local-net/prover-host/jobs/deploy.sh)
-shows how to pass the anchors to `DeployShellnetE2EBridge`.
+is a test-only `DeployShellnetE2EBridge` example. Owner deployments use
+`DeployRealBridge` and the mandatory independent checkpoint gate below.
 
 How to deploy, run and recover `relayer daemon-live`, the AN→ETH relayer that
 proves Acki Nacki shellnet state and posts it to an `AckiNackiBridge` on
@@ -209,10 +210,13 @@ Use this for a first deploy, and whenever the current bridge cannot continue
 
 **The BK set at the seed.** The bridge starts at a key block S near chain
 head, and the contract and the daemon both start with the BK set that signs
-block S. Nothing has to be prepared for it: the deploy and the daemon's cold
-start build it from GraphQL — the block manager's snapshot of the current set
+block S, or the incoming set after S when S rotates it. The daemon's cold
+start builds it from GraphQL — the block manager's snapshot of the current set
 (`blockchain.latestBkSet`) and the rotations between that snapshot and S
-(`bkSetUpdates`) — and check every step against the leaves of its block.
+(`bkSetUpdates`) — and checks every step against the leaves of its block.
+That same-server consistency check is not independent deployment approval.
+Before an owner deployment, obtain the independently approved checkpoint and
+run the mandatory attestation gate described in §3.3.
 
 ### 3.1 Pick the seed
 
@@ -250,6 +254,75 @@ curl -s "$GQL" -H 'Content-Type: application/json' \
 
 ### 3.3 Deploy
 
+#### Independent checkpoint required
+
+Before using either provider's candidate anchors, the owner must independently
+approve the target network, seed and complete outgoing BK public-key set.
+Obtain the checkpoint and its exact SHA-256 through an authenticated channel
+independent of both GraphQL endpoints. A second URL on the same origin is
+rejected, but different origins do not prove provider independence: the owner
+must establish that separately. Do not generate the trusted pin from an
+unreviewed response of either provider.
+
+Build the verifier from the same reviewed checkout on the owner's machine:
+
+```bash
+(cd crates/bridge-prover-libraries &&
+  cargo build --release --locked -p bridge-prover-lib --bin verify_bridge_bootstrap)
+```
+
+Export these public deployment inputs (absolute local paths):
+
+```bash
+export BRIDGE_BOOTSTRAP_VERIFIER=/absolute/path/to/verify_bridge_bootstrap
+export BRIDGE_BOOTSTRAP_CHECKPOINT=/absolute/path/to/approved-checkpoint.json
+export BRIDGE_BOOTSTRAP_CHECKPOINT_SHA256=<independently-approved-sha256>
+export BRIDGE_BOOTSTRAP_GRAPHQL=https://primary.example/graphql
+export BRIDGE_BOOTSTRAP_INDEPENDENT_GRAPHQL=https://independent.example/graphql
+```
+
+The checkpoint JSON has exactly these fields; unknown fields are rejected:
+
+| Field | Meaning |
+|---|---|
+| `schema_version` | Integer `1` |
+| `approval_id`, `an_network` | Owner approval reference and target AN network identity |
+| `evm_chain_id` | The actual deployment chain ID, currently `421614` |
+| `thread_id` | `DEFAULT_THREAD_ID_HEX` from `bridge-gql-fetcher/src/gql_client.rs` (the default 34-byte zero thread) |
+| `seed_seqno` | Approved bundle boundary, within the canonical attestation sequence range |
+| `anchor_level` | `1` or `2`; determines the canonical bundle stride |
+| `last_bk_set_update_seqno` | Independently approved last rotation at or below the seed |
+| `bk_set_commitment` | 32-byte big-endian hex uint256 for the active set after the seed |
+| `prev_max_level_layer_hash` | Independently approved 32-byte big-endian layer-root uint256; zero only for genesis |
+| `attested_block_id` | Pinned canonical block ID at the seed, or block 1 for genesis |
+| `trusted_signers` | Complete outgoing BK set as an array of `{index, public_key}`; index is uint16 and public key is 48-byte compressed hex |
+
+No keys in this file are secret. The approved set must come from outside the
+GraphQL sources, not from either provider's `latestBkSet`. The approval must
+bind the block ID, layer root, rotation cursor, full BK set and both networks.
+The current canonical fetcher supports the default single-thread profile in
+which height equals sequence number. Other thread profiles are refused; do
+not treat a guessed height/sequence mapping as production qualification.
+
+For both independent endpoints the verifier checks the pinned block ID and
+its canonical ID tree, the outgoing BK commitment, the approved layer root,
+the active deployment set and rotation cursor, and native BLS attestations
+using the existing pinned verification library. Primary requires ceil(2N/3)
+distinct trusted signers; fallback requires both rounds with a strict majority
+in each. A seed rotation is signed by the outgoing set, while deployment uses
+the approved incoming commitment. Genesis uses independently pinned and
+attested block 1 to bind the initial set; its deployment anchor and cursor
+remain zero. Missing attestations or source history block deployment.
+
+`DeployRealBridge` invokes this verifier through `--ffi` before reading
+`PRIVATE_KEY` or starting broadcast. The verifier receives an empty environment
+and public arguments only. Its five ABI words must exactly equal the same
+in-memory inputs later used by the constructor and recorded in
+`deployment_real.json`. The executable is trusted release tooling: verify its
+build/source provenance before using it. FFI does not authenticate an arbitrary
+replacement executable. No live network is qualified by local synthetic tests.
+
+
 Run these steps from the repository root on the owner's machine. Keep the
 deployment `PRIVATE_KEY` off the relayer host.
 
@@ -262,7 +335,9 @@ deployment `PRIVATE_KEY` off the relayer host.
        --endpoint "$GQL" --level 2 --seed-seqno "$S")
    ```
 
-   Review and export the printed `GENESIS_BK_SET_COMMITMENT`,
+   Treat that endpoint's output as a candidate, not an independent approval.
+   Compare it with the independently approved checkpoint, then export
+   `GENESIS_BK_SET_COMMITMENT`,
    `GENESIS_PREV_MAX_LEVEL_LAYER_HASH`, `GENESIS_LAST_BK_SET_UPDATE_SEQNO`,
    `BUNDLE_STRIDE` and `GENESIS_SEED_SEQNO`. Check that the seed equals `S`.
 
@@ -274,12 +349,12 @@ deployment `PRIVATE_KEY` off the relayer host.
    ```bash
    export GENESIS_LAST_SEEN_BLOCK_SEQNO="$GENESIS_SEED_SEQNO"
    (cd contracts/ethereum &&
-     forge script script/DeployShellnetE2EBridge.s.sol:DeployShellnetE2EBridge \
+     forge script script/DeployRealBridge.s.sol:DeployRealBridge --ffi \
        --rpc-url "$RPC_URL" --broadcast --slow)
    ```
 
    Each broadcast deploys new contracts. After a timeout or partial broadcast,
-   inspect `contracts/ethereum/broadcast/DeployShellnetE2EBridge.s.sol/421614/run-latest.json`
+   inspect `contracts/ethereum/broadcast/DeployRealBridge.s.sol/421614/run-latest.json`
    and the deployer's latest and pending nonces before retrying.
    If a separate deployer signed, complete `transferOwnership` and
    `acceptOwnership` immediately. Verify that neither `owner()` nor
@@ -293,7 +368,7 @@ deployment `PRIVATE_KEY` off the relayer host.
    value of `S`, `BRIDGE_ANCHOR_LEVEL=2` and `GENESIS_LAST_BK_SET_UPDATE_SEQNO`
    to the value from step 1. Keep these deployment settings local.
 
-- `DeployShellnetE2EBridge` defaults `PREDECESSOR_BRIDGE` to the zero address.
+- `DeployRealBridge` defaults `PREDECESSOR_BRIDGE` to the zero address.
   To use `migrateTreasury`, name the previous bridge on the same chain
   with the same `WITHDRAW_ACC_FR`. It need not be paused and does not
   protect against replay: each withdrawal proof names the one EVM bridge that

@@ -1,4 +1,4 @@
-"""Validate manual light-client writes against an independently pinned anchor."""
+"""Validate manual light-client writes against two independent beacon providers."""
 
 import argparse
 import base64
@@ -6,7 +6,6 @@ import hashlib
 from http.client import HTTPException
 import ipaddress
 import json
-from pathlib import Path
 import re
 import subprocess
 import sys
@@ -18,6 +17,12 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 SLOTS_PER_PERIOD = 8192
 GRACE_SLOTS = 600
 GENESIS_TIME = {1: 1606824023, 11155111: 1655733600, 560048: 1742213400}
+# Network metadata: github.com/eth-clients/{mainnet,sepolia,hoodi}.
+GENESIS_VALIDATORS_ROOT = {
+    1: "0x4b363db94e286120d76eb905340fdd4e54bfe9f06bf33ff6cf5ad27f511bfe95",
+    11155111: "0xd8ea171f3c94aea21ebc42a1ed61052acf3f9209c00e4efbaaddac09ed9b8078",
+    560048: "0x212f13fc4df078b6cb7db228f1c8307566dcecf900867401a92023d7ba99cb5f",
+}
 COMMITTEE_INDEX = {"altair": 54, "bellatrix": 54, "capella": 54, "deneb": 54,
                    "electra": 86, "fulu": 86, "gloas": 2945}
 
@@ -86,7 +91,7 @@ def verify_committee(bootstrap, anchor, period, slot_now):
     require(fork in COMMITTEE_INDEX and bootstrap["version"] == fork, "committee fork mismatch")
     data = bootstrap["data"]
     header = data["header"]["beacon"]
-    require(header_root(header) == pinned_root, "committee bootstrap does not match the trusted beacon root")
+    require(header_root(header) == pinned_root, "committee bootstrap does not match the selected beacon root")
     slot = uint64(header["slot"])
     require(0 < slot <= slot_now and slot // SLOTS_PER_PERIOD == period, "committee bootstrap is outside the requested period")
     committee = data["current_sync_committee"]
@@ -104,7 +109,7 @@ def verify_committee(bootstrap, anchor, period, slot_now):
         sibling = hex_bytes(word, 32)
         node = pair(sibling, node) if index & 1 else pair(node, sibling)
         index >>= 1
-    require(node == hex_bytes(header["state_root"], 32), "sync committee branch does not match the trusted state root")
+    require(node == hex_bytes(header["state_root"], 32), "sync committee branch does not match the selected state root")
     return b"".join(pubkeys) + aggregate
 
 
@@ -114,14 +119,14 @@ def finalized_header(fetch, block_root):
             and reply["data"]["canonical"] is True, "checkpoint is not finalized and execution-validated")
     beacon = reply["data"]["header"]["message"]
     require(root(reply["data"]["root"]) == block_root and header_root(beacon) == block_root,
-            "finalized header does not match the independent pin")
+            "finalized header does not match the selected block")
     return beacon
 
 
 def verify_checkpoint(fetch, bootstrap, checkpoint):
     block_root = root(checkpoint["beaconRoot"])
     beacon = finalized_header(fetch, block_root)
-    require(uint64(beacon["slot"]) == uint64(checkpoint["slot"]), "checkpoint slot does not match the independent pin")
+    require(uint64(beacon["slot"]) == uint64(checkpoint["slot"]), "checkpoint slot does not match the selected block")
     if header_root(bootstrap["data"]["header"]["beacon"]) != block_root:
         bootstrap = fetch("/eth/v1/beacon/light_client/bootstrap/" + hex_word(block_root))
     header = bootstrap["data"]["header"]
@@ -130,8 +135,7 @@ def verify_checkpoint(fetch, bootstrap, checkpoint):
             "unsupported checkpoint execution format")
     execution_hash = (header["execution_block_hash"] if bootstrap["version"] == "gloas"
                       else header["execution"]["block_hash"])
-    # The independent anchor includes the execution hash and its association
-    # with this root. The peer response only corroborates that pin.
+    # Both providers must report the proposed execution hash for this exact block.
     require(root(execution_hash) == root(checkpoint["executionBlockHash"]), "checkpoint execution hash mismatch")
 
 
@@ -143,52 +147,43 @@ def verify_network(fetch, network, genesis_root, genesis_time):
             and uint64(config["DEPOSIT_CHAIN_ID"]) == network, "beacon provider is on the wrong network")
 
 
-def preflight_anchor(anchor, peers, now):
-    """Check the operator's current committee pin without a bundle, key or write."""
-    fields(anchor, "chainId", "genesisValidatorsRoot", "committee")
-    network = uint64(anchor["chainId"])
-    require(network in GENESIS_TIME, "unsupported beacon chain id")
-    genesis_time = GENESIS_TIME[network]
-    genesis_root = root(anchor["genesisValidatorsRoot"])
-    require(now >= genesis_time, "system clock precedes beacon genesis")
-    slot_now = (now - genesis_time) // 12
-    period = slot_now // SLOTS_PER_PERIOD
-    committee = fields(anchor["committee"], "beaconRoot", "fork")
-    committee_root = root(committee["beaconRoot"])
+def committee_block(fetch, period):
+    # Choose one block with the first provider; the second must corroborate it.
+    reply = fetch("/eth/v1/beacon/headers/finalized")
+    beacon = reply["data"]["header"]["message"]
+    if uint64(beacon["slot"]) // SLOTS_PER_PERIOD != period:
+        # During the previous-period grace window, use the last slot of that
+        # period. An unavailable/skipped block fails closed; no other root is used.
+        reply = fetch("/eth/v1/beacon/headers/" + str((period + 1) * SLOTS_PER_PERIOD - 1))
+    block_root = root(reply["data"]["root"])
+    require(header_root(reply["data"]["header"]["message"]) == block_root,
+            "selected committee header root mismatch")
+    return block_root
+
+
+def verify(expected, peers, commitment, now):
     require(len(peers) == 2, "two independent beacon providers are required")
-    materials = []
+    network = uint64(peers[0]("/eth/v1/config/spec")["data"]["DEPOSIT_CHAIN_ID"])
+    require(network in GENESIS_TIME, "unsupported beacon chain id")
+    genesis_root = root(GENESIS_VALIDATORS_ROOT[network])
+    genesis_time = GENESIS_TIME[network]
     for fetch in peers:
         verify_network(fetch, network, genesis_root, genesis_time)
-        bootstrap = fetch("/eth/v1/beacon/light_client/bootstrap/" + hex_word(committee_root))
-        materials.append(verify_committee(bootstrap, committee, period, slot_now))
-        finalized_header(fetch, committee_root)
-    require(materials[0] == materials[1], "beacon providers disagree about the committee")
-    return period
-
-
-def verify(anchor, expected, peers, commitment, now):
-    allowed = ("chainId", "genesisValidatorsRoot", "committee")
-    fields(anchor, *(allowed + (("checkpoint",) if "checkpoint" in anchor else ())))
-    network = uint64(anchor["chainId"])
-    require(network in GENESIS_TIME, "unsupported beacon chain id")
-    genesis_root = root(anchor["genesisValidatorsRoot"])
-    genesis_time = GENESIS_TIME[network]
     require(now >= genesis_time, "system clock precedes beacon genesis")
     slot_now = (now - genesis_time) // 12
     period_now = slot_now // SLOTS_PER_PERIOD
     period = uint64(expected["period"])
-    committee = fields(anchor["committee"], "beaconRoot", "fork")
     checkpoint = None
     proposed = expected.get("checkpoint")
     if proposed is not None:
-        checkpoint = fields(anchor.get("checkpoint"), "beaconRoot", "slot", "executionBlockHash")
-        slot = uint64(checkpoint["slot"])
+        checkpoint = {
+            "beaconRoot": hex_word(proposed_word(proposed["finalizedBeaconRoot"])),
+            "slot": uint64(proposed["finalizedSlot"]),
+            "executionBlockHash": hex_word(proposed_word(proposed["executionBlockHash"])),
+        }
+        slot = checkpoint["slot"]
         require(period == period_now and 0 < slot <= slot_now and slot_now - slot <= GRACE_SLOTS,
                 "checkpoint or committee period is outside the recovery window")
-        require(uint64(proposed["finalizedSlot"]) == slot
-                and proposed_word(proposed["finalizedBeaconRoot"]) == root(checkpoint["beaconRoot"])
-                and proposed_word(proposed["executionBlockHash"]) == root(checkpoint["executionBlockHash"]),
-                "proposed checkpoint differs from the independent pin")
     else:
         require(period == period_now or (period + 1 == period_now and slot_now % SLOTS_PER_PERIOD < GRACE_SLOTS),
                 "committee signing period is stale or in the future")
@@ -198,17 +193,18 @@ def verify(anchor, expected, peers, commitment, now):
                 "requested signing period is inconsistent with the bundle")
 
     expected_commitment = proposed_word(expected["commitment"])
+    committee_root = committee_block(peers[0], period)
     materials = []
-    require(len(peers) == 2, "two independent beacon providers are required")
+    fork = None
     for fetch in peers:
-        verify_network(fetch, network, genesis_root, genesis_time)
-        committee_root = root(committee["beaconRoot"])
+        finalized_header(fetch, committee_root)
         bootstrap = fetch("/eth/v1/beacon/light_client/bootstrap/" + hex_word(committee_root))
+        if fork is None:
+            fork = bootstrap["version"]
+        committee = {"beaconRoot": hex_word(committee_root), "fork": fork}
         materials.append(verify_committee(bootstrap, committee, period, slot_now))
         if checkpoint is not None:
             verify_checkpoint(fetch, bootstrap, checkpoint)
-        if checkpoint is None or committee_root != root(checkpoint["beaconRoot"]):
-            finalized_header(fetch, committee_root)
     require(materials[0] == materials[1], "beacon providers disagree about the committee")
     require(commitment(materials[0]) == expected_commitment, "committee commitment differs from the proposed write")
     return network
@@ -282,7 +278,6 @@ def provider_host(endpoint):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--trusted-anchor", type=Path, required=True)
     parser.add_argument("--beacon-url")
     parser.add_argument("--independent-beacon-url")
     parser.add_argument("--request-stdin", action="store_true", help=argparse.SUPPRESS)
@@ -306,12 +301,12 @@ def main():
             require(result.returncode == 0, "trusted step prover could not compute the committee commitment")
             return root(result.stdout.decode("ascii").strip())
 
-        print(verify(json.loads(args.trusted_anchor.read_text()), proposal,
+        print(verify(proposal,
                      [remote(beacon), remote(independent)], commitment, int(time.time())))
     except (ValueError, KeyError, TypeError, OSError, HTTPException, subprocess.TimeoutExpired) as error:
         # URL and OS exceptions can carry operator configuration. Keep them out of logs.
-        reason = str(error) if isinstance(error, (ValueError, KeyError, TypeError)) else "could not read provider, anchor or prover"
-        print(f"beacon anchor verification failed: {reason}", file=sys.stderr)
+        reason = str(error) if isinstance(error, (ValueError, KeyError, TypeError)) else "could not read provider or prover"
+        print(f"beacon verification failed: {reason}", file=sys.stderr)
         return 1
     return 0
 

@@ -475,6 +475,10 @@ BRIDGE_GQL_ENDPOINT="https://shellnet.ackinacki.org/graphql" \
 `MODE=shellnet` defaults: `NETWORK=shellnet.ackinacki.org`, `GRAPHQL_URL=https://shellnet.ackinacki.org/graphql`, `WORK_DIR=<repo>/work-shellnet`, custom GQL User-Agent (the shellnet reverse proxy rejects default `urllib`), longer timeouts. Override any of `NETWORK` / `GRAPHQL_URL` / `WORK_DIR` / `CLI_NAME` / `PROVER_DIR` to deviate.
 
 Wall-clock on a fresh start against shellnet: **~10 min** end-to-end (daemon bootstrap + first bundle ~5 min, event capture + verifier catch-up to next bundle ~4 min, Circuit 4 prove ~3 min). The orchestrator deploys a fresh multisig funded by `GiverV3` (canonical 10 NACKL + 100T ECC[2]), mints ECC[3] (USDC) via `USDCBridge.mintAndSend` signed on the owner's machine with the key at `USDC_BRIDGE_KEY_PATH`, fires `TokenBridge.initiateWithdrawal`, and chains the three event binaries once the verifier has crossed the event's anchor. `mintAndSend` does not add bridged inventory: finalize a deposit that covers `WITHDRAWAL_AMOUNT` first (`getTotalBridged(3)` minted − burned), or the driver refuses before the burn. It sends with bounce, so a 233 revert returns the ECC.
+A finalized deposit, initial zerostate backing, or a confirmed `fundTreasury`
+call can supply withdrawal capacity. Verify both `getTotalBridged(3)` minted
+minus burned and destination-chain outstanding cover `WITHDRAWAL_AMOUNT`
+before burning. Treasury funding does not issue ECC.
 
 Phases printed are identical to Step 5 of the local-devnet runbook; exit code 0 only if the daemon's `result.json` shows `verified && anchor_matched && proof_valid`.
 

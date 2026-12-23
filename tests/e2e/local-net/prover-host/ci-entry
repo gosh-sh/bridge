@@ -8,7 +8,6 @@
 #
 #   ping                        answers "pong <time> networks": a dispatcher that knows the
 #                               local networks i0..i5 (a pull request checks it before `clean`)
-#   beacon-preflight            authenticate a fresh pin without a build, network or owner key
 #   heartbeat <run>             the run is alive: its runner calls this every two minutes, and a
 #                               run silent for half an hour is removed by the next `clean`
 #   clean [<net>]               remove the earlier deployments of one local network: its runs'
@@ -151,9 +150,6 @@ gateway() { docker network inspect "ci-$1" -f '{{(index .IPAM.Config 0).Gateway}
 
 case "$verb" in
   ping) echo "pong $(date -u +%FT%TZ) networks" ;;
-
-  beacon-preflight)
-    python3 -I -B "$CI/bin/refresh-lc-trust.py" "$CI/trust/lc-beacon-trust.json" ;;
 
   heartbeat)
     r=$(run_id "${argv[1]:-}")
@@ -306,18 +302,6 @@ case "$verb" in
       [[ $kv =~ ^[A-Z][A-Z0-9_]*=[A-Za-z0-9._:/@,+-]*$ ]] || die "bad job argument"
       envs+=(-e "$kv")
     done
-    trust_mount=()
-    if [[ $n = lc-bootstrap || $n = lc-trust-preflight ]]; then
-      snapshot=$w/lc-public-trust.json
-      if [ "$n" = lc-trust-preflight ] || [ ! -f "$snapshot" ]; then
-        # Legacy branches bootstrap directly, without a preflight job.
-        # Only installed code reads the operator profile and approved remote source.
-        # Never read candidate output, cache or bundle data on the host.
-        python3 -I -B "$CI/bin/refresh-lc-trust.py" "$CI/trust/lc-beacon-trust.json" "$snapshot"
-      fi
-      [ -f "$snapshot" ] || die "beacon trust snapshot was not created"
-      trust_mount=(-v "$snapshot:/run/lc-beacon-trust.json:ro")
-    fi
     docker rm -f "ci-$d-$n" >/dev/null 2>&1 || true
     # A service job runs in the image built for its service, with the job script as the
     # entrypoint: the binaries and the provers are the image's own. Everything else runs in
@@ -334,7 +318,7 @@ case "$verb" in
       *) lim=("${LIMITS_SMALL[@]}") ;;
     esac
     docker run -d --name "ci-$d-$n" "${lim[@]}" "${LOW_PRIORITY[@]}" --network "ci-$d" -u "$(id -u):$(id -g)" -e HOME=/work \
-      -e RUN_ID="$r" -e COMMIT="$s" -e JOB="$n" "${envs[@]}" "${trust_mount[@]}" \
+      -e RUN_ID="$r" -e COMMIT="$s" -e JOB="$n" "${envs[@]}" \
       -v "$CI/build/$s/src:/src:ro" -v "$CI/build/$s/out:/bin-ci:ro" \
       -v "$CI/params:/params" -v "$CI/cache:/cache" \
       -v "$w/out:/out" -v "$w/work:/work" -v "$CI/run-logs/$r:/logs" -v "$w/input-$n:/run/input:ro" \

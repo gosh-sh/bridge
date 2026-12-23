@@ -169,16 +169,11 @@ def test_02_no_sepolia_committee_change_during_the_run():
     committee_left(RUN_SECS)
 
 
-def test_03_beacon_source_is_available_before_the_build(ph):
-    """Authenticate a fresh pin without waiting for a build or sending funds."""
-    print("  " + ph("beacon-preflight").strip())
-
-
 def test_10_local_network_bridge_active(an):
     """The zerostate bridge is up at the version this commit ships."""
     got = an("bridge")
     assert got.get("BRIDGE_ACTIVE") == "true", f"eccBridge is not Active: {got}"
-    assert got.get("BRIDGE_VERSION") == "1.23.0", f"eccBridge is {got.get('BRIDGE_VERSION')}, not 1.23.0"
+    assert got.get("BRIDGE_VERSION") == "1.24.0", f"eccBridge is {got.get('BRIDGE_VERSION')}, not 1.24.0"
 
 
 def test_11_build_on_prover_host(ph, sha):
@@ -266,12 +261,10 @@ def test_13_deployer_funded(run, arb, ctx, deployer):
     ctx.update(usdc_before=usdc)
 
 
-def test_14_no_sepolia_committee_change_for_the_rest_of_the_run(run):
+def test_14_no_sepolia_committee_change_for_the_rest_of_the_run():
     """The build queue of test_11 and the shared key's lock of test_13 may have taken their time:
     the committee window is checked again for the rest of the run, before anything is deployed."""
     committee_left(REST_SECS)
-    run.job("lc-trust-preflight")
-    run.finish("lc-trust-preflight", 600)
 
 
 # ── 2 · contracts ───────────────────────────────────────────────────────────
@@ -505,12 +498,6 @@ def step_done(run, job, step, what, timeout):
         assert code in (None, 0), f"{job} exited {code} before {step}\n" + tail(run.log(job))
         return state if state[0] in ("done", "skipped") else None
     return wait_for(what, check, timeout, log=lambda: run.log(job))
-
-
-def test_39_beacon_pin_is_current_before_deposits(run):
-    """Recheck the public pin after deployment queues, before any deposit is sent."""
-    run.job("lc-trust-preflight")
-    run.finish("lc-trust-preflight", 600)
 
 
 def test_40_deposit_sent(run, ctx, deployer):

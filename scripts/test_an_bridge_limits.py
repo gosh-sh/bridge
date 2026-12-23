@@ -94,12 +94,34 @@ class BridgeLimits(unittest.TestCase):
         assert source.count(clock) == 2
         source = source.replace(clock, "_testNow() / 3600")
         hooks = """
+    function _testLegacyOutstanding() private view returns (mapping(uint256 => uint128) values) {
+        for ((uint256 chainId, mapping(uint32 => BridgeTokenConfig) configs) : _bridgeTokens) {
+            if (configs.exists(USDC_ECC_ID)) values[chainId] = configs[USDC_ECC_ID].outstanding;
+        }
+    }
+    function testUpgradeFromSplitCounter(uint256 chainId, uint128 amount,
+                                         bool withRegistry, uint8 format) public {
+        tvm.accept();
+        mapping(uint256 => uint128) legacyOutstanding;
+        if (amount != 0) legacyOutstanding[chainId] = amount;
+        TvmCell registry;
+        if (withRegistry) {
+            mapping(uint256 => mapping(uint32 => BridgeTokenConfig)) oldTokens = _bridgeTokens;
+            oldTokens[chainId][USDC_ECC_ID].outstanding = 999;
+            registry = abi.encode(_depositVoucherCode, oldTokens, _bridgeTokenIds,
+                                 abi.encode(_nacklLockedTo, format, _withdrawalWindow));
+        }
+        TvmCell data = abi.encode(_ownerPubkey, _usdcWallet, _totalMinted, _mintNonce,
+            _mintAccumulatorNonce, _totalMintedBridgeByToken, _totalBurnedBridgeByToken,
+            _depositVoucherCode, registry, legacyOutstanding, _messages);
+        onCodeUpgrade(data);
+    }
     function testLegacyUpgrade() public {
         tvm.accept();
         TvmCell userCell;
         TvmCell data = abi.encode(_ownerPubkey, _usdcWallet, _totalMinted, _mintNonce,
             _mintAccumulatorNonce, _totalMintedBridgeByToken, _totalBurnedBridgeByToken,
-            _depositVoucherCode, userCell, _outstandingByChain, _messages);
+            _depositVoucherCode, userCell, _testLegacyOutstanding(), _messages);
         onCodeUpgrade(data);
     }
     function testUpgradeFromLegacy(uint128 usdcMaxWithdrawal, uint128 nacklMaxWithdrawal,
@@ -118,7 +140,7 @@ class BridgeLimits(unittest.TestCase):
             : abi.encode(_depositVoucherCode, legacy, _bridgeTokenIds);
         TvmCell data = abi.encode(_ownerPubkey, _usdcWallet, _totalMinted, _mintNonce,
             _mintAccumulatorNonce, _totalMintedBridgeByToken, _totalBurnedBridgeByToken,
-            _depositVoucherCode, registry, _outstandingByChain, _messages);
+            _depositVoucherCode, registry, _testLegacyOutstanding(), _messages);
         onCodeUpgrade(data);
     }
     uint32 _testTime;
@@ -186,13 +208,39 @@ class BridgeLimits(unittest.TestCase):
         (kind, n, hdr, r) = EthTrie._hdr(r);
         (topic0, r) = EthTrie._hash(r);
     }
+    function testZerostateRegistry(TvmCell cell, uint256 chainId)
+        public pure returns (bool legacyEmpty, uint128 stored, uint8 format)
+    {
+        (,,,,,,,, TvmCell registryState, mapping(uint256 => uint128) legacyOutstanding,)
+            = abi.decode(cell, (uint256, address, uint128, uint64, uint64,
+                mapping(uint32 => uint128), mapping(uint32 => uint128), TvmCell, TvmCell,
+                mapping(uint256 => uint128), mapping(uint32 => mapping(uint256 => bool))));
+        TvmSlice registry = registryState.toSlice();
+        (, mapping(uint256 => mapping(uint32 => BridgeTokenConfig)) tokens,)
+            = registry.load(TvmCell, mapping(uint256 => mapping(uint32 => BridgeTokenConfig)),
+                            mapping(uint256 => mapping(uint256 => uint32)));
+        TvmSlice extra = registry.load(TvmCell).toSlice();
+        (, format,) = extra.load(mapping(uint256 => mapping(uint160 => uint128)), uint8,
+            mapping(uint256 => mapping(uint32 => mapping(uint8 => WithdrawalBucket))));
+        return (legacyOutstanding.empty(), tokens[chainId][USDC_ECC_ID].outstanding, format);
+    }
+    function testStoredOutstanding(uint256 chainId, uint32 tokenId) public view returns (uint128) {
+        return _bridgeTokens[chainId][tokenId].outstanding;
+    }
     function testSeed(TvmCell voucherCode, uint128 first, uint128 second) public {
         tvm.accept();
         _depositVoucherCode = voucherCode;
         _totalMintedBridgeByToken[USDC_ECC_ID] = first + second;
         _totalBurnedBridgeByToken[USDC_ECC_ID] = 0;
-        _outstandingByChain[1] = first;
-        _outstandingByChain[2] = second;
+        _bridgeTokens[1][USDC_ECC_ID].outstanding = first;
+        _bridgeTokens[2][USDC_ECC_ID].outstanding = second;
+    }
+    function testSetOutstandingFixture(uint256 chainId, uint128 amount) public {
+        tvm.accept();
+        _bridgeTokens[chainId][USDC_ECC_ID].outstanding = amount;
+    }
+    function testLoadZerostate(TvmCell cell) public {
+        onCodeUpgrade(cell);
     }
     function testWithdrawPaddedRecipient(uint256 dstChainId) public {
         TvmBuilder b;
@@ -278,6 +326,20 @@ class BridgeLimits(unittest.TestCase):
     def seed(self, first, second=0):
         self.call("testSeed", {"voucherCode": self.voucher_code,
                                "first": str(first), "second": str(second)})
+
+    def outstanding_fixture(self, chain, amount):
+        self.call("testSetOutstandingFixture", {"chainId": str(chain), "amount": str(amount)})
+
+    def fund(self, amount, chain=1, token_id=3, *, signed=True, expect=0, header=None, nonce=None):
+        if nonce is None:
+            nonce = int(self.call("getNonces")["response"]["mintNonce"]) + 1
+        return self.call("fundTreasury", {"chainId": str(chain), "tokenId": str(token_id),
+                                         "amount": str(amount), "nonce": str(nonce)},
+                         signed=signed, expect=expect, header=header)
+
+    def bridged(self, token_id=3):
+        totals = self.call("getTotalBridged", {"tokenId": token_id})["response"]
+        return int(totals["minted"]), int(totals["burned"])
 
     def bind(self, chain, bridge=EVM_BRIDGE):
         self.call("setEvmBridge", {"dstChainId": str(chain), "evmBridge": str(bridge)},
@@ -774,7 +836,7 @@ class BridgeLimits(unittest.TestCase):
         self.assertEqual(int(self.limits()["outstanding"]), int(before) - TRANSFER)
 
     def test_unregistered_usdc_is_refused_until_the_owner_sets_a_daily_limit(self):
-        self.call("setOutstandingByChain", {"chainId": "3", "amount": str(TRANSFER)}, signed=True)
+        self.outstanding_fixture(3, TRANSFER)
         self.bind(3)
         self.assertEqual(self.limits(3), {"maxTvl": "0", "dailyLimit": "0", "outstanding": str(TRANSFER)})
         self.assertEqual(self.window(3, chain=3), (0, 0))
@@ -929,7 +991,7 @@ class BridgeLimits(unittest.TestCase):
         args.update(value=str(TRANSFER), nonce="3")
         self.call("mintAndSendBridged", args, signed=True)
         self.assertEqual(int(self.limits(1)["outstanding"]), TRANSFER)
-        self.call("setOutstandingByChain", {"chainId": "2", "amount": str(2 * TVL)}, signed=True)
+        self.fund(TVL - TRANSFER, chain=2)
         self.assertEqual(int(self.limits(2)["outstanding"]), 2 * TVL)
 
     def test_refund_preserves_large_ecc_amount_and_limits_shell(self):
@@ -967,49 +1029,201 @@ class BridgeLimits(unittest.TestCase):
 
     def test_a_chain_balance_alone_does_not_pay_out_an_empty_inventory(self):
         self.seed(0)
-        self.call("setOutstandingByChain", {"chainId": "1", "amount": str(TRANSFER)},
-                  signed=True)
+        self.outstanding_fixture(1, TRANSFER)
         self.assertEqual(int(self.limits(1)["outstanding"]), TRANSFER)
         self.refund(self.withdraw(1_000_000, chain=1), 1_000_000, 1_000_000_000, 233)
 
-    def test_the_owner_restores_a_chain_balance_an_upgrade_left_empty(self):
+    def test_an_upgrade_keeps_both_inventory_checks(self):
         self.seed(TRANSFER)
-        self.call("setOutstandingByChain", {"chainId": "1", "amount": "0"}, signed=True)
+        self.outstanding_fixture(1, 0)
+        self.call("updateCode", {"newcode": self.bridge_code, "userCell": ""}, signed=True)
+        self.bind(1)
         self.refund(self.withdraw(1_000_000, chain=1), 1_000_000, 1_000_000_000, 236)
-        self.call("setOutstandingByChain", {"chainId": "1", "amount": str(TRANSFER)},
-                  signed=True)
+        self.outstanding_fixture(1, TRANSFER)
         result = self.withdraw(1_000_000, chain=1)
         self.assertTrue(result["vm_success"])
         self.assertEqual(int(self.limits(1)["outstanding"]), TRANSFER - 1_000_000)
         bridged = self.call("getTotalBridged", {"tokenId": 3})["response"]
         self.assertEqual(int(bridged["burned"]), 1_000_000)
 
-    def test_a_chain_balance_the_owner_writes_cannot_make_a_confirmation_overflow(self):
+    def test_fund_treasury_resigned_retry_is_rejected_and_nonce_survives_upgrade(self):
+        self.seed(0)
+        nonce = int(self.call("getNonces")["response"]["mintNonce"]) + 1
+        self.fund(TRANSFER, nonce=nonce)
+        before = (self.bridged(), int(self.limits(1)["outstanding"]))
+        self.fund(TRANSFER, nonce=nonce, expect=215)
+        self.fund(TRANSFER, nonce=nonce + 2, expect=215)
+        self.assertEqual((self.bridged(), int(self.limits(1)["outstanding"])), before)
+        self.call("updateCode", {"newcode": self.bridge_code, "userCell": ""}, signed=True)
+        self.bind(1)
+        self.fund(TRANSFER, nonce=nonce, expect=215)
+        self.assertEqual((self.bridged(), int(self.limits(1)["outstanding"])), before)
+        self.fund(TRANSFER, nonce=nonce + 1)
+        self.assertEqual(self.bridged(), (2 * TRANSFER, 0))
+        self.assertEqual(int(self.limits(1)["outstanding"]), 2 * TRANSFER)
+
+    def test_split_counter_upgrade_migrates_zero_and_orphan_usdc(self):
+        for amount, with_registry in ((TRANSFER, True), (0, True), (TRANSFER, False)):
+            with self.subTest(amount=amount, with_registry=with_registry):
+                self.seed(0, amount)
+                self.call("testUpgradeFromSplitCounter", {"chainId": "2", "amount": str(amount),
+                    "withRegistry": with_registry, "format": 1})
+                self.assertEqual(int(self.limits(2)["outstanding"]), amount)
+                stored = self.call("testStoredOutstanding", {"chainId": "2", "tokenId": "3"})["response"]
+                self.assertEqual(int(stored["value0"]), amount)
+                self.bind(2)
+                self.register(USDC_TOKEN, 3, TVL, DAILY, chain=2, enabled=False)
+                self.assertEqual(int(self.limits(2)["outstanding"]), amount)
+                if amount:
+                    self.assertEqual(self.withdraw(amount, chain=2)["messages"], [])
+                    self.assertEqual(int(self.limits(2)["outstanding"]), 0)
+
+    def test_upgrade_rejects_unknown_or_mixed_counter_formats(self):
+        self.seed(TRANSFER)
+        before = (self.bridged(), int(self.limits(1)["outstanding"]))
+        for format_value in (2, 3):
+            with self.subTest(format_value=format_value):
+                self.call("testUpgradeFromSplitCounter", {"chainId": "1", "amount": str(TRANSFER),
+                    "withRegistry": True, "format": format_value}, expect=242)
+                self.assertEqual((self.bridged(), int(self.limits(1)["outstanding"])), before)
+
+    def test_registry_holds_funded_counters_for_every_token_across_upgrades(self):
+        self.seed(0)
+        self.register(SECOND_TOKEN, 4, TVL, DAILY, enabled=False)
+        self.fund(TRANSFER)
+        self.fund(2 * TRANSFER, token_id=4)
+        for _ in range(3):
+            for token_id, expected in ((3, TRANSFER), (4, 2 * TRANSFER)):
+                stored = self.call("testStoredOutstanding", {"chainId": "1", "tokenId": str(token_id)})["response"]
+                self.assertEqual(int(stored["value0"]), expected)
+                self.assertEqual(self.bridged(token_id), (expected, 0))
+            self.call("updateCode", {"newcode": self.bridge_code, "userCell": ""}, signed=True)
+
+    def test_fund_treasury_keeps_headroom_for_the_largest_voucher_confirmation(self):
         # The voucher confirmation adds the deposit to this counter after its voucher is spent:
         # a counter near 2^128 would abort it there, with nothing paid and nothing to retry.
         ceiling, largest_deposit = 2**127 - 1, 2**64 - 1
+        before = TVL - TRANSFER
         for amount in (ceiling + 1, 2**128 - 1):
-            self.call("setOutstandingByChain", {"chainId": "1", "amount": str(amount)},
-                      signed=True, expect=214)
-        self.assertEqual(int(self.limits(1)["outstanding"]), TVL - TRANSFER)
-        # The largest deposit still fits on top of the largest figure the owner can write.
-        self.call("setOutstandingByChain", {"chainId": "1", "amount": str(ceiling)}, signed=True)
+            self.fund(amount, expect=214)
+        self.assertEqual(int(self.limits(1)["outstanding"]), before)
+        self.fund(ceiling - before)
+        self.assertEqual(self.bridged(), (ceiling, 0))
+        self.fund(1, expect=214)
+        self.fund(1, chain=2, expect=214)
+        self.assertEqual(int(self.limits(2)["outstanding"]), 0)
+        self.assertEqual(int(self.limits(1)["outstanding"]), ceiling)
         self.deployed(self.finalize(deposit=5, amount=largest_deposit), 5)
         self.confirm(deposit=5, amount=largest_deposit)
         self.assertEqual(int(self.limits(1)["outstanding"]), ceiling + largest_deposit)
+        self.assertEqual(self.bridged(), (ceiling + largest_deposit, 0))
 
-    def test_the_owner_can_write_back_any_chain_balance_deposits_made(self):
+    def test_fund_treasury_accepts_a_sum_larger_than_one_deposit(self):
         # One deposit is at most 2^64 - 1; a chain's balance is their sum and goes past that.
         largest_deposit = 2**64 - 1
-        self.call("setOutstandingByChain", {"chainId": "1", "amount": str(largest_deposit)},
-                  signed=True)
+        self.seed(0)
+        self.fund(largest_deposit)
         self.deployed(self.finalize(deposit=5, amount=largest_deposit), 5)
         self.confirm(deposit=5, amount=largest_deposit)
         made = int(self.limits(1)["outstanding"])
         self.assertEqual(made, 2 * largest_deposit)
-        self.call("setOutstandingByChain", {"chainId": "1", "amount": "0"}, signed=True)
-        self.call("setOutstandingByChain", {"chainId": "1", "amount": str(made)}, signed=True)
-        self.assertEqual(int(self.limits(1)["outstanding"]), made)
+        self.fund(made)
+        self.assertEqual(int(self.limits(1)["outstanding"]), 2 * made)
+        self.assertEqual(self.bridged(), (2 * made, 0))
+
+    def test_fund_treasury_is_additive_without_mint_and_persists_across_upgrade(self):
+        self.seed(TRANSFER, TRANSFER)
+        self.withdraw(TRANSFER)
+        balances = self.call("getNonces")["response"]
+        header = {"time": int(time.time() * 1000), "expire": int(time.time()) + 240}
+        first_nonce = int(balances["mintNonce"]) + 1
+        result = self.fund(TRANSFER + 1, header=header, nonce=first_nonce)
+        self.assertEqual(result["messages"], [])
+        self.fund(2 * TRANSFER)
+        self.assertEqual(self.bridged(), (5 * TRANSFER + 1, TRANSFER))
+        expected_nonces = {**balances, "mintNonce": str(first_nonce + 1)}
+        self.assertEqual(self.call("getNonces")["response"], expected_nonces)
+        self.assertEqual(int(self.limits(1)["outstanding"]), 3 * TRANSFER + 1)
+        self.assertEqual(int(self.limits(2)["outstanding"]), TRANSFER)
+        self.call("updateCode", {"newcode": self.bridge_code, "userCell": ""}, signed=True)
+        self.assertEqual(self.bridged(), (5 * TRANSFER + 1, TRANSFER))
+        self.assertEqual(int(self.limits(1)["outstanding"]), 3 * TRANSFER + 1)
+        self.assertEqual(int(self.limits(2)["outstanding"]), TRANSFER)
+        self.assertEqual(self.window(), (DAILY, TRANSFER))
+        self.fund(TRANSFER + 1, header=header, nonce=first_nonce, expect=400)
+        self.bind(1)
+        self.assertEqual(self.withdraw(3 * TRANSFER + 1)["messages"], [])
+        self.assertEqual(int(self.limits(1)["outstanding"]), 0)
+        self.assertEqual(self.bridged(), (5 * TRANSFER + 1, 4 * TRANSFER + 1))
+
+    def test_fund_treasury_refuses_unauthorized_or_unbound_credits(self):
+        self.set_bridge_token(NACKL_TOKEN, 1, TVL, DAILY)
+        self.register(USDC_TOKEN, 3, TVL, DAILY, chain=4)
+        self.bind(3)
+        before = self.bridged()
+        self.fund(TRANSFER, signed=False, expect=209)
+        self.fund(TRANSFER, chain=0, expect=242)
+        self.fund(TRANSFER, chain=3, expect=241)
+        self.fund(TRANSFER, chain=4, expect=239)
+        self.fund(TRANSFER, token_id=1, expect=242)
+        self.fund(TRANSFER, token_id=4, expect=241)
+        self.fund(0, expect=204)
+        self.assertEqual(self.bridged(), before)
+        self.assertEqual(int(self.limits(1)["outstanding"]), TVL - TRANSFER)
+        for chain in (2, 3, 4):
+            self.assertEqual(int(self.limits(chain)["outstanding"]), 0)
+        self.assertEqual(int(self.token_limits(token_id=1)["outstanding"]), 0)
+
+    def test_fund_treasury_rejects_a_chain_sum_above_the_ceiling(self):
+        self.seed(0)
+        # A legacy upgrade can carry a larger chain counter than global inventory.
+        self.outstanding_fixture(1, 2**127 - 1)
+        self.fund(1, expect=214)
+        self.assertEqual(self.bridged(), (0, 0))
+        self.assertEqual(int(self.limits(1)["outstanding"]), 2**127 - 1)
+
+    def test_fund_treasury_credits_only_the_registered_token(self):
+        self.seed(TRANSFER)
+        self.register(SECOND_TOKEN, 4, TVL, DAILY, enabled=False)
+        self.fund(TRANSFER, token_id=4, chain=2, expect=241)
+        self.fund(TRANSFER, token_id=4)
+        self.assertEqual(self.bridged(4), (TRANSFER, 0))
+        self.assertEqual(self.bridged(3), (TRANSFER, 0))
+        self.assertEqual(int(self.token_limits(token_id=4)["outstanding"]), TRANSFER)
+        self.assertEqual(int(self.limits(1)["outstanding"]), TRANSFER)
+
+    def test_zerostate_backing_reaches_the_first_withdrawal(self):
+        encoder = self.root / "BridgeZerostateData.tvc"
+        shutil.copyfile(REPO / "contracts/an/zerostate/BridgeZerostateData.tvc", encoder)
+        result = json.loads(command([
+            DEBUGGER, "run", "-i", str(encoder), "-a",
+            str(REPO / "contracts/an/zerostate/BridgeZerostateData.abi.json"),
+            "--address", "0:" + "22" * 32, "--json", "--decode-out-messages",
+            "--abi-header", json.dumps({"expire": int(time.time()) + 240}),
+            "-m", "getBridgeData", "-p", json.dumps({
+                "pubkey": "0x" + self.keys["public"], "mintNonce": "0",
+                "usdcWallet": "0:" + "00" * 32, "totalMinted": "0",
+                "mintAccumulatorNonce": "0",
+                "mintedKeys": ["3"], "mintedValues": [str(TRANSFER + 1)],
+                "burnedKeys": [], "burnedValues": [], "usdcChainId": "2",
+                "depositVoucherCode": self.voucher_code,
+            }),
+        ]))
+        self.assertEqual(result["exit_code"], 0)
+        wire = self.call("testZerostateRegistry", {"cell": result["response"]["value0"],
+                                                 "chainId": "2"})["response"]
+        self.assertEqual(wire["legacyEmpty"], True)
+        self.assertEqual(int(wire["stored"]), TRANSFER + 1)
+        self.assertEqual(int(wire["format"]), 2)
+        self.call("testLoadZerostate", {"cell": result["response"]["value0"]})
+        self.bind(2)
+        self.register(USDC_TOKEN, 3, 0, DAILY, chain=2, enabled=False)
+        self.assertEqual(self.bridged(), (TRANSFER + 1, 0))
+        self.assertEqual(int(self.limits(1)["outstanding"]), 0)
+        self.assertEqual(int(self.limits(2)["outstanding"]), TRANSFER + 1)
+        self.assertEqual(self.withdraw(TRANSFER + 1, chain=2)["messages"], [])
+        self.assertEqual(self.bridged(), (TRANSFER + 1, TRANSFER + 1))
+        self.assertEqual(int(self.limits(2)["outstanding"]), 0)
 
     def test_daily_window_refuses_and_recovers_after_25_hours(self):
         start = (int(time.time()) // HOUR) * HOUR + 60

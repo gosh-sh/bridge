@@ -238,11 +238,15 @@ approval, deposit or burn is requested.
 `--network` takes Sepolia and Arbitrum Sepolia in this version; Ethereum
 mainnet is not a deposit network at all. An Arbitrum Sepolia deposit waits
 35–75 minutes for its block to be anchored. The new EVM deployment must expose `deposit(address,uint256,bytes32)`
-and be paired with an AN bridge at version 1.20.0 through 1.23.0, which finalizes a
+and be paired with an AN bridge at version 1.20.0 through 1.24.0, which finalizes a
 deposit from its receipt proof and whose limit getters this CLI reads; a new
-deployment uses 1.23.0. Older deployment addresses are incompatible. The RPC,
+deployment uses 1.24.0. Older deployment addresses are incompatible. The RPC,
 Acki Nacki endpoint and state directory come from the profile. When reusing a
 profile, replace its old deployment values before running this build.
+
+The standalone `deposit-relayer` requires exactly `eccBridge` 1.24.0 for its
+storage ABI. Before upgrading an existing deployment, stop old relayers and
+follow the [coordinated upgrade](../../contracts/an/README.md#coordinated-upgrade-to-1240).
 
 ## 10. Dry run
 

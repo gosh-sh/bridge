@@ -118,14 +118,13 @@ For a failed deployment see [light client recovery](../../docker/README.md#recov
 - To bootstrap, or to advance a still-active committee with owner rotation enabled, independently
   check the signing committee and period before running `bridge-owner set-committee --bundle-dir <bundle>`.
   Supply `--period <signing-period>` for attestations in the last epoch. Manual committee and
-  checkpoint writes require the independent anchor checks below; a bundle alone is insufficient.
+  checkpoint writes require the two-provider checks below; a bundle alone is insufficient.
 - For expired trust, run `bridge-owner re-anchor-checkpoint --checkpoint <verified.json>`.
   Neither command takes `--state-dir`. The daemon reads the change from the chain and resumes
   with its existing queue. Check on-chain state before retrying an unconfirmed transaction.
 For `set-committee`, `re-anchor-committee` and `re-anchor-checkpoint`, also supply:
 
 ```text
---trusted-beacon-anchor /owner/verified-anchor.json
 --beacon-url https://primary-beacon.example
 --independent-beacon-url https://independent-beacon.example
 --step-prover-bin /owner/bin/export_step_vk_blob
@@ -149,16 +148,18 @@ The helper's `--committee-commitment` mode computes the production Poseidon comm
 from all 512 public keys and the aggregate key without loading an SRS or proving.
 The public relayer image does not need Python or these owner-side inputs.
 
-Authenticate the anchor through an independent trusted channel before saving it.
-It contains `chainId`, `genesisValidatorsRoot` and `committee` with `beaconRoot`
-and `fork`. Checkpoint recovery also requires `checkpoint` with `beaconRoot`,
-`slot` and `executionBlockHash`. These pins must not be copied unchecked from
-one of the provider responses. Choose independently controlled providers;
-distinct hostnames alone do not establish independent ownership.
+Use beacon nodes run by **different operators**. Distinct hostnames alone do not
+establish independent ownership. The first node selects a finalized block for the
+requested committee period; the second must confirm that exact block and committee.
+For checkpoint recovery both nodes also confirm the block named in the checkpoint,
+including its slot and execution hash. No separate anchor file is required.
+Genesis validators roots and genesis times for mainnet, Sepolia and Hoodi are fixed
+in the checker. The accepted trust assumption is that both independent operators
+do not lie together; these checks cannot protect against that joint failure.
 
 Before reading owner keys, the command binds the exact proposal, checks both
 providers' network/genesis and finalized headers, verifies the committee's SSZ
-branch against the pinned root, and recomputes its Poseidon commitment. The
+branch against the selected block root, and recomputes its Poseidon commitment. The
 current signing period and the 600-slot recovery window are checked against
 the clock. After connecting, `getConfig().l1ChainId` must match the verified
 network before the owner call. A failed check sends nothing. The original

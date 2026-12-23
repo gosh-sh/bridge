@@ -34,14 +34,14 @@ impl std::fmt::Display for BridgeVersion {
     }
 }
 
-/// The oldest bridge this build works with: it reads the limit getters
+/// The oldest bridge this getter-only CLI supports. It reads the limit getters
 /// `getWithdrawalWindow`, six-field token configs and `getDepositLimits` as
 /// `(maxTvl, dailyLimit, outstanding)`, and the bridge's `finalizeDeposit`
 /// checks the deposit's receipt proof, `(chainId, header, txIndex,
 /// receiptProof, logIndex)`, at the gas cost the CLI's estimate is fitted to.
 pub const MIN_BRIDGE_VERSION: Option<BridgeVersion> = Some(BridgeVersion(1, 20, 0));
 /// The newest bridge this build was checked against.
-pub const NEWEST_KNOWN_BRIDGE_VERSION: BridgeVersion = BridgeVersion(1, 23, 0);
+pub const NEWEST_KNOWN_BRIDGE_VERSION: BridgeVersion = BridgeVersion(1, 24, 0);
 
 /// The first bridge with Arbitrum verifiers, `getL2Verifier(l2ChainId)`.
 pub const L2_VERIFIER_BRIDGE_VERSION: BridgeVersion = BridgeVersion(1, 14, 0);
@@ -745,6 +745,31 @@ mod tests {
         .await
         .unwrap();
         assert!(ui.warnings().iter().any(|w| w.contains("voucher")));
+    }
+
+    #[test]
+    fn getter_only_cli_keeps_compatible_bridge_versions() {
+        for minor in 20..=24 {
+            for development in [false, true] {
+                assert!(version_verdict(
+                    BridgeVersion(1, minor, 0),
+                    MIN_BRIDGE_VERSION,
+                    NEWEST_KNOWN_BRIDGE_VERSION,
+                    development
+                )
+                .unwrap()
+                .is_empty());
+            }
+        }
+        for development in [false, true] {
+            assert!(version_verdict(
+                BridgeVersion(1, 19, 0),
+                MIN_BRIDGE_VERSION,
+                NEWEST_KNOWN_BRIDGE_VERSION,
+                development
+            )
+            .is_err());
+        }
     }
 
     #[test]

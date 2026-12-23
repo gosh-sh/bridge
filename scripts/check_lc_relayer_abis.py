@@ -64,6 +64,7 @@ BUILT_IN = [
         REPO / "crates/ackinacki-bridge/abi/USDCBridge.abi.json",
         REPO / "contracts/an/0.80.1_compiled/exchange/eccBridge.abi.json",
         [
+            "getVersion",
             "getLightClient",
             "getOwnerPubkey",
             "isOwnerAnchorsEnabled",
@@ -138,7 +139,7 @@ def check_sender_function(contract: str, function: str) -> list[str]:
     if len(matches) != 1:
         return [f"{contract}: cannot identify a unique definition of {function}"]
     modifiers, body = matches[0]
-    expected = "public" if function in PUBLIC_WRITES[contract] else r"external\s+view\s+returns\s*\([^()]*\)"
+    expected = "public" if function in PUBLIC_WRITES[contract] else r"external\s+(?:view|pure)\s+returns\s*\([^()]*\)"
     if not re.fullmatch(expected, modifiers.strip()) or re.search(r"\bmsg\s*\.\s*pubkey\b", body):
         return [f"{contract}.{function}: unexpected sender modifiers or inline signer check"]
     return []

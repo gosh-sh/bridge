@@ -11,6 +11,7 @@ import "../src/IBridgeWithdrawalVerifier.sol";
 import "./ShplonkDeployLib.sol";
 import "./PredecessorEnv.sol";
 import "./ArbitrumSepoliaAave.sol";
+import "./BridgeBootstrap.sol";
 
 /**
  * @title DeployRealBridge
@@ -45,11 +46,14 @@ import "./ArbitrumSepoliaAave.sol";
  *     chain whose treasury this one may take over (`migrateTreasury` /
  *     `fundTreasury`).
  */
-contract DeployRealBridge is Script {
+contract DeployRealBridge is BridgeBootstrap {
     struct WireInputs {
         bool wireVerifyBlock;
         uint256 genesisBkSetCommitment;
         uint256 genesisPrevAnchor;
+        uint64 genesisSeedSeqNo;
+        uint64 genesisBundleStride;
+        uint64 genesisLastUpdateSeqNo;
         uint256 withdrawDappFr;
         uint256 withdrawAccFr;
         uint256 altDstChainId;
@@ -77,6 +81,9 @@ contract DeployRealBridge is Script {
         address withdrawalVerifierAddr;
         uint256 genesisBkSetCommitment;
         uint256 genesisPrevAnchor;
+        uint64 genesisSeedSeqNo;
+        uint64 genesisBundleStride;
+        uint64 genesisLastUpdateSeqNo;
         address predecessor;
     }
 
@@ -93,6 +100,15 @@ contract DeployRealBridge is Script {
             !vm.envOr("USE_AXIOM_ORACLE", false), "Axiom oracle not supported on Arbitrum Sepolia"
         );
         WireInputs memory w = _readWireInputs();
+        _verifyBridgeBootstrap(
+            BootstrapInput({
+                bkCommitment: w.genesisBkSetCommitment,
+                prevAnchor: w.genesisPrevAnchor,
+                seedSeqNo: w.genesisSeedSeqNo,
+                bundleStride: w.genesisBundleStride,
+                lastUpdateSeqNo: w.genesisLastUpdateSeqNo
+            })
+        );
         vm.startBroadcast(vm.envUint("PRIVATE_KEY"));
 
         address oracleAddr = address(new MockBlockHeaderOracle());
@@ -116,6 +132,9 @@ contract DeployRealBridge is Script {
                 withdrawalVerifierAddr: r.withdrawalVerifierAddr,
                 genesisBkSetCommitment: w.genesisBkSetCommitment,
                 genesisPrevAnchor: w.genesisPrevAnchor,
+                genesisSeedSeqNo: w.genesisSeedSeqNo,
+                genesisBundleStride: w.genesisBundleStride,
+                genesisLastUpdateSeqNo: w.genesisLastUpdateSeqNo,
                 predecessor: w.predecessor
             })
         );
@@ -123,7 +142,7 @@ contract DeployRealBridge is Script {
         bridge = AckiNackiBridge(r.bridgeAddr);
     }
 
-    function _readWireInputs() internal view returns (WireInputs memory w) {
+    function _readWireInputs() internal view virtual returns (WireInputs memory w) {
         w.wireVerifyBlock = vm.envOr("WIRE_VERIFY_BLOCK", false);
         // NB-Q8 wires Circuit 4 on this script. That is illegal without the
         // verifyBlock triple (empty windows → every withdraw UnknownAnchor).
@@ -134,6 +153,12 @@ contract DeployRealBridge is Script {
             w.genesisPrevAnchor = vm.envUint("GENESIS_PREV_MAX_LEVEL_LAYER_HASH");
             require(w.genesisBkSetCommitment != 0, "GENESIS_BK_SET_COMMITMENT required");
         }
+        uint256 seed = vm.envOr("GENESIS_LAST_SEEN_BLOCK_SEQNO", uint256(0));
+        uint256 stride = vm.envUint("BUNDLE_STRIDE");
+        uint256 cursor = vm.envOr("GENESIS_LAST_BK_SET_UPDATE_SEQNO", uint256(0));
+        w.genesisSeedSeqNo = _checkedBootstrapU64(seed);
+        w.genesisBundleStride = _checkedBootstrapU64(stride);
+        w.genesisLastUpdateSeqNo = _checkedBootstrapU64(cursor);
         // NB-Q8: withdrawByProof wiring is mandatory on RealBridge. The C4 `.bin`
         // is committed and the Yul adapter is production-ready — a deploy that
         // silently ships with `address(0)` bricks user withdrawals.
@@ -152,9 +177,7 @@ contract DeployRealBridge is Script {
         internal
         returns (DeployResult memory r)
     {
-        AckiNackiBridge.VerifyBlockConfig memory vb = _buildVerifyBlockConfig(
-            w.wireVerifyBlock, w.genesisBkSetCommitment, w.genesisPrevAnchor
-        );
+        AckiNackiBridge.VerifyBlockConfig memory vb = _buildVerifyBlockConfig(w);
         AckiNackiBridge.BridgeWithdrawConfig memory bw = _buildWithdrawConfig(
             w.withdrawDappFr,
             w.withdrawAccFr,
@@ -209,22 +232,21 @@ contract DeployRealBridge is Script {
         }
     }
 
-    function _buildVerifyBlockConfig(
-        bool wire,
-        uint256 genesisBkSetCommitment,
-        uint256 genesisPrevAnchor
-    ) internal returns (AckiNackiBridge.VerifyBlockConfig memory vb) {
-        if (!wire) {
+    function _buildVerifyBlockConfig(WireInputs memory w)
+        internal
+        returns (AckiNackiBridge.VerifyBlockConfig memory vb)
+    {
+        if (!w.wireVerifyBlock) {
             return AckiNackiBridge.VerifyBlockConfig({
-                    primaryVerifier: IPrimaryVerifier(address(0)),
-                    fallbackVerifier: IFallbackVerifier(address(0)),
-                    layerHashesVerifier: ILayerHashesMovementVerifier(address(0)),
-                    genesisBkSetCommitment: 0,
-                    genesisPrevMaxLevelLayerHash: 0,
-                    genesisLastSeenBlockSeqNo: 0,
-                    bundleStride: 0,
-                    genesisLastBkSetUpdateSeqNo: 0
-                });
+                primaryVerifier: IPrimaryVerifier(address(0)),
+                fallbackVerifier: IFallbackVerifier(address(0)),
+                layerHashesVerifier: ILayerHashesMovementVerifier(address(0)),
+                genesisBkSetCommitment: 0,
+                genesisPrevMaxLevelLayerHash: 0,
+                genesisLastSeenBlockSeqNo: 0,
+                bundleStride: 0,
+                genesisLastBkSetUpdateSeqNo: 0
+            });
         }
 
         console.log("Deploying production verifyBlock triple (1A/1B/2 Shplonk)...");
@@ -239,15 +261,11 @@ contract DeployRealBridge is Script {
             primaryVerifier: v.primary,
             fallbackVerifier: v.fallback_,
             layerHashesVerifier: v.layerHashes,
-            genesisBkSetCommitment: genesisBkSetCommitment,
-            genesisPrevMaxLevelLayerHash: genesisPrevAnchor,
-            genesisLastSeenBlockSeqNo: uint64(
-                vm.envOr("GENESIS_LAST_SEEN_BLOCK_SEQNO", uint256(0))
-            ),
-            bundleStride: uint64(vm.envUint("BUNDLE_STRIDE")),
-            genesisLastBkSetUpdateSeqNo: uint64(
-                vm.envOr("GENESIS_LAST_BK_SET_UPDATE_SEQNO", uint256(0))
-            )
+            genesisBkSetCommitment: w.genesisBkSetCommitment,
+            genesisPrevMaxLevelLayerHash: w.genesisPrevAnchor,
+            genesisLastSeenBlockSeqNo: w.genesisSeedSeqNo,
+            bundleStride: w.genesisBundleStride,
+            genesisLastBkSetUpdateSeqNo: w.genesisLastUpdateSeqNo
         });
         console.log("  PrimaryAggregatorVerifier:", address(v.primary));
         console.log("  FallbackAggregatorVerifier:", address(v.fallback_));
@@ -299,7 +317,16 @@ contract DeployRealBridge is Script {
                     '",\n',
                     '  "genesis_prev_max_level_layer_hash": "',
                     vm.toString(a.genesisPrevAnchor),
-                    '",\n'
+                    '",\n',
+                    '  "genesis_last_seen_block_seqno": ',
+                    vm.toString(a.genesisSeedSeqNo),
+                    ",\n",
+                    '  "bundle_stride": ',
+                    vm.toString(a.genesisBundleStride),
+                    ",\n",
+                    '  "genesis_last_bk_set_update_seqno": ',
+                    vm.toString(a.genesisLastUpdateSeqNo),
+                    ",\n"
                 )
             );
         }

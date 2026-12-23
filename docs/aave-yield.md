@@ -77,6 +77,14 @@ anchor level 2 only, so deploy with the output of `compute_bridge_anchors --leve
 at the seed from GraphQL, so its endpoint must be gql-server 1.5.0 or later serving
 `blockchain.latestBkSet`, and the seed must be at or above L3\*
 ([relayer runbook §3.1](../crates/bridge-relayer-daemon/docs/live_relayer_bridge_runbook.md#31-pick-the-seed)).
+For an owner deployment use `DeployRealBridge --ffi`, with the independently
+approved checkpoint and both public GraphQL providers required by the
+[deployment runbook](../crates/bridge-relayer-daemon/docs/live_relayer_bridge_runbook.md#independent-checkpoint-required).
+The verifier is run before reading the deployment key; the approved five-word
+genesis tuple is bound to the exact constructor inputs and deployment JSON.
+`compute_bridge_anchors` provides candidates only. `DeployShellnetE2EBridge`
+is a test-network entry point and is not the owner production procedure.
+
 Set `PRIVATE_KEY` on the owner's machine to the owner's deployment key. If a separate deployer
 signs, complete `transferOwnership(newOwner)` and `acceptOwnership()` immediately.
 Check `yieldRecipient()` after the new owner accepts. A separately configured recipient can remain in place.

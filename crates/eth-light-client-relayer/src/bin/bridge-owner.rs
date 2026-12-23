@@ -33,9 +33,6 @@ struct Args {
 
 #[derive(clap::Args, Debug)]
 struct BeaconTrustArgs {
-    /// Independently authenticated beacon anchor JSON for this write.
-    #[arg(long)]
-    trusted_beacon_anchor: PathBuf,
     #[arg(long, env = "BEACON_URL", hide_env_values = true)]
     beacon_url: String,
     #[arg(long, env = "INDEPENDENT_BEACON_URL", hide_env_values = true)]
@@ -273,8 +270,6 @@ fn beacon_verifier_command(trust: &BeaconTrustArgs) -> tokio::process::Command {
         .arg("-I")
         .arg("-c")
         .arg(include_str!("verify_beacon_anchor.py"))
-        .arg("--trusted-anchor")
-        .arg(&trust.trusted_beacon_anchor)
         .arg("--request-stdin")
         .arg("--step-prover-bin")
         .arg(&trust.step_prover_bin)
@@ -305,7 +300,7 @@ async fn verify_beacon_write(
     let output = child.wait_with_output().await?;
     anyhow::ensure!(
         output.status.success(),
-        "independent beacon anchor verification failed"
+        "independent beacon verification failed"
     );
     Ok(serde_json::from_slice(&output.stdout)?)
 }
@@ -622,33 +617,52 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let error = run(Args {
-            cmd: Cmd::ReAnchorCheckpoint {
+        let trust = || BeaconTrustArgs {
+            beacon_url: "https://same.invalid".into(),
+            independent_beacon_url: "https://same.invalid".into(),
+            step_prover_bin: dir.path().join("unused-prover"),
+        };
+        let mut inputs = vec![0u8; eth_light_client_relayer::types::PUBLIC_INPUT_BYTES];
+        inputs[..8].copy_from_slice(&12288000u64.to_le_bytes());
+        inputs[5 * 32] = 1;
+        std::fs::write(dir.path().join("step_public_inputs.bin"), inputs).unwrap();
+        std::fs::write(dir.path().join("step_proof_blake2b.bin"), []).unwrap();
+        for cmd in [
+            Cmd::ReAnchorCheckpoint {
                 checkpoint,
-                trust: BeaconTrustArgs {
-                    trusted_beacon_anchor: dir.path().join("missing-anchor.json"),
-                    beacon_url: "https://beacon-a.invalid".into(),
-                    independent_beacon_url: "https://beacon-b.invalid".into(),
-                    step_prover_bin: dir.path().join("unused-prover"),
-                },
+                trust: trust(),
             },
-            an_graphql_url: Some("https://unused.invalid/graphql".into()),
-            an_keys_path: Some(dir.path().join("owner-key-must-not-be-read.json")),
-            an_light_client: Some(extended(&lc())),
-            an_sender: Some(extended(&"55".repeat(32))),
-        })
-        .await
-        .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("independent beacon anchor verification failed"),
-            "{error}"
-        );
-        assert!(
-            !error.to_string().contains("owner-key-must-not-be-read"),
-            "{error}"
-        );
+            Cmd::SetCommittee {
+                bundle_dir: dir.path().into(),
+                period: Some(1500),
+                trust: trust(),
+            },
+            Cmd::ReAnchorCommittee {
+                bundle_dir: dir.path().into(),
+                period: Some(1500),
+                trust: trust(),
+            },
+        ] {
+            let error = run(Args {
+                cmd,
+                an_graphql_url: Some("https://unused.invalid/graphql".into()),
+                an_keys_path: Some(dir.path().join("owner-key-must-not-be-read.json")),
+                an_light_client: Some(extended(&lc())),
+                an_sender: Some(extended(&"55".repeat(32))),
+            })
+            .await
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("independent beacon verification failed"),
+                "{error}"
+            );
+            assert!(
+                !error.to_string().contains("owner-key-must-not-be-read"),
+                "{error}"
+            );
+        }
     }
 
     fn lc() -> String {
@@ -1174,7 +1188,6 @@ mod tests {
     #[test]
     fn provider_credentials_are_not_in_the_child_process_arguments() {
         let trust = BeaconTrustArgs {
-            trusted_beacon_anchor: "approved-anchor.json".into(),
             beacon_url: "https://operator:private-primary@primary.invalid".into(),
             independent_beacon_url: "https://operator:private-secondary@independent.invalid".into(),
             step_prover_bin: "./chosen-prover".into(),

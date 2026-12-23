@@ -158,7 +158,7 @@ emitted, `getCommitteeState` shows the new period).
   bundle; a failed daemon prove carries the stderr tail in its error.
 
 Manual `bridge-owner set-committee`, `re-anchor-committee` and
-`re-anchor-checkpoint` require the [independent beacon-anchor checks](../../README.md#owner-operations)
-on the owner's machine, including the trusted anchor, two independent provider
-URLs and the matching step prover. Keep Python and these owner-side inputs off
+`re-anchor-checkpoint` require the [two-provider beacon checks](../../README.md#owner-operations)
+on the owner's machine, including two provider URLs run by different
+operators and the matching step prover. Keep Python and these owner-side inputs off
 the relayer service host; they are not daemon configuration.

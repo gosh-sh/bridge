@@ -50,6 +50,25 @@ interface IPoolConfigurator {
     function setSupplyCap(address asset, uint256 newSupplyCap) external;
 }
 
+/// Test-only successful external-verifier boundary for the market-wiring test.
+/// The production snapshot comparison still runs; native bootstrap validation
+/// is covered separately from this live-pool integration fixture.
+contract MarketWiringBootstrapFixture is DeployRealBridge {
+    bool public bootstrapChecked;
+
+    function _bootstrapCommand() internal pure override returns (string[] memory command) {
+        command = new string[](13);
+        command[0] = "/usr/bin/env";
+        command[1] = "-i";
+        command[2] = "/test-only/bootstrap-fixture";
+    }
+
+    function _bootstrapFFI(string[] memory) internal override returns (bytes memory) {
+        bootstrapChecked = true;
+        return abi.encode(uint256(0xBE5E7), uint256(0), uint64(0), uint64(16384), uint64(0));
+    }
+}
+
 /// @title AckiNackiBridgeArbSepoliaAaveForkTest
 /// @notice Live Arbitrum Sepolia AAVE market (Circle USDC). Opt-in via
 /// `FORK_URL`. Without it, or when the fork is another chain, the test skips.
@@ -317,7 +336,9 @@ contract AckiNackiBridgeArbSepoliaAaveForkTest is Test {
     /// @dev TC-20: both deploy scripts wire the market of 421614.
     function test_fork_tc20_deployScriptsWireTheMarket() public {
         _setDeployEnv();
-        AckiNackiBridge real = new DeployRealBridge().deploy();
+        MarketWiringBootstrapFixture script = new MarketWiringBootstrapFixture();
+        AckiNackiBridge real = script.deploy();
+        assertTrue(script.bootstrapChecked(), "real: bootstrap fixture checked");
         assertEq(address(real.aavePool()), AAVE_V3_POOL, "real: pool");
         assertEq(address(real.aUSDC()), AUSDC, "real: aUSDC");
         assertEq(address(real.usdc()), USDC, "real: USDC");
@@ -346,6 +367,8 @@ contract AckiNackiBridgeArbSepoliaAaveForkTest is Test {
         vm.setEnv("WIRE_VERIFY_BLOCK", "true");
         vm.setEnv("GENESIS_BK_SET_COMMITMENT", vm.toString(BK_SET));
         vm.setEnv("GENESIS_PREV_MAX_LEVEL_LAYER_HASH", "0");
+        vm.setEnv("GENESIS_LAST_SEEN_BLOCK_SEQNO", "0");
+        vm.setEnv("GENESIS_LAST_BK_SET_UPDATE_SEQNO", "0");
         vm.setEnv("BUNDLE_STRIDE", "16384");
         vm.setEnv("WITHDRAW_ACC_FR", vm.toString(ACC_FR));
         vm.setEnv("WITHDRAW_DAPP_FR", vm.toString(DAPP_FR));

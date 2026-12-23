@@ -34,6 +34,7 @@ pub fn deposit_client_abi() -> Abi {
         .push(config.clone());
     acki_nacki_interface::bridge::sender_abi(bridge, &[
         "getConfig",
+        "getVersion",
         "getOwnerPubkey",
         "getLightClient",
         "getL2Verifier",
@@ -186,6 +187,7 @@ pub(crate) mod tests {
     async fn sender_abi_can_read_both_owners_but_cannot_rotate_them() {
         let ctx = crate::voucher::offline_context().unwrap();
         for (function, input, allowed) in [
+            ("getVersion", json!({}), true),
             ("getOwnerPubkey", json!({}), true),
             ("getConfig", json!({}), true),
             ("getLightClient", json!({"l1ChainId":"11155111"}), true),

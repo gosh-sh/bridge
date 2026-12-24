@@ -41,7 +41,7 @@ pub mod event_decode;
 pub mod schema;
 
 pub use enrich::{
-    enrich_witness, AnchorLayerMode, EnrichSummary, EnrichedWitness,
+    enrich_witness, next_anchor_boundary, AnchorLayerMode, EnrichSummary, EnrichedWitness,
     HISTORY_WINDOW_SIZE, THINNING_FACTOR_P,
 };
 

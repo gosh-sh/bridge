@@ -6375,6 +6375,9 @@ mod witness_endpoint_tests {
     fn bridge_state() -> BridgeState {
         let mut state = BridgeState::new(128);
         state.initialized = true;
+        // The L2 boundary of the burn at 200: with it verified, the enricher
+        // reads its block first.
+        state.stored_last_seen_block_seq_no = 128 * 128;
         state
     }
 

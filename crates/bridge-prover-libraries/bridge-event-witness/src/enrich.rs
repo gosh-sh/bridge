@@ -47,17 +47,14 @@ pub const THINNING_FACTOR_P: u64 = bridge_prover_lib::THINNING_FACTOR_P;
 /// Anchor-layer selection mode. See the `bin/build.rs` module docblock
 /// for the full semantics of each variant.
 ///
-/// * `Explicit(n)` — strict: use L(n), error out if the proof's root is
-///   not in `layer_windows[n-1]`.
-/// * `Auto` — try L1 first; if L1's K has rolled out of the L1 window,
-///   escalate through L2, L3, …, L(num_active_layers) and take the first
-///   layer whose window still covers the event. Implies opt-in to the
-///   wait budget of the chosen layer.
-///
-/// For n ≥ 2 both accept a later boundary of the layer when the bridge has no
-/// root for the event's own (another sender's `verifyBlock` skipped it, or it
-/// left the window): the later root commits to the skipped one. `Auto` prefers
-/// the event's own boundary of any layer over a later one.
+/// * `Explicit(n)` — use L(n) only. For n ≥ 2 that is the event's own
+///   boundary, or the nearest later one when the bridge has no root for it:
+///   another sender's `verifyBlock` skipped it, or it left the window. Error
+///   out if the proof's root is not in `layer_windows[n-1]`.
+/// * `Auto` — L1 while its K is in the L1 window, then the event's own
+///   boundary of L2, L3, …, L(num_active_layers), then the later boundaries
+///   in the same layer order: a higher layer keeps its roots for longer.
+///   Implies opt-in to the wait budget of the chosen layer.
 #[derive(Debug, Clone, Copy)]
 pub enum AnchorLayerMode {
     Explicit(u8),
@@ -155,13 +152,12 @@ pub async fn enrich_witness(
     );
 
     // Resolve anchor layer (auto probe or explicit passthrough).
-    let AnchorChoice {
-        layer: anchor_layer,
-        layer_steps,
-        escalated: escalated_from_auto,
-    } = resolve_anchor_layer(gql, bridge_state, event_seq, anchor_mode)
-        .await
-        .context("resolving anchor layer")?;
+    let (anchor_layer, layer_steps) =
+        resolve_anchor_layer(gql, bridge_state, event_seq, anchor_mode)
+            .await
+            .context("resolving anchor layer")?;
+    let implicit_optin = matches!(anchor_mode, AnchorLayerMode::Auto);
+    let escalated_from_auto = implicit_optin && anchor_layer > 1;
     info!(
         "resolved anchor: L{} plus {} steps along it (mode={:?}, auto_escalated={})",
         anchor_layer, layer_steps, anchor_mode, escalated_from_auto,
@@ -169,7 +165,6 @@ pub async fn enrich_witness(
 
     // Wait-time guard. Auto mode counts as implicit acknowledgement —
     // the caller opted in to escalation.
-    let implicit_optin = matches!(anchor_mode, AnchorLayerMode::Auto);
     guard_wait_time(
         anchor_layer,
         i_know_the_wait || implicit_optin,
@@ -341,57 +336,37 @@ pub async fn enrich_witness(
 // them if needed but not part of the stable library surface.
 // ============================================================================
 
-/// Where the event's chain ends: which layer, and how many boundaries of it
-/// past the event's own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct AnchorChoice {
-    /// 1-indexed: 1 = L1, 2 = L2, …, up to `MAX_LAYERS`.
-    pub(crate) layer: u8,
-    /// Index into [`real_chain_builder::layer_anchor_boundaries`]; 0 for L1.
-    pub(crate) layer_steps: u64,
-    /// `Auto` went past L1.
-    pub(crate) escalated: bool,
-}
-
-/// Resolve the requested [`AnchorLayerMode`] into a concrete anchor.
+/// Resolve the requested [`AnchorLayerMode`] into a concrete anchor: the
+/// 1-indexed layer and an index into
+/// [`real_chain_builder::layer_anchor_boundaries`] (0 for L1).
 ///
-/// * `Explicit(n)` — layer `n`: the event's own boundary, or the nearest later
-///   one with a root in the window when the event's own has none. If there is
-///   no such boundary either, the event's own is returned and the check of the
-///   proof's root against the window reports it.
-/// * `Auto` — probes the verifier state, cheapest layer first:
-///   1. Compute `K` via [`real_chain_builder::l1_anchor_boundaries`] and
-///      fetch the L1 root it published. If that root is in
-///      `layer_windows[0]`, pick L1 (cheapest wait budget).
-///   2. Otherwise, loop `n = 2..=num_active_layers` (capped at `MAX_LAYERS`).
-///      For each `n`, fetch the L(n) root `T_n` published and check
-///      `layer_windows[n-1]`. First match wins.
-///   3. Otherwise, the same loop over the later boundaries of each layer
-///      ([`real_chain_builder::layer_anchor_boundaries`]). They come after step
-///      2 because the event's own boundary of a higher layer stays in its
-///      window for longer.
-///   4. Otherwise fail — event is older than the verifier's coverage.
+/// Fails before any tree is built when the bridge has no root the event leads
+/// to.
 pub(crate) async fn resolve_anchor_layer(
     gql: &GqlClient,
     bridge_state: &BridgeState,
     event_seq: u64,
     mode: AnchorLayerMode,
-) -> Result<AnchorChoice> {
+) -> Result<(u8, u64)> {
     let w = HISTORY_WINDOW_SIZE;
     let p = THINNING_FACTOR_P;
 
     if let AnchorLayerMode::Explicit(n) = mode {
-        let candidates = if (2..=MAX_LAYERS as u8).contains(&n) {
-            verified_boundaries(bridge_state, event_seq, n)
-        } else {
-            vec![]
+        // Layer 1 has a single anchor, checked with the finished chain, and the
+        // chain builder refuses a layer out of range.
+        if !(2..=MAX_LAYERS as u8).contains(&n) {
+            return Ok((n, 0));
+        }
+        let candidates = verified_boundaries(bridge_state, event_seq, n);
+        let Some(known) = first_known_root(gql, bridge_state, &candidates).await? else {
+            bail!(
+                "no root that the event leads to is in the L{n} window: it has rolled out of the \
+                 L{n} rolling window, or the bridge has yet to verify its boundary. Re-run with \
+                 `--anchor-layer auto` (probes L1, then every higher active layer), or pick a \
+                 higher layer if the bridge has one.",
+            );
         };
-        let known = first_known_root(gql, bridge_state, &candidates).await?;
-        return Ok(AnchorChoice {
-            layer: n,
-            layer_steps: known.map_or(0, |c| c.layer_steps),
-            escalated: false,
-        });
+        return Ok((n, known.layer_steps));
     }
 
     // Probe L1.
@@ -401,11 +376,7 @@ pub(crate) async fn resolve_anchor_layer(
         .with_context(|| format!("auto-probe: fetching the L1 root of anchor K={k}"))?;
     if k_root.is_some_and(|root| bridge_state.window(1).contains_hash(&root)) {
         info!("auto: L1 root of K={} is in the window; using L1", k);
-        return Ok(AnchorChoice {
-            layer: 1,
-            layer_steps: 0,
-            escalated: false,
-        });
+        return Ok((1, 0));
     }
     info!("auto: L1 root of K={} is not in the L1 window — probing L2+", k);
 
@@ -427,11 +398,7 @@ pub(crate) async fn resolve_anchor_layer(
             "auto: escalating L1 → L{} for event_seq={}, anchor {} ({} steps along the layer)",
             known.layer, event_seq, known.seqno, known.layer_steps,
         );
-        return Ok(AnchorChoice {
-            layer: known.layer,
-            layer_steps: known.layer_steps,
-            escalated: true,
-        });
+        return Ok((known.layer, known.layer_steps));
     }
 
     let probed = candidates
@@ -473,8 +440,20 @@ fn verified_boundaries(bridge_state: &BridgeState, event_seq: u64, n: u8) -> Vec
         .collect()
 }
 
-/// The candidates `Auto` probes above L1, in order: the event's own boundary of
-/// every active layer, then the later ones.
+/// The first boundary the bridge has yet to verify that can still anchor the
+/// event, with its layer. `None`: the bridge is past everything a chain from
+/// the event reaches on its active layers.
+pub fn next_anchor_boundary(bridge_state: &BridgeState, event_seq: u64) -> Option<(u8, u64)> {
+    let top = bridge_state.num_active_layers().clamp(2, MAX_LAYERS) as u8;
+    (2..=top).find_map(|n| {
+        real_chain_builder::layer_anchor_boundaries(event_seq, HISTORY_WINDOW_SIZE, n)
+            .into_iter()
+            .find(|seqno| *seqno > bridge_state.stored_last_seen_block_seq_no)
+            .map(|seqno| (n, seqno))
+    })
+}
+
+/// The candidates `Auto` probes above L1, in order.
 fn auto_candidates(bridge_state: &BridgeState, event_seq: u64) -> Vec<Candidate> {
     let top = bridge_state.num_active_layers().min(MAX_LAYERS) as u8;
     let mut candidates: Vec<_> = (2..=top)

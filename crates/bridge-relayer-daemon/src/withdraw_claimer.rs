@@ -847,18 +847,7 @@ fn witness_failure(
     state: &BridgeState,
 ) -> Result<Outcome, StepError> {
     if text.contains("Event is older than") {
-        let top = (state.num_active_layers() as u8).max(2);
-        let pending_boundary = (2..=top).find_map(|n| {
-            bridge_prover_lib::real_chain_builder::layer_anchor_boundaries(
-                burn_seq_no,
-                bridge_event_witness::HISTORY_WINDOW_SIZE,
-                n,
-            )
-            .into_iter()
-            .find(|boundary| *boundary > state.stored_last_seen_block_seq_no)
-            .map(|boundary| (n, boundary))
-        });
-        return match pending_boundary {
+        return match bridge_event_witness::next_anchor_boundary(state, burn_seq_no) {
             Some((n, boundary)) => Err(StepError::Refused(format!(
                 "the witness: no layer covers the burn yet; the L{n} boundary {boundary} is not \
                  verified (bridge at {}): {text}",

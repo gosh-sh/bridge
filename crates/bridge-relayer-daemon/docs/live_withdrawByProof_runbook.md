@@ -994,7 +994,7 @@ it stays available for future withdraws.
 ### Case 3e — Anchor eviction deadline — `--anchor-layer` runway is finite
 
 Checked against `98df1a95`; the later boundaries of a layer and the parking of
-claims against `a99ae347` plus this change.
+claims against `a99ae347` plus #221.
 
 **Symptom.** A withdrawal that was fine hours ago (L1 deploy) or days
 ago (L2 deploy) now fails in one of three ways:

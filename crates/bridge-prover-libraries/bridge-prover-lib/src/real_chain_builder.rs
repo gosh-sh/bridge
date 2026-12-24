@@ -231,10 +231,10 @@ async fn build_chain_same_layer_n(
     );
     if boundaries.len() > 1 {
         warn!(
-            "the contract holds no L{} root for {} boundaries before seq={}: another sender's \
-             verifyBlock skipped them",
-            layer,
+            "the chain passes {} L{} boundaries before seq={} without an anchor on the contract: \
+             another sender's verifyBlock skipped them, or they left its window",
             boundaries.len() - 1,
+            layer,
             target_seqno,
         );
     }
@@ -269,31 +269,17 @@ async fn boundaries_since(
     let mut boundaries = Vec::new();
     let mut seqno = target_seqno;
     while seqno >= step && boundaries.len() < MAX_CHAIN_LEN {
-        let prev_seqno = seqno - step;
-        // The first boundary of the network has no earlier root: the node puts
-        // zero in its slot 1.
-        let prev_same_root = if prev_seqno == 0 {
-            [0u8; 32]
-        } else {
-            fetch_layer_root(gql, prev_seqno, layer)
-                .await
-                .with_context(|| {
-                    format!(
-                        "fetching the L{} root of block {} on the way back from seq={}",
-                        layer, prev_seqno, target_seqno
-                    )
-                })?
-        };
+        let prev_same_root = prev_same_layer_root(gql, seqno, layer, window_size).await?;
         boundaries.push((seqno, prev_same_root));
         if prev_same_root == prev_hash {
             boundaries.reverse();
             return Ok(boundaries);
         }
-        seqno = prev_seqno;
+        seqno -= step;
     }
     bail!(
-        "the L{} root {} the contract holds is not among the {} boundaries before seq={} (down to \
-         {}); a chain takes at most {} links",
+        "the L{} root {} the chain starts from is not among the {} boundaries before seq={} (down \
+         to {}); a chain takes at most {} links",
         layer,
         hex::encode(prev_hash),
         boundaries.len(),
@@ -301,6 +287,24 @@ async fn boundaries_since(
         seqno,
         MAX_CHAIN_LEN,
     )
+}
+
+/// Slot 1 of the L(`layer`) tree at `boundary`: the L(`layer`) root of the
+/// boundary before it. The first boundary of the network has none, and the
+/// node puts zero there.
+async fn prev_same_layer_root(
+    gql: &GqlClient,
+    boundary: u64,
+    layer: u8,
+    window_size: u64,
+) -> anyhow::Result<[u8; 32]> {
+    let prev = boundary.saturating_sub(window_size.pow(layer as u32));
+    if prev == 0 {
+        return Ok([0u8; 32]);
+    }
+    fetch_layer_root(gql, prev, layer).await.with_context(|| {
+        format!("fetching the L{layer} root of block {prev}, before the boundary {boundary}")
+    })
 }
 
 /// Build the L1 chain of P rungs connecting prev's L1 root to target's L1 root.
@@ -504,28 +508,8 @@ async fn build_chain_for_new_layer(
     for step in 0..gap {
         let layer_num = (prev_num_layers + 1 + step) as u8;
 
-        // Slot 1 (prev_same_layer_root) for this layer. See `build_layer_n_leaves`
-        // and the acki-nacki `HistoryBlockData::calculate_root_hash` reference:
-        // slot 1 = latest_layer_root(layer_num) = L(layer_num) root at the
-        // previous L(layer_num) boundary on chain (= target − W^layer_num).
-        // Non-zero whenever the chain has produced any prior L(layer_num)
-        // boundary; zero only when target ≤ W^layer_num.
-        let same_layer_step = window_size.pow(layer_num as u32);
-        let prev_same_root = if target_seqno > same_layer_step {
-            let prev_same_seqno = target_seqno - same_layer_step;
-            fetch_layer_root(gql, prev_same_seqno, layer_num)
-                .await
-                .with_context(|| {
-                    format!(
-                        "fetching prev L{} root from block {} for L{} tree at seq={} \
-                         (vertical-chain rung {}/{})",
-                        layer_num, prev_same_seqno, layer_num, target_seqno,
-                        step + 1, gap,
-                    )
-                })?
-        } else {
-            [0u8; 32]
-        };
+        let prev_same_root =
+            prev_same_layer_root(gql, target_seqno, layer_num, window_size).await?;
 
         info!(
             "  rung {}/{}: L{} tree at seq={}, prev_same_root={} (prev L{} boundary={})",
@@ -534,7 +518,7 @@ async fn build_chain_for_new_layer(
             target_seqno,
             hex::encode(prev_same_root),
             layer_num,
-            target_seqno.saturating_sub(same_layer_step),
+            target_seqno.saturating_sub(window_size.pow(layer_num as u32)),
         );
 
         let leaves = build_layer_n_leaves(
@@ -839,13 +823,11 @@ async fn build_layer_n_leaves(
 /// Return value of [`build_event_anchor_chain`].
 pub struct EventAnchorChainResult {
     /// Active links only (unpadded). The caller pads to `MAX_CHAIN_LEN` with
-    /// `DenseChainLink::inactive(final_chain_root, link_depth)`.
+    /// `DenseChainLink::inactive`.
     pub active_links: Vec<DenseChainLink>,
     /// Root at the end of the chain. Should equal the verifier's mirrored
     /// L(target_layer) root at `anchor_kb_seqno` when all inputs are consistent.
     pub final_chain_root: [u8; 32],
-    /// Depth of each link's Merkle proof (padded L1/L(N) tree depth).
-    pub link_depth: usize,
     /// Verifier-side anchor block seqno: `K` for target_layer=1,
     /// `T_n + layer_steps·W^n` with `T_n = ⌈event_seq / W^n⌉·W^n` for
     /// target_layer=n (n ≥ 2).
@@ -927,39 +909,6 @@ pub fn l1_anchor_boundaries(event_seq: u64, w: u64, p: u64) -> (u64, u64, u64) {
     (h_e, k, hops)
 }
 
-/// Pure boundary math for L2 event anchoring.
-///
-/// Returns `(H_e, T_2, position)`:
-/// * `H_e = ⌊event_seq/W⌋·W + W` — seq_no of the KEY BLOCK where the L1
-///   root of the batch containing `event_seq` is emitted (see
-///   [`l1_anchor_boundaries`] for the derivation).
-/// * `T_2 = ⌊event_seq/W²⌋·W² + W²` — seq_no of the KEY BLOCK where the
-///   L2 root of the L2-batch containing `event_seq` is emitted. Per the
-///   proposal (§ "Layer 2" example), the L2 batch `M₂ = ⌊event_seq/W²⌋`
-///   covers L1 batches `[M₂·W, (M₂+1)·W − 1]` (i.e. block heights
-///   `[M₂·W², (M₂+1)·W² − 1]`), and its root `#L2(M₂)` lives in the
-///   common section of the first block of L2-batch `M₂+1`, at seq_no
-///   `(M₂+1)·W²`. Same "strictly next multiple" pattern as `H_e`: on an
-///   exact `W²` boundary the code advances to the next KB, because the
-///   root sitting at `event_seq` itself covers the *previous* L2 batch.
-/// * `position` — data-leaf index of `H_e` inside the L2 tree at `T_2`:
-///   `position = 2 + (W − 1 − k)` where `k = (T_2 − H_e)/W`. The `+2`
-///   offset accounts for the first two L2 leaves being
-///   `[higher_layer_root, prev_same_layer_root]`, matching the
-///   chronological data-leaf layout of `HistoryBlockData::calculate_root_hash`
-///   in the acki-nacki node. `k < W` always holds because
-///   `H_e ∈ (T_2 − W², T_2]`.
-///
-/// Pub for the same reason as [`l1_anchor_boundaries`].
-pub fn l2_anchor_boundaries(event_seq: u64, w: u64) -> (u64, u64, usize) {
-    let h_e = (event_seq / w) * w + w;
-    let w2 = w * w;
-    let t2 = (event_seq / w2) * w2 + w2;
-    let k = (t2 - h_e) / w;
-    let position = 2 + (w - 1 - k) as usize;
-    (h_e, t2, position)
-}
-
 /// Pure boundary math for L(n) event anchoring (n ≥ 2).
 ///
 /// Returns the boundary stack `[T_1, T_2, …, T_n]`, each entry being the
@@ -1032,7 +981,6 @@ async fn build_event_anchor_chain_l1(
 
     let mut chain_leaf_value = event_l1_root;
     let mut active_links: Vec<DenseChainLink> = Vec::with_capacity(hops as usize);
-    let mut link_depth: usize = 0;
 
     for i in 1..=hops {
         let seq_i = h_e + i * w;
@@ -1043,7 +991,6 @@ async fn build_event_anchor_chain_l1(
             })?;
         let (root_i, siblings) =
             chain_proof_builder::build_tree_and_proof(&tree.leaves, tree.chain_leaf_position);
-        link_depth = siblings.len();
         info!(
             "  L1 hop {}/{}: tree at seq={}, chain_pos={}, root={}",
             i, hops, seq_i, tree.chain_leaf_position, hex::encode(root_i),
@@ -1064,7 +1011,6 @@ async fn build_event_anchor_chain_l1(
     Ok(EventAnchorChainResult {
         active_links,
         final_chain_root: chain_leaf_value,
-        link_depth,
         anchor_kb_seqno: k,
     })
 }
@@ -1111,12 +1057,10 @@ async fn build_event_anchor_chain_ln(
 
     let boundaries = l_n_anchor_boundaries(event_seq, w, n);
     // boundaries[i-1] == T_i, so boundaries[0] = H_e (= T_1), boundaries[n-1] = T_n.
-    let t_n = *boundaries.last().unwrap();
 
     let mut chain_leaf_value = event_l1_root;
     let mut active_links: Vec<DenseChainLink> =
         Vec::with_capacity((n - 1) as usize + layer_steps as usize);
-    let mut link_depth: usize = 0;
     let num_rungs = (n - 1) as usize;
 
     // Iterate rungs m = 1..n (target layer at each step is m+1).
@@ -1125,9 +1069,8 @@ async fn build_event_anchor_chain_ln(
         let target_layer = m + 1;
         let t_m = boundaries[m_idx];
         let t_m1 = boundaries[m_idx + 1];
-        // W^m (lower step) and W^(m+1) (this layer's step).
+        // The lower layer's step.
         let w_m: u64 = w.pow(m as u32);
-        let w_m1: u64 = w.pow(target_layer as u32);
 
         ensure!(
             t_m <= t_m1 && (t_m1 - t_m) % w_m == 0,
@@ -1142,23 +1085,7 @@ async fn build_event_anchor_chain_ln(
         );
         let position = 2 + (w - 1 - k_m) as usize;
 
-        // Fetch this layer's prev_same_layer_root (root at T_{m+1} - W^{m+1},
-        // or zero when T_{m+1} == W^{m+1} — the very first L(m+1) boundary).
-        let prev_same_root = if t_m1 > w_m1 {
-            let prev_seq = t_m1 - w_m1;
-            fetch_layer_root(gql, prev_seq, target_layer)
-                .await
-                .with_context(|| {
-                    format!(
-                        "fetching prev L{} root from block {} for L{} tree at T_{}={} \
-                         (vertical L{}→L{} rung, event_seq={})",
-                        target_layer, prev_seq, target_layer, target_layer, t_m1,
-                        m, target_layer, event_seq,
-                    )
-                })?
-        } else {
-            [0u8; 32]
-        };
+        let prev_same_root = prev_same_layer_root(gql, t_m1, target_layer, w).await?;
 
         let leaves = build_layer_n_leaves(gql, t_m1, target_layer, prev_same_root, w)
             .await
@@ -1190,7 +1117,6 @@ async fn build_event_anchor_chain_ln(
         }
 
         let (root, siblings) = chain_proof_builder::build_tree_and_proof(&leaves, position);
-        link_depth = siblings.len();
         info!(
             "L{}→L{} rung: tree at T_{}={}, T_{}={} at data-leaf position {} (k={}), \
              computed L{} root = {}",
@@ -1207,41 +1133,17 @@ async fn build_event_anchor_chain_ln(
         chain_leaf_value = root;
     }
 
-    // Along layer n: each tree has the L(n) root of the boundary before it at
-    // slot 1.
-    let step = w.pow(n as u32);
-    for i in 1..=layer_steps {
-        let seqno = t_n + i * step;
-        let tree = build_layer_n_tree(gql, seqno, n, chain_leaf_value, w)
-            .await
-            .with_context(|| {
-                format!("building the L{n} tree at seq={seqno}, step {i} along L{n}")
-            })?;
-        let (root, siblings) =
-            chain_proof_builder::build_tree_and_proof(&tree.leaves, tree.chain_leaf_position);
-        link_depth = siblings.len();
-        info!(
-            "L{} step {}/{}: tree at seq={}, computed L{} root = {}",
-            n,
-            i,
-            layer_steps,
-            seqno,
-            n,
-            hex::encode(root),
-        );
-        active_links.push(DenseChainLink {
-            active: true,
-            siblings,
-            position: tree.chain_leaf_position,
-            leaf_native: chain_leaf_value,
-        });
-        chain_leaf_value = root;
+    if layer_steps > 0 {
+        let along =
+            build_chain_same_layer_n(gql, anchor_kb_seqno, n, chain_leaf_value, w).await?;
+        active_links.extend(along.chain_links.into_iter().take(along.num_steps as usize));
+        chain_leaf_value = fetch_layer_root(gql, anchor_kb_seqno, n).await?;
+        ensure_chain_leads_to(&active_links, event_l1_root, chain_leaf_value)?;
     }
 
     Ok(EventAnchorChainResult {
         active_links,
         final_chain_root: chain_leaf_value,
-        link_depth,
         anchor_kb_seqno,
     })
 }
@@ -1280,7 +1182,7 @@ mod tests {
     use bridge_gql_fetcher::gql_client::GqlClient;
 
     use super::{
-        boundaries_since, build_layer1_tree, l1_anchor_boundaries, l2_anchor_boundaries,
+        boundaries_since, build_layer1_tree, l1_anchor_boundaries,
         l_n_anchor_boundaries, layer_anchor_boundaries, prev_l2_key_block, MAX_CHAIN_LEN,
     };
 
@@ -1542,54 +1444,15 @@ mod tests {
     // ---- L2 -----------------------------------------------------------
 
     #[test]
-    fn l2_event_at_zero_snaps_to_first_l2_tree() {
-        // event_seq = 0 → H_e = W, T_2 = W², k = (W² − W)/W = W − 1.
-        // position = 2 + (W − 1 − (W − 1)) = 2 (the first data-leaf slot,
-        // corresponding to the earliest L1 tree in this L2 window).
-        let (h_e, t2, position) = l2_anchor_boundaries(0, W);
-        assert_eq!(h_e, W);
-        assert_eq!(t2, W * W);
-        assert_eq!(position, 2);
-    }
-
-    #[test]
-    fn l2_event_at_last_l1_tree_in_window_lands_on_final_slot() {
-        // event_seq = W² − W − 1 → H_e = W² − W → T_2 = W², k = 1,
-        // position = 2 + (W − 1 − 1) = W. This is the *last* data-leaf
-        // slot before the L2 tree pads to next-pow2.
-        let event_seq = W * W - W - 1;
-        let (h_e, t2, position) = l2_anchor_boundaries(event_seq, W);
-        assert_eq!(h_e, W * W - W);
-        assert_eq!(t2, W * W);
-        assert_eq!(position, W as usize);
-    }
-
-    #[test]
-    fn l2_event_at_w_squared_climbs_to_next_l2_tree() {
-        // event_seq = W² → H_e = W² + W, T_2 = 2·W², k = W − 1,
-        // position = 2 + 0 = 2. Event is the "just-past-boundary" case:
-        // it's the first block in the new L2 window, and its L1 tree sits
-        // at the earliest data-leaf slot (position 2) of the L2 tree at 2·W².
-        let (h_e, t2, position) = l2_anchor_boundaries(W * W, W);
-        assert_eq!(h_e, W * W + W);
-        assert_eq!(t2, 2 * W * W);
-        assert_eq!(position, 2);
-    }
-
-    #[test]
-    fn l2_position_invariants_across_full_window() {
-        // Sweep across an entire L2 window and verify position ∈ [2, W+1].
-        let base = 5 * W * W; // arbitrary later window
-        for offset in 0..(W * W) {
-            let (h_e, t2, position) = l2_anchor_boundaries(base + offset, W);
-            assert_eq!(t2 % (W * W), 0, "T_2 must be W²-aligned");
-            assert_eq!(h_e % W, 0, "H_e must be W-aligned");
-            assert!(h_e <= t2, "H_e must not exceed T_2");
-            assert!(
-                position >= 2 && position <= (W + 1) as usize,
-                "position {} out of [2, W+1] (event_seq={})",
-                position, base + offset,
-            );
+    fn l2_boundaries_at_the_edges_of_a_window() {
+        for (event_seq, h_e, t2) in [
+            (0, W, W * W),
+            // The last L1 batch but one of the first L2 batch.
+            (W * W - W - 1, W * W - W, W * W),
+            // The first block after an L2 boundary belongs to the next batch.
+            (W * W, W * W + W, 2 * W * W),
+        ] {
+            assert_eq!(l_n_anchor_boundaries(event_seq, W, 2), [h_e, t2]);
         }
     }
 
@@ -1609,16 +1472,11 @@ mod tests {
     }
 
     #[test]
-    fn ln_agrees_with_l1_and_l2_helpers() {
-        // The dedicated L1 and L2 helpers are the authoritative reference
-        // for the first two entries. Sweep a range of event seqs and check.
+    fn ln_agrees_with_the_l1_helper() {
         for offset in [0u64, 1, W - 1, W, W + 1, W * W - 1, W * W, 5 * W * W + 42] {
             let boundaries = l_n_anchor_boundaries(offset, W, 3);
             let (h_e_l1, _, _) = l1_anchor_boundaries(offset, W, P);
-            let (h_e_l2, t2, _) = l2_anchor_boundaries(offset, W);
             assert_eq!(boundaries[0], h_e_l1, "T_1 mismatch (event_seq={offset})");
-            assert_eq!(boundaries[0], h_e_l2, "T_1 mismatch vs L2 (event_seq={offset})");
-            assert_eq!(boundaries[1], t2, "T_2 mismatch (event_seq={offset})");
         }
     }
 

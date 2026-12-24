@@ -82,7 +82,7 @@ use tracing::{info, warn};
 
 use crate::bridge_state::{BridgeState, MAX_LAYERS};
 use crate::chain_proof_builder::{
-    self, build_chain_proofs, pad_leaves_to_power_of_2, LayerTreeData,
+    self, build_chain_proofs, ensure_chain_leads_to, pad_leaves_to_power_of_2, LayerTreeData,
 };
 use bridge_gql_fetcher::gql_client::GqlClient;
 
@@ -146,7 +146,7 @@ pub async fn build_real_chain(
         hex::encode(target_hash),
     );
 
-    if prev_num_layers == 0 {
+    let chain = if prev_num_layers == 0 {
         // Genesis seed (seq_no 0): nothing proved yet, so the chain starts at
         // the zero anchor. The first bundle is the network's first W^N
         // boundary; its L(N) tree has no earlier L(N) root, and the node puts
@@ -193,7 +193,14 @@ pub async fn build_real_chain(
         // `prev_max_level_layer_hash_for(1)` returns L1 latest regardless of
         // how many higher layers prev has accumulated.
         build_chain_same_layer(gql, state, target_seqno, prev_hash, window_size).await
-    }
+    }?;
+    ensure_chain_leads_to(
+        &chain.chain_links[..chain.num_steps as usize],
+        prev_hash,
+        target_hash,
+    )
+    .with_context(|| format!("checking the chain to block {target_seqno}"))?;
+    Ok(chain)
 }
 
 /// Same-layer chain at layer N (N >= 2) from `prev_hash`, the L(N) root the

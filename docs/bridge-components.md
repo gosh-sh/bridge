@@ -1,11 +1,21 @@
 # Bridge components
 
-> The tables identify call sites by source file and function or type.
-> Where a line number appears, use it as a starting point and search for
-> the named operation if the code has moved.
+> Checked against main `7e5a4d39` and the dedicated AN bridge in PR #201.
+> Call sites use source files and operation names. Line numbers help locate them.
 
-A UML component diagram of the whole bridge as deployed on Arbitrum Sepolia: the contracts on the
+A UML component diagram of the bridge topology for Arbitrum Sepolia: the contracts on the
 three chains, the relayers and the end-user CLI between them, and the interfaces that connect them.
+
+The current candidate uses the dedicated `eccBridge` account `0:1c…1c`
+(32 `1c` bytes), in dapp 0. This is a first deployment boundary, not a claim
+that an existing Arbitrum deployment has been rebound. The original Exchange
+1.0.4 at `0:1a…1a` and its TIP-3 wallet remain unchanged and outside this
+EVM flow. Current defaults are in
+`crates/ackinacki-bridge/config/bridge_config.local` and
+`crates/bridge-relayer-daemon/src/bin/relayer.rs` (`DEFAULT_AN_TOKEN_BRIDGE`);
+the contract binding is `contracts/an/exchange/modifiers/modifiers.sol`
+(`USDC_BRIDGE_ADDRESS`). Existing EVM contracts keep their immutable withdrawal
+identity and require a matching deployment for `1c` proofs.
 
 ![UML component diagram of the bridge](bridge-components.svg)
 
@@ -82,8 +92,10 @@ Paths are relative to the repository root.
 | `AckiNackiBridge` | aUSDC (AAVE V3) | `balanceOf` | `aUsdcBalance` in `contracts/ethereum/src/AckiNackiBridge.sol` |
 | `ArbitrumBlockVerifier` | `eccBridge` | `acceptBlockHashFromL2Verifier` | `contracts/an/exchange/ArbitrumBlockVerifier.sol:136` |
 | `EthBeaconLightClient` | `eccBridge` | `acceptBlockHashFromLightClient` | `contracts/an/exchange/EthBeaconLightClient.sol`: `_notifySink` |
-| `DepositVoucher` | `eccBridge` | `confirmTokenDeposit` | `contracts/an/exchange/DepositVoucher.sol:54` |
+| `DepositVoucher` | `eccBridge` | `confirmTokenDeposit` | `contracts/an/exchange/DepositVoucher.sol`, `constructor` |
 | `eccBridge` | `DepositVoucher` | `release` | `_confirmTokenDeposit` in `contracts/an/exchange/eccBridge.sol` calls `release` when `_depositRefusal` returns a refusal code. |
+| `eccBridge` | `DepositVoucher` | `pay(tokenId)` with ECC | `contracts/an/exchange/eccBridge.sol`, `_confirmTokenDeposit` |
+| `DepositVoucher` | recipient | Plain non-bouncing ECC payout | `contracts/an/exchange/DepositVoucher.sol`, `pay` |
 
 `deposit-receipt` also tells which way a deposit can go: an external message (up to 500,000 gas of receipt
 check), the operator's wallet (up to 10,000,000), or none. The CLI sends only the first; `deposit-relayer`
@@ -96,8 +108,8 @@ through `finalizeDeposit`'s own checks, which can refuse even a paid deposit: an
 (241), a token with deposits off (243), more NACKL than is locked for the chain (236), all before
 any voucher (`_requireDepositToken` and the lock check in `finalizeDeposit`). If the voucher's
 `confirmTokenDeposit` finds the token unregistered, or the NACKL lock or the bridge's NACKL short of
-the deposit (`eccBridge._depositRefusal`), `eccBridge` calls `release`, the voucher
-deletes itself (`contracts/an/exchange/DepositVoucher.sol:61`), and a later `finalizeDeposit`
+the deposit (`eccBridge._depositRefusal`), `eccBridge` calls `release`, and the voucher
+deletes itself (`DepositVoucher.release`), so a later `finalizeDeposit`
 deploys it again.
 
 ## Executables and state files
@@ -161,9 +173,9 @@ container layout is in [`docker/README.md`](../docker/README.md).
 - The libraries `NacklMint` and `WithdrawalWindow`: their functions are `public`, so each is deployed
   on its own and linked into `AckiNackiBridge`, which runs their code as itself (`DELEGATECALL`).
   The `mint` and `transferOwnership` that `NacklMint` sends to NACKL are drawn as the bridge's.
-- What `eccBridge` sends in ECC itself: a deposit's payout to its recipient (NACKL out of the lock,
-  `_unlockNackl` in `contracts/an/exchange/eccBridge.sol`) and a refused withdrawal's currency back to its sender
-  (`_refundWithdrawal` in the same contract).
+- ECC accounting on deposit. The bridge mints the registered ECC or debits locked NACKL
+  in `_confirmTokenDeposit` and funds the voucher. The voucher sends the payout.
+  The bridge returns refused withdrawals through `_refundWithdrawal`.
 - Reads one contract makes of another, other than aUSDC's `balanceOf`: among them NACKL's `owner`
   and `decimals` (`contracts/ethereum/src/NacklMint.sol:22`, `:26`, `:34`) and USDC's `balanceOf`
   (for example, in `_payFromTreasury` in `contracts/ethereum/src/AckiNackiBridge.sol`).
@@ -171,3 +183,10 @@ container layout is in [`docker/README.md`](../docker/README.md).
   with `transfer` on `withdraw`, and mints and burns aUSDC. That is AAVE's code, not this
   repository's.
 - `finalizeDeposit` deploying the `DepositVoucher`: the creation arrow is left out.
+
+The unreleased deposit path is `eccBridge -> DepositVoucher -> eccBridge -> DepositVoucher -> recipient`.
+`DepositFinalized` carries the voucher address; the CLI follows its payout before confirming delivery.
+The deposit and withdrawal processes target the dedicated bridge at `1c`.
+Historical deployments retain their original bindings. The separate `bridge-owner` process
+signs light-client administration on the owner's machine. Relayers read the resulting state
+through their normal read APIs and use their own sender credentials.

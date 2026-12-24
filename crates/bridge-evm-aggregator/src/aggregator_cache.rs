@@ -42,20 +42,20 @@
 //! History:
 //!
 //! - v1 used a 64-bit `SipHash` of the protocol bytes alone plus trusted
-//!   `base_name`; the SRS was **not** in the key. That meant a
-//!   re-bootstrapped SRS or an unlucky hash collision under the same
-//!   `base_name` could silently serve stale keys. The `bin/aggregate_proof.rs`
-//!   byte-drift check would catch it before on-chain use, but the cache-side
-//!   precondition is now enforced properly.
+//!   `base_name`; the SRS was **not** in the key. That meant a re-bootstrapped
+//!   SRS or an unlucky hash collision under the same `base_name` could silently
+//!   serve stale keys. The `bin/aggregate_proof.rs` byte-drift check would
+//!   catch it before on-chain use, but the cache-side precondition is now
+//!   enforced properly.
 //! - v1→v2 widened the content hash to include the SRS `s_g2` head so a
 //!   re-bootstrapped SRS never shares a slot with the old one.
 //! - v2→v3 was bumped when `expose_vk_digest` was added inside the keygen
-//!   circuit. The hash preimage layout itself did not change, but the outer
-//!   PK, `calculated` params, and `num_instance` all did — so pre-v3 cache
-//!   slots produce a Yul verifier that no longer matches the on-chain
-//!   adapters and must not be reused. The content hash cannot notice this
-//!   because it is computed from the inner-snark protocol, not the outer
-//!   circuit synthesis; the stem tag is the guard.
+//!   circuit. The hash preimage layout itself did not change, but the outer PK,
+//!   `calculated` params, and `num_instance` all did — so pre-v3 cache slots
+//!   produce a Yul verifier that no longer matches the on-chain adapters and
+//!   must not be reused. The content hash cannot notice this because it is
+//!   computed from the inner-snark protocol, not the outer circuit synthesis;
+//!   the stem tag is the guard.
 
 use std::{
     fs::File,
@@ -63,23 +63,24 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use anyhow::Context;
 use halo2_base::{
     gates::circuit::CircuitBuilderStage,
     halo2_proofs::{
-        halo2curves::{bn256::{Bn256, Fr, G1Affine}, serde::SerdeObject},
+        halo2curves::{
+            bn256::{Bn256, Fr, G1Affine},
+            serde::SerdeObject,
+        },
         plonk::{Circuit, ProvingKey},
         poly::kzg::commitment::ParamsKZG,
         SerdeFormat,
     },
 };
-use anyhow::Context;
-use sha2::{Digest, Sha256};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use snark_verifier_sdk::{
     gen_pk,
-    halo2::aggregation::{
-        AggregationCircuit, AggregationConfigParams, VerifierUniversality,
-    },
+    halo2::aggregation::{AggregationCircuit, AggregationConfigParams, VerifierUniversality},
     CircuitExt, Snark, SHPLONK,
 };
 
@@ -176,7 +177,8 @@ fn universality_byte(u: VerifierUniversality) -> u8 {
 }
 
 /// SRS `s_g2` bytes — the public MPC-ceremony fingerprint. Fresh SRS ⇒ fresh
-/// bytes ⇒ fresh cache slot. Same encoding path as `srs_guard::assert_hermez_ceremony`.
+/// bytes ⇒ fresh cache slot. Same encoding path as
+/// `srs_guard::assert_hermez_ceremony`.
 fn srs_s_g2_bytes(params: &ParamsKZG<Bn256>) -> Vec<u8> {
     let mut buf = Vec::with_capacity(128);
     params
@@ -202,11 +204,7 @@ fn snark_protocol_bytes(inner_snark: &Snark) -> Vec<u8> {
 ///   u32(s_g2_len)     || s_g2_bytes
 ///   u32(protocol_len) || protocol_bytes
 /// ```
-fn content_hash(
-    config: &AggregatorConfig,
-    s_g2_bytes: &[u8],
-    protocol_bytes: &[u8],
-) -> [u8; 32] {
+fn content_hash(config: &AggregatorConfig, s_g2_bytes: &[u8], protocol_bytes: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(b"bridge-evm-aggregator-cache-v3");
     h.update((config.k_outer as u32).to_le_bytes());
@@ -1093,7 +1091,10 @@ mod tests {
         let cfg = base_cfg();
         let s_g2 = b"srs-s-g2-bytes";
         let proto = b"protocol-bytes";
-        assert_eq!(content_hash(&cfg, s_g2, proto), content_hash(&cfg, s_g2, proto));
+        assert_eq!(
+            content_hash(&cfg, s_g2, proto),
+            content_hash(&cfg, s_g2, proto)
+        );
     }
 
     #[test]
@@ -1128,18 +1129,30 @@ mod tests {
 
         let mut c = base_cfg();
         c.k_outer = base_cfg().k_outer + 1;
-        assert_ne!(base, content_hash(&c, s_g2, proto), "k_outer must be in key");
+        assert_ne!(
+            base,
+            content_hash(&c, s_g2, proto),
+            "k_outer must be in key"
+        );
 
         let mut c = base_cfg();
         c.lookup_bits_outer = base_cfg().lookup_bits_outer + 1;
-        assert_ne!(base, content_hash(&c, s_g2, proto), "lookup_bits_outer must be in key");
+        assert_ne!(
+            base,
+            content_hash(&c, s_g2, proto),
+            "lookup_bits_outer must be in key"
+        );
 
         let mut c = base_cfg();
         c.universality = match c.universality {
             VerifierUniversality::None => VerifierUniversality::Full,
             _ => VerifierUniversality::None,
         };
-        assert_ne!(base, content_hash(&c, s_g2, proto), "universality must be in key");
+        assert_ne!(
+            base,
+            content_hash(&c, s_g2, proto),
+            "universality must be in key"
+        );
     }
 
     #[test]
@@ -1150,7 +1163,10 @@ mod tests {
         let cfg = base_cfg();
         let a = content_hash(&cfg, b"ab", b"cd");
         let b = content_hash(&cfg, b"a", b"bcd");
-        assert_ne!(a, b, "field lengths must be encoded to disambiguate boundaries");
+        assert_ne!(
+            a, b,
+            "field lengths must be encoded to disambiguate boundaries"
+        );
     }
 
     /// A fresh directory under the system temp dir, removed by the caller.

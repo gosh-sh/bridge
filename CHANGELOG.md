@@ -23,6 +23,9 @@ assigns it when the release is tagged.
 
 ### Breaking Changes
 
+- Deploy the dedicated AN EVM bridge at `0:1c…1c` with constructor `(pubkey)` and the eight-field settlement-only upgrade layout. Use zerostate context v2; update client and EVM proof bindings. Keep Exchange 1.0.4 at `0:1a…1a` and its TIP-3 wallet unchanged.
+- AN deposits pay through `DepositVoucher.pay(uint32 tokenId)` in the bridge -> voucher -> bridge -> voucher -> recipient path. `DepositFinalized` adds `address voucher`; update event consumers and the CLI together. Install the reviewed bridge (candidate code hash `9e027794…`), voucher and matching CLI as one first-mainnet-release pair, before enabling deposits.
+- The deposit CLI requires voucher code hash `feea72b3c02af3ab5c78cc924d7aca70f1349acb5c8c0cc37b625715ba37572b` and the seven-field event ABI. Version strings alone do not identify a compatible pair. Do not rotate mainnet vouchers before the first bridge release; follow the source-cutover and code/layout checks in `contracts/an/README.md` for networks with existing EVM deposits.
 - `bridge-owner set-committee`, `re-anchor-committee` and `re-anchor-checkpoint` now require two beacon URLs run by different operators and the matching `export_step_vk_blob` before reading the owner key. Install Python 3 and supply `BEACON_URL`, `INDEPENDENT_BEACON_URL` and `--step-prover-bin` on the owner machine.
 
 - Owner deployments through `DeployRealBridge` now require `--ffi`, a trusted `verify_bridge_bootstrap` executable, an independently approved AN checkpoint and two independent public GraphQL providers through `BRIDGE_BOOTSTRAP_*`. The checkpoint must match all five genesis inputs before the script reads the deployment key.
@@ -33,7 +36,7 @@ assigns it when the release is tagged.
 
 - AN `eccBridge` 1.24.0 changes its persistent storage layout. Stop deposit relayers and CLI deposit jobs, upgrade the bridge with its matching encoder, then install matching `deposit-relayer` and `ackinacki-bridge` binaries before resuming. The former USDC counters migrate into the token registry; do not downgrade format-2 state.
 
-- AN `eccBridge` (code hash `7510236a…`) replaces `setOutstandingByChain` with owner-only `fundTreasury(chainId, tokenId, amount, nonce)`. Use the updated ABI and the next mint nonce (`getNonces().mintNonce + 1`) to credit new, confirmed EVM treasury backing; retain the same nonce when retrying an uncertain submission.
+- AN `eccBridge` (code hash `9e027794…`) replaces `setOutstandingByChain` with owner-only `fundTreasury(chainId, tokenId, amount, nonce)`. Use the updated ABI and the next mint nonce (`getNonces().mintNonce + 1`) to credit new, confirmed EVM treasury backing; retain the same nonce when retrying an uncertain submission.
 - Deploy a new `AckiNackiBridge` and move `relayer` to this release with it. `daemon`, `daemon-bridge`, `daemon-live`, `smoke-fixture`, `submit-verify-block` (without `--dry-run`), `verify-fixture` and `verify-prover-proof` refuse a bridge without `expectedBkSetCommitment(uint64)`. Withdrawals from an older bridge keep working.
 - `verifyBlock` reverts `NotBundleBoundary(numLayers)` (`0x400c4a58`) for a block with fewer layers than a bundle boundary at the bridge's `bundleStride`: at 16384 a block needs at least two, the first block included. Deploy mainnet bridges with a non-zero genesis seed.
 - `applyBkSetUpdate` no longer reverts `PrevSlotStillOwedForBundle` (`0x4613e279`); remove handling of that error. `storedPrevBkSetCommitment()` keeps its selector, but storage slot 16 now holds every replaced BK set: regenerate slot-based readers.
@@ -47,6 +50,7 @@ assigns it when the release is tagged.
 
 ### Fixes
 
+- `fetch_lc_fixtures.sh` captures the bootstrap for the finalized beacon header's SSZ root. Regenerate `bootstrap.json` if an earlier capture omitted it.
 - CI checks verifier ceremony constants against the established reference before accepting regenerated Ethereum verifiers.
 
 - `verify_bridge_bootstrap` refuses non-genesis seed history that does not match the layer-history leaf of the approved block ID before owner deployment.

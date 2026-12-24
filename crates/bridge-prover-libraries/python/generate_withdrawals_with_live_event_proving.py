@@ -32,8 +32,11 @@ Env vars (defaults depend on MODE):
   DST_CHAIN_ID          destination EIP-155 id (default: 11155111, Sepolia)
   PROVER_DIR            default: parent of this script
   NETWORK, GRAPHQL_URL, WORK_DIR
-  USDC_BRIDGE_KEY_PATH  required on shellnet, on the owner's machine. Signs
-                        `USDCBridge.mintAndSend`. When unset and MODE=local,
+  EXCHANGE_KEY_PATH     distinct original Exchange owner key for ordinary funding;
+                        local default syncs config/Exchange.keys.json, shellnet
+                        default is python/contracts/Exchange.shellnet.keys.json.
+  USDC_BRIDGE_KEY_PATH  required on shellnet on the owner's machine; signs
+                        dedicated bridge settlement/admin calls. When unset and MODE=local,
                         the bundled `python/contracts/USDCBridge.keys.json`
                         is auto-overwritten from the sibling
                         `acki-nacki/config/USDCBridge.keys.json` (escape

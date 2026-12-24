@@ -1345,7 +1345,7 @@ mod tests {
             inner: acki_nacki_interface::MockAckiNacki::new(),
             encoded: Mutex::new(Vec::new()),
         });
-        let dapp = "1a".repeat(32);
+        let dapp = "1c".repeat(32);
         let sub = AnInterfaceSubmitter::new(client.clone(), AnSubmitConfig {
             from: format!("{dapp}::{}", "ff".repeat(32)),
             token_bridge: format!("{dapp}::{dapp}"),
@@ -1381,7 +1381,7 @@ mod tests {
             })
             .unwrap(),
         );
-        let dapp = "1a".repeat(32);
+        let dapp = "1c".repeat(32);
         let sub = AnInterfaceSubmitter::new(client.clone(), AnSubmitConfig {
             from: format!("{dapp}::{}", "ff".repeat(32)),
             token_bridge: format!("{dapp}::{dapp}"),
@@ -1441,7 +1441,7 @@ mod tests {
     /// with `voucher` and, when that succeeds, whose `confirmDeposit` ends
     /// with `confirm` (`None` = not executed yet).
     const VOUCHER: &str = "0:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    const BRIDGE_AT: &str = "0:1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a";
+    const BRIDGE_AT: &str = "0:1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c";
     const RECIPIENT: &str = "0:4343434343434343434343434343434343434343434343434343434343434343";
     const EARLIER_DEPLOY: TxHash = [0x33; 32];
     const EARLIER_CONFIRM: TxHash = [0x44; 32];
@@ -1596,7 +1596,7 @@ mod tests {
             )]);
             mock.set_children(VOUCHER_TX, vec![child(BRIDGE_AT, Some((CONFIRM_TX, 0)))]);
             callback_emits(&mock, CONFIRM_TX, &events);
-            let dapp = "1a".repeat(32);
+            let dapp = "1c".repeat(32);
             let sub = AnInterfaceSubmitter::new(Arc::new(NoEventsClient(mock)), AnSubmitConfig {
                 from: format!("{dapp}::{}", "ff".repeat(32)),
                 token_bridge: format!("{dapp}::{dapp}"),
@@ -1961,8 +1961,8 @@ mod tests {
         }
     }
 
-    /// The deposit behind the shellnet voucher in `voucher::tests`.
-    fn shellnet_deposit() -> DepositEvent {
+    /// The deposit used by the current payout voucher address fixture.
+    fn payout_deposit() -> DepositEvent {
         DepositEvent {
             deposit_id: 1,
             token: Address::repeat_byte(0x7c),
@@ -1978,7 +1978,7 @@ mod tests {
         client: Arc<acki_nacki_interface::MockAckiNacki>,
         with_code: bool,
     ) -> AnInterfaceSubmitter<acki_nacki_interface::MockAckiNacki> {
-        let dapp = "1a".repeat(32);
+        let dapp = "1c".repeat(32);
         client.set_getter(
             &format!("{dapp}::{dapp}"),
             "getVersion",
@@ -1991,7 +1991,9 @@ mod tests {
             confirm_timeout_secs: 1,
         });
         if with_code {
-            sub.with_voucher_code(include_str!("../tests/fixtures/deposit_voucher_code.b64").trim())
+            sub.with_voucher_code(
+                include_str!("../tests/fixtures/deposit_voucher_payout_code.b64").trim(),
+            )
         } else {
             sub.with_voucher_check(Abi::Json("{}".to_string())).unwrap()
         }
@@ -2058,8 +2060,8 @@ mod tests {
     async fn a_pending_submit_whose_voucher_was_paid_reads_as_already_finalized() {
         use acki_nacki_interface::{AccountInfo, MockAckiNacki};
 
-        let voucher = "ffd5c4e7770b73e67ad8a44c828c0d2ee2e642cbbff53096ffd0c68ed0f9a80e";
-        let ev = shellnet_deposit();
+        let voucher = "4b29cd10d70e244399a50da9e4e64a9c1c30a96fdc45c122d689d01c4677e642";
+        let ev = payout_deposit();
         let client = Arc::new(MockAckiNacki::new());
         client.set_children(MockAckiNacki::CALL_TX_HASH, vec![]);
         let sub = voucher_submitter(client.clone(), true);
@@ -2083,7 +2085,49 @@ mod tests {
         ));
     }
 
-    const SHELLNET_DEPOSIT_FINALIZED: &str = "te6ccgEBAgEAuQAByB7zV3cAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABIwAAAAAAAAAAAAAAAK9BO8S/61W13THdSNetdexHohreAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAZu7gAAAAAAAAAAAAAAAAAAA+hHXa3iL8jI4MkSObOJ5FESxJE/eClWuG0DV9resg4Jcw==";
+    // Emitted by Solidity with the current seven-field event signature.
+    const PAYOUT_DEPOSIT_FINALIZED: &str = "te6ccgEBAwEA3gAByC3sRdYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABIwAAAAAAAAAAAAAAAK9BO8S/61W13THdSNetdexHohreAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAaAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAZu7gAAAAAAAAAAAAAAAAAAA+hHXa3iL8jI4MkSObOJ5FESxJE/eClWuG0DV9resg4JcwIAQ4ACIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIjA=";
+
+    #[test]
+    fn payout_event_fixture_decodes_all_seven_fields() {
+        let decoded = decode_message_body(
+            voucher::offline_context().unwrap(),
+            ParamsOfDecodeMessageBody {
+                abi: crate::an_config::bridge_abi(),
+                body: PAYOUT_DEPOSIT_FINALIZED.to_owned(),
+                is_internal: false,
+                allow_partial: false,
+                function_name: None,
+                data_layout: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(decoded.name, "DepositFinalized");
+        let fields = decoded.value.unwrap();
+        assert_eq!(fields.as_object().unwrap().len(), 7);
+        assert_eq!(event_u256(&fields["depositId"]), Some(U256::from(0x123u64)));
+        assert_eq!(
+            event_u256(&fields["contractAddr"]),
+            Some(U256::from_str_radix("af413bc4bfeb55b5dd31dd48d7ad75ec47a21ade", 16).unwrap())
+        );
+        assert_eq!(event_u256(&fields["dappId"]), Some(U256::ZERO));
+        assert_eq!(event_u256(&fields["chainId"]), Some(U256::from(0x66eeeu64)));
+        assert_eq!(event_u256(&fields["amount"]), Some(U256::from(1000u64)));
+        assert_eq!(
+            event_u256(&fields["anAccount"]),
+            Some(
+                U256::from_str_radix(
+                    "475dade22fc8c8e0c91239b389e45112c4913f782956b86d0357dadeb20e0973",
+                    16
+                )
+                .unwrap()
+            )
+        );
+        assert_eq!(
+            fields["voucher"],
+            serde_json::json!(format!("0:{}", "11".repeat(32)))
+        );
+    }
 
     #[tokio::test]
     async fn a_voucher_whose_payout_left_the_index_is_finalized_by_the_bridge_event() {
@@ -2130,9 +2174,9 @@ mod tests {
             "no payout and no event"
         );
         client.push_ext_out(
-            &"1a".repeat(32),
+            &"1c".repeat(32),
             DEPOSIT_FINALIZED_DST,
-            SHELLNET_DEPOSIT_FINALIZED,
+            PAYOUT_DEPOSIT_FINALIZED,
         );
         assert!(
             sub.is_finalized(&finalized).await.unwrap(),
@@ -2152,8 +2196,8 @@ mod tests {
     async fn voucher_precheck_reads_the_voucher_account() {
         use acki_nacki_interface::{AccountInfo, MockAckiNacki};
 
-        let voucher = "ffd5c4e7770b73e67ad8a44c828c0d2ee2e642cbbff53096ffd0c68ed0f9a80e";
-        let ev = shellnet_deposit();
+        let voucher = "4b29cd10d70e244399a50da9e4e64a9c1c30a96fdc45c122d689d01c4677e642";
+        let ev = payout_deposit();
         let client = Arc::new(MockAckiNacki::new());
         let sub = voucher_submitter(client.clone(), true);
         assert!(!sub.is_finalized(&ev).await.unwrap(), "no voucher yet");
@@ -2191,7 +2235,7 @@ mod tests {
         assert!(sub.is_finalized(&ev).await.unwrap());
         let other = DepositEvent {
             source_chain_id: 1,
-            ..shellnet_deposit()
+            ..payout_deposit()
         };
         assert!(
             !sub.is_finalized(&other).await.unwrap(),
@@ -2204,6 +2248,6 @@ mod tests {
     async fn voucher_precheck_failure_falls_back_to_proving() {
         let client = Arc::new(acki_nacki_interface::MockAckiNacki::new());
         let sub = voucher_submitter(client, false);
-        assert!(!sub.is_finalized(&shellnet_deposit()).await.unwrap());
+        assert!(!sub.is_finalized(&payout_deposit()).await.unwrap());
     }
 }

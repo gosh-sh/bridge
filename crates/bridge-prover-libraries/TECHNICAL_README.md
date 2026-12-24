@@ -184,6 +184,17 @@ Public method failures are surfaced as [`DriverError`](bridge-prover-lib/src/liv
 
 ## KZG SRS provisioning (Hermez PPoT)
 
+The two `keys::common::tests::load_srs_downsizes_*` tests require a genuine
+`kzg_bn254_17.srs` fixture. Set `BRIDGE_TEST_SRS_DIR` to an external directory
+containing that file when running the full suite. An explicitly configured
+directory is required to contain the fixture; the tests do not fall back to
+another directory when it is missing. This setting affects test fixture
+lookup only; production SRS loading and ceremony validation are unchanged.
+The Circuit 2 keygen integration test uses the same directory for ceremony
+inputs and generated key caches. Provision a Hermez SRS of degree at least
+20 (a degree-21 parent is sufficient) in addition to the degree-17 fixture;
+the production loader derives the required smaller degrees.
+
 The four circuits use the community-audited **Hermez Perpetual Powers of Tau** ceremony as their KZG trust root. The runtime SRS loader in `bridge_prover_lib::keys::common::assert_hermez_ceremony` rejects anything whose `s_g2` head is not `928fafb3d0cc…` — that includes the legacy Acki Nacki chain-ceremony blobs (`c6028acf…`) and any synthetic `gen_srs` trapdoor. Before your first run on a fresh checkout, materialize the four SRS files under `params/` with the in-tree provisioning binary:
 
 ```bash
@@ -466,7 +477,9 @@ python3 python/generate_withdrawals_with_live_event_proving.py
 **Shellnet** — set `MODE=shellnet` and the matching `BRIDGE_GQL_ENDPOINT` on the daemons (Step 4 of the local runbook → use `BRIDGE_GQL_ENDPOINT="https://shellnet.ackinacki.org/graphql" scripts/run-bridge-test.sh`):
 
 ```bash
+# On the owner's machine
 MODE=shellnet \
+EXCHANGE_KEY_PATH=/private/path/to/exchange-owner.keys.json \
 USDC_BRIDGE_KEY_PATH=/private/path/to/bridge-owner.keys.json \
 BRIDGE_GQL_ENDPOINT="https://shellnet.ackinacki.org/graphql" \
     python3 python/generate_withdrawals_with_live_event_proving.py
@@ -474,7 +487,12 @@ BRIDGE_GQL_ENDPOINT="https://shellnet.ackinacki.org/graphql" \
 
 `MODE=shellnet` defaults: `NETWORK=shellnet.ackinacki.org`, `GRAPHQL_URL=https://shellnet.ackinacki.org/graphql`, `WORK_DIR=<repo>/work-shellnet`, custom GQL User-Agent (the shellnet reverse proxy rejects default `urllib`), longer timeouts. Override any of `NETWORK` / `GRAPHQL_URL` / `WORK_DIR` / `CLI_NAME` / `PROVER_DIR` to deviate.
 
-Wall-clock on a fresh start against shellnet: **~10 min** end-to-end (daemon bootstrap + first bundle ~5 min, event capture + verifier catch-up to next bundle ~4 min, Circuit 4 prove ~3 min). The orchestrator deploys a fresh multisig funded by `GiverV3` (canonical 10 NACKL + 100T ECC[2]), mints ECC[3] (USDC) via `USDCBridge.mintAndSend` signed on the owner's machine with the key at `USDC_BRIDGE_KEY_PATH`, fires `TokenBridge.initiateWithdrawal`, and chains the three event binaries once the verifier has crossed the event's anchor. `mintAndSend` does not add bridged inventory: finalize a deposit that covers `WITHDRAWAL_AMOUNT` first (`getTotalBridged(3)` minted − burned), or the driver refuses before the burn. It sends with bounce, so a 233 revert returns the ECC.
+On a prepared split deployment, the shellnet orchestrator funds a fresh multisig
+through GiverV3 and the original `Exchange.mintAndSend`. The Exchange payout funds
+the test wallet. Finalize a deposit that covers `WITHDRAWAL_AMOUNT` before burning
+at the dedicated `eccBridge` (`getTotalBridged(3)`, minted minus burned). Shellnet
+withdrawals use the funded multisig's signature. The helper sends the internal message
+with bounce so a 233 revert returns the ECC.
 A finalized deposit, initial zerostate backing, or a confirmed `fundTreasury`
 call can supply withdrawal capacity. Verify both `getTotalBridged(3)` minted
 minus burned and destination-chain outstanding cover `WITHDRAWAL_AMOUNT`
@@ -489,20 +507,27 @@ Phases printed are identical to Step 5 of the local-devnet runbook; exit code 0 
 - Verifier never reaches the event's anchor seq_no — almost always means the seed sits far behind chain head. Wipe + restart (`stop-bridge-test.sh` → `run-bridge-test.sh`) so auto-seed re-anchors at the next `W·P` boundary past current head.
 - `BRIDGE_BOOTSTRAP_SEQNO=<n> must be > 0 and divisible by W*P=<bundle_size>` — explicit seeds must be `W·P`-aligned; drop the override or pick a valid boundary (`echo $((N - N % 1024))` at the current `P=8`). The daemon prints the live `bundle_size`, so trust that number over any written here.
 
-### Check the shellnet owner after each redeploy
+### Shellnet test funding keys
 
-The repository tracks `python/contracts/USDCBridge.keys.json` and
-`python/contracts/USDCBridge.shellnet.keys.json` as public fixtures for local networks only.
-If either public key matches `eccBridge.getOwnerPubkey()` on a shared deployment,
+Ordinary test funding uses Exchange 1.0.4 at `0:1a…1a`, dApp 0.
+`python/helper/bridge_e2e.py::prepare_exchange_key` checks the Exchange owner
+public key via `python/contracts/Exchange.abi.json`. Set `EXCHANGE_KEY_PATH`
+to the operator's key on the owner's machine. When it is unset on shellnet, the
+helper looks for an operator-supplied `python/contracts/Exchange.shellnet.keys.json`.
+For local runs it can copy the fixture from `ACKI_NACKI_ROOT/config/Exchange.keys.json`.
+
+The combined shellnet drivers also validate the dedicated `eccBridge`
+owner key at `USDC_BRIDGE_KEY_PATH`. Its contract at `0:1c…1c` supports explicit
+recovery minting under its own owner key and nonce. Keep both owner keys on the
+owner side, outside Git, with mode `0600`. Keep the Giver key separate.
+The tracked `python/contracts/USDCBridge*.keys.json` files are public local
+fixtures. If one matches an owner on a shared deployment,
 [rotate that owner key](../../docker/README.md#moving-owner-keys-off-existing-hosts).
+The daemons obtain the BK set from GraphQL.
 
-Run the owner-signed test mint on the owner's machine. Set `USDC_BRIDGE_KEY_PATH`
-to a private file outside the checkout before running `test_deploy_and_withdraw_only.py`,
-`generate_withdrawals_with_live_event_proving.py` or `test_arbitrum_block_proof.py`.
-A rejected `mintAndSend` with exit code 209 can mean that this key no longer
-matches `getOwnerPubkey()` after redeployment. Verify both public keys there.
-
-**Giver key.** Bundled `python/contracts/GiverV3.keys.json` is the well-known local pubkey; matches shellnet giver's on-chain data BOC (`128a5586045a9a3c…`). Only needs refresh if the partner rotates the shellnet giver too — usually not.
+Use `bridge-owner` on the owner's machine for light-client committee setup,
+fork-slot configuration, checkpoint recovery and the owner flip. Keep AN owner
+keys off relayer hosts. See [Owner operations](../eth-light-client-relayer/README.md#owner-operations).
 
 ### Shellnet BK set
 
@@ -529,6 +554,7 @@ tail -f logs/prover_selfverify.log     # expect Circuit 1a/2 self-verify OK per 
 
 ```bash
 # On the owner's machine
+EXCHANGE_KEY_PATH=/private/path/to/exchange-owner.keys.json \
 USDC_BRIDGE_KEY_PATH=/private/path/to/bridge-owner.keys.json \
   MODE=shellnet python3 python/test_deploy_and_withdraw_only.py
 ```

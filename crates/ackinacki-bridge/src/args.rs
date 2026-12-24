@@ -308,7 +308,7 @@ pub struct ProveFlags {
     /// On-chain USDCBridge account id (64 hex, no `0x`). No compiled
     /// default — supplied per network via `USDC_BRIDGE_ACCOUNT_ID` in
     /// the profile file (see `config/bridge_config.shellnet` for the
-    /// shellnet palindromic `1a1a…1a1a`). The dapp_id is resolved live
+    /// shellnet palindromic `1c1c…1c1c`). The dapp_id is resolved live
     /// via GraphQL, so only the account id is needed here.
     #[arg(long, env = "USDC_BRIDGE_ACCOUNT_ID", required = true)]
     pub usdc_bridge_account: Option<String>,
@@ -1288,7 +1288,7 @@ mod tests {
             "--gql-endpoint",
             "https://example.invalid/graphql",
             "--usdc-bridge-account",
-            &"1a".repeat(32),
+            &"1c".repeat(32),
             "--rpc-url",
             "https://example.invalid/rpc",
             "--bridge-address",
@@ -1330,7 +1330,7 @@ mod tests {
             "--gql-endpoint",
             "https://example.invalid/graphql",
             "--usdc-bridge-account",
-            &"1a".repeat(32),
+            &"1c".repeat(32),
             "--rpc-url",
             "https://example.invalid/rpc",
             "--bridge-address",
@@ -1396,7 +1396,7 @@ mod tests {
             "--gql-endpoint",
             "https://example.invalid/graphql",
             "--usdc-bridge-account",
-            &"1a".repeat(32),
+            &"1c".repeat(32),
             "--rpc-url",
             "https://example.invalid/rpc",
             "--bridge-address",
@@ -1470,7 +1470,7 @@ mod tests {
     fn proof_flags(extra: &[&str]) -> Result<WithdrawProofFlags, clap::Error> {
         use clap::Parser;
         let tx = "ab".repeat(32);
-        let account = "1a".repeat(32);
+        let account = "1c".repeat(32);
         let mut argv = vec![
             "ackinacki-bridge",
             "withdraw",
@@ -1550,7 +1550,7 @@ mod tests {
     fn withdraw_and_withdraw_send_do_not_take_the_proof_endpoint() {
         use clap::Parser;
         let from = format!("{}::{}", "ab".repeat(32), "cd".repeat(32));
-        let account = "1a".repeat(32);
+        let account = "1c".repeat(32);
         for step in [&[][..], &["send"][..]] {
             let mut argv = vec!["ackinacki-bridge", "withdraw"];
             argv.extend_from_slice(step);

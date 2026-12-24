@@ -66,7 +66,7 @@ BRIDGE_GQL_ENDPOINT=https://shellnet.ackinacki.org/graphql
 # eccBridge and was rolled back the same day. Both deploys exist and
 # both answer; only the one the relayer advances is usable, and the
 # check below is what tells them apart.
-USDC_BRIDGE_ACCOUNT_ID=1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a
+USDC_BRIDGE_ACCOUNT_ID=1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c
 
 # On the owner's machine, set USDC_BRIDGE_KEY_PATH in the environment
 # for scripts/deploy_msig_and_mint.sh. The Rust CLI does not need it.

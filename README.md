@@ -15,8 +15,16 @@ accepted.
 
 ## The current deployment
 
+The deployment examples below are shellnet/testnet. For the planned first
+mainnet bridge release, follow [Mainnet first-release boundary](contracts/an/README.md#mainnet-first-release-boundary):
+mainnet currently has Exchange only, so no production voucher is updated before
+release. The reviewed bridge/voucher/CLI set is installed together at release.
+
 Arbitrum Sepolia ↔ shellnet, deployed from tag `v0.11.0`.
 The CLI, relayers and web form take their addresses from configuration.
+The table describes the deployed release. This unreleased split candidate targets
+a dedicated `eccBridge` at `0:1c…1c`; its defaults require the matching deployment
+and do not change the live `0:1a…1a` contract.
 
 **Do not deposit to the `v0.10.0` bridge, `0xBD444F65E30A85bCd13cc4f6331Efe3BD242CD55`:** shellnet
 restarted from a new genesis on 2026-12-18 and does not mint its deposits.
@@ -217,3 +225,14 @@ recovery — are documented next to the code they describe: the crate READMEs un
 Shellnet / Sepolia. Not audited for mainnet. Known trade-offs and limitations are enumerated in
 [`docs/EVM-contracts-spec.md`](docs/EVM-contracts-spec.md) §15 — read that section before making any
 claim about the bridge's security properties.
+
+### Dedicated AN bridge deployment
+
+The first mainnet EVM bridge uses `0:` followed by 32 `1c` bytes. Leave the
+original Exchange 1.0.4 at `0:` followed by 32 `1a` bytes and its TIP-3 wallet
+unchanged. No old mainnet EVM vouchers need migration. Use the matching bridge,
+voucher and client release artifacts; current client defaults target `1c`,
+not previously deployed EVM contracts with immutable historical `1a` bindings.
+The bridge constructor is `(pubkey)`; node initialization uses `ctxv2` without
+`usdc_wallet`. See [the first-release procedure](contracts/an/README.md#mainnet-first-release-boundary)
+for the eight-field upgrade layout and independent settlement nonce.

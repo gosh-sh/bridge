@@ -863,7 +863,7 @@ mod tests {
         // same values — `preflight.rs` has a test that asserts exactly that,
         // and a fixture that violates it would fail for the wrong reason.
         let dapp_id = [0u8; 32];
-        let account_id = [0x1au8; 32];
+        let account_id = [0x1cu8; 32];
         PreflightReport {
             evm_token: None,
             token_id: 3,

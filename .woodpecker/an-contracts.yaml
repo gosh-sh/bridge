@@ -33,6 +33,10 @@ when:
     branch: [dev, main]
 
 steps:
+  light-client-fixture-fetcher:
+    image: python:3
+    commands:
+      - python3 eth-light-client-prover/scripts/test_fetch_lc_fixtures.py
   voucher-abi:
     image: python:3-alpine
     commands:

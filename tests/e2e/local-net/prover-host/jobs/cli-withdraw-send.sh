@@ -10,7 +10,7 @@
 . /src/tests/e2e/local-net/prover-host/jobs/common.sh
 load evm.env
 export RPC_URL=$ARB_RPC BRIDGE_GQL_ENDPOINT=$GQL BRIDGE_ANCHOR_LAYER=2 BRIDGE_I_KNOW_THE_WAIT=true
-export USDC_BRIDGE_ACCOUNT_ID=1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a
+export USDC_BRIDGE_ACCOUNT_ID=1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c
 line=0
 IFS=+ read -r -a sends <<<"$SENDS"
 for send in "${sends[@]}"; do

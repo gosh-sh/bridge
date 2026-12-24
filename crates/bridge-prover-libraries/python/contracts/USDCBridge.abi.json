@@ -6,29 +6,7 @@
 		{
 			"name": "constructor",
 			"inputs": [
-				{"name":"pubkey","type":"uint256"},
-				{"name":"usdcWallet","type":"address"}
-			],
-			"outputs": [
-			]
-		},
-		{
-			"name": "onTransferReceived",
-			"inputs": [
-				{"name":"from","type":"address"},
-				{"name":"value1","type":"address"},
-				{"name":"value","type":"uint128"},
-				{"name":"value3","type":"uint128"}
-			],
-			"outputs": [
-			]
-		},
-		{
-			"name": "mintAndSend",
-			"inputs": [
-				{"name":"recipient","type":"address"},
-				{"name":"value","type":"uint128"},
-				{"name":"nonce","type":"uint64"}
+				{"name":"pubkey","type":"uint256"}
 			],
 			"outputs": [
 			]
@@ -52,16 +30,6 @@
 				{"name":"nonce","type":"uint64"},
 				{"name":"chainId","type":"uint256"},
 				{"name":"tokenId","type":"uint32"}
-			],
-			"outputs": [
-			]
-		},
-		{
-			"name": "mintAndSendAccumulator",
-			"inputs": [
-				{"name":"buyer","type":"address"},
-				{"name":"value","type":"uint128"},
-				{"name":"nonce","type":"uint64"}
 			],
 			"outputs": [
 			]
@@ -405,14 +373,6 @@
 			]
 		},
 		{
-			"name": "triggerTransaction",
-			"inputs": [
-				{"name":"txAddr","type":"address"}
-			],
-			"outputs": [
-			]
-		},
-		{
 			"name": "updateCode",
 			"inputs": [
 				{"name":"newcode","type":"cell"},
@@ -422,27 +382,11 @@
 			]
 		},
 		{
-			"name": "getUsdcWallet",
-			"inputs": [
-			],
-			"outputs": [
-				{"name":"value0","type":"address"}
-			]
-		},
-		{
 			"name": "getOwnerPubkey",
 			"inputs": [
 			],
 			"outputs": [
 				{"name":"value0","type":"uint256"}
-			]
-		},
-		{
-			"name": "getTotalMinted",
-			"inputs": [
-			],
-			"outputs": [
-				{"name":"value0","type":"uint128"}
 			]
 		},
 		{
@@ -489,8 +433,7 @@
 			"inputs": [
 			],
 			"outputs": [
-				{"name":"mintNonce","type":"uint64"},
-				{"name":"mintAccumulatorNonce","type":"uint64"}
+				{"name":"mintNonce","type":"uint64"}
 			]
 		},
 		{
@@ -504,15 +447,6 @@
 		}
 	],
 	"events": [
-		{
-			"name": "UsdcMigrated",
-			"inputs": [
-				{"name":"from","type":"address"},
-				{"name":"value","type":"uint128"}
-			],
-			"outputs": [
-			]
-		},
 		{
 			"name": "UsdcMinted",
 			"inputs": [
@@ -570,7 +504,8 @@
 				{"name":"dappId","type":"uint256"},
 				{"name":"chainId","type":"uint256"},
 				{"name":"amount","type":"uint128"},
-				{"name":"anAccount","type":"uint256"}
+				{"name":"anAccount","type":"uint256"},
+				{"name":"voucher","type":"address"}
 			],
 			"outputs": [
 			]
@@ -583,10 +518,7 @@
 		{"init":false,"name":"_messageHash","type":"uint256"},
 		{"init":false,"name":"_messageExpire","type":"uint32"},
 		{"init":false,"name":"_ownerPubkey","type":"uint256"},
-		{"init":false,"name":"_usdcWallet","type":"address"},
-		{"init":false,"name":"_totalMinted","type":"uint128"},
 		{"init":false,"name":"_mintNonce","type":"uint64"},
-		{"init":false,"name":"_mintAccumulatorNonce","type":"uint64"},
 		{"init":false,"name":"_totalMintedBridgeByToken","type":"map(uint32,uint128)"},
 		{"init":false,"name":"_totalBurnedBridgeByToken","type":"map(uint32,uint128)"},
 		{"components":[{"name":"evmToken","type":"uint256"},{"name":"maxTvl","type":"uint128"},{"name":"dailyLimit","type":"uint128"},{"name":"outstanding","type":"uint128"},{"name":"depositsEnabled","type":"bool"}],"init":false,"name":"_bridgeTokens","type":"map(uint256,map(uint32,tuple))"},

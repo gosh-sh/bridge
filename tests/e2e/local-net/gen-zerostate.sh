@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Controller-side zerostate generation for the bridge local-net e2e: place this
 # bridge commit's contracts/an/* into the pinned acki-nacki checkout, compile the
-# giver/test contracts, bake the zerostate (bridge account 0:1a1a…, its owner key,
+# giver/test contracts, bake the zerostate (bridge account 0:1c1c…, its owner key,
 # keeper keys, docker/.env). Run by .woodpecker/local-net-e2e.yaml inside the CI
 # image, and usable by hand with the same variables.
 #
@@ -75,7 +75,7 @@ python3 contracts/scripts/generate_zerostate.py > zerostate-gen.log 2>&1 || { ta
 # tests/dexdo/up.sh (DEXDO_SKIP_GEN=1) insists on the DEX seed-notes file even when
 # no notes are baked (DEX_TEST_NOTES_CNT unset/0): an empty list is the truthful value.
 [ -f config/dex_test_notes.keys.json ] || echo '[]' > config/dex_test_notes.keys.json
-for f in config/zerostate config/block_manager1_signing.keys.json config/USDCBridge.keys.json config/LicenseRoot.keys.json docker/.env; do
+for f in config/zerostate config/block_manager1_signing.keys.json config/USDCBridge.keys.json config/Exchange.keys.json config/LicenseRoot.keys.json docker/.env; do
   [ -s "$f" ] || { echo "!! $f missing after generation"; exit 1; }
 done
 echo "== zerostate ready: $(wc -c < config/zerostate) bytes, bridge owner key config/USDCBridge.keys.json, eccBridge.tvc $have"

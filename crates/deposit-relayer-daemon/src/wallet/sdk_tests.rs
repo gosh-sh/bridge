@@ -355,7 +355,7 @@ fn ctx() -> Arc<ClientContext> {
     Arc::new(ClientContext::new(ClientConfig::default()).unwrap())
 }
 
-const BRIDGE: &str = "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a";
+const BRIDGE: &str = "1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c";
 const BRIDGE_DAPP: &str = "2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b";
 const WALLET_DAPP: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 
@@ -371,12 +371,12 @@ fn reader(client: &Arc<FakeClient>) -> SdkWalletRead<FakeClient> {
     SdkWalletRead::new(client.clone(), ctx(), bridge(), bridge_abi()).unwrap()
 }
 
-/// The shellnet voucher of `voucher::tests`: its code, and the deposit
-/// whose voucher it is.
-const VOUCHER_CODE: &str = include_str!("../../tests/fixtures/deposit_voucher_code.b64");
-const VOUCHER: &str = "ffd5c4e7770b73e67ad8a44c828c0d2ee2e642cbbff53096ffd0c68ed0f9a80e";
+/// Current payout voucher code and Solidity-derived address for
+/// `payout_identity`.
+const VOUCHER_CODE: &str = include_str!("../../tests/fixtures/deposit_voucher_payout_code.b64");
+const VOUCHER: &str = "4b29cd10d70e244399a50da9e4e64a9c1c30a96fdc45c122d689d01c4677e642";
 
-fn shellnet_identity() -> DepositIdentity {
+fn payout_identity() -> DepositIdentity {
     DepositIdentity {
         deposit_id: U256::from(1u64),
         contract_addr: U256::from_str_radix("32b9e87acaa1ad7d61a81f93dd9d525f64ff4f38", 16)
@@ -865,7 +865,7 @@ async fn the_signed_wallet_message_is_longer_than_the_external_one() {
         })
         .unwrap(),
     );
-    let dapp = "1a".repeat(32);
+    let dapp = "1c".repeat(32);
     let submitter = AnInterfaceSubmitter::new(live, AnSubmitConfig {
         from: format!("{dapp}::{}", "ff".repeat(32)),
         token_bridge: format!("{dapp}::{dapp}"),
@@ -938,7 +938,7 @@ async fn a_reader_is_built_without_a_wallet_or_keys() {
         }),
     );
     let read = with_voucher_code(reader(&client));
-    assert!(read.voucher_active(&shellnet_identity()).await.unwrap());
+    assert!(read.voucher_active(&payout_identity()).await.unwrap());
     assert_eq!(client.calls(), [
         format!("run_getter {} getVersion {{}}", bridge()),
         format!("get_account_info {VOUCHER}"),
@@ -976,17 +976,17 @@ async fn a_voucher_read_that_fails_is_an_error_not_no_voucher() {
     let client = Arc::new(FakeClient::default());
     let read = with_voucher_code(reader(&client));
     assert!(
-        !read.voucher_active(&shellnet_identity()).await.unwrap(),
+        !read.voucher_active(&payout_identity()).await.unwrap(),
         "no account"
     );
     client
         .script()
         .accounts
         .insert(VOUCHER.to_owned(), Err("connection reset".into()));
-    assert!(read.voucher_active(&shellnet_identity()).await.is_err());
+    assert!(read.voucher_active(&payout_identity()).await.is_err());
     // Without the voucher code no voucher is looked for at all.
     let read = reader(&client);
-    assert!(read.voucher_active(&shellnet_identity()).await.is_err());
+    assert!(read.voucher_active(&payout_identity()).await.is_err());
 }
 
 async fn confirm_body(name: &str, evm_token: Option<&str>) -> String {
@@ -1085,7 +1085,7 @@ async fn the_callback_details_come_from_the_callback_message() {
     );
     let read = with_voucher_code(reader(&client));
     let callback = read
-        .voucher_callback(&shellnet_identity())
+        .voucher_callback(&payout_identity())
         .await
         .unwrap()
         .unwrap();
@@ -1131,7 +1131,7 @@ async fn a_callback_is_judged_only_once_its_transaction_is_found() {
     voucher_chain(&client, body.clone(), None);
     let read = with_voucher_code(reader(&client));
     assert_eq!(
-        read.voucher_callback(&shellnet_identity()).await.unwrap(),
+        read.voucher_callback(&payout_identity()).await.unwrap(),
         None
     );
     voucher_chain(
@@ -1144,7 +1144,7 @@ async fn a_callback_is_judged_only_once_its_transaction_is_found() {
         }),
     );
     let callback = read
-        .voucher_callback(&shellnet_identity())
+        .voucher_callback(&payout_identity())
         .await
         .unwrap()
         .unwrap();
@@ -1163,7 +1163,7 @@ async fn a_callback_is_judged_only_once_its_transaction_is_found() {
     client.script().getter =
         Some(json!({ "listed": true, "evmToken": format!("0x{}", "66".repeat(20)) }));
     let callback = read
-        .voucher_callback(&shellnet_identity())
+        .voucher_callback(&payout_identity())
         .await
         .unwrap()
         .unwrap();
@@ -1171,7 +1171,7 @@ async fn a_callback_is_judged_only_once_its_transaction_is_found() {
     assert_eq!(callback.details.token_id, Some(3));
     // A voucher whose history cannot be read is an error.
     client.script().histories.clear();
-    assert!(read.voucher_callback(&shellnet_identity()).await.is_err());
+    assert!(read.voucher_callback(&payout_identity()).await.is_err());
 }
 
 /// A voucher's history across a release: deployed (`deploy`), its callback
@@ -1293,7 +1293,7 @@ async fn the_latest_deploy_of_the_voucher_decides_and_a_release_is_no_callback()
     let read = with_voucher_code(reader(&client));
     voucher_lives(&client, &body, &[released, paid]);
     let callback = read
-        .voucher_callback(&shellnet_identity())
+        .voucher_callback(&payout_identity())
         .await
         .unwrap()
         .unwrap();
@@ -1347,7 +1347,7 @@ async fn a_successful_callback_is_paid_or_released_by_the_bridges_event() {
             events: events.clone(),
         }]);
         assert_eq!(
-            read.voucher_callback(&shellnet_identity())
+            read.voucher_callback(&payout_identity())
                 .await
                 .unwrap()
                 .map(|c| c.outcome),
@@ -1381,7 +1381,7 @@ async fn the_token_of_a_callback_is_the_one_the_bridge_registers() {
         voucher_chain(&client, body.clone(), failed.clone());
         client.script().getter = Some(registry.clone());
         let callback = read
-            .voucher_callback(&shellnet_identity())
+            .voucher_callback(&payout_identity())
             .await
             .unwrap()
             .unwrap();
@@ -1390,7 +1390,7 @@ async fn the_token_of_a_callback_is_the_one_the_bridge_registers() {
     // A registry that cannot be read is an error, not "no token".
     voucher_chain(&client, body, failed);
     client.script().getter = None;
-    assert!(read.voucher_callback(&shellnet_identity()).await.is_err());
+    assert!(read.voucher_callback(&payout_identity()).await.is_err());
 }
 
 #[tokio::test]
@@ -1654,12 +1654,12 @@ async fn a_callback_without_an_exit_code_is_not_judged() {
     };
     voucher_chain(&client, body.clone(), outcome(None, false));
     assert_eq!(
-        read.voucher_callback(&shellnet_identity()).await.unwrap(),
+        read.voucher_callback(&payout_identity()).await.unwrap(),
         None
     );
     voucher_chain(&client, body, outcome(None, true));
     assert_eq!(
-        read.voucher_callback(&shellnet_identity())
+        read.voucher_callback(&payout_identity())
             .await
             .unwrap()
             .unwrap()
@@ -1693,7 +1693,7 @@ async fn an_account_whose_state_cannot_be_read_is_an_error_on_the_wallet_path() 
         .unreadable_accounts
         .insert(VOUCHER.to_owned());
     let read = with_voucher_code(reader(&client));
-    assert!(read.voucher_active(&shellnet_identity()).await.is_err());
+    assert!(read.voucher_active(&payout_identity()).await.is_err());
     let account = "dd".repeat(32);
     client.script().unreadable_accounts.insert(account.clone());
     let node = Arc::new(FakeNode::default());
@@ -1755,7 +1755,7 @@ async fn a_transaction_answer_without_its_abort_flag_is_an_error_on_the_wallet_p
     );
     client.script().unreadable_children.insert(tx(2));
     let read = with_voucher_code(reader(&client));
-    assert!(read.voucher_callback(&shellnet_identity()).await.is_err());
+    assert!(read.voucher_callback(&payout_identity()).await.is_err());
 }
 
 /// A public key that does not belong to the secret key would pass the
@@ -2273,7 +2273,6 @@ async fn an_account_that_is_not_a_v2_wallet_is_reported_at_start() {
     // the bridge.
     let input = json!({
         "pubkey": format!("0x{}", keys.public),
-        "usdcWallet": format!("0:{}", "00".repeat(32)),
     });
     let (account, boc) = deployed(BRIDGE_TVC, bridge_abi(), input, &keys, 1_000_000_000).await;
     active(&client, &account, true);

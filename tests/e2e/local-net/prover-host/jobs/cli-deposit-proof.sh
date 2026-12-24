@@ -8,7 +8,7 @@
 . /src/tests/e2e/local-net/prover-host/jobs/common.sh
 load evm.env
 export RPC_URL=$ARB_DEPOSIT_RPC BRIDGE_ADDRESS BRIDGE_GQL_ENDPOINT=$GQL
-export USDC_BRIDGE_ACCOUNT_ID=1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a
+export USDC_BRIDGE_ACCOUNT_ID=1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c
 export BRIDGE_DEPOSIT_CONFIRMATIONS=${CONFIRMATIONS:-1}
 status=0
 IFS=+ read -r -a deposits <<<"$DEPOSITS"

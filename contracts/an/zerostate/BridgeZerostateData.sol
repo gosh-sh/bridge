@@ -12,8 +12,7 @@ import "../exchange/modifiers/modifiers.sol";
 ///      which is why it carries no constructor and its code hash does not matter.
 contract BridgeZerostateData is eccBridgeModifiers {
     function getBridgeData(
-        uint256 pubkey, address usdcWallet,
-        uint128 totalMinted, uint64 mintNonce, uint64 mintAccumulatorNonce,
+        uint256 pubkey, uint64 mintNonce,
         uint32[] mintedKeys, uint128[] mintedValues,
         uint32[] burnedKeys, uint128[] burnedValues,
         uint256 usdcChainId, TvmCell depositVoucherCode
@@ -28,7 +27,8 @@ contract BridgeZerostateData is eccBridgeModifiers {
         for (uint i = 0; i < burnedKeys.length; i++) {
             totalBurnedBridgeByToken[burnedKeys[i]] = burnedValues[i];
         }
-        // Retain the eleven-field envelope, with an empty legacy counter slot.
+        // Preserve the dedicated bridge eight-field envelope. Registry format 2
+        // carries all outstanding counters; the legacy dictionary is empty.
         TvmCell userCell;
         mapping(uint256 => uint128) legacyOutstanding;
         uint128 minted = totalMintedBridgeByToken[USDC_ECC_ID];
@@ -37,7 +37,7 @@ contract BridgeZerostateData is eccBridgeModifiers {
         require(minted == burned || usdcChainId != 0, ERR_TOKEN_CONFIG);
         userCell = _initialRegistry(usdcChainId, minted - burned, depositVoucherCode);
         mapping(uint32 => mapping(uint256 => bool)) messages;
-        return abi.encode(pubkey, usdcWallet, totalMinted, mintNonce, mintAccumulatorNonce,
+        return abi.encode(pubkey, mintNonce,
                           totalMintedBridgeByToken, totalBurnedBridgeByToken, depositVoucherCode,
                           userCell, legacyOutstanding, messages);
     }

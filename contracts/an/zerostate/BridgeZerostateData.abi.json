@@ -7,10 +7,7 @@
 			"name": "getBridgeData",
 			"inputs": [
 				{"name":"pubkey","type":"uint256"},
-				{"name":"usdcWallet","type":"address"},
-				{"name":"totalMinted","type":"uint128"},
 				{"name":"mintNonce","type":"uint64"},
-				{"name":"mintAccumulatorNonce","type":"uint64"},
 				{"name":"mintedKeys","type":"uint32[]"},
 				{"name":"mintedValues","type":"uint128[]"},
 				{"name":"burnedKeys","type":"uint32[]"},

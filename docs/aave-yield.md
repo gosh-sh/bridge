@@ -296,6 +296,14 @@ available, so funds can be moved out of AAVE during a pause (`EVM-contracts-spec
 
 ## Replacing a bridge on the same chain
 
+This procedure concerns a network that already has an EVM bridge. The first
+mainnet release starts from Exchange-only TVM operation, with no EVM deposits
+or vouchers to migrate; follow [the first-release procedure](../contracts/an/README.md#mainnet-first-release-boundary).
+The steps below assume voucher code and its initial-data layout are unchanged.
+If either changes, close old-source deposits and finish them first, and follow
+[the voucher source cutover](../contracts/an/README.md#later-upgrades-and-networks-with-existing-evm-deposits)
+instead of keeping old sources open or restoring their trust.
+
 A withdrawal proof names the one EVM bridge that may pay it. `eccBridge` on Acki Nacki writes
 the bridge its owner set for the destination chain (`setEvmBridge(dstChainId, evmBridge)`, read back
 with `getEvmBridge`) into every `WithdrawalInitiated` event; Circuit 4 publishes it as `dstBridge`;
@@ -307,7 +315,7 @@ old bridge, and only by it.
 The old bridge's user principal (`treasuryBalance`) has to follow the eccUSDC it backs once the old
 bridge has paid what it owes, and the new bridge cannot pay anyone until it has that principal. So
 withdrawals to the chain close for the time the old bridge needs to pay the burns already made, and
-reopen on the new bridge once the principal is there. Deposits stay open throughout. The order is:
+reopen on the new bridge once the principal is there. Deposits may stay open only when voucher code and its initial-data layout are unchanged. The order is:
 
 1. **Deploy the new bridge and trust it.** `PREDECESSOR_BRIDGE` (optional, zero by default) names
    the old bridge only so that the old bridge's `migrateTreasury` will accept the new one in step 4;

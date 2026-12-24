@@ -116,7 +116,7 @@ impl Measured {
             watch: Default::default(),
         })
         .unwrap();
-        let dapp = "1a".repeat(32);
+        let dapp = "1c".repeat(32);
         Self {
             live: Some(AnInterfaceSubmitter::new(
                 Arc::new(client),

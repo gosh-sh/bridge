@@ -897,6 +897,18 @@ mod tests {
     const FIXTURE_DST_K: u32 = 15;
 
     fn fixture_srs(k: u32) -> PathBuf {
+        // Keep ceremony files outside the checkout when running the full suite.
+        // An explicit directory is authoritative: a typo must not silently use
+        // a different fixture from one of the historical search locations.
+        if let Some(dir) = std::env::var_os("BRIDGE_TEST_SRS_DIR") {
+            let path = PathBuf::from(dir).join(format!("kzg_bn254_{k}.srs"));
+            assert!(
+                path.is_file(),
+                "missing fixture {} (BRIDGE_TEST_SRS_DIR)",
+                path.display()
+            );
+            return path;
+        }
         // Repo layout: workspace member lives at
         // `crates/bridge-prover-libraries/bridge-prover-lib`; the params/ dir
         // lives at `crates/bridge-prover-libraries/params`. Cover that first, then

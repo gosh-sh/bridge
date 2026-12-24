@@ -16,8 +16,7 @@ The TVM side of the bridge, deployed on Acki Nacki. These are the contracts in
   A funded zerostate starts with the paired chain's USDC backing and zero
   burned. The owner can stop `finalizeDeposit` and `initiateWithdrawal`
   with `setPaused(true)`, which makes them throw `ERR_PAUSED` (231) until
-  it is lifted; `confirmDeposit`, owner mint (`mintAndSend`,
-  `mintAndSendBridged`, `mintAndSendAccumulator`) and TIP-3 mint keep running.
+  it is lifted; `confirmDeposit` and manual settlement (`mintAndSendBridged`) keep running.
   That switch is independent of `AckiNackiBridge.pause()` on Ethereum and
   of a Circle freeze of USDC — see *Two pause domains* below.
 - `DepositVoucher` — deployed once per finalized deposit at an address derived
@@ -38,6 +37,34 @@ The TVM side of the bridge, deployed on Acki Nacki. These are the contracts in
   assertion the chain posts on its parent chain, whose block the light client
   has already admitted, and pushes the block's hash into the anchor set. See
   *Arbitrum blocks* below.
+
+### Voucher-mediated payout
+
+The unreleased payout path uses four internal messages:
+
+1. `eccBridge` deploys the deposit voucher with the proven recipient and amount.
+2. The voucher calls `confirmTokenDeposit` on the bridge.
+3. The bridge checks inventory, mints or unlocks ECC and funds `DepositVoucher.pay(tokenId)`.
+4. The voucher forwards that exact ECC amount to its stored recipient without bounce.
+
+The final payment originates from the voucher, which has no authority over the bridge's
+TIP-3 wallet. Those operations remain on the unchanged original Exchange at `1a`.
+Only the bridge can call `pay`; a voucher pays once and cannot be released after payment.
+A refused confirmation still calls `release` before payment and can be retried.
+`DepositFinalized` includes the voucher address. It reports bridge confirmation and funding;
+recipient delivery requires following the voucher's outgoing transfer. The CLI follows that hop
+and does not report a credit merely because the voucher was funded.
+
+The bridge supplies 2 VMSHELL for deployment; the constructor sends 0.5 VMSHELL with confirmation,
+and the bridge funds `pay` with 1 VMSHELL plus ECC. The voucher forwards 1 VMSHELL plus ECC to the
+recipient using its remaining deployment balance for fees. The bridge calls `ensureBalance()`
+before funding; the voucher does not need mint authority.
+
+This change replaces voucher code and storage, even though release version assignment is
+pending. Rebuild and install both contracts together; do not keep the old voucher code with the
+new bridge. Apply the source cutover in *Upgrading the bridge* below. The first EVM launch has no
+old EVM deposits. Install the dedicated bridge at `1c`; do not upgrade the existing
+Exchange at `1a` into this bridge.
 
 `finalizeDeposit(chainId, header, txIndex, receiptProof, logIndex)` is
 permissionless — the receipt is the authorization. It hashes the RLP block
@@ -232,11 +259,13 @@ The owner key can still replace the code with `updateCode`, and the bridge is a 
 that may mint ECC: only the node refusing `MintToken` and `BurnToken` with id 1 from this address
 takes that away.
 
-For an upgrade from 1.15.0, build `userCell` with
-`BridgeZerostateData.getTokenUpgradeData(newVoucherCode)` and pass it to the old `updateCode`.
-Register USDC for every source chain afterward and restore trusted bridge, EVM bridge (`setEvmBridge`) and
-anchor configuration before opening deposits and withdrawals. Newer `updateCode` calls preserve the token registry and outstanding balances.
-Voucher-code rotation still requires the historical deposit cutoff described below.
+Historical 1.15.0 bridge upgrades used `getTokenUpgradeData` and an older outer
+storage tuple. That procedure does not initialize the current eight-field
+layout and is not supported as a direct upgrade to this build. The mainnet
+first deployment uses a fresh dedicated account, as described below. Register
+USDC for each source and configure trusted bridges, EVM bridges and anchors
+before opening deposits. Voucher rotation on any already active network still
+requires source cutover; there is no automatic block-number cutoff.
 
 ## Arbitrum blocks
 
@@ -470,21 +499,23 @@ is a trusted source anyone can finalize it there and get it paid. That is the
 case after the first cause above, and after any later change of the voucher
 code. So, before paying the deposit by hand, in this order:
 
-1. Close the deposit's source. If `getDepositVoucherCodeHash()` is no longer
-   the code the aborted voucher was deployed with, the deposit's EVM bridge
-   must not be a trusted source of its chain: `isTrustedL1Bridge(chainId,
-   l1Bridge)` has to answer `false` (`setTrustedL1Bridge(chainId, l1Bridge,
-   false)` otherwise), and it stays untrusted from now on — the rule *Upgrading
-   the bridge* gives for every EVM bridge whose deposits were finalized under
-   the old code, which a deposit paid by hand now is. While the voucher code is
-   unchanged, the spent voucher itself keeps the deposit from being finalized
-   again, and the source may stay trusted: go on with step 3.
+1. Establish whether both the voucher code and its initial-data layout are
+   unchanged from the release that deployed the aborted voucher. The code hash
+   from `getDepositVoucherCodeHash()` alone does not establish this: compare the
+   release's voucher ABI fields and the bridge's `encodeStateInit` layout too.
+   If either changed, or unchanged layout cannot be established, the deposit's
+   EVM bridge must not remain a trusted source: `isTrustedL1Bridge(chainId,
+   l1Bridge)` must answer `false` (`setTrustedL1Bridge(chainId, l1Bridge, false)`
+   otherwise), and it stays untrusted. This is the source-cutover rule in
+   *Upgrading the bridge*. Only when both code and initial-data layout are
+   unchanged does the spent voucher retain the same address and block another
+   finalization; in that case the source may stay trusted: go on with step 3.
 2. Then let every finalization the bridge accepted before that run to its end.
    `finalizeDeposit` checks the source when it accepts the call; the voucher's
    confirmation that follows does not check it again. A call accepted just
    before the source was closed therefore still pays, and can do so after the
    events were looked at. List the bridge's transactions from the first change
-   of the voucher code after the aborted voucher was deployed up to the
+   of voucher code or initial-data layout after the aborted voucher was deployed up to the
    transaction that closed the source: the `setTrustedL1Bridge` of step 1, or
    the earlier call that left it untrusted (an `updateCode` empties the list
    of trusted sources). For each `finalizeDeposit` among
@@ -504,7 +535,7 @@ code. So, before paying the deposit by hand, in this order:
    was lost, or one another operator made from the same exit 37 report. Keep
    one record for everybody who holds the owner key, keyed by the deposit's
    `(chainId, contractAddr, depositId)`, write the nonce into it before the
-   call is sent and the transaction after it — `mintNonce`, the first value `getNonces()` returns, is the
+   call is sent and the transaction after it — `mintNonce`, the only field `getNonces()` returns, is the
    last one used, and the call takes the next. A nonce stands in the record for one deposit only. Two operators
    paying two deposits would otherwise both take the next nonce, and where
    the recipient, the amount and the chain are the same the two calls are
@@ -606,8 +637,8 @@ A chain whose existing outstanding counter disagrees with custody needs
 separate reconciliation. Compare it with
 `EVM treasuryBalance - unconfirmed deposits - unpaid burns`. Using
 `fundTreasury` to repair a chain-only deficit would credit the global
-inventory again. Historical nine-field layouts require a separately reviewed migration.
-The eleven-field layouts are handled by the migration below.
+inventory again. Historical pre-split layouts require a separately reviewed migration.
+The dedicated bridge does not decode Exchange or combined-bridge payloads.
 
 ### Deployment
 
@@ -619,13 +650,13 @@ Set the initial USDC backing when the EVM treasury already holds it;
 The zerostate registry uses format 2 and is not enabled for deposits until
 the initializer registers its paired token and limit.
 
-The eleven-field upgrade envelope remains compatible. New writes carry all
+The dedicated bridge retains its eight-field upgrade envelope. New writes carry all
 counters in the registry and leave the old dictionary slot empty. When loading
 pre-registry or format-1 state, the old USDC dictionary is authoritative:
 its values replace the previously unused USDC registry values. A missing old
 entry means zero. Counters for lanes not yet registered are preserved in
 inactive token records; registration preserves them. Other token counters,
-nonces, locks, windows and replay hashes are retained. Historical nine-field
+nonces, locks, windows and replay hashes are retained. Historical pre-split
 layouts still require a separately reviewed migration.
 
 Do not downgrade format-2 state to older builds that only understand the old
@@ -642,7 +673,9 @@ its released binary must not run against the new layout. Released CLI
    Retain their operation state. Build the replacement relayer and
    `ackinacki-bridge` CLI from the same commit as the new bridge, but keep
    them stopped while the old bridge is deployed.
-2. Upgrade the bridge with the matching encoder and artifacts. Complete the
+2. Deploy the dedicated account at `1c` with the matching encoder and artifacts;
+   leave the legacy Exchange at `1a` unchanged. For later dedicated-bridge
+   upgrades, use only its matching eight-field payload. Complete the
    token, trusted-bridge and light-client configuration described here.
    Check that `getVersion` reports `1.24.0` and that the configured voucher
    code hash matches the matching build.
@@ -744,34 +777,78 @@ flip **both** owner switches. There is no single stop switch (QC-AN-J5).
 
 ## Upgrading the bridge
 
-The voucher's code can be changed. But replay protection rests on the voucher's
-address, and that address is derived from its code: the moment the code
-changes, every deposit finalized so far gets a new, unoccupied address. Anyone
-can finalize them again — the deposit event is still in its Ethereum block, and
-its receipt proof can be built afresh at any time.
+### Mainnet first-release boundary
 
-**So an upgrade that changes the voucher's code also makes past deposits stop
-going through.** The restriction ships in the upgraded code itself: a block
-cutoff, where deposits from blocks older than the upgrade are refused. What is
-rejected is the deposit, not the shape of its receipt.
+**Deployment scope confirmed by the owner on 2026-12-15:** mainnet runs
+`Exchange` 1.0.4 in TIP-3 exchange mode. The EVM bridge and the voucher-based
+mainnet deposit path have not been deployed. Consequently, there are no old
+mainnet EVM deposit vouchers to update, drain or migrate for this release.
+This is the owner's deployment statement, not an inventory of other networks.
 
-**1.19.0 changes the voucher's code** (`DepositVoucher` 1.6.0 adds `release`),
-and a 1.5.0 voucher cannot be released: a deposit the bridge refuses would stay
-spent. An upgrade from 1.17.0 or 1.18.0 therefore passes the 1.6.0 voucher code in
-`userCell`, and every past deposit gets a new address. The restriction here is
-the source allowlist, which `updateCode` empties: after the upgrade trust only
-the new EVM bridge (`setTrustedL1Bridge`), whose deposits were never finalized
-under the old code, and never trust again an EVM bridge whose deposits were.
-Finish every deposit of the old EVM bridge before the upgrade.
+**Do not update a mainnet voucher before the mainnet bridge release.** There is
+no such voucher deployment in the existing Exchange. Prepare and review the
+bridge, voucher and CLI artifacts off-chain now; install the approved pair as
+part of the first mainnet bridge release, before enabling EVM deposits.
+Version numbers are assigned at release. The current source version strings
+must not be used to distinguish the old voucher from the new payout code.
 
-**1.20.0 through 1.24.0 keep the 1.6.0 voucher.** From 1.19.0, `updateCode` with an
-empty `userCell` keeps the voucher code, and every past deposit keeps its
-voucher. An upgrade from 1.17.0 or 1.18.0 straight to any of these versions
-follows the 1.19.0 rule above. 1.22.0 binds each trusted address to one chain,
-and `updateCode` drops that binding together with the allowlist: trust each EVM
-bridge again under its own chain. For 1.24.0, also follow the
-[coordinated client upgrade](#coordinated-upgrade-to-1240)
-before resuming deposits.
+The first release procedure is:
+
+1. Pin the reviewed bridge TVC and voucher TVC from the same commit, together
+   with their ABIs and the matching CLI. The voucher must implement `pay`.
+   Compare the actual voucher code-cell hash with `EXPECTED_VOUCHER_CODE_HASH`
+   in `crates/ackinacki-bridge/src/deposit/identity.rs`.
+2. Initialize the dedicated EVM bridge at `0:` followed by 32 `1c` bytes.
+   Leave the original `Exchange` 1.0.4 at `0:` followed by 32 `1a` bytes
+   unchanged, including its TIP-3 wallet and exchange operations. This is a
+   first deployment, not an Exchange migration; no old mainnet EVM vouchers exist.
+3. Install the approved bridge and voucher pair on the dedicated account.
+   The constructor takes only `pubkey`. `BridgeZerostateData.getBridgeData`
+   takes `(pubkey, mintNonce, mintedKeys, mintedValues, burnedKeys, burnedValues,
+   usdcChainId, depositVoucherCode)`. Verify its payload against `eccBridge.onCodeUpgrade`.
+   The upgrade tuple is `(pubkey, mintNonce, totalMintedBridgeByToken,
+   totalBurnedBridgeByToken, depositVoucherCode, userCell, legacyOutstanding, messages)`.
+4. Check `getDepositVoucherCodeHash()` against the compiled release artifact,
+   regenerate deterministic voucher fixtures using an independent TVM oracle,
+   and configure the registry and EVM source before enabling deposits.
+   New EVM deployments and proof account bindings must target `1c`; existing
+   deployments with immutable `1a` bindings do not acquire this binding automatically.
+
+The node initialization context is `ctxv2` and has no `usdc_wallet` entry.
+Do not pass the legacy Exchange wallet or its counters into this context.
+The dedicated bridge's manual-settlement `mintNonce` is independent of the
+legacy Exchange's mint nonce 408 and accumulator nonce 118 observed in the
+historical mainnet snapshot. Those are historical readings, not initialization
+values or current deployment defaults. `getNonces()` has no accumulator field.
+
+The dedicated bridge retains manual settlement `mintAndSendBridged`.
+`getTotalBridged(tokenId)` reports minted and burned inventory; `getNonces()`
+returns only `mintNonce`. Exchanger APIs
+`onTransferReceived`, `mintAndSend`, `mintAndSendAccumulator`, `triggerTransaction`,
+`getUsdcWallet` and `getTotalMinted` are removed from the dedicated bridge.
+Voucher-mediated payout remains unchanged. Historical snapshots and legacy
+Exchange ABI fixtures retain their original addresses and layouts.
+
+### Later upgrades and networks with existing EVM deposits
+
+The mainnet first-release statement must not be applied to a network that
+already has finalized EVM deposits. Voucher addresses depend on their code and
+initial-data layout. Keeping both preserves the existing replay markers;
+changing either does not. This bridge has no on-chain block-number cutoff and
+no global registry of finalized deposit identities.
+
+For a later voucher-code rotation, stop deposits at each old EVM source and
+finish all accepted deposits before upgrading. After rotation, trust only new
+EVM source contracts whose deposits were never finalized under the old voucher
+code. Never re-admit an old emitter whose deposits were finalized. Follow the
+same rule for accepted-block anchors and relayer state. If that source cutover
+cannot be completed, do not rotate the voucher code under this procedure.
+This is an operator procedure, not an automatically enforced block cutoff.
+
+Older pre-payout 1.20.0/1.21.0/1.22.0 artifacts preserved the release-only 1.6.0
+voucher when `userCell` was empty. That historical recipe does not install this
+branch's `pay`-capable voucher, even though its release version is not yet
+assigned. Do not mix artifacts selected only by those version strings.
 
 Before resuming deposits after an upgrade, reconcile `getDepositLimits(chainId)`
 and `getTotalBridged(tokenId)` against custody and transfers in flight.
@@ -779,15 +856,16 @@ Older code could carry an outstanding counter near `2^128`, where the next
 USDC confirmation could overflow after spending its voucher. Resolve existing
 discrepancies before re-admitting the source bridge.
 
-**What `updateCode` keeps.** The owner key, the USDC wallet, the mint counters
+**What `updateCode` keeps.** The owner key, the settlement mint nonce
 and per-token totals, each chain's outstanding amount, the replay-protection
 messages, the voucher code (or the one in `userCell`), the token registry, the
 NACKL locks and the withdrawal windows. Everything else starts empty, and the
 owner restores it after the upgrade:
 
 - the trusted EVM bridges (`setTrustedL1Bridge`); deposits fail with 222 until
-  then. Trust each address again only under the chain it was trusted under
-  before: the binding that refuses a second chain starts empty too;
+  then. Re-admit a previously finalized source only if both voucher code and
+  initial-data layout are unchanged; otherwise apply the new-source cutover
+  above. Each admitted address must retain its original chain binding;
 - the EVM bridge that pays each chain's withdrawals (`setEvmBridge`);
   withdrawals are refused with 239 until then;
 - the accepted block hashes: a deposit not yet finalized fails with 224 until
@@ -802,8 +880,10 @@ owner restores it after the upgrade:
 
 The voucher's code can also change by accident: rebuilding `DepositVoucher.tvc`
 with a different compiler yields a different code hash.
-`getDepositVoucherCodeHash()` reports what the bridge currently holds — compare
-it against the tracked artefact before and after an upgrade.
+`getDepositVoucherCodeHash()` reports the stored code cell — compare it against
+its release artifact before and after an upgrade. It does not identify the
+initial-data layout compiled into the bridge; compare that layout separately
+before concluding that an existing deposit keeps the same voucher address.
 
 ## The zerostate module
 
@@ -837,7 +917,7 @@ in the paired chain's outstanding counter. For positive backing, generation
 also registers the USDC withdrawal lane with its daily limit, reported
 `maxTvl` of zero, and deposits initially closed. Withdrawal capacity is
 available on the first block under the normal withdrawal checks. The module
-continues to accept the node's context version 1 schema, including `usdc_wallet`.
+requires the node's context version 2 schema; `usdc_wallet` is not a Bridge input.
 
     python3 contracts/an/zerostate/test_zerostate_init.py
     scripts/check_zerostate_data_encoder.py

@@ -34,9 +34,10 @@ variables:
   # acki-nacki's CI tags a push build of dev latest-dev (and its commit sha); br_<branch>,
   # with "/" as "_", marks the source branch of a pull request, so br_dev is the build of
   # some pull request from dev, not dev's latest commit.
-  - &acki_branch "dev"
+  # The paired node PR3723 supplies the dedicated Bridge account and context v2.
+  - &acki_branch "feature/bri-217-dedicated-bridge"
   # gql-server and block-manager fall back to this tag when the image tag lacks them.
-  - &acki_image_tag "latest-dev"
+  - &acki_image_tag "br_feature_bri-217-dedicated-bridge"
   - &acki_aux_fallback_tag "latest-dev"
   - &registry "docker.gosh.sh"
   # Contract toolchain for zerostate generation and for the test on the host (the checkout's

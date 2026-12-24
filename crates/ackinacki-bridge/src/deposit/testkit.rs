@@ -1600,8 +1600,13 @@ impl AnRead for FakeAn {
         Ok(self.transactions.lock().unwrap().get(h).cloned())
     }
 
-    fn decode(&self, _: &str, body: &str, _: bool) -> Option<(String, serde_json::Value)> {
-        self.bodies.lock().unwrap().get(body).cloned()
+    fn decode(&self, _: &str, body: &str, internal: bool) -> Option<(String, serde_json::Value)> {
+        let decoded = self.bodies.lock().unwrap().get(body).cloned()?;
+        // Match the real SDK's treatment of the voucher's internal pay body.
+        if decoded.0 == "pay" && !internal {
+            return None;
+        }
+        Some(decoded)
     }
 }
 
@@ -1880,7 +1885,7 @@ pub const W_BRIDGE: Address =
 /// The token the bridge of [`World`] takes.
 pub const W_USDC: Address = alloy_primitives::address!("1c7d4b196cb0c7b01d743fbc6116a902379c7238");
 /// The Acki Nacki bridge account of [`World`].
-pub const W_BRIDGE_ACC: [u8; 32] = [0x1a; 32];
+pub const W_BRIDGE_ACC: [u8; 32] = [0x1c; 32];
 /// The light client the Acki Nacki bridge of [`World`] names.
 pub const W_LC: [u8; 32] = [0x20; 32];
 /// The recipient account of [`World`].

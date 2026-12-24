@@ -63,7 +63,7 @@ nohup env -u USDC_BRIDGE_KEY_PATH ./target/release/relayer withdraw-e2e \
   --gql-endpoint "$BRIDGE_GQL_ENDPOINT" \
   --prover-state-path L2_config/state/prover_state.json \
   --window-size 128 \
-  --bridge-account-id 1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a \
+  --bridge-account-id 1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c \
   --bridge-dapp-id    0000000000000000000000000000000000000000000000000000000000000000 \
   --anchor-layer 2 \
   --i-know-the-wait \

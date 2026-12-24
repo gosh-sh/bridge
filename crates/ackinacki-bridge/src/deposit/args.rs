@@ -846,7 +846,7 @@ mod tests {
     #[test]
     fn an_amount_keeps_every_fractional_digit_for_the_token_to_decide() {
         let to = format!("{DAPP}::{ACC}");
-        let acc = "1a".repeat(32);
+        let acc = "1c".repeat(32);
         for raw in ["0.000000001", "3.123456789", "1", "1.000000"] {
             let a = crate::deposit::testkit::deposit_args(&[
                 "--dry-run",
@@ -968,7 +968,7 @@ mod tests {
             "--gql-endpoint",
             "http://gql.invalid",
             "--usdc-bridge-account",
-            &"1a".repeat(32),
+            &"1c".repeat(32),
             "--wc-project-id",
             "p",
             "--work-dir",
@@ -1030,7 +1030,7 @@ mod tests {
     /// A complete fresh deposit command line, with `extra` appended.
     fn fresh_with(extra: &[&str]) -> CliResult<DepositParams> {
         let to = format!("{DAPP}::{ACC}");
-        let account = "1a".repeat(32);
+        let account = "1c".repeat(32);
         let mut argv = vec![
             "ackinacki-bridge",
             "deposit",
@@ -1093,7 +1093,7 @@ mod tests {
             "--gql-endpoint",
             "http://gql.invalid",
             "--usdc-bridge-account",
-            &"1a".repeat(32),
+            &"1c".repeat(32),
             "--wc-project-id",
             "p",
         ]

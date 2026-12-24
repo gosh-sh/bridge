@@ -41,7 +41,7 @@ const WALLET_TVC: &[u8] = include_bytes!(concat!(
 ));
 
 /// The bridge's account id on Acki Nacki, one of the node's special accounts.
-const BRIDGE_ACCOUNT: &str = "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a";
+const BRIDGE_ACCOUNT: &str = "1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c";
 const CHAIN_ID: u64 = 421_614;
 const EVM_BRIDGE: Address = Address::repeat_byte(0x42);
 const EVM_TOKEN: Address = Address::repeat_byte(0x55);
@@ -230,7 +230,6 @@ async fn bridge(accepted: &DepositWitness) -> String {
         &abi,
         json!({
             "pubkey": format!("0x{}", owner.public),
-            "usdcWallet": format!("0:{}", "00".repeat(32)),
         }),
         &owner,
     )

@@ -32,7 +32,7 @@ import time
 REPO = pathlib.Path(__file__).resolve().parents[1]
 DEBUGGER = os.environ.get("TVM_DEBUGGER", "tvm-debugger")
 TVM_CLI = os.environ.get("TVM_CLI", "tvm-cli")
-BRIDGE = "0:" + "1a" * 32
+BRIDGE = "0:" + "1c" * 32
 SENDER = "0:" + "ab" * 32
 EVM_BRIDGE = str(0x3FB082A905A895151224F6D93BD074E816338638)
 
@@ -94,7 +94,7 @@ def main() -> int:
 
         header = ["--abi-header", json.dumps({"expire": int(time.time()) + 240})]
         owner = header + ["--sign", str(key_file)]
-        run("constructor", {"pubkey": "0x" + keys["public"], "usdcWallet": "0:" + "00" * 32}, *header)
+        run("constructor", {"pubkey": "0x" + keys["public"]}, *header)
         run("setEvmBridge", {"dstChainId": "1", "evmBridge": EVM_BRIDGE}, *owner)
         run("setBridgeToken", {"chainId": "1", "evmToken": "68", "tokenId": 3,
                                "maxTvl": "10000000000", "dailyLimit": "50000000",

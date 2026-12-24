@@ -18,6 +18,14 @@
 			]
 		},
 		{
+			"name": "pay",
+			"inputs": [
+				{"name":"tokenId","type":"uint32"}
+			],
+			"outputs": [
+			]
+		},
+		{
 			"name": "release",
 			"inputs": [
 			],
@@ -40,6 +48,9 @@
 		{"init":true,"name":"_pubkey","type":"uint256"},
 		{"init":false,"name":"_timestamp","type":"uint64"},
 		{"init":false,"name":"_constructorFlag","type":"bool"},
-		{"init":true,"name":"_depositHash","type":"uint256"}
+		{"init":true,"name":"_depositHash","type":"uint256"},
+		{"init":false,"name":"_recipient","type":"uint256"},
+		{"init":false,"name":"_amount","type":"uint128"},
+		{"init":false,"name":"_paid","type":"bool"}
 	]
 }

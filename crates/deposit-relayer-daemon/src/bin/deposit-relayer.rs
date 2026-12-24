@@ -1294,7 +1294,7 @@ mod tests {
 
     use super::*;
 
-    const BRIDGE: &str = "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a";
+    const BRIDGE: &str = "1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c";
     const NOW: u64 = 1_800_000_000;
 
     fn wallet(account: &str) -> String {

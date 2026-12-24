@@ -194,7 +194,7 @@ lookahead **is** the daemon's starting lag. Two rules:
 
 ---
 
-## Reference values (chain-invariant on shellnet)
+## Reference values (dedicated Bridge release)
 
 After each deployment, copy the new bridge address from the Forge broadcast
 and the seed from `compute_bridge_anchors` into the local
@@ -205,37 +205,47 @@ the untracked `crates/bridge-prover-libraries/.env` as `RELAYER_PRIVATE_KEY`
 key; see how to fund a wallet and deploy in
 [`live_relayer_bridge_runbook.md`](./live_relayer_bridge_runbook.md#2-prerequisites)).
 
-Two values are chain-invariant on shellnet and worth naming here:
+The withdrawal identity below applies to the dedicated Bridge release at
+`0:1c…1c`, in system dapp `0`. Exchange `0:1a…1a` is not a withdrawal
+source. Existing pre-split deployments need their matching legacy release;
+these values do not update a deployed EVM contract. The genesis commitment
+is the historical shellnet reference; read the actual genesis for a new network.
 
 | Item | Value |
 |---|---|
 | Genesis `bk_set_commitment` | `0x08eb0a1892e4f75a8b5c8cff69322f95bf0437c371903998c9365fbe293ca71c` |
-| `WITHDRAW_ACC_FR` (USDCBridge account_id as Fr) | `0x1a1a…1a1a` (canonical, palindromic — see below) |
+| `WITHDRAW_ACC_FR` (USDCBridge account_id as Fr) | `0x1c1c…1c1c` (canonical, palindromic — see below) |
 
-**`WITHDRAW_ACC_FR` derivation** (verify once per deploy — should never
-change on shellnet):
+**`WITHDRAW_ACC_FR` derivation** (verify against each deployment):
 
 ```bash
-# Shellnet USDCBridge account_id is deterministically [0x1a; 32]
+# Dedicated Bridge account_id is deterministically [0x1c; 32]
 python3 -c "
-b = bytes([0x1a]*32)
+b = bytes([0x1c]*32)
 r = 21888242871839275222246405745257275088548364400416034343698204186575808495617
 # LE and BE coincide for palindromic bytes → both < r → no reduction needed
 print(int.from_bytes(b, 'little') == int.from_bytes(b, 'big'),
       int.from_bytes(b, 'little') < r)
-print(int.from_bytes(b, 'little'))   # 11806252235961651298089590628336806290921645495320214372650577192963691649562
+print(int.from_bytes(b, 'little'))   # 12714425484881778321019559138208868313300233610344846247469852361653206391836
 "
 
 # Verify on-chain equality
 cast call $BRIDGE 'bridgeWithdrawalAccFr()(uint256)' --rpc-url $RPC
-# should print: 11806252235961651298089590628336806290921645495320214372650577192963691649562
+# should print: 12714425484881778321019559138208868313300233610344846247469852361653206391836
+cast call $BRIDGE 'bridgeWithdrawalDappFr()(uint256)' --rpc-url $RPC
+# Must print: 0
 ```
 
-If `bridgeWithdrawalAccFr()` returns anything other than the palindromic
-value above, the deploy used a non-canonical `WITHDRAW_ACC_FR`. Every C4
-submit will revert on the equality check — **stop and redeploy** with the
-correct `WITHDRAW_ACC_FR` exported before invoking
-`DeployShellnetE2EBridge`.
+Before signing a burn, read `eccBridge.getEvmBridge(dstChainId)` on the
+dedicated AN bridge and check that its returned EVM address is the address
+queried above. Verify both immutable identity fields there: the account is
+`1c…1c` and the dApp is `0`. Repeat these checks after any configuration change.
+
+If either field or the registered EVM address differs, **do not burn**. The
+EVM payout rejects a mismatched identity with `WithdrawIdentityMismatch()`;
+redeploying at another address does not recover an already bound burn.
+Correct the deployment and its AN registration, then repeat both checks
+before enabling withdrawals.
 
 ---
 
@@ -298,8 +308,9 @@ and layers on `BRIDGE_ADDRESS`, `BRIDGE_BOOTSTRAP_SEQNO`,
 API keys come from the untracked `.env` that `shellnet.common` sources. The withdraw scripts
 under `scripts/launch_withdraw_e2e*.sh` source the same per-mode env
 file before invoking the binary. Run the combined launchers only on the owner's
-machine with `USDC_BRIDGE_KEY_PATH` set to the private bridge key. To keep the
-key off the relayer host, run steps 4 and 5 separately.
+machine. Set `USDC_BRIDGE_KEY_PATH` for the dedicated Bridge key check and
+`EXCHANGE_KEY_PATH` for ordinary test funding through Exchange. On the relayer
+host run the waiter separately and prepare the test burn on the owner side.
 
 The launchers check the AN key before starting `withdraw-e2e`. For a live payout,
 `launch_withdraw_e2e_real.sh` requires the RPC URL, bridge address and signing key. The relayer
@@ -462,8 +473,8 @@ TS=$(date +%Y%m%d_%H%M%S)
   --gql-endpoint $BRIDGE_GQL_ENDPOINT \
   --prover-state-path "$BRIDGE_CONFIG_DIR/state/prover_state.json" \
   --window-size 128 \
-  --bridge-account-id 1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a \
-  --bridge-dapp-id    1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a \
+  --bridge-account-id 1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c \
+  --bridge-dapp-id    0000000000000000000000000000000000000000000000000000000000000000 \
   --anchor-layer auto \
   --event-wait-s 900 \
   --work-dir "$BRIDGE_CONFIG_DIR/work_dir" \
@@ -485,15 +496,17 @@ proceed.
 cd crates/bridge-prover-libraries
 # On the owner's machine
 DST_CHAIN_ID=421614 BRIDGE_ADDRESS="${BRIDGE_ADDRESS:?set the deployed Arbitrum Sepolia address}" \
+  EXCHANGE_KEY_PATH=/private/path/to/exchange-owner.keys.json \
   USDC_BRIDGE_KEY_PATH=/private/path/to/bridge-owner.keys.json \
   MODE=shellnet python3 python/test_deploy_and_withdraw_only.py
 ```
 
 The script deploys a fresh Multisig (two-shot GiverV3.sendCurrencyWithFlag
-17→1 on shellnet), mints USDC via `USDCBridge.mintAndSend`, calls
-`initiate_withdrawal`, and polls GQL for the `WithdrawalInitiated`
-ExtOut. `mintAndSend` does not add bridged inventory: a fresh bridge
-with `getTotalBridged` minted=0 refuses the burn with 233. It prints
+17→1 on shellnet), funds its ECC[3] through `Exchange.mintAndSend` at
+`0:1a…1a`, sends the withdrawal to the dedicated Bridge at `0:1c…1c`,
+and polls GQL for the `WithdrawalInitiated` ExtOut. Exchange funding adds no
+bridged inventory. A prior finalized deposit supplies the inventory checked by
+`getTotalBridged`. The burn is refused with 233 if the inventory is short. The script prints
 the captured `seq_no` + `block_hash` + `msg_id`.
 
 The Step 4 shell picks the event up within one poll interval and moves
@@ -673,8 +686,8 @@ TS=$(date +%Y%m%d_%H%M%S)
   --gql-endpoint $BRIDGE_GQL_ENDPOINT \
   --prover-state-path "$BRIDGE_CONFIG_DIR/state/prover_state.json" \
   --window-size 128 \
-  --bridge-account-id 1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a \
-  --bridge-dapp-id    1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a \
+  --bridge-account-id 1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c \
+  --bridge-dapp-id    0000000000000000000000000000000000000000000000000000000000000000 \
   --anchor-layer 2 \
   --i-know-the-wait \
   --event-wait-s 900 \
@@ -695,6 +708,7 @@ before proceeding to Step 4.
 cd crates/bridge-prover-libraries
 # On the owner's machine
 DST_CHAIN_ID=421614 BRIDGE_ADDRESS="${BRIDGE_ADDRESS:?set the deployed Arbitrum Sepolia address}" \
+  EXCHANGE_KEY_PATH=/private/path/to/exchange-owner.keys.json \
   USDC_BRIDGE_KEY_PATH=/private/path/to/bridge-owner.keys.json \
   MODE=shellnet python3 python/test_deploy_and_withdraw_only.py
 ```
@@ -779,6 +793,7 @@ cast call $BRIDGE 'treasuryBalance()(uint256)' --rpc-url $RPC
 # 4. Fire a fresh burn in another shell on the owner's machine.
 cd crates/bridge-prover-libraries
 DST_CHAIN_ID=421614 BRIDGE_ADDRESS="${BRIDGE_ADDRESS:?set the deployed Arbitrum Sepolia address}" \
+  EXCHANGE_KEY_PATH=/private/path/to/exchange-owner.keys.json \
   USDC_BRIDGE_KEY_PATH=/private/path/to/bridge-owner.keys.json \
   MODE=shellnet python3 python/test_deploy_and_withdraw_only.py
 
@@ -873,7 +888,7 @@ Sepolia revert. The log prints the selector.
 |---|---|---|
 | `WithdrawalProofRejected()` | SHPLONK adapter equality prelude failed, or the crypto pairing failed | The 12 inner-instance slots recovered from `proof` calldata (`instances[12..23]`, see `BridgeWithdrawalAggregatorVerifier.sol:33-44`) don't match the `WithdrawalPublicInputs` struct passed alongside — or `_verifyShplonk` returned false. Note that `acc_fr` drift and a missing/mis-selected anchor both revert earlier with the more specific `WithdrawIdentityMismatch` (`AckiNackiBridge.sol:1303`) and `UnknownAnchor` respectively, so if you're seeing `WithdrawalProofRejected` those two are already ruled out. Look for a stale/mis-packed calldata blob or a fresh keygen against the wrong VK. |
 | `WrongDstBridge(uint256)` = `0x5ccdadb4` | `pub.dstBridge` is not this bridge's address | The burn on Acki Nacki named another EVM bridge (the argument): `eccBridge.getEvmBridge(dstChainId)` pointed there when it was burnt. That bridge pays it; this one never will. `daemon-withdraw` / `daemon-bridge` park such a file without submitting. |
-| `WithdrawIdentityMismatch()` | `pub.dappFr`/`pub.accFr` don't match the bridge's stored withdrawal identity | Reverts before crypto (`AckiNackiBridge.sol:1303`). `bridgeWithdrawalAccFr` (and its `dappFr` sibling) are `immutable` on this contract (`AckiNackiBridge.sol:229`), so a witness "regeneration" cannot clear this — the same witness would be rejected on a rerun. The fix is on the ETH side: redeploy `AckiNackiBridge` with `(dappFr, accFr)` set to the AN-side withdrawal identity the prover is aimed at, or point the prover at the identity the currently-deployed bridge was constructed with. **This installation cannot pay out burns that have already been emitted against the "wrong" identity.** The public inputs of a Circuit-4 proof bind `accFr` (slot 7) and `dappFr` (slot 6) at proving time — these are the bridge-withdrawal identity slots, distinct from `senderAccFr` (slot 5), which is the burning account's own Fr-encoded ID and is not what the contract compares. At `withdrawByProof` time `AckiNackiBridge.sol:1302` checks `pub.dappFr == bridgeWithdrawalDappFr` and `pub.accFr == bridgeWithdrawalAccFr` (both `immutable`, `AckiNackiBridge.sol:229`), so a burn whose event carries identity X will never verify against a bridge deployed for identity Y. If the operator switches identities by redeploying, users whose burns were emitted before the switch have to be made whole outside this contract (custodial refund, or a fresh burn against the new identity). See [`WITHDRAW_ACC_FR` derivation](#reference-values-chain-invariant-on-shellnet). |
+| `WithdrawIdentityMismatch()` | `pub.dappFr`/`pub.accFr` don't match the bridge's stored withdrawal identity | The identity check in `AckiNackiBridge.withdrawByProof` runs before proof verification. `bridgeWithdrawalAccFr` (and its `dappFr` sibling) are `immutable` on this contract, so a witness "regeneration" cannot clear this — the same witness would be rejected on a rerun. The fix is on the ETH side: redeploy `AckiNackiBridge` with `(dappFr, accFr)` set to the AN-side withdrawal identity the prover is aimed at, or point the prover at the identity the currently-deployed bridge was constructed with. **This installation cannot pay out burns that have already been emitted against the "wrong" identity.** The public inputs of a Circuit-4 proof bind `accFr` (slot 7) and `dappFr` (slot 6) at proving time — these are the bridge-withdrawal identity slots, distinct from `senderAccFr` (slot 5), which is the burning account's own Fr-encoded ID and is not what the contract compares. `AckiNackiBridge.withdrawByProof` checks `pub.dappFr == bridgeWithdrawalDappFr` and `pub.accFr == bridgeWithdrawalAccFr` (both `immutable`), so a burn whose event carries identity X will never verify against a bridge deployed for identity Y. If the operator switches identities by redeploying, users whose burns were emitted before the switch have to be made whole outside this contract (custodial refund, or a fresh burn against the new identity). See [`WITHDRAW_ACC_FR` derivation](#reference-values-chain-invariant-on-shellnet). |
 | `NullifierAlreadyUsed(uint256)` | Same nullifier consumed twice | The `withdraw-e2e` command was re-run against the same captured event (identical `(block_id, tokenId, amount, recipient, sender, events_pos)` 7-tuple → identical Poseidon nullifier). Fire a fresh burn — no proof-side workaround exists. `events_pos` is bound into the preimage, so two *distinct* `WithdrawalInitiated` events in the same AN block do not collide — this error truly means the same event was replayed. |
 | `UnknownAnchor(uint256 finalRoot)` | `pub.finalRoot` not present in `_layerWindows[pub.anchorLayer]` | Covering bundle not yet on-chain at the given anchor layer, or the proof was built against a stale/mis-selected anchor. Wait for the bundle daemon to submit + confirm the covering bundle, then retry — or fix the anchor selection upstream. A proof whose dry-run passed earlier and now reverts here has lost its anchor to eviction — [Case 3e](#case-3e--anchor-eviction-deadline----anchor-layer-runway-is-finite). |
 | `InvalidNumLayers(uint256 numLayers)` | `pub.anchorLayer` outside `1..=MAX_LAYER_HASHES` | Wrong anchor layer supplied. `MAX_LAYER_HASHES = 10` is a compile-time constant in `AckiNackiBridge.sol:65`; check the witness picked a layer inside that range. |
@@ -900,15 +915,22 @@ same proof against the warm cache.
 
 ---
 
-### Case 3c — USDCBridge key drift (burn side)
+### Case 3c — Exchange funding key drift (before the burn)
 
-**Symptom.** `test_deploy_and_withdraw_only.py` fails during
-`mintAndSend` step with `exit_code=209` (or similar TVM signature error).
+If `test_deploy_and_withdraw_only.py` fails during ordinary `mintAndSend`,
+check Exchange 1.0.4 at `0:1a…1a`, system dapp `0`. The dedicated Bridge
+`0:1c…1c` has no such method. Use `Exchange.abi.json` and compare the
+owner pubkey with `EXCHANGE_KEY_PATH` (or `Exchange.shellnet.keys.json`),
+as described in [Shellnet test funding keys](../../bridge-prover-libraries/TECHNICAL_README.md#shellnet-test-funding-keys).
+Obtain the matching Exchange owner key from the deployment operator;
+changing a dedicated Bridge key cannot fix Exchange funding.
 
-Have the shellnet owner compare the signing public key with `eccBridge.getOwnerPubkey()`
-on the owner's machine and run the test mint there with `USDC_BRIDGE_KEY_PATH` set
-to a private file outside the checkout. The repository tracks `python/contracts/USDCBridge*.keys.json`
-as test fixtures. Treat those keys as public and rotate any owner that still uses one.
+Compare the Exchange signing public key on the owner's machine and keep both owner
+keys off relayer hosts. The tracked `python/contracts/USDCBridge*.keys.json`
+files are public fixtures. Rotate any shared deployment whose Bridge owner matches one.
+
+The user's multisig custodian signs the withdrawal message to the dedicated Bridge.
+Reconcile the multisig transaction and its outgoing Bridge message before retrying.
 
 ---
 

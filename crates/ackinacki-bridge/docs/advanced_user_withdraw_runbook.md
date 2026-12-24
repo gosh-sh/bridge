@@ -143,20 +143,30 @@ Arbitrum Sepolia for gas.
 
 ## One chain-invariant sanity check
 
-Regardless of L1 vs L2, run once and confirm:
+For the dedicated Bridge release (`0:1c…1c`, system dapp `0`),
+regardless of L1 vs L2, run once and confirm:
 
 ```bash
 cast call $BRIDGE_ADDRESS 'bridgeWithdrawalAccFr()(uint256)' --rpc-url $RPC_URL
-# Must print: 11806252235961651298089590628336806290921645495320214372650577192963691649562
+# Must print: 12714425484881778321019559138208868313300233610344846247469852361653206391836
+cast call $BRIDGE_ADDRESS 'bridgeWithdrawalDappFr()(uint256)' --rpc-url $RPC_URL
+# Must print: 0
 #   `cast` renders a uint256 in decimal; that value is
-#   1a1a…1a1a as 64 hex, i.e. USDC_BRIDGE_ACCOUNT_ID in the profile.
+#   1c1c…1c1c as 64 hex, i.e. USDC_BRIDGE_ACCOUNT_ID in the profile.
 #   To compare against the profile line directly:
 #     printf '%064x\n' "$(cast call $BRIDGE_ADDRESS 'bridgeWithdrawalAccFr()(uint256)' --rpc-url $RPC_URL)"
 ```
 
-If this returns anything else, every C4 submit will revert on the
-`WITHDRAW_ACC_FR` equality check. Redeploy with the correct
-`WITHDRAW_ACC_FR` exported before running `DeployShellnetE2EBridge`.
+Before signing a burn, read `eccBridge.getEvmBridge(dstChainId)` on the
+dedicated AN bridge and check that its returned EVM address is the address
+queried above. Verify both immutable identity fields there: the account is
+`1c…1c` and the dApp is `0`. Repeat these checks after any configuration change.
+
+If either field or the registered EVM address differs, **do not burn**. The
+EVM payout rejects a mismatched identity with `WithdrawIdentityMismatch()`;
+redeploying at another address does not recover an already bound burn.
+Correct the deployment and its AN registration, then repeat both checks
+before enabling withdrawals.
 
 ---
 
@@ -445,7 +455,7 @@ pass:
 
 The same 5-step Quick Start applies: wallet + config, deploy msig +
 mint (`scripts/deploy_msig_and_mint.sh` works against your own deployment).
-Ordinary `mintAndSend` does not add bridged inventory: fund the EVM treasury
+Minting on the separate legacy Exchange does not add dedicated bridge inventory: fund the EVM treasury
 and credit its backing through `fundTreasury`, initialize backed inventory in
 zerostate, or finalize a deposit first. Confirm both `getTotalBridged(3)`
 minted minus burned and destination-chain outstanding cover the withdrawal.
@@ -1146,10 +1156,14 @@ written into the record and is resumed by a re-run with
 `--allow-retry`; if none landed, the next run refuses with exit 3, whose
 text is then the procedure to follow.
 
-For situation 1: `sendTransaction` broadcast but the CLI could not
-observe the resulting message on GQL within its budget. Check the multisig's outgoing
-messages and the execution of `initiateWithdrawal`. The burn uses the wallet
-custodian's signature. Keep the bridge owner's credentials off this machine.
+For situation 1, reconcile the multisig transaction, its outgoing message and the
+destination Bridge transaction in GQL. A broadcast alone does not establish that
+`initiateWithdrawal` succeeded. The destination for this release is the dedicated
+Bridge `0:1c…1c`, dApp 0. Inspect the compute and action results and any bounce.
+
+`WITHDRAW_FROM_KEYS` / `--from-keys` must match a custodian returned by the
+user's multisig `getCustodians`. That custodian signs `sendTransaction`. Keep
+the Bridge owner's credentials off this machine.
 
 **Do not delete the state file.** Exit 10 means the burn reached the
 wire, and that record is the only local trace of it — deleting it is how
@@ -1166,11 +1180,7 @@ record can exist at exit 10 in the first place — the only production
 writer of `Failed` is the `withdrawByProof` revert path, which is
 exit 13.)
 
-Note that `scripts/deploy_msig_and_mint.sh` validates the key against
-`getOwnerPubkey` before minting, so if you always deploy via that
-wrapper you should not hit this path.
-
-**It is not a recovery step, though.** Running it here deploys a fresh
+**Keep the original multisig when recovering.** Running `scripts/deploy_msig_and_mint.sh` deploys a fresh
 multisig, which is a different `--from`, which is a different dedup
 identity: the record for the burn already on the wire is orphaned and
 nothing will ever resume it. Correct the key file and re-run the same

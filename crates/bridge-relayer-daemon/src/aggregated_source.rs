@@ -59,7 +59,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use alloy::primitives::{keccak256, B256};
 use async_trait::async_trait;
 use bridge_prover_lib::{
-    bridge_state::BridgeState,
+    bridge_state::{BridgeState, EthBridgeContractState},
     live_driver::{BkUpdateProofArtifacts, BundleProofArtifacts},
 };
 use tracing::info;
@@ -303,8 +303,15 @@ where
         self.inner.ack_last_bundle(seq_no).await
     }
 
-    async fn driver_snapshot(&self) -> Option<bridge_prover_lib::bridge_state::BridgeState> {
+    async fn driver_snapshot(&self) -> Option<BridgeState> {
         self.inner.driver_snapshot().await
+    }
+
+    async fn adopt_contract_windows(
+        &self,
+        contract: &EthBridgeContractState,
+    ) -> Result<(), RelayerError> {
+        self.inner.adopt_contract_windows(contract).await
     }
 
     async fn discard_rejected_proof(&self, seq_no: u64) {

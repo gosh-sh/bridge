@@ -950,6 +950,20 @@ impl LiveProverDriver {
         Ok(())
     }
 
+    /// Take the layer windows and the bundle cursor of a contract that another
+    /// sender advanced past this driver's cursor. The bundles it passed over
+    /// are then neither proven nor acked here. The BK set stays; rotations come
+    /// through [`Self::poll_next_applied_bk_update`] and
+    /// [`Self::ack_bk_delta`].
+    pub fn adopt_contract_windows(
+        &mut self,
+        contract: &crate::bridge_state::EthBridgeContractState,
+    ) -> DriverResult<()> {
+        self.state
+            .adopt_contract_windows(contract)
+            .map_err(DriverError::StateInconsistent)
+    }
+
     /// Acknowledge that `artifacts` was successfully verified and applied
     /// downstream. Advances the in-memory [`BridgeState`] +
     /// [`ProverBkSet`] cursors and rotates the driver's in-memory pubkey

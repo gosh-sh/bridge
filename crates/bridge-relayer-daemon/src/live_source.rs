@@ -9,6 +9,10 @@
 //! `applyBkSetUpdate` (and answers `AlreadyApplied` if that N is already in
 //! the driver).
 //!
+//! When another sender's `verifyBlock` puts the contract ahead of the driver,
+//! the driver takes the layer windows and the cursor from the contract
+//! (`adopt_contract_windows`) instead of proving the bundles in between.
+//!
 //! Rotations the contract already has are never proven: the driver checks
 //! them against their blocks and hands them over as deltas, which wait in
 //! the same pending slot as a proven rotation until the relayer acks them.
@@ -18,7 +22,7 @@ use std::{path::PathBuf, sync::Arc};
 use alloy::primitives::U256;
 use async_trait::async_trait;
 use bridge_prover_lib::{
-    bridge_state::BridgeState,
+    bridge_state::{BridgeState, EthBridgeContractState},
     live_driver::{
         BkUpdateDelta, BkUpdateProofArtifacts, BundleProofArtifacts, DriverError,
         LiveBkUpdateEvent, LiveBundleEvent, LiveProverDriver,
@@ -443,6 +447,9 @@ impl BlockSource for LiveBlockSource {
                 Ok(None)
             },
             LiveBundleEvent::Bundle(b) => {
+                // Only on the tick that takes the bootstrap seed: past it, a
+                // driver behind the bridge has adopted the bridge's cursor
+                // before this call.
                 if b.block_seq_no < target {
                     warn!(
                         driver_seq_no = b.block_seq_no,
@@ -467,6 +474,17 @@ impl BlockSource for LiveBlockSource {
 
     async fn driver_snapshot(&self) -> Option<BridgeState> {
         Some(self.snapshot_bridge_state().await)
+    }
+
+    async fn adopt_contract_windows(
+        &self,
+        contract: &EthBridgeContractState,
+    ) -> Result<(), RelayerError> {
+        let mut d = self.live().lock().await;
+        d.adopt_contract_windows(contract).map_err(map_driver_err)?;
+        // Its attestation proof is bound to the cursor just left behind.
+        *self.pending_bundle.lock().await = None;
+        persist_driver(&d, &self.state_paths)
     }
 }
 

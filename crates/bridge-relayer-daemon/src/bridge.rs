@@ -157,6 +157,10 @@ pub trait BridgeClient: Send + Sync {
     async fn read_state_pinned(&self) -> Result<BridgeOnChainState, RelayerError> {
         self.read_state().await
     }
+    /// The scalars and every layer window, all at one block. Read when the
+    /// contract is ahead of the prover, see
+    /// [`BlockSource::adopt_contract_windows`](crate::source::BlockSource::adopt_contract_windows).
+    async fn read_full_state(&self) -> Result<EthBridgeContractState, RelayerError>;
     async fn submit_block(&self, block: &AnBlockData) -> Result<SubmitOutcome, RelayerError>;
     async fn submit_bk_set_update(
         &self,
@@ -369,6 +373,37 @@ impl MockBridgeInner {
         }
     }
 
+    /// The windows the accepted blocks appended to; like the contract, without
+    /// heights.
+    fn full_state(&self) -> EthBridgeContractState {
+        let mut layer_windows: [HistoryWindow; MAX_LAYER_HASHES] =
+            std::array::from_fn(|_| HistoryWindow::new(HISTORY_PROOF_WINDOW));
+        for block in &self.accepted_log {
+            for (window, root) in layer_windows
+                .iter_mut()
+                .zip(&block.layer_hashes[..block.num_layers as usize])
+                .filter(|(_, root)| **root != U256::ZERO)
+            {
+                window.append(root.to_le_bytes(), block.block_seq_no);
+            }
+        }
+        for window in &mut layer_windows {
+            window.heights.fill(0);
+        }
+        let scalars = self.snapshot();
+        EthBridgeContractState {
+            last_seen_block_seq_no: scalars.last_seen_block_seq_no,
+            bk_set_commitment: scalars.bk_set_commitment.to_le_bytes(),
+            last_bk_set_update_seq_no: scalars.last_bk_set_update_seq_no,
+            prev_bk_set_commitment: scalars.prev_bk_set_commitment.to_le_bytes(),
+            next_bundle_bk_set_commitment: scalars
+                .next_bundle_bk_set_commitment
+                .map(|set| set.to_le_bytes()),
+            genesis_prev_max_level_layer_hash: scalars.prev_max_level_layer_hash.to_le_bytes(),
+            layer_windows,
+        }
+    }
+
     /// Mirror the on-chain `expectedPrevAnchor(numLayers)`:
     /// `pick = min(numLayers, highestActiveLayer)`, return
     /// `latest_per_layer[pick - 1]` if `pick > 0`, else the immutable
@@ -387,6 +422,10 @@ impl MockBridgeInner {
 impl BridgeClient for MockBridgeClient {
     async fn read_state(&self) -> Result<BridgeOnChainState, RelayerError> {
         Ok(self.inner.lock().expect("poisoned lock").snapshot())
+    }
+
+    async fn read_full_state(&self) -> Result<EthBridgeContractState, RelayerError> {
+        Ok(self.inner.lock().expect("poisoned lock").full_state())
     }
 
     async fn expected_prev_anchor(&self, num_layers: u8) -> Result<U256, RelayerError> {
@@ -1501,7 +1540,8 @@ where
     /// alike). A failed snapshot gets [`READ_FULL_STATE_ATTEMPTS`] reads,
     /// six seconds apart.
     ///
-    /// Callers: `daemon-live` once at startup, its withdrawal claimer and
+    /// Callers: `daemon-live` at startup and whenever another sender puts the
+    /// contract ahead of its prover, its withdrawal claimer and
     /// `daemon-withdraw-live` before a proof, the withdrawal CLI after each
     /// coverage poll (one scalar call per round) that observed the target.
     pub async fn read_full_state(&self) -> Result<EthBridgeContractState, RelayerError> {
@@ -1914,6 +1954,10 @@ where
 {
     async fn read_state(&self) -> Result<BridgeOnChainState, RelayerError> {
         self.read_state_at(BlockId::latest()).await
+    }
+
+    async fn read_full_state(&self) -> Result<EthBridgeContractState, RelayerError> {
+        EthBridgeClient::read_full_state(self).await
     }
 
     async fn submit_block(&self, block: &AnBlockData) -> Result<SubmitOutcome, RelayerError> {

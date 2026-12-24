@@ -216,6 +216,42 @@ impl EthBridgeContractState {
         }
         None
     }
+
+    /// Refuse windows that are not rings of `window_size` slots.
+    fn ensure_window_size(&self, window_size: usize) -> anyhow::Result<()> {
+        for (idx, cw) in self.layer_windows.iter().enumerate() {
+            let layer_num = idx + 1;
+            anyhow::ensure!(
+                cw.data.len() == window_size,
+                "contract layer {} data.len={} != window_size={}",
+                layer_num,
+                cw.data.len(),
+                window_size,
+            );
+            anyhow::ensure!(
+                cw.heights.len() == window_size,
+                "contract layer {} heights.len={} != window_size={}",
+                layer_num,
+                cw.heights.len(),
+                window_size,
+            );
+            anyhow::ensure!(
+                cw.data_len <= window_size,
+                "contract layer {} data_len={} exceeds window_size={}",
+                layer_num,
+                cw.data_len,
+                window_size,
+            );
+            anyhow::ensure!(
+                cw.write_cursor < window_size,
+                "contract layer {} write_cursor={} not < window_size={}",
+                layer_num,
+                cw.write_cursor,
+                window_size,
+            );
+        }
+        Ok(())
+    }
 }
 
 impl BridgeState {
@@ -420,29 +456,7 @@ impl BridgeState {
         anchor_level: u8,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(window_size > 0, "from_contract: window_size must be > 0");
-        for (idx, cw) in cfs.layer_windows.iter().enumerate() {
-            let layer_num = idx + 1;
-            anyhow::ensure!(
-                cw.data.len() == window_size,
-                "from_contract: layer {} data.len={} != window_size={}",
-                layer_num, cw.data.len(), window_size,
-            );
-            anyhow::ensure!(
-                cw.heights.len() == window_size,
-                "from_contract: layer {} heights.len={} != window_size={}",
-                layer_num, cw.heights.len(), window_size,
-            );
-            anyhow::ensure!(
-                cw.data_len <= window_size,
-                "from_contract: layer {} data_len={} exceeds window_size={}",
-                layer_num, cw.data_len, window_size,
-            );
-            anyhow::ensure!(
-                cw.write_cursor < window_size,
-                "from_contract: layer {} write_cursor={} not < window_size={}",
-                layer_num, cw.write_cursor, window_size,
-            );
-        }
+        cfs.ensure_window_size(window_size)?;
         let layer_windows: Vec<HistoryWindow> = cfs.layer_windows.into_iter().collect();
 
         Ok(Self {
@@ -456,6 +470,29 @@ impl BridgeState {
             recent_bundles: VecDeque::new(),
             stored_last_bk_set_update_seq_no: cfs.last_bk_set_update_seq_no,
         })
+    }
+
+    /// Take the layer windows and the bundle cursor from a snapshot of a
+    /// contract that is ahead of this state: another sender's `verifyBlock`
+    /// advanced it, possibly past boundaries it never stored. Appending the
+    /// roots of those boundaries here instead would leave this state with
+    /// anchors the contract does not have.
+    ///
+    /// The BK fields stay: the state follows rotations one by one through
+    /// [`Self::apply_bk_set_update`], in step with the prover's key table.
+    pub fn adopt_contract_windows(&mut self, cfs: &EthBridgeContractState) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            cfs.last_seen_block_seq_no > self.stored_last_seen_block_seq_no,
+            "adopt_contract_windows: the contract is at {}, not ahead of the local {}",
+            cfs.last_seen_block_seq_no,
+            self.stored_last_seen_block_seq_no,
+        );
+        cfs.ensure_window_size(self.window_size)?;
+        self.layer_windows = cfs.layer_windows.to_vec();
+        self.stored_last_seen_block_seq_no = cfs.last_seen_block_seq_no;
+        // Not on the contract, as in `from_contract`.
+        self.stored_last_seen_block_height = 0;
+        Ok(())
     }
 
     pub fn load(path: &str, window_size: usize) -> anyhow::Result<Self> {
@@ -845,6 +882,35 @@ mod tests {
         // Genesis-like: no bundles applied on-chain ⇒ initialized == false.
         assert!(!s.initialized);
         assert_eq!(s.num_active_layers(), 0);
+    }
+
+    #[test]
+    fn adopt_contract_windows_takes_the_windows_and_leaves_the_bk_set() {
+        const W: usize = 4;
+        let mut local = BridgeState::new(W);
+        local.initialize_bk_set_commitment([7; 32]).unwrap();
+        local.append_bundle(&[([1; 32], 1), ([2; 32], 2)], 16, 16).unwrap();
+        let mut ahead = local.clone();
+        ahead.append_bundle(&[([3; 32], 1), ([4; 32], 2)], 48, 48).unwrap();
+        let mut contract = snapshot_as_contract(&ahead);
+        contract.bk_set_commitment = [9; 32];
+        contract.last_bk_set_update_seq_no = 40;
+
+        local.adopt_contract_windows(&contract).unwrap();
+        assert_eq!(local.stored_last_seen_block_seq_no, 48);
+        for (own, theirs) in local.layer_windows.iter().zip(&contract.layer_windows) {
+            assert_eq!(own.data, theirs.data);
+            assert_eq!(own.data_len, theirs.data_len);
+        }
+        assert_eq!(local.stored_bk_set_commitment, [7; 32]);
+        assert_eq!(local.stored_last_bk_set_update_seq_no, 0);
+
+        // Nothing to take from a contract that is not ahead.
+        assert!(local.adopt_contract_windows(&contract).is_err());
+        contract.last_seen_block_seq_no = 64;
+        contract.layer_windows[1].data.push([0; 32]);
+        assert!(local.adopt_contract_windows(&contract).is_err());
+        assert_eq!(local.stored_last_seen_block_seq_no, 48);
     }
 
     #[test]

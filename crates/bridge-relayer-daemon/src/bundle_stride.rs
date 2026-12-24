@@ -1,10 +1,9 @@
 //! Which bundle stride a relayer command runs at.
 //!
-//! Check B lets `last_seen` move four bundles between two reads, and the stall
-//! warning scales with the stride, so a wrong stride halts the relayer on an
-//! ordinary lost receipt: at L1's 1024 the bound is 4096, and one L2 bundle
-//! is 16384 seq_nos. There is no default: the bridge reports its own stride
-//! (`bundleStride()`), and a configured anchor level only checks it.
+//! The set the prover must hold, the deferred ack and the stall warning all
+//! scale with the stride, so a wrong one picks the wrong set around a rotation.
+//! There is no default: the bridge reports its own stride (`bundleStride()`),
+//! and a configured anchor level only checks it.
 
 use thiserror::Error;
 

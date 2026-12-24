@@ -43,8 +43,8 @@ use crate::{
 
 /// How long a `_rewound` Check B signal may last before it is reported as
 /// drift. Read-after-write lag on a load-balanced RPC lasts seconds; a chain
-/// still below our last confirmed write after ten minutes is a reorg that
-/// dropped the transaction, or a different chain behind the URL.
+/// still below the last state we saw after ten minutes is a reorg that dropped
+/// a transaction, or a different chain behind the URL.
 const MAX_REWIND_WAIT: Duration = Duration::from_secs(600);
 
 /// Static configuration for one relayer instance.
@@ -69,11 +69,10 @@ pub struct RelayerConfig {
     /// applyBkSetUpdate lane (`bk_update_attempts_since_progress`).
     #[serde(default = "default_max_attempts_abort")]
     pub max_attempts_abort: u32,
-    /// The bridge's bundle stride: 1024 at L1, 16384 at L2. Check B's
-    /// forward bound, the set the prover must hold, the deferred ack and the
-    /// stall warning all scale with it, so it has no default; each command
-    /// takes it from the bridge or the anchor level (see
-    /// [`crate::bundle_stride`]).
+    /// The bridge's bundle stride: 1024 at L1, 16384 at L2. The set the
+    /// prover must hold, the deferred ack and the stall warning all scale
+    /// with it, so it has no default; each command takes it from the bridge
+    /// or the anchor level (see [`crate::bundle_stride`]).
     pub bundle_stride: u64,
 }
 
@@ -210,11 +209,12 @@ impl<S: BlockSource, U: BkUpdateSource, B: BridgeClient> Relayer<S, U, B> {
 
         // Check B — chain monotonicity vs last observed snapshot. A `_rewound`
         // drift against our remembered snapshot (populated by a receipt-pinned
-        // `read_state_at(receipt.block_number)` after our own last successful
-        // submit) is almost always read-after-write staleness on the
-        // load-balanced public RPC, so it is retried as `NotYetAvailable`. The
-        // reads are at `latest`, not at a finalized block, so a rewind can also
-        // be a reorg that dropped our transaction: one that lasts
+        // `read_state_at(receipt.block_number)` after our own successful submit,
+        // or by `catch_up_bundles` after another sender's) is almost always
+        // read-after-write staleness on the load-balanced public RPC, so it is
+        // retried as `NotYetAvailable`. The reads are at `latest`, not at a
+        // finalized block, so a rewind can also be a reorg that dropped a
+        // transaction, ours or the other sender's: one that lasts
         // `max_rewind_wait` is reported as drift. An orphan commitment is
         // reported at once — a stale backend serves an older snapshot, not a
         // different timeline.
@@ -236,8 +236,8 @@ impl<S: BlockSource, U: BkUpdateSource, B: BridgeClient> Relayer<S, U, B> {
                     error!(
                         ?drift,
                         for_secs = since.elapsed().as_secs(),
-                        "chain still below our last confirmed write — not RPC lag (a reorg that \
-                         dropped our transaction?)"
+                        "chain still below the last state we saw — not RPC lag (a reorg that \
+                         dropped a transaction, ours or another sender's?)"
                     );
                     return Err(RelayerError::other(format!(
                         "chain drift: {drift} (for {} s)",

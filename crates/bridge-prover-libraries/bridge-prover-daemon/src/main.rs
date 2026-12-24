@@ -63,8 +63,8 @@ const LOGS_DIR: &str = "./logs";
 // `BRIDGE_CONFIG_DIR` for the per-mode L1/L2 config layout.
 
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
-/// Pause after a BK set too large for the circuits. Only a rotation already on
-/// the bridge gets the prover past it, so there is no hurry.
+/// Pause after a BK set too large for the circuits. This daemon proves every
+/// rotation itself, so nothing it polls for gets it past that set.
 const BK_SET_TOO_LARGE_INTERVAL: Duration = Duration::from_secs(60);
 /// How often the chain head is polled while the BK set waits for the seed
 /// block to exist.

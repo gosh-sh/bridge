@@ -701,8 +701,9 @@ daemon keeps running at its longest pause and loads no proving key; restarting
 it changes nothing. Withdrawals against bundles already verified keep working,
 later ones wait.
 
-- It resumes by itself only when the contract has a rotation to a set that
-  fits. This relayer cannot prove that rotation.
+- It resumes by itself only if the contract gets a rotation to a set that fits
+  before the next bundle boundary. This relayer cannot prove that rotation, and
+  a boundary block signed by the large set stops the bundles for good.
 - Otherwise the bridge needs circuits with a higher limit, new verifiers and a
   new deployment ([§5.5](#55-when-to-redeploy)).
 

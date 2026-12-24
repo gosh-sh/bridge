@@ -90,8 +90,9 @@ pub enum RelayerError {
     /// The prover's BK set is larger than the attestation circuits take
     /// ([`bridge_prover_lib::live_driver::DriverError::BkSetTooLarge`]).
     /// Not terminal: a restart would only meet the same set, so the daemon
-    /// keeps running at its longest pause, without proving, until the bridge
-    /// has a rotation to a smaller set.
+    /// keeps running at its longest pause, without proving. It gets past the
+    /// set only if the bridge has a rotation to a smaller one before the next
+    /// bundle boundary.
     #[error(
         "the prover's BK set of {size} keys does not fit the attestation circuits (at most \
          {max}); the block at seqNo={seq_no} cannot be proven"

@@ -168,7 +168,8 @@ pub enum DriverError {
     /// set signs can be proven: neither a bundle nor the rotation at `seq_no`
     /// that would shrink it. Found before a proving key is loaded.
     /// Proving again cannot help; the driver leaves this state only by taking
-    /// a rotation the contract already has.
+    /// a rotation the contract already has, if no bundle boundary lies between
+    /// the cursor and that rotation.
     #[error(
         "BK set of {size} keys does not fit Circuits 1A/1B (at most {max}): the block at seq_no \
          {seq_no} cannot be proven"

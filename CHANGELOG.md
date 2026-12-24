@@ -43,7 +43,7 @@ assigns it when the release is tagged.
 
 - AN zerostate supports immediate USDC withdrawals against initial backing. Set `BRIDGE_ZS_INITIAL_USDC_BACKING`, `BRIDGE_ZS_USDC_TOKEN`, and `BRIDGE_ZS_USDC_DAILY_LIMIT` when generating a funded [zerostate](contracts/an/README.md#the-zerostate-module).
 - `AckiNackiBridge.expectedBkSetCommitment(uint64 blockSeqNo)` returns the BK-set commitment `verifyBlock` requires for a block. The bridge keeps every replaced set, so rotations can be applied any number of bundles ahead, and `daemon-live` keeps running and starts when another sender has applied several.
-- `daemon-live` takes the bridge's layer windows when another sender's `verifyBlock` gets ahead and goes on with the next boundary, up to ten skipped boundaries of a layer in a row. No restart or state rebuild is needed; `chain drift: last_seen_block_seq_no_jumped` is gone.
+- `daemon-live` takes the bridge's layer windows when another sender's `verifyBlock` gets ahead and goes on with the next boundary, however far ahead the bridge is. No restart or state rebuild is needed; `chain drift: last_seen_block_seq_no_jumped` is gone.
 - `--anchor-layer auto` and `--anchor-layer <n>` with n ≥ 2 (`relayer`, `ackinacki-bridge`, `bridge-event-witness-builder`) take a later boundary of the layer when the bridge has no root for the burn's own, so a burn under a skipped boundary can be withdrawn.
 - Service images are also pushed from `dev`, as `sha-<12>`; `latest` still comes from `main`, which now moves only at a release or a hotfix. Pull requests go into `dev`.
 

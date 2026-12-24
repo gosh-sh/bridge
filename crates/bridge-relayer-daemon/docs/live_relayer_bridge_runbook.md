@@ -611,12 +611,13 @@ If `not confirmed` warnings keep recurring, point `RPC_URL` at an
 authenticated endpoint.
 
 `chain drift` errors are not aborts: the daemon keeps retrying, and only an
-operator can clear them. `chain still below our last confirmed write` means the
-chain has stayed behind the relayer's last confirmed transaction for 10 minutes
-— a reorg that dropped it, or another chain behind `RPC_URL`; a lag of a few
-seconds is retried silently. `bk_set_commitment_without_update` means another
-contract behind `BRIDGE_ADDRESS`: the bridge changes its BK set only with a
-rotation. A bridge that another sender moved forward, however far, is not drift.
+operator can clear them. `chain still below the last state we saw` means the
+chain has stayed for 10 minutes behind a `verifyBlock` or a rotation the
+relayer had seen on it, its own or another sender's — a reorg that dropped it,
+or another chain behind `RPC_URL`; a lag of a few seconds is retried silently.
+`bk_set_commitment_without_update` means another contract behind
+`BRIDGE_ADDRESS`: the bridge changes its BK set only with a rotation. A bridge
+that another sender moved forward, however far, is not drift.
 
 ### 5.3 Hard abort after an on-chain revert
 

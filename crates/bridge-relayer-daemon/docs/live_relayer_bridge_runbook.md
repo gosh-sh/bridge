@@ -614,10 +614,9 @@ authenticated endpoint.
 operator can clear them. `chain still below our last confirmed write` means the
 chain has stayed behind the relayer's last confirmed transaction for 10 minutes
 — a reorg that dropped it, or another chain behind `RPC_URL`; a lag of a few
-seconds is retried silently. `last_seen_block_seq_no_jumped`,
-`bk_set_commitment_without_update` or `last_bk_set_update_seq_no_uncovered`
-mean the contract moved in a way this relayer did not cause: another sender, or
-another contract behind `BRIDGE_ADDRESS`.
+seconds is retried silently. `bk_set_commitment_without_update` means another
+contract behind `BRIDGE_ADDRESS`: the bridge changes its BK set only with a
+rotation. A bridge that another sender moved forward, however far, is not drift.
 
 ### 5.3 Hard abort after an on-chain revert
 

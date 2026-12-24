@@ -37,6 +37,9 @@ use std::{
 
 use alloy::primitives::{Bytes, U256};
 use async_trait::async_trait;
+use bridge_event_prove_circuit::test_helpers::{
+    parse_withdrawals_from_str, EMBEDDED_WITHDRAWALS_TXT,
+};
 use bridge_event_prover_lib::{build_proof_inputs, default_event_circuit_params};
 use bridge_event_witness::{
     enrich_witness, export_from_event_boc_base64, schema::PrivateWitness, AnchorLayerMode,
@@ -47,6 +50,7 @@ use bridge_prover_lib::{
     block_id_tree::{build_layer_hashes_preimage, BlockIdMerkleTree},
     bridge_state::{BridgeState, EthBridgeContractState},
     chain_proof_builder::build_tree_and_proof,
+    ipc::fold_hash_be_to_fr,
     live_driver::thinning::find_next_bundle_boundary,
     poseidon_dense::{compute_block_leaf_hash, compute_ext_message_leaf_hash, PoseidonHasher},
     real_chain_builder::{build_real_chain, RealChainResult},
@@ -60,7 +64,10 @@ use bridge_relayer_daemon::{
 };
 use gosh_dense_balanced_tree::bytes_to_fr;
 use halo2_base::halo2_proofs::{dev::MockProver, halo2curves::bn256::Fr};
-use historical_layer_hashes_movement_checker_circuit::circuit::LayerHashesMovementCheckerCircuit;
+use historical_layer_hashes_movement_checker_circuit::{
+    circuit::LayerHashesMovementCheckerCircuit,
+    test_helpers::{K, LOOKUP_BITS, NUM_UNUSABLE_ROWS},
+};
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
@@ -202,9 +209,8 @@ fn burn_witness() -> PrivateWitness {
         account_id: BURN_ACCOUNT,
         envelope_hash: block_hash(BURN),
     };
-    // The message of the first record.
-    let records = include_str!("../../bridge-circuits/bridge-event-prove-circuit/withdrawals.txt");
-    export_from_event_boc_base64(records.lines().nth(5).unwrap(), &ctx).unwrap()
+    let records = parse_withdrawals_from_str(EMBEDDED_WITHDRAWALS_TXT);
+    export_from_event_boc_base64(&records[0].event_boc, &ctx).unwrap()
 }
 
 fn burn_message_hash() -> [u8; 32] {
@@ -446,9 +452,11 @@ impl BlockSource for DriverSource {
             if p.block_seq_no >= target {
                 return Ok(Some(p.clone()));
             }
-            driver.pending = None;
         }
         let last = driver.state.stored_last_seen_block_seq_no;
+        if last + 1 < target {
+            return Ok(None);
+        }
         let Some(n) = find_next_bundle_boundary(last, driver.head, BUNDLE_STRIDE_L2) else {
             return Ok(None);
         };
@@ -456,10 +464,6 @@ impl BlockSource for DriverSource {
         driver.proved.push(n);
         if let Some((bridge, other)) = driver.race.take() {
             bridge.accept(&other).await;
-        }
-        if n < target {
-            driver.ack(&self.hc, n);
-            return Ok(None);
         }
         driver.pending = Some(b.clone());
         Ok(Some(b))
@@ -740,9 +744,10 @@ async fn a_burn_under_the_skipped_root_is_anchored_at_the_next_one() {
             assert_eq!(summary.num_active_chain_steps, links);
             assert_eq!(summary.layer_hash_hex, hex::encode(hc.root(2, anchor)));
             if links == 2 && matches!(mode, AnchorLayerMode::Auto) {
-                let inputs =
-                    build_proof_inputs(&enriched.witness, default_event_circuit_params()).unwrap();
-                MockProver::run(19, &inputs.circuit, vec![inputs.public_instances])
+                let params = default_event_circuit_params();
+                let k = params.k as u32;
+                let inputs = build_proof_inputs(&enriched.witness, params).unwrap();
+                MockProver::run(k, &inputs.circuit, vec![inputs.public_instances])
                     .unwrap()
                     .assert_satisfied();
             }
@@ -766,19 +771,18 @@ fn assert_circuit_2_accepts(history_proofs: &BTreeMap<u8, [u8; 32]>, r: &RealCha
         r.num_steps,
         r.chain_links.clone(),
         bk_set,
-        17,
-        109,
-        16,
+        K as usize,
+        NUM_UNUSABLE_ROWS,
+        LOOKUP_BITS,
     );
     let mut instances = vec![
-        // SHA-256 is big-endian and may exceed the field modulus.
-        bytes_to_fr(&U256::from_be_bytes(block_id.root).to_le_bytes()),
+        fold_hash_be_to_fr(&block_id.root),
         bk_set,
         Fr::from(roots.len() as u64),
     ];
     instances.extend((0..10).map(|i| roots.get(i).map_or(Fr::zero(), bytes_to_fr)));
     instances.push(bytes_to_fr(&r.prev_hash));
-    MockProver::run(17, &circuit, vec![instances])
+    MockProver::run(K, &circuit, vec![instances])
         .unwrap()
         .assert_satisfied();
 }

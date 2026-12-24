@@ -1,8 +1,7 @@
 [package]
 name = "bridge-event-halo2-prover"
-version = "0.2.0"
-edition = "2021"
-
+version.workspace = true
+edition.workspace = true
 # One-shot CLI (dex tooling style, not a long-running daemon) that:
 #   * reads a `PrivateWitness` JSON fixture (or `--selftest` mode that
 #     synthesises one via `test_helpers::build_synthetic_event_keygen_inputs`),

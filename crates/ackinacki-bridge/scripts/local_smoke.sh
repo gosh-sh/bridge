@@ -53,7 +53,7 @@ echo "    from=$WITHDRAW_FROM to=$WITHDRAW_TO amount=$WITHDRAW_AMOUNT chain=$WIT
 echo "    log=$LOG"
 
 exec cargo run --release -p ackinacki-bridge \
-  --manifest-path ../bridge-prover-libraries/Cargo.toml -- \
+  --manifest-path ../../Cargo.toml -- \
   withdraw --dry-run --yes \
     --token      usdc \
     --from       "$WITHDRAW_FROM" \

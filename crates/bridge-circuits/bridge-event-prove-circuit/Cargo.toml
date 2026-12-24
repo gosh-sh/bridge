@@ -1,8 +1,7 @@
 [package]
 name = "bridge-event-prove-circuit"
-version = "0.1.0"
-edition = "2021"
-
+version.workspace = true
+edition.workspace = true
 # Halo2 circuit that proves a `WithdrawalInitiated` event was emitted by
 # TokenBridge.sol on an Acki Nacki block, while keeping `dstChainId`,
 # `recipient`, and `sender` private. `amount` and `tokenId` are exposed as

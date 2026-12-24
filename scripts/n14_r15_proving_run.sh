@@ -56,16 +56,6 @@ do_sync() {
     -e "ssh -p 22488" \
     "${LOCAL_ROOT}/" \
     "${N14}:${REMOTE_ROOT}/"
-  for lock in \
-    crates/bridge-snark-utils/Cargo.lock \
-    crates/bridge-evm-aggregator/Cargo.lock; do
-    if [[ -f "${LOCAL_ROOT}/${lock}" ]]; then
-      echo "    ${lock}"
-      rsync -avz -e "ssh -p 22488" \
-        "${LOCAL_ROOT}/${lock}" \
-        "${N14}:${REMOTE_ROOT}/${lock}"
-    fi
-  done
   if [[ -f "${SOLC_LOCAL}" ]]; then
     echo "    solc -> n14 ~/bin/solc (static linux fallback on n14 if rsync binary incompatible)"
     ${SSH} "mkdir -p ~/bin"
@@ -102,43 +92,37 @@ do_start() {
     elif [[ -f \"\${WITNESS}\" ]] && [[ \"${skip_phase_a}\" == \"1\" ]]; then
       echo \"--- Phase A: SKIP (found \${WITNESS}) ---\"
     else
-      cd crates/bridge-snark-utils
       echo \"--- Phase A: cargo +nightly build export-bound-block-proofs ---\"
-      cargo +nightly build --release --locked --bin export-bound-block-proofs
+      cargo +nightly build --release --locked -p bridge-snark-utils --bin export-bound-block-proofs
       echo \"--- Phase A: export-bound-block-proofs ---\"
-      cargo +nightly run --release --locked --bin export-bound-block-proofs -- \
-        --params-dir ../../params \
-        --out-dir ../../proofs/bound
+      cargo +nightly run --release --locked -p bridge-snark-utils --bin export-bound-block-proofs -- \
+        --params-dir ${REMOTE_ROOT}/params \
+        --out-dir ${REMOTE_ROOT}/proofs/bound
     fi
 
     if [[ \"${phase_c_only}\" != \"1\" ]]; then
-    cd ${REMOTE_ROOT}/crates/bridge-evm-aggregator
     echo \"--- build export-inner-aggregator + export-spike-artifacts ---\"
-    cargo +nightly build --release --locked \
-      --bin export-inner-aggregator \
+    cargo +nightly build --release --locked -p bridge-evm-aggregator --bin export-inner-aggregator \
       --bin export-spike-artifacts
 
-    cd ${REMOTE_ROOT}/crates/bridge-snark-utils
     echo \"--- Phase A2: export-bound-poseidon-snarks (in-process Snark export) ---\"
-    cargo +nightly build --release --locked --bin export-bound-poseidon-snarks
-    cargo +nightly run --release --locked --bin export-bound-poseidon-snarks -- \
-      --params-dir ../../params \
-      --bound-dir ../../proofs/bound \
-      --snark-dir ../../proofs/bound/poseidon-snark
+    cargo +nightly build --release --locked -p bridge-snark-utils --bin export-bound-poseidon-snarks
+    cargo +nightly run --release --locked -p bridge-snark-utils --bin export-bound-poseidon-snarks -- \
+      --params-dir ${REMOTE_ROOT}/params \
+      --bound-dir ${REMOTE_ROOT}/proofs/bound \
+      --snark-dir ${REMOTE_ROOT}/proofs/bound/poseidon-snark
 
-    cd ${REMOTE_ROOT}/crates/bridge-evm-aggregator
     echo \"--- Phase B: export-spike-artifacts (sanity; needs solc 0.8.19) ---\"
     if command -v solc >/dev/null; then
-      cargo +nightly run --release --locked --bin export-spike-artifacts || echo \"WARN: spike export failed (non-fatal)\"
+      cargo +nightly run --release --locked -p bridge-evm-aggregator --bin export-spike-artifacts || echo \"WARN: spike export failed (non-fatal)\"
     else
       echo \"SKIP spike: solc missing\"
     fi
     fi
 
-    cd ${REMOTE_ROOT}/crates/bridge-evm-aggregator
     if [[ \"${phase_c_only}\" == \"1\" ]]; then
       echo \"--- build export-inner-aggregator (continue-c) ---\"
-      cargo +nightly build --release --locked --bin export-inner-aggregator
+      cargo +nightly build --release --locked -p bridge-evm-aggregator --bin export-inner-aggregator
     fi
 
     # Circuit 4 (bridge event / withdrawal) inner Poseidon snark. Fills the
@@ -146,14 +130,12 @@ do_start() {
     # emits 1A/1B/2, so without this the export_one circuit4 line always SKIPs.
     # Runs in every mode (incl. continue-c) whenever circuit4.snark is missing.
     if [[ ! -f \"\${SNARK_DIR}/circuit4.snark\" ]]; then
-      cd ${REMOTE_ROOT}/crates/bridge-snark-utils
-      echo \"--- Phase A2b: export-c4-poseidon-snark ---\"
-      cargo +nightly build --release --locked --bin export-c4-poseidon-snark
-      cargo +nightly run --release --locked --bin export-c4-poseidon-snark -- \
-        --params-dir ../../params \
+        echo \"--- Phase A2b: export-c4-poseidon-snark ---\"
+      cargo +nightly build --release --locked -p bridge-snark-utils --bin export-c4-poseidon-snark
+      cargo +nightly run --release --locked -p bridge-snark-utils --bin export-c4-poseidon-snark -- \
+        --params-dir ${REMOTE_ROOT}/params \
         --snark-dir \${SNARK_DIR}
-      cd ${REMOTE_ROOT}/crates/bridge-evm-aggregator
-    fi
+      fi
 
     OUT=${REMOTE_ROOT}/contracts/ethereum/verifiers
     mkdir -p \"\${OUT}\"
@@ -162,7 +144,7 @@ do_start() {
       local snark=\"\$1\" name=\"\$2\"
       if [[ -f \"\${snark}\" ]]; then
         echo \"--- Phase C: export-inner-aggregator \${name} ---\"
-        cargo +nightly run --release --locked --bin export-inner-aggregator -- \
+        cargo +nightly run --release --locked -p bridge-evm-aggregator --bin export-inner-aggregator -- \
           --inner-snark \"\${snark}\" \
           --out-dir \"\${OUT}\" \
           --name \"\${name}\"

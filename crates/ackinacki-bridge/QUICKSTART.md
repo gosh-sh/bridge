@@ -103,7 +103,7 @@ so if you change the profile, open a new shell or re-`export`.
 ## 4. Dry run
 
 ```bash
-BIN=../bridge-prover-libraries/target/release/ackinacki-bridge
+BIN=../../target/release/ackinacki-bridge
 
 $BIN withdraw --dry-run --token usdc \
   --from "$WITHDRAW_FROM" --from-keys "$WITHDRAW_FROM_KEYS" \

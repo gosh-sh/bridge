@@ -1,13 +1,7 @@
-# Standalone workspace — excluded from the main bridge workspace because it
-# depends on `axiom-crypto/halo2-lib` while the orchestrator depends on the
-# gosh fork (`halo2-lib-zkevm-sha256-and-bls12-381`); both can't coexist
-# inside one cargo unit.
-[workspace]
-
 [package]
 name = "bridge-evm-aggregator"
-version = "0.2.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 authors = ["Acki Nacki Bridge Team"]
 license = "MIT OR Apache-2.0"
 description = "R15 / M2 feasibility spike — wraps a Halo2 SHPLONK proof in an AggregationCircuit (snark-verifier-sdk) and emits a Yul EVM verifier. See this crate's README."
@@ -18,18 +12,18 @@ path = "src/lib.rs"
 
 [dependencies]
 # snark-verifier-sdk pulls in halo2-base (axiom fork), halo2-ecc, halo2_proofs.
-snark-verifier = { git = "https://github.com/axiom-crypto/snark-verifier.git", tag = "v0.1.7-git", default-features = false, features = [
+snark-verifier = { git = "https://github.com/gosh-sh/snark-verifier", rev = "a773936d46dbf0ceb7f366b34259fca2d53e0c0f", default-features = false, features = [
     "loader_evm",
     "loader_halo2",
-    "halo2-pse",
+    "halo2-axiom",
 ] }
-snark-verifier-sdk = { git = "https://github.com/axiom-crypto/snark-verifier.git", tag = "v0.1.7-git", default-features = false, features = [
+snark-verifier-sdk = { git = "https://github.com/gosh-sh/snark-verifier", rev = "a773936d46dbf0ceb7f366b34259fca2d53e0c0f", default-features = false, features = [
     "loader_evm",
     "loader_halo2",
-    "halo2-pse",
+    "halo2-axiom",
 ] }
 halo2-base = { git = "https://github.com/axiom-crypto/halo2-lib.git", tag = "v0.4.1-git", default-features = false, features = [
-    "halo2-pse",
+    "halo2-axiom",
     "display",
 ] }
 halo2_proofs = { git = "https://github.com/privacy-scaling-explorations/halo2", tag = "v2023_04_20" }
@@ -65,11 +59,3 @@ itertools = "0.13"
 # Aggregation generates a SNARK whose verifier must be < 24 KB; we exercise it
 # by running through `cargo test --release` so opt-level=3 keeps wall-clock
 # under a few minutes.
-[profile.dev]
-opt-level = 3
-
-# `examples/` produce real artefacts (SRS, Yul, .snark) — they need release
-# perf so they finish in reasonable time on CI runners.
-[profile.release]
-debug = false
-overflow-checks = false

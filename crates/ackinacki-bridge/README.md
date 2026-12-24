@@ -396,7 +396,7 @@ never generates one. The event prover takes no `--params-dir` and reads
 
 ```bash
 PD=$(realpath "$(params_dir)") &&
-MANIFEST=$(realpath ../bridge-prover-libraries/Cargo.toml) &&
+MANIFEST=$(realpath ../../Cargo.toml) &&
 WORK=$(mktemp -d) && ln -s "$PD" "$WORK/params" &&
 ( cd "$WORK" && cargo run --release --manifest-path "$MANIFEST" \
     -p bridge-event-halo2-prover -- --selftest )
@@ -408,7 +408,7 @@ files, so the `params ->` line above is worth reading before you run it:
 
 ```bash
 PD=$(params_dir) && echo "params -> $PD" &&
-cargo run --release --manifest-path ../bridge-prover-libraries/Cargo.toml \
+cargo run --release --manifest-path ../../Cargo.toml \
   -p bridge-prover-lib --bin probe_event_keys -- --params-dir "$PD" --repair
 ```
 
@@ -555,7 +555,7 @@ therefore carries only the six per-request intent flags:
 
 ```bash
 cargo run --release -p ackinacki-bridge \
-  --manifest-path ../bridge-prover-libraries/Cargo.toml -- \
+  --manifest-path ../../Cargo.toml -- \
   withdraw \
     --dry-run --yes \
     --token      usdc \
@@ -1136,12 +1136,12 @@ $HOME/.bridge-withdraw-state/                  ← default idempotency state dir
 $HOME/.bridge-deposit-state/                   ← deposit state dir when BRIDGE_DEPOSIT_STATE_DIR is unset
 $HOME/.bridge-deposit-work/                    ← deposit work dir when BRIDGE_WORK_DIR is unset
 
-../bridge-prover-libraries/                    ← halo2 sub-workspace (shared with the daemon)
+../../                                         ← repository root workspace
 ├── params/                                    ← BRIDGE_PARAMS_DIR (SRS + pk/vk; ~9.5 GB withdraw-only, more shared with the relayer)
 │   └── pk_cache/                              ← Circuit-4 PK cache
 └── target/release/ackinacki-bridge            ← this CLI when pre-built (cargo run --release also caches here)
 
-../bridge-evm-aggregator/                      ← BRIDGE_AGGREGATOR_DIR — SHPLONK aggregator source
+crates/bridge-evm-aggregator/                  ← BRIDGE_AGGREGATOR_DIR — SHPLONK aggregator source
 └── target/release/aggregate-proof             ← the CLI's only subprocess
 
 ../../contracts/ethereum/verifiers/            ← BRIDGE_VERIFIERS_DIR — verifier bytecode (.bin) and source (.sol)
@@ -1392,7 +1392,7 @@ refuses every bridge with exit 2 unless it is built with
 ```bash
 export BRIDGE_CONFIG=./config/bridge_config
 cargo run --release -p ackinacki-bridge --features dev-unfixed-bridge \
-  --manifest-path ../bridge-prover-libraries/Cargo.toml -- \
+  --manifest-path ../../Cargo.toml -- \
   deposit --dry-run --network sepolia --amount 1.000000 \
     --to <dapp_id>::<account_id> --wc-project-id <project id>
 ```
@@ -1740,14 +1740,10 @@ ancestry going again.
 
 ## Layout note
 
-Physical crate at `crates/ackinacki-bridge/`. Symlinked into the
-`bridge-prover-libraries` sub-workspace at
-`crates/bridge-prover-libraries/ackinacki-bridge/` so it can depend on
-the halo2-heavy prover crates while remaining excluded from the root
-workspace. Building via `cargo run --release -p ackinacki-bridge
---manifest-path ../bridge-prover-libraries/Cargo.toml -- …` (as in
-Step 4) drives cargo through the sub-workspace and drops the binary
-at `../bridge-prover-libraries/target/release/ackinacki-bridge`.
+Physical crate at `crates/ackinacki-bridge/`. It is a member of the root
+workspace alongside the halo2-heavy prover crates. Build it from the
+repository root with `cargo run --release -p ackinacki-bridge -- …` as in
+Step 4. Cargo writes the binary to `target/release/ackinacki-bridge`.
 
 Vendored ABIs live under `abi/`:
 - `USDCBridge.abi.json` — the Acki Nacki bridge: the `initiateWithdrawal`

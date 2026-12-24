@@ -256,7 +256,7 @@ cd ../bridge-evm-aggregator && cargo build --release && cd ../bridge-prover-libr
 
 # 3. Build the Circuit 4 event prover
 cargo build --release -p bridge-event-halo2-prover
-#   -> ./target/release/bridge-event-halo2-prover (what `prove-withdraw --prover-bin` /
+#   -> ../../target/release/bridge-event-halo2-prover (what `prove-withdraw --prover-bin` /
 #      BRIDGE_WITHDRAW_PROVER_BIN names; the relayer never builds it)
 ```
 
@@ -458,7 +458,7 @@ cd crates/bridge-prover-libraries
 set -a && source "$BRIDGE_CONFIG_DIR/env" && set +a
 TS=$(date +%Y%m%d_%H%M%S)
 
-./target/release/relayer withdraw-e2e \
+../../target/release/relayer withdraw-e2e \
   --gql-endpoint $BRIDGE_GQL_ENDPOINT \
   --prover-state-path "$BRIDGE_CONFIG_DIR/state/prover_state.json" \
   --window-size 128 \
@@ -554,7 +554,7 @@ never surface it. Add `--replay-latest` to skip baseline and pick the
 youngest matching event):
 
 ```bash
-./target/release/relayer withdraw-e2e \
+../../target/release/relayer withdraw-e2e \
   ... same flags as Step 4, minus --dry-run ... \
   --replay-latest \
   2>&1 | tee logs/withdraw_real_${BRIDGE_CONFIG_DIR##*/}_${TS}.log
@@ -669,7 +669,7 @@ BRIDGE_CONFIG_DIR=./L2_config
 set -a && source "$BRIDGE_CONFIG_DIR/env" && set +a
 TS=$(date +%Y%m%d_%H%M%S)
 
-./target/release/relayer withdraw-e2e \
+../../target/release/relayer withdraw-e2e \
   --gql-endpoint $BRIDGE_GQL_ENDPOINT \
   --prover-state-path "$BRIDGE_CONFIG_DIR/state/prover_state.json" \
   --window-size 128 \
@@ -772,7 +772,7 @@ cast call $BRIDGE 'treasuryBalance()(uint256)' --rpc-url $RPC
 # 3. Start withdraw-e2e --dry-run in one shell (baseline snapshot,
 #    then internal 2 h enricher wait). Same flags as Case 2a Step 3,
 #    with a fresh --prover-seq-no.
-./target/release/relayer withdraw-e2e \
+../../target/release/relayer withdraw-e2e \
   ... same flags as Case 2a Step 3 ... \
   --prover-seq-no $(date +%s)
 
@@ -851,7 +851,7 @@ ERROR subprocess_prover: timeout after 1800s
 **Recovery.** After freeing resources:
 
 ```bash
-./target/release/relayer withdraw-e2e \
+../../target/release/relayer withdraw-e2e \
   ...same flags as Case 1 Step 4, plus --replay-latest... \
   --prover-timeout-s 3600
 ```

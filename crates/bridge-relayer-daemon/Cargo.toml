@@ -1,13 +1,10 @@
 [package]
 name = "bridge-relayer-daemon"
-version = "0.2.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 description = "Relayer skeleton for the AN→ETH bridge: fetches AN block data + proofs, drives them through `AckiNackiBridge.verifyBlock` on Ethereum (Phase 5.1)."
 
-# Build via the bridge-prover-libraries workspace (member symlink
-# crates/bridge-prover-libraries/bridge-relayer-daemon → ../bridge-relayer-daemon):
-#   cd crates/bridge-prover-libraries && cargo test -p bridge-relayer-daemon
-# Path deps below are relative to that member path.
+# Build from the repository root with `cargo -p bridge-relayer-daemon`.
 
 [dependencies]
 tokio = { version = "1.42", features = ["full"] }
@@ -38,23 +35,22 @@ hex = "0.4"
 tower = "0.5"
 clap = { version = "4", features = ["derive", "env"] }
 tempfile = "3"
-acki-nacki-interface = { path = "../../acki-nacki-interface" }
-bridge-prover-lib = { path = "../bridge-prover-lib" }
-bridge-gql-fetcher = { path = "../bridge-gql-fetcher" }
+acki-nacki-interface = { path = "../acki-nacki-interface" }
+bridge-prover-lib = { path = "../bridge-prover-libraries/bridge-prover-lib" }
+bridge-gql-fetcher = { path = "../bridge-prover-libraries/bridge-gql-fetcher" }
 # In-process wrap of Poseidon-transcript proof bytes → snark-verifier `.snark`,
 # so the daemon no longer shells out to `export-1a1b2-poseidon-snark` (which
-# independently re-fetched + re-proved every bundle). Must be resolved through
-# the bridge-prover-libraries workspace so its halo2-base [patch] rewrites apply.
-bridge-snark-wrap = { path = "../bridge-snark-wrap" }
+# independently re-fetched + re-proved every bundle).
+bridge-snark-wrap = { path = "../bridge-prover-libraries/bridge-snark-wrap" }
 # In-process Circuit 4 (event) Poseidon prover — replaces the historical
 # `SubprocessCircuit4SnarkProver` shell-out to `export-c4-poseidon-snark`
 # (NB-Q9 PR-B). Same shape as the 1A/1B/2 lane above.
-bridge-event-prover-lib = { path = "../bridge-event-prover-lib" }
+bridge-event-prover-lib = { path = "../bridge-prover-libraries/bridge-event-prover-lib" }
 # Event-witness exporter + enricher (Circuit 4 private witness). Used by the
 # in-process withdraw_e2e driver to build/enrich a `PrivateWitness` from a
 # freshly-captured WithdrawalInitiated ExtOut BOC before invoking the
 # SubprocessWithdrawalProver.
-bridge-event-witness = { path = "../bridge-event-witness" }
+bridge-event-witness = { path = "../bridge-prover-libraries/bridge-event-witness" }
 # Direct halo2-base dep pulls in `Params` / `ParamsProver` traits needed for
 # SRS downsize + serialize in `ensure_srs_for_event`. Workspace = ensures the
 # same halo2-axiom rev as bridge-prover-lib / bridge-snark-wrap resolve to.

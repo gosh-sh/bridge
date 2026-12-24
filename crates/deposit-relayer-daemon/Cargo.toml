@@ -1,7 +1,7 @@
 [package]
 name = "deposit-relayer-daemon"
-version = "0.2.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 description = "Relayer for the EVM→Acki Nacki deposit bridge: listens for `Deposit` events on Ethereum, collects the deposit's block header and receipt proof, and submits them to the AN `eccBridge.finalizeDeposit` entry point."
 
 [dependencies]
@@ -50,25 +50,12 @@ tvm_block = { git = "https://github.com/tvmlabs/tvm-sdk.git", tag = "v3.1.2.an" 
 tvm_block_json = { git = "https://github.com/tvmlabs/tvm-sdk.git", tag = "v3.1.2.an" }
 tvm_types = { git = "https://github.com/tvmlabs/tvm-sdk.git", tag = "v3.1.2.an" }
 
-# `tvm_client` → `tvm_vm` links the gosh halo2 forks. Inside the tvm-sdk
-# workspace that is arranged by its root `[patch]` tables, which do not travel
-# with a git dependency; without them cargo also pulls crates.io `halo2-axiom`
-# and upstream `axiom-crypto/halo2-lib`, and `tvm_vm` fails with
+# `tvm_client` → `tvm_vm` links the gosh halo2 forks. The root workspace
+# patches redirect the transitive sources; without them cargo also pulls
+# crates.io `halo2-axiom` and upstream `axiom-crypto/halo2-lib`, and `tvm_vm` fails with
 # "EthCircuitImpl: Circuit<Fr> is not satisfied (multiple versions of
 # halo2_axiom)". Mirror of tvm-sdk `v3.1.2.an` root `Cargo.toml` (same block
 # as `crates/eth-light-client-relayer/Cargo.toml`).
-[patch.crates-io]
-halo2-base = { git = "https://github.com/gosh-sh/halo2-lib-zkevm-sha256-and-bls12-381", branch = "bump-halo2-lib-v0.4.1" }
-halo2-axiom = { git = "https://github.com/gosh-sh/halo2-axiom", branch = "main" }
-
-[patch."https://github.com/axiom-crypto/halo2-lib.git"]
-halo2-base = { git = "https://github.com/gosh-sh/halo2-lib-zkevm-sha256-and-bls12-381", branch = "bump-halo2-lib-v0.4.1" }
-halo2-ecc = { git = "https://github.com/gosh-sh/halo2-lib-zkevm-sha256-and-bls12-381", branch = "bump-halo2-lib-v0.4.1" }
-zkevm-hashes = { git = "https://github.com/gosh-sh/halo2-lib-zkevm-sha256-and-bls12-381", branch = "bump-halo2-lib-v0.4.1" }
-
-[patch."https://github.com/axiom-crypto/axiom-eth"]
-axiom-eth = { git = "https://github.com/gosh-sh/axiom-eth", rev = "1d61be00a63ec73b3f709d74eb9e6b09b754b911" }
-
 [dev-dependencies]
 tokio = { version = "1.42", features = ["macros", "rt-multi-thread", "test-util"] }
 tempfile = "3"

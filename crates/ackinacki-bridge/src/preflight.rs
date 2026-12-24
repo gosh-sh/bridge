@@ -1734,7 +1734,7 @@ pub fn recheck_proving_key(before: Option<&PkFingerprint>) -> CliResult<()> {
                  the key this run started with, or clear the cache and re-run the same `withdraw \
                  proof` command as it is, or a `withdraw` with --allow-retry, which regenerates \
                  the key and does not burn again:\n\x20   cargo run --release --manifest-path \
-                 ../bridge-prover-libraries/Cargo.toml -p bridge-prover-lib --bin \
+                 ../../Cargo.toml -p bridge-prover-lib --bin \
                  probe_event_keys -- --params-dir '{}' --repair",
                 before.path.display(),
                 &now[..8.min(now.len())],
@@ -2474,7 +2474,7 @@ fn keygen_requirement(params_dir: &Path, cache: KeyCacheState) -> CliResult<u64>
                  Clearing it is safe — the next run regenerates (~7 min, ~3 GB). Use the tool \
                  rather than four rm paths, so the manifest goes first and a half-finished clear \
                  cannot read as a cache hit:\n\x20   cargo run --release --manifest-path \
-                 ../bridge-prover-libraries/Cargo.toml -p bridge-prover-lib --bin \
+                 ../../Cargo.toml -p bridge-prover-lib --bin \
                  probe_event_keys -- --params-dir '{}' --repair\n\x20 (run from \
                  crates/ackinacki-bridge/; the quotes matter if your path contains spaces)",
                 params_dir.display(),
@@ -2579,7 +2579,7 @@ fn require_space(probe: &Path, needed: u64, parts: &[(&str, u64)]) -> CliResult<
             "\n\x20 {:.1} GB of that is {} interrupted-keygen temp file(s) still sitting in {} — \
              hidden, because the names start with a dot, and nothing removes them on its \
              own:\n\x20   cargo run --release --manifest-path \
-             ../bridge-prover-libraries/Cargo.toml -p bridge-prover-lib --bin probe_event_keys -- \
+             ../../Cargo.toml -p bridge-prover-lib --bin probe_event_keys -- \
              --params-dir '{}' --repair\n\x20 (run from crates/ackinacki-bridge/; reclaim that \
              first, it may be all you need)",
             total as f64 / 1e9,

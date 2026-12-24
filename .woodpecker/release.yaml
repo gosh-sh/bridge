@@ -95,15 +95,10 @@ steps:
           { echo "MIN_BRIDGE_VERSION is None: this build would refuse every bridge"; exit 1; }
       # All gosh-sh git repos in the dependency graph are public
       # post-vendoring, so no token is required for cargo to fetch them.
-      # The CLI builds as a member of the prover workspace — the symlink at
-      # crates/bridge-prover-libraries/ackinacki-bridge is what resolves its
-      # workspace=true circuit dependencies. A standalone `cargo build` in
-      # crates/ackinacki-bridge cannot see them. No --features: a release
-      # carries neither dev-unfixed-bridge nor e2e.
-      - cd crates/bridge-prover-libraries
+      # All Rust packages share the root workspace and Cargo.lock. No
+      # --features: a release carries neither dev-unfixed-bridge nor e2e.
       - cargo build --release --locked -p ackinacki-bridge
-      - cd ../bridge-evm-aggregator
-      - cargo build --release --locked --bin aggregate-proof
+      - cargo build --release --locked -p bridge-evm-aggregator --bin aggregate-proof
 
   package:
     image: *rust_image
@@ -112,8 +107,8 @@ steps:
         STAGE=dist/ackinacki-bridge-linux-x86_64
         rm -rf dist && mkdir -p "$STAGE/verifiers"
 
-        install -m 0755 crates/bridge-prover-libraries/target/release/ackinacki-bridge "$STAGE/"
-        install -m 0755 crates/bridge-evm-aggregator/target/release/aggregate-proof "$STAGE/"
+        install -m 0755 target/release/ackinacki-bridge "$STAGE/"
+        install -m 0755 target/release/aggregate-proof "$STAGE/"
         cp contracts/ethereum/verifiers/*.bin contracts/ethereum/verifiers/*.sol "$STAGE/verifiers/"
         cp crates/ackinacki-bridge/config/bridge_config "$STAGE/"
 

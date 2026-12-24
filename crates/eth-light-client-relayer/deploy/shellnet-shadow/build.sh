@@ -18,8 +18,8 @@ log "relayer: cargo build --release --features live-submit"
 ( cd "$SRC/crates/eth-light-client-relayer" && cargo build --release --features live-submit )
 
 mkdir -p "$BIN"
-install -m 755 "$SRC/crates/eth-light-client-relayer/target/release/eth-lc-relayer" "$RELAYER"
+install -m 755 "$SRC/target/release/eth-lc-relayer" "$RELAYER"
 log "installed $RELAYER"
 "$RELAYER" --help | head -3
 sha256sum "$RELAYER"
-log "step prover: $SRC/eth-light-client-prover/target/release/examples/export_step_vk_blob (LIGHT_CLIENT_STEP_PROVER_BIN)"
+log "step prover: $SRC/target/release/examples/export_step_vk_blob (LIGHT_CLIENT_STEP_PROVER_BIN)"

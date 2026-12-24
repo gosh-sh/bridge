@@ -1,8 +1,7 @@
 [package]
 name = "bridge-event-prover-lib"
-version = "0.2.0"
-edition = "2021"
-
+version.workspace = true
+edition.workspace = true
 # Circuit 4 (Event Prove — WithdrawalInitiated) library.
 #
 # Translates the `PrivateWitness` JSON schema produced by the

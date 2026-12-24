@@ -1,29 +1,32 @@
 [workspace]
 resolver = "2"
 members = [
+    "frontend",
     "crates/eth-frontend",
     "crates/acki-nacki-interface",
     "crates/deposit-chain-ids",
     "crates/deposit-receipt",
-]
-
-exclude = [
-    "frontend",
     "crates/bridge-snark-utils",
     "crates/bridge-relayer-daemon",
     "crates/ackinacki-bridge",
     "crates/deposit-relayer-daemon",
     "crates/eth-light-client-relayer",
     "eth-light-client-prover",
-    # Sub-workspace migrated from gosh-sh/acki-nacki-to-eth-bridge-halo2-prover
-    # 2026-06-18. Uses gosh-fork halo2-base (bump-halo2-lib-v0.4.1); cannot
-    # coexist with the root workspace's halo2 backend. Build standalone via
-    # `cd crates/bridge-prover-libraries && cargo build`.
-    "crates/bridge-prover-libraries",
-    # Sub-workspace: same gosh-fork halo2 backend as bridge-prover-libraries,
-    # same reason for the exclude. Build standalone via
-    # `cd crates/bridge-circuits && cargo build`.
-    "crates/bridge-circuits",
+    "crates/bridge-evm-aggregator",
+    "crates/bridge-circuits/attestation-bls-checker-circuit",
+    "crates/bridge-circuits/historical-layer-hashes-movement-checker-circuit",
+    "crates/bridge-circuits/bridge-event-prove-circuit",
+    "crates/bridge-circuits/test-data-gen",
+    "crates/bridge-circuits/bridge-poseidon",
+    "crates/bridge-circuits/cross-circuit-block-id-test",
+    "crates/bridge-prover-libraries/bridge-prover-lib",
+    "crates/bridge-prover-libraries/bridge-gql-fetcher",
+    "crates/bridge-prover-libraries/bridge-prover-daemon",
+    "crates/bridge-prover-libraries/bridge-verifier-daemon",
+    "crates/bridge-prover-libraries/bridge-event-witness",
+    "crates/bridge-prover-libraries/bridge-event-prover-lib",
+    "crates/bridge-prover-libraries/bridge-event-halo2-prover",
+    "crates/bridge-prover-libraries/bridge-snark-wrap",
 ]
 
 [workspace.package]
@@ -87,3 +90,88 @@ tvm_client = { git = "https://github.com/tvmlabs/tvm-sdk.git", tag = "v3.1.2.an"
     "std",
     "rustls-tls-webpki-roots",
 ] }
+
+
+# Dependencies shared by the formerly nested bridge workspaces.
+halo2-base = { git = "https://github.com/gosh-sh/halo2-lib-zkevm-sha256-and-bls12-381", branch = "bump-halo2-lib-v0.4.1", default-features = false, features = ["halo2-axiom"] }
+halo2-ecc = { git = "https://github.com/gosh-sh/halo2-lib-zkevm-sha256-and-bls12-381", branch = "bump-halo2-lib-v0.4.1", default-features = false, features = ["halo2-axiom"] }
+
+# Circuit and crypto libraries in the root workspace. `bridge-parsers` was inlined into
+# `attestation-bls-checker-circuit::attestation_data_parser`, so it's no
+# longer a separate crate. The `test-data-gen/` directory is named
+# `bridge-test-data-gen` at the crate level.
+#
+# `EVENT_CIRCUIT_REVISION` (bridge-prover-lib/src/keys/event.rs) is bumped
+# BY HAND when a Circuit-4 change in `bridge-circuits/bridge-event-prove-circuit`
+# invalidates cached keys. `KeyManagerState::new` cross-checks manifest format,
+# that revision, and the vk/config digests (see
+# `bridge-prover-lib/src/keys/state.rs:257-261`); the PK is not hashed there
+# and is validated separately by the CLI probe in `preflight.rs`. Without a
+# revision bump, a code change compiles cleanly, keygen is skipped as "warm",
+# and the proof is rejected at verification — after the burn, after the anchor
+# wait. Bump it in the same commit that moves the circuit.
+attestation-bls-checker-circuit = { path = "crates/bridge-circuits/attestation-bls-checker-circuit" }
+historical-layer-hashes-movement-checker-circuit = { path = "crates/bridge-circuits/historical-layer-hashes-movement-checker-circuit" }
+bridge-poseidon = { path = "crates/bridge-circuits/bridge-poseidon" }
+bridge-test-data-gen = { path = "crates/bridge-circuits/test-data-gen" }
+bridge-event-prove-circuit = { path = "crates/bridge-circuits/bridge-event-prove-circuit" }
+gosh-bls-verification = { git = "https://github.com/gosh-sh/gosh-halo2-crypto-lib", tag = "v0.1.0" }
+gosh-dense-balanced-tree = { git = "https://github.com/gosh-sh/gosh-halo2-crypto-lib", tag = "v0.1.0" }
+gosh-sha256-chip = { git = "https://github.com/gosh-sh/gosh-halo2-crypto-lib", tag = "v0.1.0" }
+gosh-zk-snark-halo2-utils = { git = "https://github.com/gosh-sh/gosh-zk-snark-halo2-utils", branch = "main", features = ["download"] }
+pse-poseidon = { git = "https://github.com/axiom-crypto/pse-poseidon.git" }
+
+# Direct KZG SRS materializer used only by `bootstrap_hermez_srs` when
+# K>20 (the utils crate's anchor+downsize path is capped at K=20). Its
+# `halo2curves` (PSE tag 0.3.1) is byte-compatible with our halo2-base
+# BN254 affine layout; we only cross that boundary via raw bytes.
+halo2_kzg_srs = { git = "https://github.com/han0110/halo2-kzg-srs" }
+halo2_curves = { git = "https://github.com/privacy-scaling-explorations/halo2curves", tag = "0.3.1", package = "halo2curves" }
+
+# Tag v3.0.6.an supersedes the retired `full_dex_and_bridge_test_with_final_halo2_circuit` branch
+# (all of that branch's work is embedded in the tag).
+tvm_vm = { git = "https://github.com/tvmlabs/tvm-sdk.git", tag = "v3.0.6.an", features = ["gosh"] }
+tvm_block = { git = "https://github.com/tvmlabs/tvm-sdk.git", tag = "v3.0.6.an" }
+tvm_types = { git = "https://github.com/tvmlabs/tvm-sdk.git", tag = "v3.0.6.an" }
+# tvm_client is needed by ackinacki-bridge (in-library replacement for
+# tvm-cli shell-outs during preflight / burn). Mirrors the root workspace's
+# pin so the whole graph resolves the same tag.
+bincode = "1"
+base64 = "0.22"
+num-bigint = "0.4"
+
+# Hashing
+sha2 = "0.10"
+
+# Utilities
+rand = "0.8"
+
+# Local crates
+bridge-prover-lib = { path = "crates/bridge-prover-libraries/bridge-prover-lib" }
+bridge-gql-fetcher = { path = "crates/bridge-prover-libraries/bridge-gql-fetcher" }
+bridge-event-prover-lib = { path = "crates/bridge-prover-libraries/bridge-event-prover-lib" }
+bridge-snark-wrap = { path = "crates/bridge-prover-libraries/bridge-snark-wrap" }
+
+# Keep every component on the same halo2 backend. The bridge's proving crates
+# and TVM SDK use the gosh fork, while snark-verifier still names the upstream
+# axiom sources in its manifests.
+[patch.crates-io]
+halo2-base = { git = "https://github.com/gosh-sh/halo2-lib-zkevm-sha256-and-bls12-381", branch = "bump-halo2-lib-v0.4.1" }
+halo2-ecc = { git = "https://github.com/gosh-sh/halo2-lib-zkevm-sha256-and-bls12-381", branch = "bump-halo2-lib-v0.4.1" }
+zkevm-hashes = { git = "https://github.com/gosh-sh/halo2-lib-zkevm-sha256-and-bls12-381", branch = "bump-halo2-lib-v0.4.1" }
+halo2-axiom = { git = "https://github.com/gosh-sh/halo2-axiom", branch = "main" }
+
+[patch."https://github.com/axiom-crypto/halo2-lib.git"]
+halo2-base = { git = "https://github.com/gosh-sh/halo2-lib-zkevm-sha256-and-bls12-381", branch = "bump-halo2-lib-v0.4.1" }
+halo2-ecc = { git = "https://github.com/gosh-sh/halo2-lib-zkevm-sha256-and-bls12-381", branch = "bump-halo2-lib-v0.4.1" }
+zkevm-hashes = { git = "https://github.com/gosh-sh/halo2-lib-zkevm-sha256-and-bls12-381", branch = "bump-halo2-lib-v0.4.1" }
+
+[patch."https://github.com/axiom-crypto/axiom-eth"]
+axiom-eth = { git = "https://github.com/gosh-sh/axiom-eth", branch = "gosh-stable-rlcmanager-assignment" }
+
+[profile.dev]
+opt-level = 3
+
+[profile.release]
+debug = false
+overflow-checks = false

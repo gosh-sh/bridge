@@ -23,6 +23,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+WORKSPACE_ROOT="$(cd "$REPO_ROOT/../.." && pwd)"
 cd "$REPO_ROOT"
 
 PROFILE="release"
@@ -56,7 +57,7 @@ PID_FILE="logs/test.pids"
 # prover writes the bootstrap seed.
 echo "==> launching bridge-verifier-daemon"
 RUST_LOG="${RUST_LOG:-info}" \
-    "./target/$PROFILE_DIR/bridge-verifier-daemon" \
+    "$WORKSPACE_ROOT/target/$PROFILE_DIR/bridge-verifier-daemon" \
     > logs/verifier_output.log 2>&1 &
 VERIFIER_PID=$!
 echo "verifier=$VERIFIER_PID" >> "$PID_FILE"
@@ -66,7 +67,7 @@ sleep 1
 
 echo "==> launching bridge-prover-daemon"
 RUST_LOG="${RUST_LOG:-info}" \
-    "./target/$PROFILE_DIR/bridge-prover-daemon" \
+    "$WORKSPACE_ROOT/target/$PROFILE_DIR/bridge-prover-daemon" \
     > logs/prover_output.log 2>&1 &
 PROVER_PID=$!
 echo "prover=$PROVER_PID" >> "$PID_FILE"

@@ -68,58 +68,10 @@ test-coverage: ## Generate test coverage report
 	@chmod +x test.sh
 	@./test.sh --coverage
 
-# Crates outside the root workspace that are packages of their own. The relayer
-# and the withdrawal CLI are members of crates/bridge-prover-libraries and are
-# formatted and tested through it.
-#
-# `crates/bridge-circuits` is a sub-workspace (its own [workspace] with the
-# gosh-fork halo2 backend) and is deliberately NOT listed here. Two reasons:
-#
-#   1. `test-all` iterates STANDALONE_CRATES with plain `cargo test`, but the
-#      K=20 attestation-BLS MockProvers inside `bridge-circuits` need
-#      `RUST_TEST_THREADS=1` to fit in RAM (running them in parallel OOM-kills
-#      the worker — see the header of `.woodpecker/bridge-circuits.yaml`).
-#      Its tests belong to the dedicated CI pipeline, which sets that env var.
-#   2. `format` runs `cargo fmt` in each STANDALONE_CRATES dir, but
-#      `crates/bridge-circuits` was vendored from
-#      `gosh-sh/acki-nacki-to-eth-bridge-halo2-circuits` without a rustfmt
-#      pass, and its files have never been run through this repo's nightly
-#      rustfmt with our `rustfmt.toml`. `cargo fmt --check` inside
-#      `crates/bridge-circuits` currently reports hundreds of hunks across
-#      dozens of files. Reformatting is deferred: nothing in this repository
-#      fetches the upstream any more (see AGENTS.md Upstream repositories),
-#      but leaving the diff intact keeps `git diff` against the pre-vendor
-#      import manageable while it is still recent.
-#
-# Run its tests explicitly when you touch a circuit:
-#   (cd crates/bridge-circuits && RUST_TEST_THREADS=1 cargo test --workspace)
-# — `.woodpecker/bridge-circuits.yaml` covers the same set per MR, though
-# it splits them across two steps: `bridge-circuits-fast` runs
-# `bridge-event-prove-circuit` + `cross-circuit-block-id-test` without
-# the env var (K=19 / K=20 but small enough), and
-# `bridge-circuits-heavy` sets `RUST_TEST_THREADS=1` for the rest (the
-# K=20 attestation-BLS MockProvers are the ones that need it).
-STANDALONE_CRATES := eth-light-client-prover frontend \
-	crates/bridge-evm-aggregator crates/bridge-snark-utils \
-	crates/deposit-relayer-daemon crates/eth-light-client-relayer
-
-# Every suite runs even when an earlier one fails; the failures are listed at
-# the end. --locked is passed only where a Cargo.lock is committed, and the
-# aggregator runs in release as in aggregator-test. #[ignore]d tests stay
-# skipped. `crates/bridge-circuits` is deliberately excluded (see the
-# STANDALONE_CRATES comment above); its tests run under
-# `.woodpecker/bridge-circuits.yaml`.
-test-all: ## Run every Rust crate outside crates/bridge-circuits + the Solidity suite, then list what failed
+test-all: ## Run every Rust crate in the root workspace + the Solidity suite
 	@failed=""; \
-	run() { dir=$$1; shift; echo "$(BLUE)── $$dir: $$*$(NC)"; (cd $$dir && "$$@") || failed="$$failed $$dir"; }; \
-	run . cargo test --workspace --locked; \
-	run crates/bridge-prover-libraries cargo test --workspace --locked; \
-	for d in $(STANDALONE_CRATES); do \
-		flags=""; [ -f $$d/Cargo.lock ] && flags="--locked"; \
-		[ $$d = crates/bridge-evm-aggregator ] && flags="$$flags --release"; \
-		if [ $$d = crates/eth-light-client-relayer ]; then run $$d cargo check $$flags; flags="$$flags --features live-submit"; fi; \
-		run $$d cargo test $$flags; \
-	done; \
+	run() { label=$$1; shift; echo "$(BLUE)── $$label: $$*$(NC)"; "$$@" || failed="$$failed $$label"; }; \
+	run workspace env RUST_TEST_THREADS=1 cargo test --workspace --locked; \
 	run . python3 scripts/test_an_interface_sdk.py; \
 	run . python3 scripts/test_shellnet_owner_key.py; \
 	run . python3 scripts/test_deposit_anchor_params.py; \
@@ -128,16 +80,19 @@ test-all: ## Run every Rust crate outside crates/bridge-circuits + the Solidity 
 	if [ -n "$$failed" ]; then echo "$(YELLOW)Failed:$$failed$(NC)"; exit 1; fi; \
 	echo "$(GREEN)All test suites passed$(NC)"
 
-format: ## Format all Rust crates outside crates/bridge-circuits + the Solidity suite
+format: ## Format all Rust crates + the Solidity suite
 	@echo "$(BLUE)Formatting code...$(NC)"
-	@cargo fmt --all
-	@cd crates/bridge-prover-libraries && cargo fmt --all
-	@for d in $(STANDALONE_CRATES); do (cd $$d && cargo fmt) || exit 1; done
+	# Vendored circuit/prover sources retain their upstream rustfmt baseline.
+	# Their dedicated CI jobs compile and test them, while the maintained root
+	# packages are checked here.
+	@cargo fmt --package eth-frontend --package acki-nacki-interface \
+		--package deposit-chain-ids --package deposit-receipt
 	@cd contracts/ethereum && forge fmt
 
 format-check: ## Check code formatting without modifying
 	@echo "$(BLUE)Checking code formatting...$(NC)"
-	@cargo fmt --all -- --check
+	@cargo fmt --package eth-frontend --package acki-nacki-interface \
+		--package deposit-chain-ids --package deposit-receipt -- --check
 	@cd contracts/ethereum && forge fmt --check
 
 lint: ## Run linters (clippy for Rust)
@@ -147,9 +102,10 @@ lint: ## Run linters (clippy for Rust)
 	# `tvm_vm`, which pulls `halo2-axiom` from crates.io while other
 	# graphs in this repo pull `halo2-axiom` via a gosh git checkout;
 	# clippy then errors on the two `Circuit<F>` trait impls. Default
-	# features are what `pre-push` and the root `cargo test --workspace
-	# --locked` build, so they are what we lint against.
-	@cargo clippy --all-targets -- -D warnings
+	# features are what `pre-push` and `cargo test --workspace --locked` build,
+	# so they are what we lint against.
+	@cargo clippy -p eth-frontend -p acki-nacki-interface \
+		-p deposit-chain-ids -p deposit-receipt --all-targets -- -D warnings
 
 check: format-check lint test ## Run all checks (format, lint, test)
 
@@ -205,19 +161,9 @@ ci: format-check lint test ## Run CI checks locally
 
 # ────────────────────────────────────────────────────────────────────────────
 # Coverage and pre-push targets. No pipeline on GitHub runs `forge coverage`,
-# and the only Rust pipeline (`bridge-circuits.yaml`) only covers
-# `crates/bridge-circuits/`; every other Rust crate — the root workspace,
-# `bridge-relayer-daemon`, `bridge-evm-aggregator`, etc. —
-# has no PR-triggered CI. `make pre-push` is the gate for `forge coverage`
-# and for the three Rust units it explicitly runs: the root workspace
-# (`cargo test --workspace --locked`), `bridge-relayer-daemon` (via
-# `relayer-test`) and `bridge-evm-aggregator` (via `aggregator-test`).
-# Everything else — `eth-light-client-prover`, the other
-# members of `crates/bridge-prover-libraries`, `deposit-relayer-daemon`,
-# `eth-light-client-relayer`, `bridge-snark-utils`, `frontend` — is NOT
-# tested by `make pre-push`. Run `make test-all`, or the per-crate command
-# in the "What no pipeline runs" section of AGENTS.md, when a change reaches
-# one of them.
+# and the Rust workspace checks are the local gate for `forge coverage` and
+# the root workspace tests. The heavier circuit suites still use their
+# dedicated CI pipeline settings.
 #
 # Two patterns pass `forge test` and `cargo test` but trip `forge coverage`:
 #   - vm.assume rejection cap (fuzz test rejected > 65 536 inputs);
@@ -232,29 +178,29 @@ coverage-solidity: ## Run forge coverage --report summary (matches test:solidity
 	@echo "$(YELLOW)      if any function has > 16 live local stack slots.$(NC)"
 	@cd contracts/ethereum && forge coverage --report summary
 
-relayer-test: ## Run bridge-relayer-daemon unit tests (via bridge-prover-libraries workspace)
+relayer-test: ## Run bridge-relayer-daemon unit tests
 	@echo "$(BLUE)Running bridge-relayer-daemon tests...$(NC)"
-	@cd crates/bridge-prover-libraries && cargo test --locked -p bridge-relayer-daemon
+	@cargo test --locked -p bridge-relayer-daemon
 
 aggregator-test: ## Run bridge-evm-aggregator tests (release, ~3 min)
 	@echo "$(BLUE)Running bridge-evm-aggregator tests...$(NC)"
-	@cd crates/bridge-evm-aggregator && cargo test --release --locked
+	@cargo test --release --locked -p bridge-evm-aggregator
 
 generate-spike-artifacts: ## Export M2 multiply-spike verifier + calldata for Foundry (~5 min)
 	@echo "$(BLUE)Generating R15 spike artefacts...$(NC)"
-	@cd crates/bridge-evm-aggregator && cargo run --release --locked --bin export-spike-artifacts
+	@cargo run --release --locked -p bridge-evm-aggregator --bin export-spike-artifacts
 	@chmod +x scripts/check_eip170_verifier_bins.sh
 	@./scripts/check_eip170_verifier_bins.sh contracts/ethereum/test/fixtures/r15_spike
 	@echo "$(GREEN)Spike artefacts written to contracts/ethereum/test/fixtures/r15_spike/$(NC)"
 
-relayer-fmt: ## Check bridge-relayer-daemon formatting (via bridge-prover-libraries workspace)
-	@cd crates/bridge-prover-libraries && cargo fmt -p bridge-relayer-daemon -- --check
+relayer-fmt: ## Check bridge-relayer-daemon formatting
+	@cargo fmt -p bridge-relayer-daemon -- --check
 
 aggregator-fmt: ## Check bridge-evm-aggregator formatting
-	@cd crates/bridge-evm-aggregator && cargo fmt --check
+	@cargo fmt -p bridge-evm-aggregator -- --check
 
-relayer-clippy: ## Run clippy on bridge-relayer-daemon (via bridge-prover-libraries workspace)
-	@cd crates/bridge-prover-libraries && cargo clippy -p bridge-relayer-daemon --all-targets --no-deps -- -D warnings
+relayer-clippy: ## Run clippy on bridge-relayer-daemon
+	@cargo clippy -p bridge-relayer-daemon --all-targets --no-deps -- -D warnings
 
 production-preflight: ## Phase 0 gates before Sepolia/shellnet deploy (gates live in scripts/production_preflight.sh)
 	@chmod +x scripts/production_preflight.sh

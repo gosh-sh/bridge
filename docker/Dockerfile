@@ -46,58 +46,58 @@ RUN channel() { sed -n 's/^channel = "\(.*\)"/\1/p' "$1"; } \
          --profile minimal --component rustfmt --component clippy
 COPY . .
 
-# relayer daemon-live, compute_bridge_anchors and the CLI:
-# the bridge-prover-libraries workspace, root rust-toolchain.toml.
+# relayer daemon-live, compute_bridge_anchors and the CLI from the root
+# workspace.
 # CLI_FEATURES: cargo features for ackinacki-bridge; the local-network e2e
 # passes `ackinacki-bridge/dev-unfixed-bridge`, a release passes none.
 FROM source AS build-prover-libs
 ARG CLI_FEATURES=
 RUN --mount=type=cache,id=cargo-home,target=/cargo \
-    --mount=type=cache,id=target-prover-libs,target=/src/crates/bridge-prover-libraries/target \
-    cd crates/bridge-prover-libraries \
+    --mount=type=cache,id=target-prover-libs,target=/src/target \
+    cd /src \
     && cargo build --release --locked \
          -p bridge-relayer-daemon --bin relayer \
          -p bridge-prover-lib --bin compute_bridge_anchors \
          -p ackinacki-bridge --bin ackinacki-bridge ${CLI_FEATURES:+--features "$CLI_FEATURES"} \
     && install -D -m 0755 -t /out \
-         target/release/relayer target/release/compute_bridge_anchors \
-         target/release/ackinacki-bridge
+         /src/target/release/relayer /src/target/release/compute_bridge_anchors \
+         /src/target/release/ackinacki-bridge
 
 # aggregate-proof: the SHPLONK aggregator the withdraw relayer and the CLI run.
 FROM source AS build-aggregator
 RUN --mount=type=cache,id=cargo-home,target=/cargo \
-    --mount=type=cache,id=target-aggregator,target=/src/crates/bridge-evm-aggregator/target \
-    cd crates/bridge-evm-aggregator \
+    --mount=type=cache,id=target-aggregator,target=/src/target \
+    cd /src \
     && cargo build --release --locked --bin aggregate-proof \
-    && install -D -m 0755 -t /out target/release/aggregate-proof
+    && install -D -m 0755 -t /out /src/target/release/aggregate-proof
 
 FROM source AS build-deposit-relayer
 RUN --mount=type=cache,id=cargo-home,target=/cargo \
-    --mount=type=cache,id=target-deposit-relayer,target=/src/crates/deposit-relayer-daemon/target \
-    cd crates/deposit-relayer-daemon \
+    --mount=type=cache,id=target-deposit-relayer,target=/src/target \
+    cd /src \
     && cargo build --release --locked \
-    && install -D -m 0755 -t /out target/release/deposit-relayer
+    && install -D -m 0755 -t /out /src/target/release/deposit-relayer
 
 # eth-lc-relayer with live-submit (it sends to Acki Nacki), and the two
 # light-client provers it starts: the step prover and the rotate prover.
 FROM source AS build-lc-relayer
 RUN --mount=type=cache,id=cargo-home,target=/cargo \
-    --mount=type=cache,id=target-lc-relayer,target=/src/crates/eth-light-client-relayer/target \
-    cd crates/eth-light-client-relayer \
+    --mount=type=cache,id=target-lc-relayer,target=/src/target \
+    cd /src \
     && cargo build --release --locked --features live-submit --bin eth-lc-relayer --bin bridge-owner \
-    && install -D -m 0755 -t /out target/release/eth-lc-relayer target/release/bridge-owner
+    && install -D -m 0755 -t /out /src/target/release/eth-lc-relayer /src/target/release/bridge-owner
 
 FROM source AS build-lc-prover
 RUN --mount=type=cache,id=cargo-home,target=/cargo \
-    --mount=type=cache,id=target-lc-prover,target=/src/eth-light-client-prover/target \
-    cd eth-light-client-prover \
+    --mount=type=cache,id=target-lc-prover,target=/src/target \
+    cd /src \
     && cargo build --release --locked --example export_step_vk_blob --example downsize_srs \
     && cargo build --release --locked --features aggregation \
          --example export_shard_snark --example export_step_snark --example rotate_tree_n8 \
     && install -D -m 0755 -t /out \
-         target/release/examples/export_step_vk_blob target/release/examples/export_shard_snark \
-         target/release/examples/export_step_snark target/release/examples/rotate_tree_n8 \
-    && install -D -m 0755 target/release/examples/downsize_srs /out/lc/downsize_srs
+         /src/target/release/examples/export_step_vk_blob /src/target/release/examples/export_shard_snark \
+         /src/target/release/examples/export_step_snark /src/target/release/examples/rotate_tree_n8 \
+    && install -D -m 0755 /src/target/release/examples/downsize_srs /out/lc/downsize_srs
 
 # cast and forge: the relayer's preflight reads the chain with cast, the CLI
 # image carries both for the operator. Pinned release, sha256-checked.

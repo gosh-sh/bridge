@@ -15,7 +15,7 @@
 #   # after your local deploy, copy the bridge address it logs into
 #   # BRIDGE_ADDRESS below — or point BRIDGE_CONFIG at the relayer-style
 #   # env directly.
-#   ../bridge-prover-libraries/target/release/ackinacki-bridge withdraw …
+#   ../../target/release/ackinacki-bridge withdraw …
 
 # --- Ethereum side (local Anvil / Hardhat) ------------------------------------
 RPC_URL=http://127.0.0.1:8545

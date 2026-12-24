@@ -59,7 +59,7 @@ fi
 SNARK_DIR_ABS=$(python3 -c "import os,sys; print(os.path.abspath('L2_config/work_dir/shplonk-snark'))")
 
 echo "==> Step 1/3  launch withdraw-e2e (baseline snapshot before burn, L2)"
-nohup env -u USDC_BRIDGE_KEY_PATH ./target/release/relayer withdraw-e2e \
+nohup env -u USDC_BRIDGE_KEY_PATH ../../target/release/relayer withdraw-e2e \
   --gql-endpoint "$BRIDGE_GQL_ENDPOINT" \
   --prover-state-path L2_config/state/prover_state.json \
   --window-size 128 \
@@ -68,7 +68,7 @@ nohup env -u USDC_BRIDGE_KEY_PATH ./target/release/relayer withdraw-e2e \
   --anchor-layer 2 \
   --i-know-the-wait \
   --work-dir L2_config/work_dir \
-  --aggregate-proof-bin "${BRIDGE_AGGREGATE_PROOF_BIN:-$BRIDGE_AGGREGATOR_DIR/target/release/aggregate-proof}" \
+  --aggregate-proof-bin "${BRIDGE_AGGREGATE_PROOF_BIN:-../../target/release/aggregate-proof}" \
   --verifiers-dir  "$BRIDGE_VERIFIERS_DIR" \
   --params-dir     "$BRIDGE_PARAMS_DIR" \
   --snark-dir      "$SNARK_DIR_ABS" \

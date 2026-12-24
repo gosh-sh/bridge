@@ -64,9 +64,9 @@ SNARK_DIR_ABS=$(python3 -c "import os,sys; print(os.path.abspath('L1_config/work
 
 echo "==> Step 1/3  prove SHPLONK  (witness=$WITNESS, seq=$SEQ)"
 echo "    (first run cold: outer PK keygen ~a few min; warm: ~30-60s)"
-./target/release/relayer prove-withdraw-shplonk \
+../../target/release/relayer prove-withdraw-shplonk \
   --witness       "$WITNESS" \
-  --aggregate-proof-bin "${BRIDGE_AGGREGATE_PROOF_BIN:-$BRIDGE_AGGREGATOR_DIR/target/release/aggregate-proof}" \
+  --aggregate-proof-bin "${BRIDGE_AGGREGATE_PROOF_BIN:-../../target/release/aggregate-proof}" \
   --verifiers-dir  "$BRIDGE_VERIFIERS_DIR" \
   --params-dir     "$BRIDGE_PARAMS_DIR" \
   --snark-dir      "$SNARK_DIR_ABS" \
@@ -84,7 +84,7 @@ echo "    proof_event written: $OUT   (calldata=${CALLDATA_BYTES}B — sanity: S
 
 echo ""
 echo "==> Step 2/3  dry-run submit (eth_call, no gas)"
-./target/release/relayer submit-withdraw \
+../../target/release/relayer submit-withdraw \
   --proof-event    "$OUT" \
   --rpc-url        "$RPC_URL" \
   --bridge-address "$BRIDGE_ADDRESS" \
@@ -101,7 +101,7 @@ fi
 
 echo ""
 echo "==> Step 3/3  live submit (spends gas)"
-./target/release/relayer submit-withdraw \
+../../target/release/relayer submit-withdraw \
   --proof-event    "$OUT" \
   --rpc-url        "$RPC_URL" \
   --bridge-address "$BRIDGE_ADDRESS" \

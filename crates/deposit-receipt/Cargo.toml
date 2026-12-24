@@ -1,7 +1,7 @@
 [package]
 name = "deposit-receipt"
-version = "0.2.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 description = "The receipt proof eccBridge.finalizeDeposit takes for an EVM deposit"
 license = "Apache-2.0"
 

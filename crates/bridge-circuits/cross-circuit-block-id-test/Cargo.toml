@@ -1,8 +1,7 @@
 [package]
 name = "cross-circuit-block-id-test"
-version = "0.1.0"
-edition = "2021"
-
+version.workspace = true
+edition.workspace = true
 # Integration-test-only crate. `src/lib.rs` is empty on purpose — the real
 # work lives in `tests/`. Kept as its own workspace member (rather than
 # `dev-dependencies` on an existing circuit crate) so it can pull in *both*

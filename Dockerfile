@@ -15,7 +15,10 @@ RUN apt-get update && apt-get install -y \
 
 # Copy workspace files
 COPY Cargo.toml Cargo.lock ./
+COPY .cargo ./.cargo
 COPY crates ./crates
+COPY frontend ./frontend
+COPY eth-light-client-prover ./eth-light-client-prover
 
 # Build dependencies (cached layer)
 RUN mkdir -p crates/eth-frontend/src \
@@ -25,6 +28,8 @@ RUN mkdir -p crates/eth-frontend/src \
 
 # Copy actual source code
 COPY crates ./crates
+COPY frontend ./frontend
+COPY eth-light-client-prover ./eth-light-client-prover
 
 # Build the project
 RUN cargo build --release --workspace

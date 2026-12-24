@@ -29,14 +29,8 @@
 # constraints change — see the recipe in AGENTS.md's "What no pipeline
 # runs" section for the per-crate weight class.
 #
-# `bridge-circuits/` is its own sub-workspace with a distinct halo2 backend
-# (see the header of `crates/bridge-circuits/Cargo.toml` for why the root
-# workspace excludes it). `cd`-then-`cargo test` from inside is the only
-# way to run its tests without dragging in the alloy/tvm graph.
-#
-# `--locked` is NOT passed: `crates/bridge-circuits/Cargo.lock` is
-# gitignored (see `.gitignore`), so a fresh CI clone has no lockfile to
-# lock to. Pin styles are mixed across the sub-workspace's gosh-sh git
+# The circuit packages are members of the root workspace and use its
+# `Cargo.lock`. Pin styles are mixed across the gosh-sh git
 # deps:
 #   - `branch = "..."`: halo2-axiom@main,
 #     halo2-lib-zkevm-sha256-and-bls12-381@bump-halo2-lib-v0.4.1,
@@ -47,11 +41,7 @@
 #   - `rev = "..."`: gosh_blst pinned to a specific commit.
 # Branch-pinned deps resolve to whatever tip cargo sees at fetch time,
 # so `cargo test` here is deliberately non-deterministic across CI runs.
-# Note that the production `crates/bridge-prover-libraries` sub-workspace
-# is built with `--locked` against a checked-in `Cargo.lock`, so its
-# resolution is frozen and does NOT track branch tips. A green run here
-# is therefore only a loose proxy for that prover's build; the coupling
-# is not enforced. If a red run needs reproducing, run
+# The same lockfile drives the prover and circuit packages. If a red run needs reproducing, run
 # `cargo tree -p <suspect-crate>` locally against the failing commit
 # hashes reported in the cargo build output.
 #
@@ -83,13 +73,12 @@ steps:
     environment:
       CARGO_HOME: .cargo_home
     commands:
-      - cd crates/bridge-circuits
-      - cargo test --no-fail-fast
+      - cargo test --locked --no-fail-fast
           -p bridge-event-prove-circuit
           -p cross-circuit-block-id-test
 
   # ---------------------------------------------------------------------------
-  # Step 2: the rest of the sub-workspace (attestation-BLS MockProvers,
+  # Step 2: the remaining circuit packages (attestation-BLS MockProvers,
   # historical-layer-hashes MockProver, poseidon reference, test-data-gen).
   # `RUST_TEST_THREADS=1` keeps peak RSS bounded — the K=20 attestation
   # MockProvers pull several GB of witness tables each; running them in
@@ -105,7 +94,8 @@ steps:
       CARGO_HOME: .cargo_home
       RUST_TEST_THREADS: "1"
     commands:
-      - cd crates/bridge-circuits
-      - cargo test --workspace --no-fail-fast
-          --exclude bridge-event-prove-circuit
-          --exclude cross-circuit-block-id-test
+      - cargo test --locked --no-fail-fast
+          -p attestation-bls-checker-circuit
+          -p historical-layer-hashes-movement-checker-circuit
+          -p bridge-poseidon
+          -p bridge-test-data-gen

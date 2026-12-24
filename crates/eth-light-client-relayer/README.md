@@ -158,7 +158,7 @@ eth-lc-relayer daemon --beacon-url https://lodestar-mainnet.chainsafe.io \
 
 # 4. Real step prove on the prover host
 eth-lc-relayer prove-one --beacon-url … \
-  --step-prover-bin ../../eth-light-client-prover/target/release/examples/export_step_vk_blob \
+  --step-prover-bin ../../target/release/examples/export_step_vk_blob \
   --srs-path $HOME/srs/hermez-raw-19 \
   --out-dir ./bundle --work-dir ./work --log-dir ./logs
 

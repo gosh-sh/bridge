@@ -83,7 +83,7 @@ if [ "$#" -gt 0 ]; then
 fi
 
 exec cargo run --release -p ackinacki-bridge \
-  --manifest-path ../bridge-prover-libraries/Cargo.toml -- \
+  --manifest-path ../../Cargo.toml -- \
   withdraw --yes \
     --token      usdc \
     --from       "$WITHDRAW_FROM" \

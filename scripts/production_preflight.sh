@@ -79,9 +79,7 @@ echo "--- [4/5] Foundry production gate tests ---"
 
 echo "--- [5/5] Relayer unit tests ---"
 (
-  # The relayer builds only as a member of the prover workspace: its manifest
-  # inherits dependencies from it, so cargo cannot run inside the crate itself.
-  cd crates/bridge-prover-libraries
+  # The relayer is a member of the root workspace and uses the root lockfile.
   cargo test --locked --quiet -p bridge-relayer-daemon
 )
 

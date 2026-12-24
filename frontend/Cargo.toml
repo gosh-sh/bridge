@@ -1,8 +1,7 @@
 [package]
 name = "acki-nacki-bridge-frontend"
-version = "0.2.0"
-edition = "2021"
-
+version.workspace = true
+edition.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
@@ -31,8 +30,3 @@ log = "0.4"
 
 [dev-dependencies]
 wasm-bindgen-test = "0.3"
-
-[profile.release]
-opt-level = "z"
-lto = true
-codegen-units = 1

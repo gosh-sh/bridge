@@ -1,8 +1,7 @@
 [package]
 name = "bridge-event-witness"
-version = "0.2.0"
-edition = "2021"
-
+version.workspace = true
+edition.workspace = true
 # Circuit 4 (event proof) witness assembly — both halves of the per-event
 # witness pipeline live here:
 #

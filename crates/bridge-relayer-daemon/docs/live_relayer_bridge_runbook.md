@@ -94,7 +94,7 @@ curl -L --fail -o ~/.cache/halo2-kzg-srs/powersOfTau28_hez_final_21.ptau \
 # K=22 reads ~/.cache/halo2-kzg-srs/powersOfTau28_hez_final_22.ptau (~4.8 GB),
 # which has no known public mirror — copy it from a machine that has it.
 cargo build --release --locked -p bridge-prover-lib --bin bootstrap_hermez_srs
-./target/release/bootstrap_hermez_srs --k 17 --k 19 --k 20 --k 21 --k 22
+../../target/release/bootstrap_hermez_srs --k 17 --k 19 --k 20 --k 21 --k 22
 ```
 
 K=17–20 are cut from the K=20 Hermez file, which the tool downloads and checks
@@ -337,7 +337,7 @@ export BRIDGE_STATE_DIR="$BRIDGE_CONFIG_DIR/state" \
 mkdir -p "$BRIDGE_STATE_DIR" work logs submissions
 # the cursor (relayer-state.json) lives in $BRIDGE_STATE_DIR beside the prover state;
 # --work-dir holds the proof scratch files, --log-dir the daily log and prover transcripts
-nohup ./target/release/relayer daemon-live --work-dir ./work --log-dir ./logs \
+nohup ../../target/release/relayer daemon-live --work-dir ./work --log-dir ./logs \
   > "logs/live_cold_L2_config_$(date -u +%Y%m%dT%H%M%SZ).log" 2>&1 &
 ```
 

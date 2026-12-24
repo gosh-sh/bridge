@@ -1,13 +1,7 @@
-# Standalone package (own [workspace]): it pulls the
-# heavy gosh halo2 stack (halo2-ecc bls12_381 + gosh-bls-verification) and must
-# not force those deps onto the main Cargo workspace. Excluded from CI's
-# `cargo test --workspace`; built/tested on n14 (see docs/m1_notes.md).
-[workspace]
-
 [package]
 name = "eth-light-client-prover"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 authors = ["Acki Nacki Bridge Team"]
 license = "MIT OR Apache-2.0"
 description = "Trustless Ethereum sync-committee light client circuit for the ETH->AN deposit path (M1: BLS core)"
@@ -33,17 +27,17 @@ gosh-bls-verification = { git = "https://github.com/gosh-sh/gosh-halo2-crypto-li
 # unused in M1 code but keeps the dependency graph stable across milestones.
 gosh-sha256-chip = { git = "https://github.com/gosh-sh/gosh-halo2-crypto-lib", tag = "v0.1.0" }
 
-# SNARK verifier — gosh fork (164bd42). Only pulled
+# SNARK verifier — gosh fork. Only pulled
 # under the `aggregation` feature (the M6 recursive-rotate RotateAggregationCircuit),
 # so the default crate + its MockProver tests stay lean. Must be the gosh fork so it
 # shares the one gosh halo2-base backend the [patch] block unifies (mixing axiom's
 # v0.1.7 would fork the graph).
-snark-verifier = { git = "https://github.com/gosh-sh/snark-verifier", rev = "164bd42e300b382239e63b16532faca539d6b324", default-features = false, features = [
+snark-verifier = { git = "https://github.com/gosh-sh/snark-verifier", rev = "a773936d46dbf0ceb7f366b34259fca2d53e0c0f", default-features = false, features = [
   "loader_evm",
   "loader_halo2",
   "halo2-axiom",
 ], optional = true }
-snark-verifier-sdk = { git = "https://github.com/gosh-sh/snark-verifier", rev = "164bd42e300b382239e63b16532faca539d6b324", default-features = false, features = [
+snark-verifier-sdk = { git = "https://github.com/gosh-sh/snark-verifier", rev = "a773936d46dbf0ceb7f366b34259fca2d53e0c0f", default-features = false, features = [
   "loader_evm",
   "loader_halo2",
   "halo2-axiom",
@@ -99,16 +93,3 @@ pse-poseidon = { git = "https://github.com/axiom-crypto/pse-poseidon.git" }
 # Collapse the halo2 backend to a single instance: any transitive
 # axiom-crypto/halo2-lib or crates.io halo2-axiom reference is redirected to the
 # gosh fork.
-[patch.crates-io]
-halo2-base = { git = "https://github.com/gosh-sh/halo2-lib-zkevm-sha256-and-bls12-381", branch = "bump-halo2-lib-v0.4.1" }
-halo2-ecc = { git = "https://github.com/gosh-sh/halo2-lib-zkevm-sha256-and-bls12-381", branch = "bump-halo2-lib-v0.4.1" }
-zkevm-hashes = { git = "https://github.com/gosh-sh/halo2-lib-zkevm-sha256-and-bls12-381", branch = "bump-halo2-lib-v0.4.1" }
-halo2-axiom = { git = "https://github.com/gosh-sh/halo2-axiom", branch = "main" }
-
-[patch."https://github.com/axiom-crypto/halo2-lib.git"]
-halo2-base = { git = "https://github.com/gosh-sh/halo2-lib-zkevm-sha256-and-bls12-381", branch = "bump-halo2-lib-v0.4.1" }
-halo2-ecc = { git = "https://github.com/gosh-sh/halo2-lib-zkevm-sha256-and-bls12-381", branch = "bump-halo2-lib-v0.4.1" }
-zkevm-hashes = { git = "https://github.com/gosh-sh/halo2-lib-zkevm-sha256-and-bls12-381", branch = "bump-halo2-lib-v0.4.1" }
-
-[profile.dev]
-opt-level = 3

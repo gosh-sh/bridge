@@ -30,7 +30,7 @@ set -u
 cd "$(dirname "$0")"
 
 # Binary is built into the workspace target/ at the parent of this crate.
-BIN=../target/release/primary_real_prover_parallel
+BIN=../../../target/release/primary_real_prover_parallel
 
 if [ ! -x "$BIN" ]; then
     echo "Binary not found: $BIN" >&2

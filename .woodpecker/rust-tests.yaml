@@ -1,12 +1,8 @@
 # Rust tests of the root workspace, as `make test-rust` runs them locally
-# (`test.sh --rust` = `cargo test --workspace`): `crates/eth-frontend`,
-# `crates/acki-nacki-interface`, `crates/deposit-chain-ids`.
-#
-# Only the root workspace is covered here. Every other Rust crate is excluded
-# from it (see the `exclude` list in `Cargo.toml`): the relayers, the withdraw
-# CLI, the provers and the aggregator still run only through `make test-all`
-# on a developer host. `crates/bridge-circuits` has its own pipeline,
-# `bridge-circuits.yaml`.
+# (`test.sh --rust` = `cargo test --workspace`). All bridge Rust packages are
+# members of this workspace. The circuit packages also have a dedicated
+# pipeline with serialized tests in `bridge-circuits.yaml`, and this job keeps
+# the same serialization because the workspace includes their multi-GB tests.
 #
 # Nothing is cached between pipelines, so each run compiles the workspace from
 # scratch: about four minutes in this image. `rust-toolchain.toml` pins a
@@ -28,5 +24,6 @@ steps:
       # pipelines in this directory do.
       CARGO_HOME: .cargo_home
       CARGO_TERM_COLOR: always
+      RUST_TEST_THREADS: "1"
     commands:
       - make test-rust

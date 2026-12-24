@@ -162,19 +162,14 @@ If this returns anything else, every C4 submit will revert on the
 
 ## Binary + env prerequisites
 
-**Working directory:** `crates/ackinacki-bridge/` (the standalone
-CLI crate). The crate source lives there; a symlink from
-`../bridge-prover-libraries/ackinacki-bridge` pulls it into the halo2
-sub-workspace so it can share the prover deps and its built binary
-lands at `../bridge-prover-libraries/target/release/ackinacki-bridge`.
+**Working directory:** the repository root. `ackinacki-bridge` is a member of
+that workspace, so its binary is written to `target/release/ackinacki-bridge`.
 
 **One-time build (pre-built binaries — faster startup than `cargo run
 --release` for repeated invocations):**
 
 ```bash
-# 1. CLI binary — built out of the halo2 sub-workspace so it shares
-#    the prover deps.
-cd crates/bridge-prover-libraries
+# 1. CLI binary from the root workspace.
 cargo build --release -p ackinacki-bridge
 #   -> ./target/release/ackinacki-bridge
 
@@ -184,8 +179,7 @@ cargo build --release -p ackinacki-bridge
 #    shells out. Spawn site:
 #    crates/bridge-relayer-daemon/src/aggregator.rs:422-432, binary
 #    name `aggregate-proof` (constant at aggregator.rs:57).
-cd ../../bridge-evm-aggregator
-cargo build --release --bin aggregate-proof
+cargo build --release --locked -p bridge-evm-aggregator --bin aggregate-proof
 #   -> ./target/release/aggregate-proof
 ```
 
@@ -955,7 +949,7 @@ df -h ../bridge-prover-libraries/params/
   # Same 6 intent flags as README Step 5 — everything else comes from
   # $BRIDGE_CONFIG. Only new arg is the timeout override.
   cargo run --release -p ackinacki-bridge \
-    --manifest-path ../bridge-prover-libraries/Cargo.toml -- \
+    --manifest-path ../../Cargo.toml -- \
     withdraw \
       --token      usdc \
       --from       "$WITHDRAW_FROM" \
@@ -1296,12 +1290,12 @@ $HOME/.bridge-withdraw-state/                  ← default idempotency state dir
 └── <sha256>.json                              ← one per unique (from,to,chain,amount)
                                                #   override with BRIDGE_WITHDRAW_STATE_DIR
 
-crates/bridge-prover-libraries/                ← halo2 sub-workspace (shared with daemon)
+repository root/                              ← root workspace (shared by all daemons)
 ├── params/                                    ← BRIDGE_PARAMS_DIR (SRS + pk/vk; ~3 GB withdraw-only, ~17 GB shared with the relayer)
 │   └── pk_cache/                              ← Circuit-4 PK cache
 ├── target/release/
-│   └── ackinacki-bridge                       ← this CLI (built into the sub-workspace)
-├── ackinacki-bridge/                          ← symlink → ../ackinacki-bridge
+│   └── ackinacki-bridge                       ← this CLI (built into the root workspace)
+├── ackinacki-bridge/                          ← CLI package
 ├── L1_config/env  L2_config/env               ← daemon env files (BRIDGE_BOOTSTRAP_SEQNO,
 │                                              #   BRIDGE_ANCHOR_LEVEL) —
 │                                              #   the CLI does NOT read these

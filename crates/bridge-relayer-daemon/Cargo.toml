@@ -62,6 +62,8 @@ halo2-base = { workspace = true }
 metrics-exporter-prometheus = { version = "0.18", default-features = false, features = ["http-listener"] }
 
 [dev-dependencies]
+gosh-dense-balanced-tree = { workspace = true }
+historical-layer-hashes-movement-checker-circuit = { workspace = true }
 tokio = { version = "1.42", features = ["macros", "rt-multi-thread", "test-util"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

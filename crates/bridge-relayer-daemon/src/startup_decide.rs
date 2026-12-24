@@ -130,8 +130,8 @@ fn windows_diverge_stop(local: &BridgeState) -> StartupDecision {
         reason: format!(
             "cursor match (last_seen={}) but per-layer windows diverge byte-for-byte — local was \
              written by a different verifier, or by an older relayer that kept the roots of a \
-             boundary another sender skipped. Check --bridge, then remove the local state (rm \
-             prover_state.json) and restart; it is rebuilt from the contract.",
+             boundary another sender skipped. Check --bridge-address, then remove the local state \
+             (rm prover_state.json) and restart; it is rebuilt from the contract.",
             local.stored_last_seen_block_seq_no,
         ),
     }

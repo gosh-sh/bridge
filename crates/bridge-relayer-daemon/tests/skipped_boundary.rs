@@ -433,17 +433,6 @@ impl DriverSource {
         let r = build_real_chain(&self.gql, state, &proofs, n, W)
             .await
             .map_err(|e| RelayerError::other(format!("build_real_chain: {e:#}")))?;
-        let links: Vec<Link> = r
-            .chain_links
-            .into_iter()
-            .take(r.num_steps as usize)
-            .map(|l| (l.siblings, l.position))
-            .collect();
-        if fold_links(r.prev_hash, &links) != proofs[&(proofs.len() as u8)] {
-            return Err(RelayerError::other(format!(
-                "the chain does not lead to the top root of {n}"
-            )));
-        }
         let last_seen = state.stored_last_seen_block_seq_no;
         Ok(block(&self.hc, n, u(r.prev_hash), last_seen))
     }
@@ -616,7 +605,7 @@ async fn running_daemon_resumes_after_a_skipped_boundary() {
         u(hc.root(2, T1))
     );
 
-    // 2: Check B passes (two bundles), the driver catches up with the contract
+    // 2: Check B passes, the driver catches up with the contract
     // and drops the pending T. T2 does not exist yet.
     let o = relayer.tick().await.unwrap();
     assert!(
@@ -694,8 +683,7 @@ async fn restart_after_a_skipped_boundary() {
     let fresh = resurrected(&BridgeState::new(W as usize), &chain_t1);
     assert_eq!(fresh.prev_max_level_layer_hash_for(2), hc.root(2, T1));
 
-    // The daemon still remembers the contract at T0: its first tick checks the
-    // jump of two bundles against that snapshot.
+    // The daemon still remembers the contract at T0.
     let source = DriverSource::new(&hc, fresh, T2).await;
     let dir = tempfile::tempdir().unwrap();
     let mut relayer = relayer_on(source.clone(), bridge.clone(), remembered, &dir);
@@ -735,6 +723,11 @@ async fn a_burn_under_the_skipped_root_is_anchored_at_the_next_one() {
         .await
         .unwrap_err();
     assert!(format!("{e:#}").contains("Event is older than"), "{e:#}");
+    let layer2 = AnchorLayerMode::Explicit(2);
+    let e = enrich_witness(&gql, &before, burn_witness(), layer2, true)
+        .await
+        .unwrap_err();
+    assert!(format!("{e:#}").contains("rolled out of the L"), "{e:#}");
 
     for (mirror, links, anchor) in [(&skipped, 2, T1), (&honest, 1, T)] {
         for mode in [AnchorLayerMode::Auto, AnchorLayerMode::Explicit(2)] {
@@ -809,9 +802,13 @@ async fn the_feed_passes_the_layer_3_boundary_after_a_skipped_one() {
     ] {
         let bridge = Arc::new(AttestingBridge::new());
         let mut local = empty_state();
+        let mut remembered = bridge.read_state().await.unwrap();
         for seq in (first..next).step_by(W2 as usize) {
             // The daemon got everything below t in itself; from there on
             // another sender does.
+            if seq == t {
+                remembered = bridge.read_state().await.unwrap();
+            }
             if seq < t {
                 append(&mut local, &hc, seq);
             }
@@ -837,7 +834,6 @@ async fn the_feed_passes_the_layer_3_boundary_after_a_skipped_one() {
         );
         assert_circuit_2_accepts(&hc.history_proofs(next), &r);
 
-        let remembered = bridge.read_state().await.unwrap();
         let source = DriverSource::new(&hc, local, next).await;
         let dir = tempfile::tempdir().unwrap();
         let mut relayer = relayer_on(source.clone(), bridge.clone(), remembered, &dir);

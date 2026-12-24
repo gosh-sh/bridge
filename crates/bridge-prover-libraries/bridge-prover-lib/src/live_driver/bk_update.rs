@@ -323,9 +323,6 @@ async fn prove(
     let cur_pubkeys = &rotation.old_pubkeys;
     prover::check_bk_set_size(cur_pubkeys.len())
         .map_err(|e| DriverError::witness(upd_seqno, e))?;
-    if let Err(e) = prover::check_bk_set_size(rotation.new_pubkeys.len()) {
-        warn!("bk-update {upd_seqno}: the last rotation that can be proven, after it {e}");
-    }
 
     // Fetch attestation evidence for the bk-update block. These signatures
     // are produced by the OLD signer set (the block that *announces* the
@@ -346,6 +343,9 @@ async fn prove(
 
     prover::check_signers(upd_evidence.signer_indices(), cur_pubkeys)
         .map_err(|e| DriverError::witness(upd_seqno, e))?;
+    if let Err(e) = prover::check_bk_set_size(rotation.new_pubkeys.len()) {
+        warn!("bk-update {upd_seqno}: the last rotation that can be proven, after it {e}");
+    }
 
     // Generate Circuit 1A/1B proof, on-demand PK load/unload to stay within
     // the single-PK memory envelope. Pick the Fiat–Shamir flavour from the

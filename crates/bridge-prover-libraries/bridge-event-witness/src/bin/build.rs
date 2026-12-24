@@ -37,6 +37,9 @@
 //!     `l_n_anchor_boundaries`). Each rung opens the previous-layer root
 //!     at data-leaf position `2 + (W − 1 − k_m)` of the next-layer tree
 //!     (chronological order per `HistoryBlockData::calculate_root_hash`).
+//!     When the verifier has no L(n) root for `T_n`, further rungs open
+//!     slot 1 of the L(n) trees at `T_n + W^n`, `T_n + 2·W^n`, … up to the
+//!     first one it has a root for (`layer_anchor_boundaries`).
 //!   Unused chain slots are inactive padding at the chosen layer hash.
 //!
 //! ### `--anchor-layer` semantics
@@ -51,12 +54,14 @@
 //! * `auto` — target L1 whenever the verifier still holds an L1 slot for
 //!   the event's `K`. If L1 rolled out (event too old for the L1 rolling
 //!   window), escalate through `L2, L3, …, L(num_active_layers)` and take
-//!   the first layer whose window still covers `T_n`. Implies
+//!   the first layer whose window still covers `T_n`; if none does, the
+//!   first with a later boundary the event leads to. Implies
 //!   `--i-know-the-wait`. Fails if every active layer rolled out, or if
 //!   L1 rolled out and `num_active_layers < 2`.
 //!
-//! Strict mode fails cleanly if the chosen KB has rolled out of
-//! `state.layer_windows[L−1]` (no silent un-anchored witness).
+//! Strict mode fails cleanly if neither the chosen KB nor a later one of its
+//! layer within reach is in `state.layer_windows[L−1]` (no silent un-anchored
+//! witness).
 //!
 //! ### CLI
 //!

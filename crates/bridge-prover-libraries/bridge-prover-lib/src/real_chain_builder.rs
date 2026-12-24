@@ -7,23 +7,28 @@
 //!
 //! # Two chain topologies, dispatched by layer growth
 //!
-//! The daemon proves one key block every `W · P` blocks (`W = 128`,
-//! `P = 8` → 1024-block cadence). Circuit 2 requires the chain to end at the
-//! target block's top-layer root: `chain_result == layer_hash_frs[num_layers-1]`.
+//! Circuit 2 requires the chain to end at the target block's top-layer root:
+//! `chain_result == layer_hash_frs[num_layers-1]`.
 //!
-//! Two cases occur under this cadence:
+//! * **Same-layer bundle at layer N ≥ 2** — the target sits on a `W^N` boundary
+//!   and the layer already has a root on the contract. This is every bundle at
+//!   the L2 stride (`W²` = 16 384 blocks). [`build_chain_same_layer_n`] walks
+//!   back over the layer's boundaries to the one whose root is `prev_hash` and
+//!   opens leaf 1 (`prev_same_layer_root`) of each tree after it. One rung when
+//!   the contract holds the root of the previous boundary; one more for each
+//!   boundary another sender's `verifyBlock` skipped, up to `MAX_CHAIN_LEN`.
 //!
-//! * **Same-layer bundle** (`num_layers == prev_num_layers`) — the common case
-//!   (~15 out of every 16 bundles). Chain **exactly `P = 8` layer-1 rungs** via
+//! * **Same-layer bundle at layer 1** — only under the L1 stride (`W · P` =
+//!   1024 blocks). Chain **exactly `P = 8` layer-1 rungs** via
 //!   [`build_chain_same_layer`], connecting the prev proved block's L1 root to
 //!   the target block's `layer_hashes_preimage[0]` (also an L1 root). Each
 //!   rung proves the L1 evolution over W blocks explicitly.
 //!
-//! * **New-layer bundle** (`num_layers > prev_num_layers`) — fires at every
-//!   `W^L` boundary (with L = 2 that is every W² = 16384 blocks, i.e. every
-//!   16th bundle at P = 8; L = 3 every W³ = 2_097_152 blocks; etc.). Chain **G =
-//!   num_layers − prev_num_layers rungs vertically** (one rung per new layer)
-//!   via [`build_chain_for_new_layer`]:
+//! * **New-layer bundle** (`num_layers > prev_num_layers`) — the first `W^L`
+//!   boundary the contract sees for a layer (L = 2 at W² = 16384 blocks, L = 3
+//!   at W³ = 2_097_152 blocks; etc.). Chain **G = num_layers − prev_num_layers
+//!   rungs vertically** (one rung per new layer) via
+//!   [`build_chain_for_new_layer`]:
 //!     * Rung 1 — target's L(prev_num_layers+1) tree holds prev's
 //!       L(prev_num_layers) root as one of its `W` data leaves (positions
 //!       2..W+2); opening at that data-leaf position produces target's
@@ -72,7 +77,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::{bail, ensure, Context};
-use gosh_dense_balanced_tree::DenseChainLink;
+use gosh_dense_balanced_tree::{DenseChainLink, MAX_CHAIN_LEN};
 use tracing::{info, warn};
 
 use crate::bridge_state::{BridgeState, MAX_LAYERS};
@@ -96,8 +101,10 @@ pub struct RealChainResult {
 ///
 /// Dispatches on layer growth between prev and target:
 ///
-/// * `num_layers == prev_num_layers` — same-layer path, `P` L1 rungs via
-///   [`build_chain_same_layer`].
+/// * `num_layers <= prev_num_layers` — same-layer path at layer `num_layers`:
+///   [`build_chain_same_layer_n`] on a `W^N` boundary (N ≥ 2), one rung per
+///   boundary since the root the contract holds; [`build_chain_same_layer`]
+///   (`P` L1 rungs) for a block that carries one layer.
 /// * `num_layers > prev_num_layers` — new-layer path, G = gap rungs walked
 ///   vertically via [`build_chain_for_new_layer`]. G = 1 is the steady-state
 ///   case (prev L(N) root sits at a data leaf of target's L(N+1) tree). G ≥ 2
@@ -175,8 +182,9 @@ pub async fn build_real_chain(
         .await
     } else if num_layers >= 2 && target_seqno % window_size.pow(num_layers as u32) == 0 {
         // Case D: subsequent L(N) boundary (target_seqno aligned to W^N) with
-        // prev already at num_layers=N. Prev's L(N) root sits at slot 1 of
-        // target's L(N) tree (`prev_same_layer_root`) — single opening.
+        // prev already at num_layers=N. Each L(N) tree has the L(N) root of
+        // the boundary before it at slot 1 (`prev_same_layer_root`): one
+        // opening per boundary since prev's.
         build_chain_same_layer_n(gql, target_seqno, num_layers as u8, prev_hash, window_size).await
     } else {
         // Cases A and C: same-layer L1 path — chain P L1 rungs from prev_L1 to
@@ -188,8 +196,13 @@ pub async fn build_real_chain(
     }
 }
 
-/// Same-layer chain at layer N (N >= 2): one rung from prev_L(N) to target_L(N)
-/// via slot-1 opening in target's L(N) tree.
+/// Same-layer chain at layer N (N >= 2) from `prev_hash`, the L(N) root the
+/// contract holds, to the target's: a slot-1 opening in the L(N) tree of every
+/// boundary after the one `prev_hash` belongs to.
+///
+/// That is one tree while the contract gets every boundary. `verifyBlock` takes
+/// any later one, so another sender may have left some out; the chain then goes
+/// through them.
 async fn build_chain_same_layer_n(
     gql: &GqlClient,
     target_seqno: u64,
@@ -197,43 +210,90 @@ async fn build_chain_same_layer_n(
     prev_hash: [u8; 32],
     window_size: u64,
 ) -> anyhow::Result<RealChainResult> {
+    let boundaries = boundaries_since(gql, target_seqno, layer, prev_hash, window_size).await?;
     info!(
-        "building L{} same-layer chain (subsequent boundary): target_seq={}, prev_L{}={}",
+        "building L{} same-layer chain: target_seq={}, prev_L{}={}, boundaries={:?}",
         layer,
         target_seqno,
         layer,
         hex::encode(prev_hash),
+        boundaries
+            .iter()
+            .map(|(seqno, _)| seqno)
+            .collect::<Vec<_>>(),
     );
+    if boundaries.len() > 1 {
+        warn!(
+            "the contract holds no L{} root for {} boundaries before seq={}: another sender's \
+             verifyBlock skipped them",
+            layer,
+            boundaries.len() - 1,
+            target_seqno,
+        );
+    }
 
-    let tree = build_layer_n_tree(gql, target_seqno, layer, prev_hash, window_size)
-        .await
-        .with_context(|| format!("building layer {} tree at seq={}", layer, target_seqno))?;
-
-    let (chain_links, num_steps) = build_chain_proofs(&[tree]);
-
-    // Safety guard requested in `l2_anchoring_implementation_plan.md` §2.1
-    // and hardened per PR #35 follow-up review: Case D (subsequent L(N)
-    // boundary with N >= 2) is a single-rung horizontal hop by construction.
-    // Anything else here means either the driver picked a mis-aligned target
-    // (should have been caught by the % W^N check in the caller) or
-    // `build_chain_proofs` disagreed with `build_layer_n_tree` on step count.
-    // Was `debug_assert_eq!` — but release builds compiled it out, so a
-    // mis-dispatch could silently feed a multi-step chain into Circuit 2
-    // aggregator calldata. Promoted to `ensure!` so the invariant holds in
-    // release too; caller (`chain_proof_builder`) propagates the error.
-    ensure!(
-        num_steps == 1,
-        "Case D (L{} same-layer) must produce exactly 1 chain step, got {} \
-         — driver dispatched Case D at a mis-aligned target or \
-         build_chain_proofs disagreed with build_layer_n_tree on step count",
-        layer, num_steps,
-    );
+    let mut trees = Vec::with_capacity(boundaries.len());
+    for (seqno, prev_same_root) in boundaries {
+        let tree = build_layer_n_tree(gql, seqno, layer, prev_same_root, window_size)
+            .await
+            .with_context(|| format!("building layer {} tree at seq={}", layer, seqno))?;
+        trees.push(tree);
+    }
+    let (chain_links, num_steps) = build_chain_proofs(&trees);
 
     Ok(RealChainResult {
         chain_links,
         num_steps,
         prev_hash,
     })
+}
+
+/// The boundaries of `layer` after the one whose root is `prev_hash`, up to
+/// `target_seqno`, oldest first, each with the root of the boundary before it
+/// (slot 1 of its tree). At most `MAX_CHAIN_LEN`, the links Circuit 2 takes.
+async fn boundaries_since(
+    gql: &GqlClient,
+    target_seqno: u64,
+    layer: u8,
+    prev_hash: [u8; 32],
+    window_size: u64,
+) -> anyhow::Result<Vec<(u64, [u8; 32])>> {
+    let step = window_size.pow(layer as u32);
+    let mut boundaries = Vec::new();
+    let mut seqno = target_seqno;
+    while seqno >= step && boundaries.len() < MAX_CHAIN_LEN {
+        let prev_seqno = seqno - step;
+        // The first boundary of the network has no earlier root: the node puts
+        // zero in its slot 1.
+        let prev_same_root = if prev_seqno == 0 {
+            [0u8; 32]
+        } else {
+            fetch_layer_root(gql, prev_seqno, layer)
+                .await
+                .with_context(|| {
+                    format!(
+                        "fetching the L{} root of block {} on the way back from seq={}",
+                        layer, prev_seqno, target_seqno
+                    )
+                })?
+        };
+        boundaries.push((seqno, prev_same_root));
+        if prev_same_root == prev_hash {
+            boundaries.reverse();
+            return Ok(boundaries);
+        }
+        seqno = prev_seqno;
+    }
+    bail!(
+        "the L{} root {} the contract holds is not among the {} boundaries before seq={} (down to \
+         {}); a chain takes at most {} links",
+        layer,
+        hex::encode(prev_hash),
+        boundaries.len(),
+        target_seqno,
+        seqno,
+        MAX_CHAIN_LEN,
+    )
 }
 
 /// Build the L1 chain of P rungs connecting prev's L1 root to target's L1 root.
@@ -324,11 +384,11 @@ async fn build_chain_same_layer(
         prev_seqno, target_seqno, step_size, key_seqnos,
     );
 
-    if key_seqnos.len() > gosh_dense_balanced_tree::MAX_CHAIN_LEN {
+    if key_seqnos.len() > MAX_CHAIN_LEN {
         bail!(
             "chain too long: {} steps exceeds MAX_CHAIN_LEN={}. Gap: {}-{}",
             key_seqnos.len(),
-            gosh_dense_balanced_tree::MAX_CHAIN_LEN,
+            MAX_CHAIN_LEN,
             prev_seqno,
             target_seqno,
         );
@@ -765,7 +825,9 @@ async fn build_layer_n_leaves(
 //   L(m) root at `T_m` inside the L(m+1) tree at `T_{m+1}`, where
 //   `T_m = ⌈event_seq / W^m⌉·W^m` and `T_1 = H_e`. Wait time budget: up to
 //   `W^n − 1` blocks after the event. Terminates at the L(n) root the
-//   verifier mirrors at `T_n`.
+//   verifier mirrors at `T_n`; when it has none there, `layer_steps` more
+//   rungs go along layer n, slot 1 of each tree, to the root at
+//   `T_n + layer_steps·W^n`.
 
 /// Return value of [`build_event_anchor_chain`].
 pub struct EventAnchorChainResult {
@@ -778,12 +840,19 @@ pub struct EventAnchorChainResult {
     /// Depth of each link's Merkle proof (padded L1/L(N) tree depth).
     pub link_depth: usize,
     /// Verifier-side anchor block seqno: `K` for target_layer=1,
-    /// `T_n = ⌈event_seq / W^n⌉·W^n` for target_layer=n (n ≥ 2).
+    /// `T_n + layer_steps·W^n` with `T_n = ⌈event_seq / W^n⌉·W^n` for
+    /// target_layer=n (n ≥ 2).
     pub anchor_kb_seqno: u64,
 }
 
 /// Build the event-anchoring chain from an event's L1 root up to the chosen
-/// verifier-stored layer root. See the module-level docs for the topology.
+/// verifier-stored layer root: the L(`target_layer`) root at entry
+/// `layer_steps` of [`layer_anchor_boundaries`]. See the module-level docs for
+/// the topology.
+///
+/// Layer 1 takes no `layer_steps`: at the L1 stride one skipped boundary is 16
+/// rungs to the next bundle, more than Circuit 2 takes, so none can be skipped;
+/// at the L2 stride the L1 window holds only the roots of L2 boundaries.
 ///
 /// This is the single composed entry point used by
 /// `bridge-event-witness-builder`; it deliberately keeps
@@ -794,15 +863,22 @@ pub async fn build_event_anchor_chain(
     event_seq: u64,
     event_l1_root: [u8; 32],
     target_layer: u8,
+    layer_steps: u64,
     window_size: u64,
     thinning_factor_p: u64,
 ) -> anyhow::Result<EventAnchorChainResult> {
     let w = window_size;
     match target_layer {
-        1 => build_event_anchor_chain_l1(gql, event_seq, event_l1_root, w, thinning_factor_p).await,
+        1 => {
+            ensure!(
+                layer_steps == 0,
+                "an L1 anchor takes no steps along the layer"
+            );
+            build_event_anchor_chain_l1(gql, event_seq, event_l1_root, w, thinning_factor_p).await
+        },
         n if (2..=MAX_LAYERS as u8).contains(&n) => {
-            build_event_anchor_chain_ln(gql, event_seq, event_l1_root, n, w).await
-        }
+            build_event_anchor_chain_ln(gql, event_seq, event_l1_root, n, layer_steps, w).await
+        },
         n => bail!(
             "target_layer={} out of range: must be in 1..={} (MAX_LAYERS).",
             n, MAX_LAYERS,
@@ -917,6 +993,25 @@ pub fn l_n_anchor_boundaries(event_seq: u64, w: u64, n: u8) -> Vec<u64> {
     boundaries
 }
 
+/// The boundaries of layer `n` (n ≥ 2) whose L(n) root an event's chain can
+/// end at: `T_n` (see [`l_n_anchor_boundaries`]), then `T_n + W^n`,
+/// `T_n + 2·W^n`, …, as far as `MAX_CHAIN_LEN` links reach. Entry `i` takes
+/// `n − 1` links up to `T_n` and `i` along the layer.
+///
+/// Entries past the first are for a bridge that has no root for `T_n`: it left
+/// the window, or another sender's `verifyBlock` skipped that boundary.
+pub fn layer_anchor_boundaries(event_seq: u64, w: u64, n: u8) -> Vec<u64> {
+    assert!(n >= 2, "layer_anchor_boundaries: n must be ≥ 2");
+    let t_n = *l_n_anchor_boundaries(event_seq, w, n)
+        .last()
+        .expect("l_n_anchor_boundaries returns n entries");
+    let step = w.saturating_pow(n as u32);
+    let max_steps = MAX_CHAIN_LEN.saturating_sub(n as usize - 1) as u64;
+    (0..=max_steps)
+        .map(|i| t_n.saturating_add(i.saturating_mul(step)))
+        .collect()
+}
+
 /// Horizontal L1 walk from `H_e` to `K` (both W-aligned; K is W·P-aligned).
 /// Emits `hops = (K − H_e)/W` active rungs.
 async fn build_event_anchor_chain_l1(
@@ -975,8 +1070,10 @@ async fn build_event_anchor_chain_l1(
 /// root (defence-in-depth against GQL/data drift), then emits the Merkle
 /// opening as a `DenseChainLink`.
 ///
-/// Reduces to a single L1→L2 rung when `n == 2` (matches the prior
-/// L2-only implementation byte-for-byte in the shape of `active_links`).
+/// Then `layer_steps` rungs along layer `n`, from the L(n) root at `T_n` to the
+/// one at `T_n + layer_steps·W^n`, slot 1 of each tree.
+///
+/// Reduces to a single L1→L2 rung when `n == 2` and `layer_steps == 0`.
 ///
 /// `n` is checked against `MAX_LAYERS` upstream (`build_event_anchor_chain`
 /// dispatch); we assert it here as a defence-in-depth internal invariant.
@@ -985,6 +1082,7 @@ async fn build_event_anchor_chain_ln(
     event_seq: u64,
     event_l1_root: [u8; 32],
     n: u8,
+    layer_steps: u64,
     w: u64,
 ) -> anyhow::Result<EventAnchorChainResult> {
     ensure!(
@@ -992,14 +1090,25 @@ async fn build_event_anchor_chain_ln(
         "internal: build_event_anchor_chain_ln called with n={} (must be 2..={})",
         n, MAX_LAYERS,
     );
+    let anchor_kb_seqno = *layer_anchor_boundaries(event_seq, w, n)
+        .get(layer_steps as usize)
+        .ok_or_else(|| {
+            anyhow::format_err!(
+                "{} links up to L{} and {} along it exceed MAX_CHAIN_LEN={}",
+                n - 1,
+                n,
+                layer_steps,
+                MAX_CHAIN_LEN,
+            )
+        })?;
 
     let boundaries = l_n_anchor_boundaries(event_seq, w, n);
     // boundaries[i-1] == T_i, so boundaries[0] = H_e (= T_1), boundaries[n-1] = T_n.
-    let h_e = boundaries[0];
     let t_n = *boundaries.last().unwrap();
 
     let mut chain_leaf_value = event_l1_root;
-    let mut active_links: Vec<DenseChainLink> = Vec::with_capacity((n - 1) as usize);
+    let mut active_links: Vec<DenseChainLink> =
+        Vec::with_capacity((n - 1) as usize + layer_steps as usize);
     let mut link_depth: usize = 0;
     let num_rungs = (n - 1) as usize;
 
@@ -1091,14 +1200,42 @@ async fn build_event_anchor_chain_ln(
         chain_leaf_value = root;
     }
 
-    // Silence unused-var warning when n == 2 (h_e only appears in log context above).
-    let _ = h_e;
+    // Along layer n: each tree has the L(n) root of the boundary before it at
+    // slot 1.
+    let step = w.pow(n as u32);
+    for i in 1..=layer_steps {
+        let seqno = t_n + i * step;
+        let tree = build_layer_n_tree(gql, seqno, n, chain_leaf_value, w)
+            .await
+            .with_context(|| {
+                format!("building the L{n} tree at seq={seqno}, step {i} along L{n}")
+            })?;
+        let (root, siblings) =
+            chain_proof_builder::build_tree_and_proof(&tree.leaves, tree.chain_leaf_position);
+        link_depth = siblings.len();
+        info!(
+            "L{} step {}/{}: tree at seq={}, computed L{} root = {}",
+            n,
+            i,
+            layer_steps,
+            seqno,
+            n,
+            hex::encode(root),
+        );
+        active_links.push(DenseChainLink {
+            active: true,
+            siblings,
+            position: tree.chain_leaf_position,
+            leaf_native: chain_leaf_value,
+        });
+        chain_leaf_value = root;
+    }
 
     Ok(EventAnchorChainResult {
         active_links,
         final_chain_root: chain_leaf_value,
         link_depth,
-        anchor_kb_seqno: t_n,
+        anchor_kb_seqno,
     })
 }
 
@@ -1127,12 +1264,17 @@ async fn fetch_block_leaf_hash_from_boc(gql: &GqlClient, seqno: u64) -> anyhow::
 
 #[cfg(test)]
 mod tests {
-    //! Pure-arithmetic tests for the event-anchor boundary helpers, plus one
-    //! local GraphQL stand-in for leaf 0 at the first L2 boundary. The live
-    //! GQL paths are `#[ignore]`d in `bridge-event-witness`.
+    //! Pure-arithmetic tests for the event-anchor boundary helpers, plus tests
+    //! against a local GraphQL stand-in. The live GQL paths are `#[ignore]`d in
+    //! `bridge-event-witness`; whole chains over a skipped boundary are in
+    //! `bridge-relayer-daemon/tests/skipped_boundary.rs`.
+    use std::sync::{Arc, Mutex};
+
+    use bridge_gql_fetcher::gql_client::GqlClient;
+
     use super::{
-        build_layer1_tree, l1_anchor_boundaries, l2_anchor_boundaries, l_n_anchor_boundaries,
-        prev_l2_key_block,
+        boundaries_since, build_layer1_tree, l1_anchor_boundaries, l2_anchor_boundaries,
+        l_n_anchor_boundaries, layer_anchor_boundaries, prev_l2_key_block, MAX_CHAIN_LEN,
     };
 
     // W as in production; P = 4 is a smaller stride so the boundary
@@ -1166,22 +1308,103 @@ mod tests {
     /// served by a local stand-in, so this runs without the network.
     #[tokio::test]
     async fn first_l2_boundary_leaf0_is_32_zero_bytes_and_block_0_is_not_fetched() {
-        use std::io::{Read, Write};
-        use std::sync::{Arc, Mutex};
-        use std::time::Duration;
-
-        use bridge_gql_fetcher::gql_client::create_client;
-
         const FIRST: u64 = 16_384;
         const WINDOW: u64 = 128;
+
+        let (gql, seen) = graphql_stand_in(|height| {
+            (FIRST - WINDOW..FIRST)
+                .contains(&height)
+                .then(|| proof_block_json(height, "[]"))
+        });
+        assert_eq!(prev_l2_key_block(FIRST, WINDOW), 0);
+        let tree = build_layer1_tree(&gql, FIRST, [7u8; 32], WINDOW)
+            .await
+            .expect("L1 tree at the first L2 boundary");
+        assert_eq!(tree.leaves[0], [0u8; 32], "leaf 0 is 32 zero bytes");
+        assert_eq!(tree.leaves[1], [7u8; 32], "leaf 1 is the previous L1 root");
+
+        let fetched = seen.lock().expect("seen").clone();
+        assert!(
+            fetched.iter().all(|h| (FIRST - WINDOW..FIRST).contains(h)),
+            "leaf 0 must not fetch block 0 (or anything outside the window), fetched {fetched:?}"
+        );
+        assert_eq!(
+            fetched.len(),
+            WINDOW as usize,
+            "one fetch per window block, got {fetched:?}"
+        );
+    }
+
+    /// The root of layer 2 at block `height`, made up.
+    fn l2_root(height: u64) -> [u8; 32] {
+        let mut root = [0x22; 32];
+        root[..8].copy_from_slice(&height.to_le_bytes());
+        root
+    }
+
+    /// The walk back stops at the boundary whose root the contract holds, asks
+    /// for nothing before it, and gives every later one the root before it.
+    #[tokio::test]
+    async fn boundaries_since_the_root_the_contract_holds() {
+        const L2: u64 = W * W;
+        let (gql, seen) = graphql_stand_in(|height| {
+            let proofs = format!(
+                r#"[{{"layer":2,"root_hash":"{}"}}]"#,
+                hex::encode(l2_root(height))
+            );
+            (height > 0 && height % L2 == 0).then(|| proof_block_json(height, &proofs))
+        });
+        let since = |target, held| boundaries_since(&gql, target, 2, held, W);
+        let fetched = || std::mem::take(&mut *seen.lock().unwrap());
+
+        for (skipped, target) in [(0, 20 * L2), (1, 20 * L2), (10, 20 * L2)] {
+            let held = target - (skipped + 1) * L2;
+            let found = since(target, l2_root(held)).await.unwrap();
+            let expected: Vec<_> = (0..=skipped)
+                .map(|i| held + i * L2)
+                .map(|before| (before + L2, l2_root(before)))
+                .collect();
+            assert_eq!(found, expected);
+            assert_eq!(fetched().len() as u64, skipped + 1);
+        }
+
+        // Twelve links: more than Circuit 2 takes.
+        let e = since(20 * L2, l2_root(8 * L2))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("not among the 11 boundaries before seq=327680"),
+            "{e}"
+        );
+        assert_eq!(fetched().len(), MAX_CHAIN_LEN);
+
+        // The first boundary has zero in slot 1, and block 0 is not fetched.
+        assert_eq!(since(L2, [0; 32]).await.unwrap(), [(L2, [0; 32])]);
+        assert!(fetched().is_empty());
+        let e = since(2 * L2, l2_root(7)).await.unwrap_err().to_string();
+        assert!(
+            e.contains("not among the 2 boundaries before seq=32768 (down to 0)"),
+            "{e}"
+        );
+    }
+
+    /// A GraphQL server on 127.0.0.1 that answers `blockByHeight` with
+    /// `respond(height)`, an error for `None`. Returns its client and the
+    /// heights asked for.
+    fn graphql_stand_in(
+        respond: impl Fn(u64) -> Option<String> + Send + 'static,
+    ) -> (GqlClient, Arc<Mutex<Vec<u64>>>) {
+        use std::{
+            io::{Read, Write},
+            time::Duration,
+        };
 
         let seen = Arc::new(Mutex::new(Vec::<u64>::new()));
         let seen_srv = Arc::clone(&seen);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let url = format!("http://{}/graphql", listener.local_addr().expect("addr"));
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = ready_tx.send(());
             for conn in listener.incoming() {
                 let Ok(mut stream) = conn else { continue };
                 stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
@@ -1201,11 +1424,9 @@ mod tests {
                 let req = String::from_utf8_lossy(&buf);
                 let height = height_in_request(&req).unwrap_or(u64::MAX);
                 seen_srv.lock().expect("seen").push(height);
-                let body = if (FIRST - WINDOW..FIRST).contains(&height) {
-                    proof_block_json(height)
-                } else {
+                let body = respond(height).unwrap_or_else(|| {
                     format!(r#"{{"errors":[{{"message":"refusing height {height}"}}]}}"#)
-                };
+                });
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -1213,23 +1434,8 @@ mod tests {
                 let _ = stream.write_all(resp.as_bytes());
             }
         });
-
-        ready_rx.recv().expect("graphql stand-in started");
-        std::thread::sleep(Duration::from_millis(20));
-        assert_eq!(prev_l2_key_block(FIRST, WINDOW), 0);
-        let gql = create_client(&url).expect("client");
-        let tree = build_layer1_tree(&gql, FIRST, [7u8; 32], WINDOW)
-            .await
-            .expect("L1 tree at the first L2 boundary");
-        assert_eq!(tree.leaves[0], [0u8; 32], "leaf 0 is 32 zero bytes");
-        assert_eq!(tree.leaves[1], [7u8; 32], "leaf 1 is the previous L1 root");
-
-        let fetched = seen.lock().expect("seen").clone();
-        assert!(
-            fetched.iter().all(|h| (FIRST - WINDOW..FIRST).contains(h)),
-            "leaf 0 must not fetch block 0 (or anything outside the window), fetched {fetched:?}"
-        );
-        assert_eq!(fetched.len(), WINDOW as usize, "one fetch per window block, got {fetched:?}");
+        let gql = bridge_gql_fetcher::gql_client::create_client(&url).expect("client");
+        (gql, seen)
     }
 
     fn http_body_complete(buf: &[u8]) -> bool {
@@ -1260,11 +1466,11 @@ mod tests {
         digits.parse().ok()
     }
 
-    fn proof_block_json(height: u64) -> String {
+    fn proof_block_json(height: u64, history_proofs: &str) -> String {
         let hash = format!("{height:064x}");
         let thread = bridge_gql_fetcher::gql_client::DEFAULT_THREAD_ID_HEX;
         format!(
-            r#"{{"data":{{"blockchain":{{"blockByHeight":{{"id":"{hash}","block_id":"{hash}","thread_id":"{thread}","height":{height},"envelope_hash":"{hash}","tracked_ext_out_messages_root":"{hash}","tracked_ext_out_message_hashes":[],"history_proofs":[],"block_merkle_tree_leaves":null}}}}}}}}"#
+            r#"{{"data":{{"blockchain":{{"blockByHeight":{{"id":"{hash}","block_id":"{hash}","thread_id":"{thread}","height":{height},"envelope_hash":"{hash}","tracked_ext_out_messages_root":"{hash}","tracked_ext_out_message_hashes":[],"history_proofs":{history_proofs},"block_merkle_tree_leaves":null}}}}}}}}"#
         )
     }
 
@@ -1442,6 +1648,19 @@ mod tests {
                 );
             }
             offset += step;
+        }
+    }
+
+    /// The climb to layer n and the steps along it share `MAX_CHAIN_LEN` links.
+    #[test]
+    fn layer_anchor_boundaries_reach_as_far_as_a_chain_does() {
+        for n in 2..=4u8 {
+            let step = W.pow(n as u32);
+            let event = 5 * step + 77;
+            let all = layer_anchor_boundaries(event, W, n);
+            assert_eq!(all[0], *l_n_anchor_boundaries(event, W, n).last().unwrap());
+            assert_eq!(all.len() + n as usize - 1, MAX_CHAIN_LEN + 1);
+            assert!(all.windows(2).all(|w| w[1] - w[0] == step));
         }
     }
 

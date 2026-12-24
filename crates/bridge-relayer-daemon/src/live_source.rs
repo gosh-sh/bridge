@@ -30,7 +30,6 @@ use bridge_prover_lib::{
     prover_bk_set::ProverBkSet,
 };
 use tokio::sync::Mutex;
-use tracing::warn;
 
 use crate::{
     an_chain_guard::ChainBehindGuard,
@@ -415,20 +414,20 @@ impl BlockSource for LiveBlockSource {
     async fn fetch(&self, target: u64) -> Result<Option<AnBlockData>, RelayerError> {
         // Crash recovery: re-hand a pending bundle that was never acked.
         {
-            let mut pending = self.pending_bundle.lock().await;
-            if let Some(p) = pending.as_ref() {
-                if p.block_seq_no >= target {
-                    return Ok(Some(AnBlockData::from(p)));
-                }
-                warn!(
-                    pending_seq_no = p.block_seq_no,
-                    target, "stale pending bundle; dropping without ack — driver will re-poll",
-                );
-                *pending = None;
+            let pending = self.pending_bundle.lock().await;
+            if let Some(p) = pending.as_ref().filter(|p| p.block_seq_no >= target) {
+                return Ok(Some(AnBlockData::from(p)));
             }
         }
 
         let mut d = self.live().lock().await;
+        let local = d.snapshot_state();
+        if local.initialized && local.stored_last_seen_block_seq_no.saturating_add(1) < target {
+            // The driver took its bootstrap seed in this tick, and the bridge
+            // is past it. The next tick hands over the bridge's windows; a
+            // bundle proven from here would be refused.
+            return Ok(None);
+        }
         match d.poll_next_bundle().await.map_err(map_driver_err)? {
             LiveBundleEvent::Bootstrapping {
                 ..
@@ -447,18 +446,6 @@ impl BlockSource for LiveBlockSource {
                 Ok(None)
             },
             LiveBundleEvent::Bundle(b) => {
-                // Only on the tick that takes the bootstrap seed: past it, a
-                // driver behind the bridge has adopted the bridge's cursor
-                // before this call.
-                if b.block_seq_no < target {
-                    warn!(
-                        driver_seq_no = b.block_seq_no,
-                        target, "driver produced pre-target bundle — acking + dropping",
-                    );
-                    d.ack_bundle(&b).map_err(map_driver_err)?;
-                    persist_driver(&d, &self.state_paths)?;
-                    return Ok(None);
-                }
                 // A bundle past the bridge: the chain is not behind it.
                 self.chain_behind.lock().await.reset();
                 let data = AnBlockData::from(&b);

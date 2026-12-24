@@ -448,3 +448,76 @@ fn extract_block_seq_no(attestation_bytes: &[u8]) -> u32 {
     let seqno_bytes = &attestation_bytes[abs_offset..abs_offset + 4];
     u32::from_le_bytes(seqno_bytes.try_into().unwrap())
 }
+
+#[cfg(test)]
+mod tests {
+    use bridge_test_data_gen::generator;
+
+    use super::*;
+
+    const TOO_LARGE: WitnessError = WitnessError::BkSetTooLarge {
+        size: MAX_BK_SET_SIZE + 1,
+        max: MAX_BK_SET_SIZE,
+    };
+
+    #[test]
+    fn a_set_above_the_limit_is_an_error_in_both_circuits() {
+        let data = generator::generate_test_data_fallback_all_sign(MAX_BK_SET_SIZE + 1).unwrap();
+        let (primary, fallback) = (data.attestation_bytes, data.attestation_2_bytes.unwrap());
+
+        assert_eq!(primary_circuit(&primary, &data.bk_set, 0).err(), Some(TOO_LARGE));
+        assert_eq!(
+            fallback_circuit(&primary, &fallback, &data.bk_set, 0).err(),
+            Some(TOO_LARGE)
+        );
+    }
+
+    #[test]
+    fn a_signer_outside_the_set_is_an_error_in_both_circuits() {
+        let mut data = generator::generate_test_data_fallback_all_sign(4).unwrap();
+        let (primary, fallback) = (data.attestation_bytes, data.attestation_2_bytes.unwrap());
+        let gone = *data.bk_set.keys().max().unwrap();
+        data.bk_set.remove(&gone);
+        let expected = WitnessError::SignersNotInBkSet {
+            missing: vec![gone],
+            size: 3,
+        };
+
+        assert_eq!(
+            primary_circuit(&primary, &data.bk_set, 0).err(),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            fallback_circuit(&primary, &fallback, &data.bk_set, 0).err(),
+            Some(expected)
+        );
+    }
+
+    /// The fallback half is checked too, not only the attestation the public
+    /// inputs come from.
+    #[test]
+    fn a_stray_signer_of_the_fallback_half_is_an_error() {
+        let small = generator::generate_test_data_fallback_all_sign(3).unwrap();
+        let large = generator::generate_test_data_fallback_all_sign(4).unwrap();
+        let err = fallback_circuit(
+            &small.attestation_bytes,
+            &large.attestation_2_bytes.unwrap(),
+            &small.bk_set,
+            0,
+        )
+        .err();
+        assert!(
+            matches!(&err, Some(WitnessError::SignersNotInBkSet { missing, size: 3 }) if missing.len() == 1),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn a_set_at_the_limit_builds_both_circuits() {
+        let data = generator::generate_test_data_fallback_all_sign(MAX_BK_SET_SIZE).unwrap();
+        let (primary, fallback) = (data.attestation_bytes, data.attestation_2_bytes.unwrap());
+
+        assert!(primary_circuit(&primary, &data.bk_set, 0).is_ok());
+        assert!(fallback_circuit(&primary, &fallback, &data.bk_set, 0).is_ok());
+    }
+}

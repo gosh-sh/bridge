@@ -1683,6 +1683,27 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_witness_keeps_the_size_and_names_the_block() {
+        let err = DriverError::witness(20_000, check_bk_set_size(301).unwrap_err());
+        assert!(
+            matches!(err, DriverError::BkSetTooLarge {
+                seq_no: 20_000,
+                size: 301,
+                max: 300
+            }),
+            "{err:?}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("301") && msg.contains("300") && msg.contains("20000"), "{msg}");
+
+        let set = signers(&[(0, 1), (1, 2)]);
+        let stray = crate::prover::check_signers([0, 9, 7], &set).unwrap_err();
+        let err = DriverError::witness(20_000, stray);
+        assert!(matches!(err, DriverError::ProofGen { seq_no: 20_000, .. }), "{err:?}");
+        assert!(err.to_string().contains("[7, 9]"), "{err}");
+    }
+
+    #[test]
     fn genesis_seed_takes_the_bk_fields_from_seed_bk() {
         let c1 = [0xc1; 32];
         let cfg = LiveProverConfig {

@@ -1208,6 +1208,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn too_large() -> DriverError {
+        DriverError::BkSetTooLarge {
+            seq_no: 20_000,
+            size: 301,
+            max: 300,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_too_large_bk_set_is_polled_rarely_until_a_stop() {
+        let shutdown = AtomicBool::new(false);
+        let start = tokio::time::Instant::now();
+        idle_on_too_large_bk_set("poll", &too_large(), &shutdown).await;
+        assert!(start.elapsed() >= BK_SET_TOO_LARGE_INTERVAL);
+
+        shutdown.store(true, Ordering::SeqCst);
+        let start = tokio::time::Instant::now();
+        idle_on_too_large_bk_set("poll", &too_large(), &shutdown).await;
+        assert!(start.elapsed() < POLL_INTERVAL);
+    }
+
     /// A GraphQL stub answering every request with `body`, and the number of
     /// requests it answered.
     async fn serve(body: &'static str) -> (String, Arc<AtomicUsize>, JoinHandle<()>) {

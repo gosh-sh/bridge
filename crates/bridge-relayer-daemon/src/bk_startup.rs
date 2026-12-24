@@ -495,7 +495,7 @@ pub async fn startup_bk<H: BkSetHistory>(
                     local_bk_upd = last_bk,
                     chain_bk_upd = chain.last_bk_set_update_seq_no,
                     "startup: WarmResume — local cursor is behind the contract in the BK-set hold \
-                     window; bundles the chain already verified are acked before the rotation"
+                     window; the first tick takes the contract's layer windows, then the rotation"
                 );
             } else {
                 info!(

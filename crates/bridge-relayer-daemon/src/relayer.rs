@@ -41,19 +41,6 @@ use crate::{
     state::RelayerState,
 };
 
-/// How far `last_seen` may move between the remembered snapshot and a fresh
-/// read before Check B halts, in bundles of the configured stride
-/// ([`Relayer::max_forward_gap`]). Bundles, not seq_nos: the literal 2048 was
-/// written when `P` was 4 and the stride 512, so it meant "four bundles"; at
-/// `P` = 8 the same literal had quietly become two, and a sibling relayer that
-/// advanced three bundles between our ticks halted this one with
-/// `HistoryDrift` for no reason.
-const MAX_FORWARD_GAP_BUNDLES: u64 = 4;
-
-// The invariant behind the number, checked at build time rather than in a
-// test: tolerate at least the three-bundle advance from that finding.
-const _: () = assert!(MAX_FORWARD_GAP_BUNDLES >= 3);
-
 /// How long a `_rewound` Check B signal may last before it is reported as
 /// drift. Read-after-write lag on a load-balanced RPC lasts seconds; a chain
 /// still below our last confirmed write after ten minutes is a reorg that
@@ -185,16 +172,6 @@ impl<S: BlockSource, U: BkUpdateSource, B: BridgeClient> Relayer<S, U, B> {
         self
     }
 
-    /// Check B's bound on how far `last_seen` may move between two snapshots:
-    /// [`MAX_FORWARD_GAP_BUNDLES`] bundles of the configured stride (4096
-    /// seq_nos at L1, 65536 at L2). A sibling relayer, or our own
-    /// `verifyBlock` whose receipt we never read, moves it one bundle at a
-    /// time. The rotation cursor has no such bound (see
-    /// [`check_chain_monotonicity`]).
-    pub fn max_forward_gap(&self) -> u64 {
-        MAX_FORWARD_GAP_BUNDLES * self.config.bundle_stride.max(1)
-    }
-
     /// Polls with no new bundle before the wait is reported as a stall:
     /// `max_attempts_warn` per L1-sized stride, so 16 at L1 and 256 at L2.
     /// At L2 the next bundle is ~90 minutes of chain time away, and an
@@ -231,21 +208,18 @@ impl<S: BlockSource, U: BkUpdateSource, B: BridgeClient> Relayer<S, U, B> {
     pub async fn tick(&mut self) -> Result<TickOutcome, RelayerError> {
         let on_chain = self.bridge.read_state_pinned().await?;
 
-        // Check B — chain monotonicity vs last observed snapshot, with a
-        // forward-gap bound sized to the bundle stride. A `_rewound` drift against our
-        // remembered snapshot (populated by a receipt-pinned
+        // Check B — chain monotonicity vs last observed snapshot. A `_rewound`
+        // drift against our remembered snapshot (populated by a receipt-pinned
         // `read_state_at(receipt.block_number)` after our own last successful
         // submit) is almost always read-after-write staleness on the
         // load-balanced public RPC, so it is retried as `NotYetAvailable`. The
         // reads are at `latest`, not at a finalized block, so a rewind can also
         // be a reorg that dropped our transaction: one that lasts
-        // `max_rewind_wait` is reported as drift. Jumps and orphan commitments
-        // are reported at once — a stale backend serves an older snapshot, not a
+        // `max_rewind_wait` is reported as drift. An orphan commitment is
+        // reported at once — a stale backend serves an older snapshot, not a
         // different timeline.
         if let Some(remembered) = &self.state.last_observed_on_chain {
-            if let Err(drift) =
-                check_chain_monotonicity(remembered, &on_chain, self.max_forward_gap())
-            {
+            if let Err(drift) = check_chain_monotonicity(remembered, &on_chain) {
                 if drift.is_transient_rpc_lag() {
                     let since = *self
                         .rewound_since
@@ -638,7 +612,7 @@ impl<S: BlockSource, U: BkUpdateSource, B: BridgeClient> Relayer<S, U, B> {
         }
         self.source.adopt_contract_windows(&contract).await?;
         // The bridge moved on: the refusals so far were about bundles it is
-        // past, and Check B measures the next jump from here.
+        // past, and a read below this one is a rewind.
         self.state.record_progress(contract.last_seen_block_seq_no);
         self.state.last_observed_on_chain = Some(on_chain.clone());
         self.persist_state()?;
@@ -2844,8 +2818,7 @@ mod tests {
     }
 
     /// Another sender lands every bundle first and ours is refused each time.
-    /// The bridge moves on, so neither the refusals nor the distance from the
-    /// last bundle of ours stops the relayer.
+    /// The bridge moves on, so the refusals do not add up to an abort.
     #[tokio::test]
     async fn losing_every_bundle_to_another_sender_does_not_stop_the_relayer() {
         let dir = tempdir().unwrap();

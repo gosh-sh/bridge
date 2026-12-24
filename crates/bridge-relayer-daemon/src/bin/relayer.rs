@@ -2963,12 +2963,11 @@ where
     let mut relayer = Relayer::new(cfg, source, bk_update_source, bridge)?;
 
     // Startup audit: since the last snapshot the chain may only have moved
-    // the way Check B allows between two ticks — a transaction of ours that
-    // landed without its receipt being read, or a sibling relayer within the
-    // forward gap. A rewind, a jump or another contract needs an operator.
+    // the way Check B allows between two ticks: forward. A rewind or another
+    // contract needs an operator.
     if let Some(remembered) = relayer.state().last_observed_on_chain.clone() {
         let actual = relayer.bridge().read_state_pinned().await?;
-        check_chain_monotonicity(&remembered, &actual, relayer.max_forward_gap()).map_err(|d| {
+        check_chain_monotonicity(&remembered, &actual).map_err(|d| {
             anyhow::anyhow!(
                 "startup on-chain drift vs last_observed_on_chain: {d} — operator must reconcile"
             )

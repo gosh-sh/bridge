@@ -150,3 +150,15 @@ pub const fn circuit_num_unusable_rows() -> usize {
 pub const fn circuit_lookup_bits() -> usize {
     LOOKUP_BITS
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keygen_runs_on_a_set_the_circuit_holds() {
+        assert_eq!(keygen_set_size(3), 3);
+        assert_eq!(keygen_set_size(MAX_SIGNERS), MAX_SIGNERS);
+        assert_eq!(keygen_set_size(MAX_SIGNERS + 1), MAX_SIGNERS);
+    }
+}

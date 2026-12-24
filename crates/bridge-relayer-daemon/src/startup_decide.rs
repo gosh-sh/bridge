@@ -97,19 +97,15 @@ fn hold_window_unacked(local: &BridgeState, chain: &EthBridgeContractState) -> b
 }
 
 /// Equal bundle cursors, the contract on a later rotation: resume and take
-/// that rotation in the tick, or take the BK fields from the contract, or stop
-/// on windows that differ. `None` means the contract is on no later rotation
-/// and the caller's remaining checks apply.
+/// that rotation in the tick, or take the BK fields from the contract. `None`
+/// means the contract is on no later rotation and the caller's remaining
+/// checks apply.
 fn bk_behind_decision(
     local: &BridgeState,
     chain: &EthBridgeContractState,
-    anchor_level: u8,
 ) -> Option<StartupDecision> {
     if chain.last_bk_set_update_seq_no <= local.stored_last_bk_set_update_seq_no {
         return None;
-    }
-    if !windows_match(local, chain, anchor_level) {
-        return Some(windows_diverge_stop(local));
     }
     // A rotation below the cursor is left when the daemon stopped between
     // taking the contract's windows and taking the rotation. The set to resume
@@ -123,18 +119,6 @@ fn bk_behind_decision(
     Some(StartupDecision::ResyncBkFromContract {
         state: Box::new(local.clone()),
     })
-}
-
-fn windows_diverge_stop(local: &BridgeState) -> StartupDecision {
-    StartupDecision::Stop {
-        reason: format!(
-            "cursor match (last_seen={}) but per-layer windows diverge byte-for-byte — local was \
-             written by a different verifier, or by an older relayer that kept the roots of a \
-             boundary another sender skipped. Check --bridge-address, then remove the local state \
-             (rm prover_state.json) and restart; it is rebuilt from the contract.",
-            local.stored_last_seen_block_seq_no,
-        ),
-    }
 }
 
 /// Chronological equivalence check for local vs chain layer windows.
@@ -431,7 +415,7 @@ pub fn decide(inputs: DecideInputs<'_>) -> StartupDecision {
         if local.stored_bk_set_commitment == chain.bk_set_commitment {
             return StartupDecision::WarmResume;
         }
-        if let Some(decision) = bk_behind_decision(local, chain, anchor_level) {
+        if let Some(decision) = bk_behind_decision(local, chain) {
             return decision;
         }
         return StartupDecision::Stop {
@@ -509,7 +493,20 @@ pub fn decide(inputs: DecideInputs<'_>) -> StartupDecision {
     if let Some(layer) = stale_seed_layer {
         return stale_seed_layer_stop(layer, anchor_level);
     }
-    if let Some(decision) = bk_behind_decision(local, chain, anchor_level) {
+    // Before the BK fields: with a root the contract does not have, the next
+    // bundle of that layer is refused whatever the set.
+    if !windows_match(local, chain, anchor_level) {
+        return StartupDecision::Stop {
+            reason: format!(
+                "cursor match (last_seen={local_seq}) but per-layer windows diverge byte-for-byte \
+                 — local was written by a different verifier, or by an older relayer that kept \
+                 the roots of a boundary another sender skipped. Check --bridge-address, then \
+                 remove the local state (rm prover_state.json) and restart; it is rebuilt from \
+                 the contract.",
+            ),
+        };
+    }
+    if let Some(decision) = bk_behind_decision(local, chain) {
         return decision;
     }
     if local_commit != chain_commit {
@@ -529,9 +526,6 @@ pub fn decide(inputs: DecideInputs<'_>) -> StartupDecision {
                 local_seq, local.stored_last_bk_set_update_seq_no, chain.last_bk_set_update_seq_no,
             ),
         };
-    }
-    if !windows_match(local, chain, anchor_level) {
-        return windows_diverge_stop(local);
     }
 
     StartupDecision::WarmResume

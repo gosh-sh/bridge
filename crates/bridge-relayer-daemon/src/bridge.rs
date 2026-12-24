@@ -105,6 +105,27 @@ pub struct BridgeOnChainState {
     pub last_bk_set_update_seq_no: u64,
 }
 
+impl BridgeOnChainState {
+    /// The full mirror of the contract: these fields, little-endian, and its
+    /// layer windows.
+    fn with_windows(
+        &self,
+        layer_windows: [HistoryWindow; MAX_LAYER_HASHES],
+    ) -> EthBridgeContractState {
+        EthBridgeContractState {
+            last_seen_block_seq_no: self.last_seen_block_seq_no,
+            bk_set_commitment: self.bk_set_commitment.to_le_bytes(),
+            last_bk_set_update_seq_no: self.last_bk_set_update_seq_no,
+            prev_bk_set_commitment: self.prev_bk_set_commitment.to_le_bytes(),
+            next_bundle_bk_set_commitment: self
+                .next_bundle_bk_set_commitment
+                .map(|set| set.to_le_bytes()),
+            genesis_prev_max_level_layer_hash: self.prev_max_level_layer_hash.to_le_bytes(),
+            layer_windows,
+        }
+    }
+}
+
 /// Width of the on-chain per-layer rolling window
 /// (`HISTORY_PROOF_WINDOW` in `AckiNackiBridge.sol`).
 /// Kept as a const here so the resurrect path fails loudly at compile
@@ -390,18 +411,7 @@ impl MockBridgeInner {
         for window in &mut layer_windows {
             window.heights.fill(0);
         }
-        let scalars = self.snapshot();
-        EthBridgeContractState {
-            last_seen_block_seq_no: scalars.last_seen_block_seq_no,
-            bk_set_commitment: scalars.bk_set_commitment.to_le_bytes(),
-            last_bk_set_update_seq_no: scalars.last_bk_set_update_seq_no,
-            prev_bk_set_commitment: scalars.prev_bk_set_commitment.to_le_bytes(),
-            next_bundle_bk_set_commitment: scalars
-                .next_bundle_bk_set_commitment
-                .map(|set| set.to_le_bytes()),
-            genesis_prev_max_level_layer_hash: scalars.prev_max_level_layer_hash.to_le_bytes(),
-            layer_windows,
-        }
+        self.snapshot().with_windows(layer_windows)
     }
 
     /// Mirror the on-chain `expectedPrevAnchor(numLayers)`:
@@ -1629,19 +1639,7 @@ where
                 RelayerError::Other("read_full_state: expected 10 layer windows".into())
             })?;
 
-        Ok(EthBridgeContractState {
-            last_seen_block_seq_no: scalars.last_seen_block_seq_no,
-            bk_set_commitment: scalars.bk_set_commitment.to_le_bytes::<32>(),
-            last_bk_set_update_seq_no: scalars.last_bk_set_update_seq_no,
-            prev_bk_set_commitment: scalars.prev_bk_set_commitment.to_le_bytes::<32>(),
-            next_bundle_bk_set_commitment: scalars
-                .next_bundle_bk_set_commitment
-                .map(|set| set.to_le_bytes::<32>()),
-            genesis_prev_max_level_layer_hash: scalars
-                .prev_max_level_layer_hash
-                .to_le_bytes::<32>(),
-            layer_windows,
-        })
+        Ok(scalars.with_windows(layer_windows))
     }
 }
 

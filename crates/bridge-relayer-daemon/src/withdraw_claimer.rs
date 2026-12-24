@@ -837,6 +837,10 @@ fn anchor_mode(anchor_auto: bool, anchor_level: u8) -> AnchorLayerMode {
     }
 }
 
+/// What a witness that could not be built means. No root on the bridge leads
+/// to the burn: wait while a boundary the bridge has yet to verify can still
+/// anchor it (its own, or a later one of the same layer within the reach of a
+/// chain), park the claim when none can.
 fn witness_failure(
     text: &str,
     burn_seq_no: u64,
@@ -845,13 +849,14 @@ fn witness_failure(
     if text.contains("Event is older than") {
         let top = (state.num_active_layers() as u8).max(2);
         let pending_boundary = (2..=top).find_map(|n| {
-            let boundary = *bridge_prover_lib::real_chain_builder::l_n_anchor_boundaries(
+            bridge_prover_lib::real_chain_builder::layer_anchor_boundaries(
                 burn_seq_no,
                 bridge_event_witness::HISTORY_WINDOW_SIZE,
                 n,
             )
-            .last()?;
-            (boundary > state.stored_last_seen_block_seq_no).then_some((n, boundary))
+            .into_iter()
+            .find(|boundary| *boundary > state.stored_last_seen_block_seq_no)
+            .map(|boundary| (n, boundary))
         });
         return match pending_boundary {
             Some((n, boundary)) => Err(StepError::Refused(format!(
@@ -1111,6 +1116,16 @@ mod tests {
         assert!(matches!(
             witness_failure(older, 100, &state_at(1_000_000, 3)),
             Err(StepError::Refused(_))
+        ));
+        // The burn's own layer-2 boundary, 16384, is behind the bridge; a chain
+        // still reaches the ten after it, up to 180224.
+        assert!(matches!(
+            witness_failure(older, 100, &state_at(180_223, 2)),
+            Err(StepError::Refused(_))
+        ));
+        assert!(matches!(
+            witness_failure(older, 100, &state_at(180_224, 2)),
+            Ok(Outcome::Final(ClaimState::Parked { .. }))
         ));
         assert!(matches!(
             witness_failure("GraphQL timed out", 100, &state_at(5_000_000, 2)),

@@ -47,6 +47,8 @@ assigns it when the release is tagged.
 
 ### Fixes
 
+- `daemon-live` and `bridge-prover-daemon` no longer crash when Acki Nacki has more than 300 block keepers: they log the set size and the limit, stop proving and keep running. Alert when the new `daemon-live` gauge `relayer_prover_bk_set_size` nears `relayer_prover_bk_set_limit`; past it the bridge needs new circuits ([runbook §5.6](crates/bridge-relayer-daemon/docs/live_relayer_bridge_runbook.md#56-bk-set-larger-than-the-circuits-take)).
+
 - CI checks verifier ceremony constants against the established reference before accepting regenerated Ethereum verifiers.
 
 - `verify_bridge_bootstrap` refuses non-genesis seed history that does not match the layer-history leaf of the approved block ID before owner deployment.

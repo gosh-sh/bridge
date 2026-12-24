@@ -689,6 +689,28 @@ Redeploy with [§3](#3-case-1--fresh-deploy-and-cold-start) at a seed near
 head. The old bridge stays frozen at its last cursor; update everything keyed
 on `BRIDGE_ADDRESS`.
 
+### 5.6 BK set larger than the circuits take
+
+```
+ERROR … daemon: BK set too large to prove — idling (runbook §5.6) error=the prover's BK set of 301 keys does not fit the attestation circuits (at most 300); the block at seqNo=<N> cannot be proven
+```
+
+Acki Nacki has more block keepers than Circuits 1A/1B take. Nothing that set
+signs can be proven: no bundle, and not the rotation that would shrink it. The
+daemon keeps running at its longest pause and loads no proving key; restarting
+it changes nothing. Withdrawals against bundles already verified keep working,
+later ones wait.
+
+- It resumes by itself only when the contract has a rotation to a set that
+  fits. This relayer cannot prove that rotation.
+- Otherwise the bridge needs circuits with a higher limit, new verifiers and a
+  new deployment ([§5.5](#55-when-to-redeploy)).
+
+Watch for it in advance: with `RELAYER_METRICS_ADDR` set, alert when
+`relayer_prover_bk_set_size` comes close to `relayer_prover_bk_set_limit`. The
+rotation that goes over the limit is still proven, with
+`WARN … the last rotation that can be proven` in the log.
+
 ---
 
 ## 6. Reference

@@ -231,11 +231,11 @@ async fn build_chain_same_layer_n(
     );
     if boundaries.len() > 1 {
         warn!(
-            "the chain passes {} L{} boundaries before seq={} without an anchor on the contract: \
-             another sender's verifyBlock skipped them, or they left its window",
-            boundaries.len() - 1,
-            layer,
+            "the chain to seq={} takes {} links along L{}: another sender's verifyBlock skipped \
+             the boundaries in between, or they left the contract's window",
             target_seqno,
+            boundaries.len(),
+            layer,
         );
     }
 

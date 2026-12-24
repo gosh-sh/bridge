@@ -10,10 +10,10 @@
 //! - `last_attempt_seqno` records the seqno of the most recent attempt,
 //!   regardless of outcome. Used for metrics and to spot persistent failures.
 //! - `attempts_since_progress` increments on every rejected or refused
-//!   submission and resets after a successful one; it caps the relayer's
-//!   willingness to spin on one block. Polls that find no block yet count in
-//!   `polls_since_progress` instead, and a submission whose outcome the RPC
-//!   never confirmed counts in neither.
+//!   submission and resets after a successful one or on a new target; it caps
+//!   the relayer's willingness to spin on one block. Polls that find no block
+//!   yet count in `polls_since_progress` instead, and a submission whose
+//!   outcome the RPC never confirmed counts in neither.
 //!
 //! Concurrency note: the relayer is intended to be a single-process
 //! daemon; the state file is overwritten atomically (write-temp-then-
@@ -36,7 +36,8 @@ pub struct RelayerState {
     /// if the latest attempt failed).
     pub last_attempt_seqno: Option<u64>,
     /// Consecutive rejected or refused submissions for the current target.
-    /// Reset to 0 on every accepted block.
+    /// Reset to 0 on every accepted block and on a new target: another sender
+    /// got the bridge past the old one.
     pub attempts_since_progress: u32,
     /// Consecutive polls that found no block to submit yet. Reset to 0 on
     /// every accepted block. Not counted toward the abort threshold: waiting
@@ -92,15 +93,23 @@ impl RelayerState {
 
     /// Mark a poll that found no block for `seqno` yet.
     pub fn record_poll(&mut self, seqno: u64) {
-        self.last_attempt_seqno = Some(seqno);
+        self.start_target(seqno);
         self.polls_since_progress = self.polls_since_progress.saturating_add(1);
     }
 
     /// Mark an attempt that did not advance the on-chain anchor (could be
     /// "not yet available", a verifier-rejection, or an RPC error).
     pub fn record_attempt(&mut self, seqno: u64) {
-        self.last_attempt_seqno = Some(seqno);
+        self.start_target(seqno);
         self.attempts_since_progress = self.attempts_since_progress.saturating_add(1);
+    }
+
+    fn start_target(&mut self, seqno: u64) {
+        if self.last_attempt_seqno != Some(seqno) {
+            self.last_attempt_seqno = Some(seqno);
+            self.attempts_since_progress = 0;
+            self.polls_since_progress = 0;
+        }
     }
 
     pub fn record_bk_update_progress(&mut self, seqno: u64) {
@@ -110,7 +119,10 @@ impl RelayerState {
     }
 
     pub fn record_bk_update_attempt(&mut self, seqno: u64) {
-        self.last_bk_update_attempt_seqno = Some(seqno);
+        if self.last_bk_update_attempt_seqno != Some(seqno) {
+            self.last_bk_update_attempt_seqno = Some(seqno);
+            self.bk_update_attempts_since_progress = 0;
+        }
         self.bk_update_attempts_since_progress =
             self.bk_update_attempts_since_progress.saturating_add(1);
     }
@@ -176,6 +188,25 @@ mod tests {
         assert!(loaded.last_observed_on_chain.is_none());
         assert_eq!(loaded.last_bk_update_processed_seqno, None);
         assert_eq!(loaded.polls_since_progress, 0);
+    }
+
+    /// Another sender got the bridge past block 3: its refusals do not count
+    /// against the next one.
+    #[test]
+    fn a_new_target_starts_its_own_count() {
+        let mut s = RelayerState::default();
+        s.record_attempt(3);
+        s.record_attempt(3);
+        s.record_poll(3);
+        s.record_attempt(4);
+        assert_eq!(s.attempts_since_progress, 1);
+        assert_eq!(s.polls_since_progress, 0);
+
+        s.record_bk_update_attempt(3);
+        s.record_bk_update_attempt(3);
+        assert_eq!(s.bk_update_attempts_since_progress, 2);
+        s.record_bk_update_attempt(4);
+        assert_eq!(s.bk_update_attempts_since_progress, 1);
     }
 
     #[test]

@@ -611,9 +611,7 @@ impl<S: BlockSource, U: BkUpdateSource, B: BridgeClient> Relayer<S, U, B> {
             return Ok(false);
         }
         self.source.adopt_contract_windows(&contract).await?;
-        // The bridge moved on: the refusals so far were about bundles it is
-        // past, and a read below this one is a rewind.
-        self.state.record_progress(contract.last_seen_block_seq_no);
+        // From here on, a read below this one is a rewind.
         self.state.last_observed_on_chain = Some(on_chain.clone());
         self.persist_state()?;
         info!(
@@ -2418,11 +2416,17 @@ mod tests {
         ))
     }
 
-    fn l2_relayer(
+    fn flaky_l2_bridge() -> Arc<FlakyBridge> {
+        Arc::new(FlakyBridge::new(
+            Arc::into_inner(l2_bridge()).expect("one owner"),
+        ))
+    }
+
+    fn l2_relayer<B: BridgeClient>(
         dir: &tempfile::TempDir,
         prover: &Arc<FakeProver>,
-        bridge: &Arc<MockBridgeClient>,
-    ) -> Relayer<FakeProver, FakeProver, MockBridgeClient> {
+        bridge: &Arc<B>,
+    ) -> Relayer<FakeProver, FakeProver, B> {
         let cfg = cfg_with(dir.path().join("state.json"), STRIDE_L2, 3);
         Relayer::new(cfg, prover.clone(), prover.clone(), bridge.clone()).unwrap()
     }
@@ -2823,15 +2827,12 @@ mod tests {
     async fn losing_every_bundle_to_another_sender_does_not_stop_the_relayer() {
         let dir = tempdir().unwrap();
         let blocks = boundaries(&[1, 2, 3, 4, 5, 6, 7, 8].map(|i| (i * STRIDE_L2, BK)));
-        let bridge = Arc::new(FlakyBridge::new(
-            Arc::into_inner(l2_bridge()).expect("one owner"),
-        ));
+        let bridge = flaky_l2_bridge();
         let prover = Arc::new(FakeProver::new(STRIDE_L2, U256::from(BK)));
         for b in &blocks {
             prover.insert_block(b.clone());
         }
-        let cfg = cfg_with(dir.path().join("state.json"), STRIDE_L2, 3);
-        let mut r = Relayer::new(cfg, prover.clone(), prover.clone(), bridge.clone()).unwrap();
+        let mut r = l2_relayer(&dir, &prover, &bridge);
         assert_verified(r.tick().await.unwrap(), STRIDE_L2);
 
         for b in &blocks[1..7] {
@@ -2851,17 +2852,14 @@ mod tests {
     async fn a_bridge_that_moves_between_the_reads_is_read_again() {
         let dir = tempdir().unwrap();
         let blocks = boundaries(&[(16_384, BK), (32_768, BK), (49_152, BK)]);
-        let bridge = Arc::new(FlakyBridge::new(
-            Arc::into_inner(l2_bridge()).expect("one owner"),
-        ));
+        let bridge = flaky_l2_bridge();
         sibling_verifies(&bridge.inner, &blocks[0]).await;
         let lagging = bridge.inner.read_state().await.unwrap();
         sibling_verifies(&bridge.inner, &blocks[1]).await;
         *bridge.rewound.lock().unwrap() = Some(lagging);
         let prover = Arc::new(FakeProver::new(STRIDE_L2, U256::from(BK)));
         prover.insert_block(blocks[2].clone());
-        let cfg = cfg_with(dir.path().join("state.json"), STRIDE_L2, 3);
-        let mut r = Relayer::new(cfg, prover.clone(), prover.clone(), bridge.clone()).unwrap();
+        let mut r = l2_relayer(&dir, &prover, &bridge);
 
         let out = r.tick().await.unwrap();
         assert!(

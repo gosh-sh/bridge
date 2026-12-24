@@ -63,6 +63,9 @@ const LOGS_DIR: &str = "./logs";
 // `BRIDGE_CONFIG_DIR` for the per-mode L1/L2 config layout.
 
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
+/// Pause after a BK set too large for the circuits. Only a rotation already on
+/// the bridge gets the prover past it, so there is no hurry.
+const BK_SET_TOO_LARGE_INTERVAL: Duration = Duration::from_secs(60);
 /// How often the chain head is polled while the BK set waits for the seed
 /// block to exist.
 const SEED_WAIT_INTERVAL: Duration = Duration::from_secs(10);
@@ -311,6 +314,10 @@ async fn main() -> anyhow::Result<()> {
                     tokio::time::sleep(POLL_INTERVAL).await;
                     continue;
                 },
+                Err(e @ DriverError::BkSetTooLarge { .. }) => {
+                    idle_on_too_large_bk_set("poll_next_bk_update", &e, &shutdown).await;
+                    continue;
+                }
                 Err(e) => {
                     warn!("poll_next_bk_update: {} — retrying", e);
                     tokio::time::sleep(POLL_INTERVAL).await;
@@ -357,6 +364,9 @@ async fn main() -> anyhow::Result<()> {
                 }
                 persist_seed_if_needed(&driver, &mut seed_persisted)?;
             }
+            Err(e @ DriverError::BkSetTooLarge { .. }) => {
+                idle_on_too_large_bk_set("poll_next_bundle", &e, &shutdown).await;
+            }
             Err(e) => {
                 error!("poll_next_bundle: {:#} — retrying", e);
                 tokio::time::sleep(POLL_INTERVAL).await;
@@ -381,6 +391,16 @@ fn install_ctrl_c_flag() -> Arc<AtomicBool> {
         }
     });
     shutdown
+}
+
+/// Say why nothing is proven and wait. The daemon does not exit: a supervisor
+/// would only restart it into the same set.
+async fn idle_on_too_large_bk_set(poll: &str, e: &DriverError, shutdown: &AtomicBool) {
+    error!("{poll}: {e}. Not proving; see Troubleshooting in TECHNICAL_README.md");
+    tokio::select! {
+        () = tokio::time::sleep(BK_SET_TOO_LARGE_INTERVAL) => {},
+        () = shutdown_requested(shutdown) => {},
+    }
 }
 
 /// Resolves once Ctrl-C has set `flag`.

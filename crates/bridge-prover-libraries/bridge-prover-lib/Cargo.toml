@@ -30,6 +30,8 @@ hex = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+# Same version as `bridge-gql-fetcher`: one recorder per process serves both.
+metrics = "0.24"
 rand = { workspace = true }
 bridge-gql-fetcher = { workspace = true }
 

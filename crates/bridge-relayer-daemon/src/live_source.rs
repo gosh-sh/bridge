@@ -377,6 +377,15 @@ fn map_driver_err(e: DriverError) -> RelayerError {
             seq_no,
             source,
         } => RelayerError::Other(format!("proof-gen failed for {seq_no}: {source:#}")),
+        DriverError::BkSetTooLarge {
+            seq_no,
+            size,
+            max,
+        } => RelayerError::BkSetTooLarge {
+            seq_no,
+            size,
+            max,
+        },
         DriverError::StateInconsistent(inner) => {
             RelayerError::Other(format!("driver state inconsistent: {inner:#}"))
         },

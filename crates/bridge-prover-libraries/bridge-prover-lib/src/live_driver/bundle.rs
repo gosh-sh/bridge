@@ -49,6 +49,22 @@ pub(super) async fn drive_next_bundle(
 ) -> DriverResult<Option<BundleProofArtifacts>> {
     info!("=== Processing key block at seq_no {} ===", target_seqno);
 
+    // Decode the prover's BK pubkey table once from `prover_bk_set`
+    // (the sole in-driver source of truth). `pubkeys()` re-hexes
+    // ~N × 48 bytes — negligible next to ~75-second proof generation
+    // that follows. Owned local so it coexists with `key_manager_mut()`
+    // borrows below without an extra clone.
+    let bk_set = driver
+        .prover_bk_set()
+        .pubkeys()
+        .context("prover_bk_set.pubkeys() decode failed")
+        .map_err(DriverError::state_inconsistent)?;
+
+    // A set the circuits cannot hold fails the same way on every retry: say so
+    // before anything is fetched or a proving key is loaded.
+    prover::check_bk_set_size(bk_set.len())
+        .map_err(|e| DriverError::witness(target_seqno, e))?;
+
     // Fetch and classify attestation evidence.
     let evidence = match attestation_fetcher::fetch_attestation_evidence(
         driver.gql(),
@@ -65,17 +81,6 @@ pub(super) async fn drive_next_bundle(
             return Ok(None);
         }
     };
-
-    // Decode the prover's BK pubkey table once from `prover_bk_set`
-    // (the sole in-driver source of truth). `pubkeys()` re-hexes
-    // ~N × 48 bytes — negligible next to ~75-second proof generation
-    // that follows. Owned local so it coexists with `key_manager_mut()`
-    // borrows below without an extra clone.
-    let bk_set = driver
-        .prover_bk_set()
-        .pubkeys()
-        .context("prover_bk_set.pubkeys() decode failed")
-        .map_err(DriverError::state_inconsistent)?;
 
     // Defensive BK-set-membership warning. In-circuit checks are
     // authoritative; this surfaces obviously-stale sets earlier.

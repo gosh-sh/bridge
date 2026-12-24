@@ -33,7 +33,14 @@ pub(super) const NUM_UNUSABLE_ROWS: usize = 109;
 pub(super) const LOOKUP_BITS: usize = 19;
 pub(super) const LIMB_BITS: usize = 104;
 pub(super) const NUM_LIMBS: usize = 5;
-pub(super) const MAX_SIGNERS: usize = 300;
+pub(super) const MAX_SIGNERS: usize = bridge_poseidon::MAX_SIGNERS;
+
+/// Size of the synthetic set keygen runs on. The keys do not depend on it, so
+/// a live set above the circuit's limit must not stop keygen: the driver
+/// reports such a set itself, and keeps running.
+pub(super) fn keygen_set_size(live: usize) -> usize {
+    live.min(crate::prover::MAX_BK_SET_SIZE)
+}
 
 pub struct PrimaryKeyManager {
     state: KeyManagerState,
@@ -70,7 +77,7 @@ impl PrimaryKeyManager {
         info!("running keygen for primary circuit (this may take ~60s)...");
 
         let test_data =
-            bridge_test_data_gen::generator::generate_test_data_all_sign(bk_set.len())
+            bridge_test_data_gen::generator::generate_test_data_all_sign(keygen_set_size(bk_set.len()))
                 .context("failed to generate reference test data for keygen")?;
 
         let last_seen: u32 = 0;

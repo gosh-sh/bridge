@@ -1974,6 +1974,7 @@ dependencies = [
  "hex",
  "historical-layer-hashes-movement-checker-circuit",
  "libc",
+ "metrics 0.24.6",
  "num-bigint 0.4.8",
  "pse-poseidon",
  "rand 0.8.8",

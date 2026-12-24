@@ -87,6 +87,21 @@ pub enum RelayerError {
     #[error("BK set diverged from the bridge at rotation {seq_no}: {reason}")]
     BkSetDiverged { seq_no: u64, reason: String },
 
+    /// The prover's BK set is larger than the attestation circuits take
+    /// ([`bridge_prover_lib::live_driver::DriverError::BkSetTooLarge`]).
+    /// Not terminal: a restart would only meet the same set, so the daemon
+    /// keeps running at its longest pause, without proving, until the bridge
+    /// has a rotation to a smaller set.
+    #[error(
+        "the prover's BK set of {size} keys does not fit the attestation circuits (at most \
+         {max}); the block at seqNo={seq_no} cannot be proven"
+    )]
+    BkSetTooLarge {
+        seq_no: u64,
+        size: usize,
+        max: usize,
+    },
+
     /// An unexpected condition we don't have a finer-grained variant
     /// for. Use sparingly.
     #[error("relayer error: {0}")]

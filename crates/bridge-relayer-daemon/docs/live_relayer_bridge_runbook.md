@@ -586,7 +586,9 @@ so a transaction that landed anyway is picked up. The retry resends the
 aggregated proof it already has (`… reusing its aggregated calldata`) rather
 than spending ~2 min aggregating it again; a refused proof is aggregated
 anew. Ticks that only wait for the next bundle count in
-`polls_since_progress`, not toward the abort.
+`polls_since_progress`, not toward the abort. While another sender keeps the
+bridge moving, each new bundle starts the count again, so a broken prover does
+not end in this abort: watch for repeated `bridge reverted` warnings.
 
 ```bash
 ADDR=$(cast wallet address --private-key "$RELAYER_PRIVATE_KEY")

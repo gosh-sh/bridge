@@ -423,9 +423,9 @@ impl BlockSource for LiveBlockSource {
         let mut d = self.live().lock().await;
         let local = d.snapshot_state();
         if local.initialized && local.stored_last_seen_block_seq_no.saturating_add(1) < target {
-            // The driver took its bootstrap seed in this tick, and the bridge
-            // is past it. The next tick hands over the bridge's windows; a
-            // bundle proven from here would be refused.
+            // The rotation lane of this tick took the bootstrap seed, and the
+            // bridge is past it. The next tick hands over the bridge's
+            // windows; a bundle proven from here would be refused.
             return Ok(None);
         }
         match d.poll_next_bundle().await.map_err(map_driver_err)? {

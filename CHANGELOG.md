@@ -51,6 +51,7 @@ assigns it when the release is tagged.
 
 - `daemon-live` no longer stalls at the next layer-3 boundary with `PrevAnchorMismatch` after another sender skipped one. If it now stops at startup with `per-layer windows diverge`, check `--bridge-address`, move `prover_state.json` away and restart.
 - `daemon-withdraw-live` parks an unanchored claim only once the bridge is past every boundary a proof can still reach. To retry claims parked earlier, set them back to `"pending"` in `withdraw-claims.json` and restart the claimer.
+- Relayer daemons abort with `stuck — hard aborting` after three refusals of the same bundle or rotation. Refusals of earlier ones that another sender landed no longer add up.
 - CI checks verifier ceremony constants against the established reference before accepting regenerated Ethereum verifiers.
 
 - `verify_bridge_bootstrap` refuses non-genesis seed history that does not match the layer-history leaf of the approved block ID before owner deployment.

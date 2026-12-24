@@ -191,8 +191,8 @@ Verification-only — user already added L2+ support.
   in wide-net tests.
 - `bridge-event-prover-lib/`: no changes expected — circuit level-parametric.
 - `bridge-event-halo2-prover/`: `--anchor-layer 2` runs green in golden suite.
-- Pure-math helpers already covered: `real_chain_builder::l2_anchor_boundaries`
-  (~L788), `l_n_anchor_boundaries` (~L824), tests at `real_chain_builder.rs:1046+`.
+- Pure-math helpers already covered: `real_chain_builder::l_n_anchor_boundaries`
+  (~L824), tests at `real_chain_builder.rs:1046+`.
 
 ## 7. Testing plan
 
@@ -201,7 +201,7 @@ Verification-only — user already added L2+ support.
   L1 shim byte-identical to old behaviour.
 - `LiveProverConfig` default is L1 (local/CI). Operational shellnet is L2.
   `AnchorMode::L2.stride() == W²`.
-- `real_chain_builder::l2_anchor_boundaries` already covered.
+- `real_chain_builder::l_n_anchor_boundaries` already covered.
 
 **Integration (no live GQL):**
 - Extend driver mock harness with a canned fixture: block at

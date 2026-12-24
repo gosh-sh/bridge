@@ -574,8 +574,9 @@ daemon was down; it takes the contract's BK fields and goes on.
 
 ### 5.2 Hard abort after failed submissions
 
-`daemon: stuck — hard aborting` follows the third submission in a row the
-contract refused: a revert the node simulated before sending
+`daemon: stuck — hard aborting` follows the third submission in a row of one
+bundle or rotation that the contract refused: a revert the node simulated
+before sending
 (`execution reverted`, see [§5.3](#53-hard-abort-after-an-on-chain-revert))
 or a failed post-submit check (`post-submit drift: …`). RPC failures do not
 count — a send the RPC refused (rate limit, connection, nonce) or a receipt
@@ -612,9 +613,9 @@ authenticated endpoint.
 
 `chain drift` errors are not aborts: the daemon keeps retrying, and only an
 operator can clear them. `chain still below the last state we saw` means the
-chain has stayed for 10 minutes behind a `verifyBlock` or a rotation the
-relayer had seen on it, its own or another sender's — a reorg that dropped it,
-or another chain behind `RPC_URL`; a lag of a few seconds is retried silently.
+chain has stayed for 10 minutes behind a transaction of the relayer or a
+`verifyBlock` of another sender it has followed — a reorg that dropped it, or
+another chain behind `RPC_URL`; a lag of a few seconds is retried silently.
 `bk_set_commitment_without_update` means another contract behind
 `BRIDGE_ADDRESS`: the bridge changes its BK set only with a rotation. A bridge
 that another sender moved forward, however far, is not drift.

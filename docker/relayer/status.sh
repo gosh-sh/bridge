@@ -70,7 +70,8 @@ done
 if [[ -n "$response" ]]; then
   head=$(jq -er '.data.blockchain.blocks.edges[-1].node.seq_no' <<<"$response")
   thread=$(jq -er '.data.blockchain.blocks.edges[-1].node.thread_id' <<<"$response")
-  next=$((cursor + 16384))
+  # The boundary daemon-live goes for: the first multiple past the cursor.
+  next=$(((cursor / 16384 + 1) * 16384))
   remaining=$((next - head))
   if (( remaining < 0 )); then
     remaining=0

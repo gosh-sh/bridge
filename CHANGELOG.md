@@ -53,6 +53,8 @@ assigns it when the release is tagged.
 - `daemon-withdraw-live` parks an unanchored claim only once the bridge is past every boundary a proof can still reach. To retry claims parked earlier, set them back to `"pending"` in `withdraw-claims.json` and restart the claimer.
 - Relayer daemons abort with `stuck — hard aborting` after three refusals of the same bundle or rotation. Refusals of earlier ones that another sender landed no longer add up.
 - `docker/relayer/preflight.sh` no longer refuses to start `daemon-live` when the bridge's `storedLastSeenBlockSeqNo()` is not a whole number of 16384-block steps past `BRIDGE_BOOTSTRAP_SEQNO`. The relayer image includes it; outside Compose, replace the script by hand.
+- `daemon-live` and `bridge-prover-daemon` no longer crash when Acki Nacki has more than 300 block keepers: they log the set size and the limit, stop proving and keep running. Alert when the new `daemon-live` gauge `relayer_prover_bk_set_size` nears `relayer_prover_bk_set_limit`; past it the bridge needs new circuits ([runbook §5.6](crates/bridge-relayer-daemon/docs/live_relayer_bridge_runbook.md#56-bk-set-larger-than-the-circuits-take)).
+
 - CI checks verifier ceremony constants against the established reference before accepting regenerated Ethereum verifiers.
 
 - `verify_bridge_bootstrap` refuses non-genesis seed history that does not match the layer-history leaf of the approved block ID before owner deployment.

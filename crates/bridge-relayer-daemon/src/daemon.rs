@@ -347,7 +347,15 @@ impl<S: BlockSource, U: crate::source::BkUpdateSource, B: BridgeClient> Relayer<
                         error!(error = %e, "daemon: Acki Nacki chain is behind the bridge — stopping");
                         return Err(e);
                     }
-                    warn!(error = ?e, "daemon: tick failed, will back off");
+                    if matches!(e, RelayerError::BkSetTooLarge { .. }) {
+                        error!(
+                            error = %e,
+                            "daemon: BK set too large to prove — idling (runbook §5.6)"
+                        );
+                        current_delay = backoff.max;
+                    } else {
+                        warn!(error = ?e, "daemon: tick failed, will back off");
+                    }
                     (false, LastOutcome::TickError)
                 },
             };

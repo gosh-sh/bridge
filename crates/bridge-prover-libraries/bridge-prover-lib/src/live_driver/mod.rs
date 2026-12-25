@@ -89,13 +89,14 @@ use anyhow::Context;
 use halo2_base::halo2_proofs::halo2curves::bn256::Fr;
 use halo2_base::halo2_proofs::halo2curves::group::ff::PrimeField;
 use thiserror::Error;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use bridge_gql_fetcher::attestation_fetcher::AttestationEvidence;
 use crate::bootstrap::BootstrapSeed;
 use crate::bridge_state::{BridgeState, MAX_LAYERS};
 use bridge_gql_fetcher::gql_client::GqlClient;
 use crate::keys::KeyManager;
+use crate::prover::{check_bk_set_size, WitnessError, MAX_BK_SET_SIZE};
 use bridge_poseidon as poseidon;
 use crate::prover_bk_set::ProverBkSet;
 use crate::transcript::TranscriptKind;
@@ -162,6 +163,18 @@ pub enum DriverError {
         #[source]
         source: anyhow::Error,
     },
+
+    /// The driver's BK set is larger than Circuits 1A/1B take, so nothing this
+    /// set signs can be proven: neither a bundle nor the rotation at `seq_no`
+    /// that would shrink it. Found before a proving key is loaded.
+    /// Proving again cannot help; the driver leaves this state only by taking
+    /// a rotation the contract already has, if no bundle boundary lies between
+    /// the cursor and that rotation.
+    #[error(
+        "BK set of {size} keys does not fit Circuits 1A/1B (at most {max}): the block at seq_no \
+         {seq_no} cannot be proven"
+    )]
+    BkSetTooLarge { seq_no: u64, size: usize, max: usize },
 
     /// Driver's in-memory state disagrees with what the chain reports (e.g.
     /// BK-set commitment mismatch, L2 sibling ≠ current commitment).
@@ -248,6 +261,16 @@ impl DriverError {
     /// re-running the same witness will fail the same way.
     pub(crate) fn proof_gen(seq_no: u64, err: impl Into<anyhow::Error>) -> Self {
         DriverError::ProofGen { seq_no, source: err.into() }
+    }
+
+    /// Classify a refused Circuit 1A/1B witness of the block at `seq_no`.
+    pub(crate) fn witness(seq_no: u64, err: WitnessError) -> Self {
+        match err {
+            WitnessError::BkSetTooLarge { size, max } => {
+                DriverError::BkSetTooLarge { seq_no, size, max }
+            }
+            WitnessError::SignersNotInBkSet { .. } => DriverError::proof_gen(seq_no, err),
+        }
     }
 
     /// Site-specific constructor for state-inconsistency errors (BK-set
@@ -723,6 +746,8 @@ impl LiveProverDriver {
         }
 
         let stage = initial_stage(&cfg, &mut state, bk_set_commitment_bytes)?;
+        describe_bk_set_metrics();
+        report_bk_set_size(pubkeys.len());
 
         Ok(Self {
             gql,
@@ -1404,7 +1429,31 @@ fn apply_delta(
     // — no separate in-memory table to sync any more.
     let (new_fr, _) = poseidon::compute_bk_set_poseidon(&delta.new_pubkeys);
     *bk_set_commitment_fr = new_fr;
+    report_bk_set_size(delta.new_pubkeys.len());
     Ok(())
+}
+
+/// Keys in the BK set the driver proves with.
+const BK_SET_SIZE_METRIC: &str = "relayer_prover_bk_set_size";
+/// [`MAX_BK_SET_SIZE`]. Proving stops once the size is above it.
+const BK_SET_LIMIT_METRIC: &str = "relayer_prover_bk_set_limit";
+
+fn describe_bk_set_metrics() {
+    metrics::describe_gauge!(BK_SET_SIZE_METRIC, "Keys in the BK set the prover holds");
+    metrics::describe_gauge!(
+        BK_SET_LIMIT_METRIC,
+        "Largest BK set the attestation circuits can prove"
+    );
+}
+
+/// Publish the size of the set the driver has just taken, and say at once when
+/// it is above the limit: the first poll that needs a proof may be hours away.
+fn report_bk_set_size(size: usize) {
+    metrics::gauge!(BK_SET_SIZE_METRIC).set(size as f64);
+    metrics::gauge!(BK_SET_LIMIT_METRIC).set(MAX_BK_SET_SIZE as f64);
+    if let Err(e) = check_bk_set_size(size) {
+        error!("{e}: no bundle and no rotation this set signs can be proven");
+    }
 }
 
 #[cfg(test)]
@@ -1646,6 +1695,27 @@ mod tests {
             (c1, 18_000)
         );
         assert_eq!(set.last_applied_update_seq_no, 18_000);
+    }
+
+    #[test]
+    fn a_refused_witness_keeps_the_size_and_names_the_block() {
+        let err = DriverError::witness(20_000, check_bk_set_size(301).unwrap_err());
+        assert!(
+            matches!(err, DriverError::BkSetTooLarge {
+                seq_no: 20_000,
+                size: 301,
+                max: 300
+            }),
+            "{err:?}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("301") && msg.contains("300") && msg.contains("20000"), "{msg}");
+
+        let set = signers(&[(0, 1), (1, 2)]);
+        let stray = crate::prover::check_signers([0, 9, 7], &set).unwrap_err();
+        let err = DriverError::witness(20_000, stray);
+        assert!(matches!(err, DriverError::ProofGen { seq_no: 20_000, .. }), "{err:?}");
+        assert!(err.to_string().contains("[7, 9]"), "{err}");
     }
 
     #[test]

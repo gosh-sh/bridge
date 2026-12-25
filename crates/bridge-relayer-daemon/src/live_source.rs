@@ -9,6 +9,10 @@
 //! `applyBkSetUpdate` (and answers `AlreadyApplied` if that N is already in
 //! the driver).
 //!
+//! When another sender's `verifyBlock` puts the contract ahead of the driver,
+//! the driver takes the layer windows and the cursor from the contract
+//! (`adopt_contract_windows`) instead of proving the bundles in between.
+//!
 //! Rotations the contract already has are never proven: the driver checks
 //! them against their blocks and hands them over as deltas, which wait in
 //! the same pending slot as a proven rotation until the relayer acks them.
@@ -18,7 +22,7 @@ use std::{path::PathBuf, sync::Arc};
 use alloy::primitives::U256;
 use async_trait::async_trait;
 use bridge_prover_lib::{
-    bridge_state::BridgeState,
+    bridge_state::{BridgeState, EthBridgeContractState},
     live_driver::{
         BkUpdateDelta, BkUpdateProofArtifacts, BundleProofArtifacts, DriverError,
         LiveBkUpdateEvent, LiveBundleEvent, LiveProverDriver,
@@ -26,7 +30,6 @@ use bridge_prover_lib::{
     prover_bk_set::ProverBkSet,
 };
 use tokio::sync::Mutex;
-use tracing::warn;
 
 use crate::{
     an_chain_guard::ChainBehindGuard,
@@ -420,20 +423,20 @@ impl BlockSource for LiveBlockSource {
     async fn fetch(&self, target: u64) -> Result<Option<AnBlockData>, RelayerError> {
         // Crash recovery: re-hand a pending bundle that was never acked.
         {
-            let mut pending = self.pending_bundle.lock().await;
-            if let Some(p) = pending.as_ref() {
-                if p.block_seq_no >= target {
-                    return Ok(Some(AnBlockData::from(p)));
-                }
-                warn!(
-                    pending_seq_no = p.block_seq_no,
-                    target, "stale pending bundle; dropping without ack — driver will re-poll",
-                );
-                *pending = None;
+            let pending = self.pending_bundle.lock().await;
+            if let Some(p) = pending.as_ref().filter(|p| p.block_seq_no >= target) {
+                return Ok(Some(AnBlockData::from(p)));
             }
         }
 
         let mut d = self.live().lock().await;
+        let local = d.snapshot_state();
+        if local.initialized && local.stored_last_seen_block_seq_no.saturating_add(1) < target {
+            // The rotation lane of this tick took the bootstrap seed, and the
+            // bridge is past it. The next tick hands over the bridge's
+            // windows; a bundle proven from here would be refused.
+            return Ok(None);
+        }
         match d.poll_next_bundle().await.map_err(map_driver_err)? {
             LiveBundleEvent::Bootstrapping {
                 ..
@@ -452,15 +455,6 @@ impl BlockSource for LiveBlockSource {
                 Ok(None)
             },
             LiveBundleEvent::Bundle(b) => {
-                if b.block_seq_no < target {
-                    warn!(
-                        driver_seq_no = b.block_seq_no,
-                        target, "driver produced pre-target bundle — acking + dropping",
-                    );
-                    d.ack_bundle(&b).map_err(map_driver_err)?;
-                    persist_driver(&d, &self.state_paths)?;
-                    return Ok(None);
-                }
                 // A bundle past the bridge: the chain is not behind it.
                 self.chain_behind.lock().await.reset();
                 let data = AnBlockData::from(&b);
@@ -476,6 +470,17 @@ impl BlockSource for LiveBlockSource {
 
     async fn driver_snapshot(&self) -> Option<BridgeState> {
         Some(self.snapshot_bridge_state().await)
+    }
+
+    async fn adopt_contract_windows(
+        &self,
+        contract: &EthBridgeContractState,
+    ) -> Result<(), RelayerError> {
+        let mut d = self.live().lock().await;
+        d.adopt_contract_windows(contract).map_err(map_driver_err)?;
+        // Its attestation proof is bound to the cursor just left behind.
+        *self.pending_bundle.lock().await = None;
+        persist_driver(&d, &self.state_paths)
     }
 }
 

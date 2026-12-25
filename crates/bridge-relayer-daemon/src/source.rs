@@ -22,6 +22,7 @@ use std::{
 
 use alloy::primitives::{Bytes, U256};
 use async_trait::async_trait;
+use bridge_prover_lib::bridge_state::{BridgeState, EthBridgeContractState};
 use serde::Deserialize;
 
 use crate::{
@@ -50,10 +51,22 @@ pub trait BlockSource: Send + Sync {
         Ok(())
     }
 
-    /// Optional post-ack snapshot of the driver's `BridgeState` for
-    /// history-consistency checks. Default: no snapshot (skip Check A).
-    async fn driver_snapshot(&self) -> Option<bridge_prover_lib::bridge_state::BridgeState> {
+    /// Optional snapshot of the driver's `BridgeState`, for history-consistency
+    /// checks and to see whether the contract is ahead of the driver. Default:
+    /// no snapshot (skip Check A).
+    async fn driver_snapshot(&self) -> Option<BridgeState> {
         None
+    }
+
+    /// The contract is ahead of the driver: take its layer windows and bundle
+    /// cursor, and drop a bundle proven for the old cursor. Called only on a
+    /// source whose [`Self::driver_snapshot`] is behind `contract`. Default
+    /// no-op (sources without a driver).
+    async fn adopt_contract_windows(
+        &self,
+        _contract: &EthBridgeContractState,
+    ) -> Result<(), RelayerError> {
+        Ok(())
     }
 
     /// The contract rejected the proof submitted for `seq_no`: drop any copy

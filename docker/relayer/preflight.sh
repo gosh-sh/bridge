@@ -269,7 +269,6 @@ usdc=$(call_word "$BRIDGE_ADDRESS" 'usdc()(address)')
 last_seen=$(call_word "$BRIDGE_ADDRESS" 'storedLastSeenBlockSeqNo()(uint64)')
 if [[ "$role" == bundles ]]; then
   (( last_seen >= BRIDGE_BOOTSTRAP_SEQNO )) || die "on-chain cursor $last_seen is behind bootstrap"
-  (( (last_seen - BRIDGE_BOOTSTRAP_SEQNO) % 16384 == 0 )) || die "on-chain cursor is off the L2 deployment lane"
   bk_decimal=$(call_word "$BRIDGE_ADDRESS" 'storedBkSetCommitment()(uint256)')
   prev_bk_decimal=$(call_word "$BRIDGE_ADDRESS" 'storedPrevBkSetCommitment()(uint256)')
   expected_bk_decimal=$(cast to-dec "$EXPECTED_BK_SET_COMMITMENT")

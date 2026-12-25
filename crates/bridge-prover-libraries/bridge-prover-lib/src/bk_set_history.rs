@@ -359,20 +359,27 @@ pub fn seed_target(seed: u64) -> BkTarget {
 
 /// The set a relayer must hold, given the last seen block `last_seen`, the
 /// newest rotation `last_bk_update` and the bundle `stride`.
+///
+/// The check needs a block whose leaves the store keeps: a rotation or a
+/// bundle boundary. `last_seen` is a seq_no that may run ahead of the height
+/// of the boundary it stands for, so the boundary is the multiple of `stride`
+/// at or below it. That holds while the lead is under one stride; past it the
+/// commitment check refuses the set. `last_bk_update` is taken as a height.
 pub fn bk_target(last_seen: u64, last_bk_update: u64, stride: u64) -> BkTarget {
     let held = stride != 0 && crate::in_hold_window(last_seen, last_bk_update, stride);
+    let boundary = last_seen - last_seen.checked_rem(stride).unwrap_or(0);
     if held {
         BkTarget {
             height: last_bk_update - 1,
             check: FinalCheck::L2Of(last_bk_update),
         }
-    } else if last_bk_update < last_seen {
+    } else if last_bk_update < boundary {
         BkTarget {
-            height: last_seen - 1,
-            check: FinalCheck::L2Of(last_seen),
+            height: boundary - 1,
+            check: FinalCheck::L2Of(boundary),
         }
     } else if last_bk_update == 0 {
-        // `last_seen` is 0 as well.
+        // No bundle either: `last_seen` is below the first boundary.
         seed_target(0)
     } else {
         BkTarget {
@@ -949,6 +956,25 @@ mod tests {
             height: 16383,
             check: FinalCheck::L2Of(16384)
         });
+    }
+
+    /// The cursor is a seq_no that ran ahead of the boundary's height: the
+    /// check stays on a block with leaves, the boundary or the rotation.
+    #[test]
+    fn target_of_a_cursor_off_the_bundle_grid() {
+        let s = 16384;
+        for last_bk_update in [0, 20000] {
+            assert_eq!(bk_target(32773, last_bk_update, s), BkTarget {
+                height: 32767,
+                check: FinalCheck::L2Of(32768)
+            });
+        }
+        for last_bk_update in [32768, 32770, 32773, 40000] {
+            assert_eq!(bk_target(32773, last_bk_update, s), BkTarget {
+                height: last_bk_update,
+                check: FinalCheck::L3Of(last_bk_update)
+            });
+        }
     }
 
     #[test]

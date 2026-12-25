@@ -993,7 +993,8 @@ it stays available for future withdraws.
 
 ### Case 3e — Anchor eviction deadline — `--anchor-layer` runway is finite
 
-Checked against `98df1a95`.
+Checked against `98df1a95`; the later boundaries of a layer and the parking of
+claims against `a99ae347` plus #221.
 
 **Symptom.** A withdrawal that was fine hours ago (L1 deploy) or days
 ago (L2 deploy) now fails in one of three ways:
@@ -1003,12 +1004,12 @@ ago (L2 deploy) now fails in one of three ways:
   `withdraw-e2e`, `submit-withdraw`, `daemon-withdraw` or the withdraw
   leg of `daemon-bridge`;
 - `withdraw-e2e --anchor-layer auto` stops in the enricher, before
-  proving: `auto: L1 (K=…) and all higher active layers rolled out of
-  their rolling windows. Event is older than verifier coverage.`;
-- `withdraw-e2e --anchor-layer <n>` stops with `proof root … for anchor
-  key block … not found in L<n> window — the block has rolled out of the
-  L<n> rolling window, or the root rebuilt here is not the one the node
-  published`.
+  proving: `auto: neither L1 (K=…) nor any higher active layer has a root
+  in its rolling window that the event leads to. Event is older than
+  verifier coverage.`;
+- `withdraw-e2e --anchor-layer <n>` stops with `no root that the event
+  leads to is in the L<n> window`; for `<n>` = 1, with `proof root … for
+  anchor key block … not found in L1 window`.
 
 **Why this happens.** `AckiNackiBridge` keeps one ring of
 `HISTORY_PROOF_WINDOW = 128` anchors per layer. Every successful
@@ -1017,20 +1018,24 @@ for each layer `1..numLayers` to that layer's ring; once a ring is full,
 each append overwrites its oldest entry. `withdrawByProof` accepts
 `finalRoot` only while it is in the ring that the proof's `anchorLayer`
 names, so the 128th append to that layer after the anchor landed is the
-proof's deadline.
+proof's deadline. A later boundary of the same layer moves it by at most
+ten appends; a higher layer moves it by far more.
 
-The witness builder fixes the anchor by the event and the layer: `K`,
+The witness builder looks for the anchor by the event and the layer: `K`,
 the next `W·P` boundary after the event, for L1; `T_n`, the next `W^n`
 boundary, for L(n) (`l1_anchor_boundaries` and `l_n_anchor_boundaries`
-in `bridge-prover-lib/src/real_chain_builder.rs`). Re-proving at the
-same layer therefore targets the same evicted anchor; only a higher
-layer has a later deadline. Escalating cannot pay twice: the nullifier
+in `bridge-prover-lib/src/real_chain_builder.rs`). When the bridge holds
+no root for `T_n`, L(n) also takes a later boundary, `T_n + i · W^n`: each
+L(n) tree has the root before it in slot 1, so every step costs one more
+of the 11 links a Circuit 4 chain has. That reaches 10 boundaries past
+`T₂`, 9 past `T₃`, and is what pays a burn whose `T_n` another sender's
+`verifyBlock` left out. Escalating cannot pay twice: the nullifier
 `Poseidon(block_id, tokenId, amount, hi, lo, sender, events_pos)` takes
-no root. `--anchor-layer auto` (the default) escalates by itself, from
-the local `prover_state.json`: L1 while `K` is in the L1 window,
-otherwise the first of L2, L3, … up to the active layer count whose
-window still holds `T_n` (`resolve_anchor_layer` in
-`bridge-event-witness/src/enrich.rs`).
+no root. `--anchor-layer auto` (the default) goes through them by
+itself, from the local `prover_state.json`: L1 while `K` is in the L1
+window, then the first of L2, L3, … up to the active layer count whose
+window holds `T_n`, then the later boundaries in the same layer order
+(`resolve_anchor_layer` in `bridge-event-witness/src/enrich.rs`).
 
 **Wall-clock deadlines** (≈ 3 seq/s, `W = 128`, `P = 8`). The deploy
 mode is the bridge's `bundleStride()` — `W·P = 1024` on an L1 deploy,
@@ -1135,12 +1140,14 @@ up if there is none, or if it cannot land before its anchor goes.
    3 --i-know-the-wait`, or `auto` after the L2 anchor is gone. `T₃` is
    less than `W³` after `T₂`, and an L2 anchor lasts at least until the
    `verifyBlock` at `T₂ + W³`, so a bridge that keeps relaying lands `T₃`
-   before the L2 anchor is evicted. The contract and Circuit 4 accept
+   before the L2 anchor is evicted. Re-proving with `--anchor-layer 2`
+   after `T₂` is gone gives up to ten more bundles, about 15 h: the
+   builder takes the next L2 boundary the window still holds. The contract and Circuit 4 accept
    layers up to 10 (`MAX_LAYER_HASHES`, `MAX_ANCHOR_LAYER`) and the
    witness builder builds the chain for any of them, but no run in this
-   runbook has proven a withdrawal against L3. Until `T₃` has landed —
-   and for good, if the bridge never verifies `T₃` itself — there is no
-   fallback: prove and submit inside the ~8 d window.
+   runbook has proven a withdrawal against L3. Until `T₃`, or one of the
+   nine L3 boundaries after it, has landed there is no other fallback:
+   prove and submit inside the ~8 d window.
 
 **An evicted proof in the withdraw queue.** `daemon-withdraw` and
 `daemon-bridge` cannot tell an anchor that has left the bridge's window
@@ -1166,8 +1173,9 @@ scan; the scan goes on to the next file and does not back off.
 (`UnknownAnchor`, or a witness whose anchor rolled out) and builds the
 next one with `--anchor-layer auto`, recorded as `"anchor_auto": true` on
 the claim in `withdraw-claims.json`. A claim that no active layer covers
-any more, once every active layer's boundary for the burn has been
-verified, and a NACKL claim refused with `NacklMinterGone`, go to
+any more, once the bridge is past every boundary a chain from the burn
+can reach (the last one is `T₂ + 10 · W²` for L2, `T₃ + 9 · W³` for L3),
+and a NACKL claim refused with `NacklMinterGone`, go to
 `"state": "parked"` with the reason, keep their event BOC and are logged
 at error level. A parked claim is not tried again; to retry it, set its
 state back to `"pending"` and restart the claimer.

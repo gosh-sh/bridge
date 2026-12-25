@@ -2,8 +2,8 @@
 //!
 //! Check A — after each successful ack, the driver's `BridgeState` must match
 //! what the ETH bridge just stored.
-//! Check B — across ticks, on-chain anchors must not rewind or jump without
-//! an explained BK-update.
+//! Check B — across ticks, the on-chain cursors must not rewind, nor the BK set
+//! change without a rotation.
 
 use alloy::primitives::U256;
 use bridge_prover_lib::bridge_state::BridgeState;
@@ -37,9 +37,8 @@ impl HistoryDrift {
     /// it only for a bounded time ([`crate::Relayer`] reports it as drift once
     /// it outlasts the lag window).
     ///
-    /// Jumps and orphan commitments are NOT transient
-    /// and keep their fatal semantics — a stale backend serves an older
-    /// snapshot, not a different timeline.
+    /// Orphan commitments are NOT transient and keep their fatal semantics — a
+    /// stale backend serves an older snapshot, not a different timeline.
     pub fn is_transient_rpc_lag(&self) -> bool {
         matches!(
             self.field,
@@ -109,13 +108,11 @@ pub fn check_history_consistency(
     Ok(())
 }
 
-/// Check B — monotonicity / unexpected actor detection vs the last remembered
-/// on-chain snapshot.
+/// Check B — monotonicity vs the last remembered on-chain snapshot.
 ///
-/// - `last_seen` never moves back (`_rewound`, transient on a lagging RPC) and
-///   moves at most `max_forward_gap` between the snapshot and a fresh read
-///   (`_jumped`). A `verifyBlock` moves it one bundle, so one that landed
-///   without its receipt leaves the snapshot one bundle behind.
+/// - `last_seen` never moves back (`_rewound`, transient on a lagging RPC), and
+///   moves forward any distance: `verifyBlock` takes any later boundary from
+///   any sender.
 /// - The commitment changes only with a rotation.
 /// - The rotation cursor never moves back, and moves forward any distance:
 ///   rotations follow Acki Nacki's epochs, not bundles, and the contract keeps
@@ -124,24 +121,12 @@ pub fn check_history_consistency(
 pub fn check_chain_monotonicity(
     remembered: &BridgeOnChainState,
     actual: &BridgeOnChainState,
-    max_forward_gap: u64,
 ) -> Result<(), HistoryDrift> {
     if actual.last_seen_block_seq_no < remembered.last_seen_block_seq_no {
         return Err(drift(
             "last_seen_block_seq_no_rewound",
             remembered.last_seen_block_seq_no.to_string(),
             actual.last_seen_block_seq_no.to_string(),
-        ));
-    }
-    let gap = actual.last_seen_block_seq_no - remembered.last_seen_block_seq_no;
-    if gap > max_forward_gap {
-        return Err(drift(
-            "last_seen_block_seq_no_jumped",
-            format!(
-                "{} (gap≤{max_forward_gap})",
-                remembered.last_seen_block_seq_no
-            ),
-            format!("{} (gap={gap})", actual.last_seen_block_seq_no),
         ));
     }
     if actual.bk_set_commitment != remembered.bk_set_commitment
@@ -213,7 +198,7 @@ mod tests {
             last_seen_block_seq_no: 9,
             ..remembered.clone()
         };
-        let err = check_chain_monotonicity(&remembered, &actual, 2048).unwrap_err();
+        let err = check_chain_monotonicity(&remembered, &actual).unwrap_err();
         assert_eq!(err.field, "last_seen_block_seq_no_rewound");
     }
 
@@ -234,7 +219,7 @@ mod tests {
             last_bk_set_update_seq_no: 500,
             ..remembered.clone()
         };
-        assert!(check_chain_monotonicity(&remembered, &actual, 2048).is_ok());
+        assert!(check_chain_monotonicity(&remembered, &actual).is_ok());
     }
 
     #[test]
@@ -246,13 +231,9 @@ mod tests {
         let bk_rewound = drift("last_bk_set_update_seq_no_rewound", "500", "0");
         assert!(bk_rewound.is_transient_rpc_lag());
 
-        // Jumps and orphan commitments are structural and must remain fatal
-        // — stale RPC alone cannot produce them.
-        for field in [
-            "last_seen_block_seq_no_jumped",
-            "bk_set_commitment_without_update",
-            "startup_on_chain_drift",
-        ] {
+        // Orphan commitments are structural and must remain fatal — stale RPC
+        // alone cannot produce them.
+        for field in ["bk_set_commitment_without_update", "startup_on_chain_drift"] {
             assert!(
                 !drift(field, "a", "b").is_transient_rpc_lag(),
                 "{field} must not be reclassified as transient"
@@ -276,40 +257,32 @@ mod tests {
         // A burst before the next boundary, and a rotation past it followed by
         // another: the contract keeps every replaced set and accepts both.
         let remembered = snapshot(0, 500, 2);
-        assert!(check_chain_monotonicity(&remembered, &snapshot(0, 2000, 3), 4096).is_ok());
+        assert!(check_chain_monotonicity(&remembered, &snapshot(0, 2000, 3)).is_ok());
         let remembered = snapshot(0, 1500, 2);
-        assert!(check_chain_monotonicity(&remembered, &snapshot(0, 2000, 3), 4096).is_ok());
+        assert!(check_chain_monotonicity(&remembered, &snapshot(0, 2000, 3)).is_ok());
         // Several rotations between two reads, far ahead of the cursor.
         let remembered = snapshot(16_384, 20_000, 2);
-        assert!(
-            check_chain_monotonicity(&remembered, &snapshot(16_384, 50_000, 4), 4 * 16_384).is_ok()
-        );
+        assert!(check_chain_monotonicity(&remembered, &snapshot(16_384, 50_000, 4)).is_ok());
     }
 
     #[test]
     fn check_b_keeps_every_other_drift() {
         let remembered = snapshot(16_384, 16_000, 2);
-        // A verifyBlock we did not see: one L2 bundle forward is fine with an
-        // L2-sized gap, five bundles is still a jump.
-        let one_bundle = snapshot(32_768, 16_000, 2);
-        assert!(check_chain_monotonicity(&remembered, &one_bundle, 4 * 16_384).is_ok());
-        let five_bundles = snapshot(16_384 * 6, 16_000, 2);
-        assert_eq!(
-            check_chain_monotonicity(&remembered, &five_bundles, 4 * 16_384)
-                .unwrap_err()
-                .field,
-            "last_seen_block_seq_no_jumped"
-        );
+        // Bundles of another sender, one or many.
+        for bundles in [1, 5, 1000] {
+            let ahead = snapshot(16_384 * (1 + bundles), 16_000, 2);
+            assert!(check_chain_monotonicity(&remembered, &ahead).is_ok());
+        }
         let rewound = snapshot(0, 16_000, 2);
         assert_eq!(
-            check_chain_monotonicity(&remembered, &rewound, 4 * 16_384)
+            check_chain_monotonicity(&remembered, &rewound)
                 .unwrap_err()
                 .field,
             "last_seen_block_seq_no_rewound"
         );
         let orphan = snapshot(16_384, 16_000, 7);
         assert_eq!(
-            check_chain_monotonicity(&remembered, &orphan, 4 * 16_384)
+            check_chain_monotonicity(&remembered, &orphan)
                 .unwrap_err()
                 .field,
             "bk_set_commitment_without_update"
@@ -324,17 +297,17 @@ mod tests {
         // away.
         let remembered = snapshot(23_887_872, 0, 2);
         let actual = snapshot(23_887_872, 23_897_426, 3);
-        assert!(check_chain_monotonicity(&remembered, &actual, 4 * 16_384).is_ok());
+        assert!(check_chain_monotonicity(&remembered, &actual).is_ok());
 
         // Two rotations a day apart, on a network that rotates daily.
         let remembered = snapshot(23_887_872, 23_886_566, 2);
         let next_day = snapshot(23_887_872, 23_886_566 + 259_200, 3);
-        assert!(check_chain_monotonicity(&remembered, &next_day, 4 * 16_384).is_ok());
+        assert!(check_chain_monotonicity(&remembered, &next_day).is_ok());
 
         // Backwards is still drift.
         let rewound = snapshot(23_887_872, 23_886_000, 3);
         assert_eq!(
-            check_chain_monotonicity(&remembered, &rewound, 4 * 16_384)
+            check_chain_monotonicity(&remembered, &rewound)
                 .unwrap_err()
                 .field,
             "last_bk_set_update_seq_no_rewound"

@@ -93,6 +93,35 @@ pub fn build_tree_and_proof(
     (root, siblings)
 }
 
+/// Refuse links that do not lead from `start` to `target`, each from the root
+/// the one before it ends at. Circuit 2 checks the same, but its proof takes
+/// minutes; the leaves and the roots come from separate GraphQL answers.
+pub fn ensure_chain_leads_to(
+    links: &[DenseChainLink],
+    start: [u8; 32],
+    target: [u8; 32],
+) -> anyhow::Result<()> {
+    let mut reached = start;
+    for (i, link) in links.iter().enumerate() {
+        anyhow::ensure!(
+            link.leaf_native == reached,
+            "chain link {} starts at {}, not at the root {} before it",
+            i + 1,
+            hex::encode(link.leaf_native),
+            hex::encode(reached),
+        );
+        let proof = preprocess_dense_proof(reached, &link.siblings, link.position);
+        reached = fr_to_bytes(compute_root_native(&proof));
+    }
+    anyhow::ensure!(
+        reached == target,
+        "the chain ends at {}, not at the target root {}",
+        hex::encode(reached),
+        hex::encode(target),
+    );
+    Ok(())
+}
+
 /// Build a chain of DenseChainLinks from intermediate key block tree data.
 ///
 /// Each element of `trees` describes one step: a Poseidon Merkle tree that contains
@@ -150,4 +179,35 @@ pub fn pad_leaves_to_power_of_2(leaves: &mut Vec<[u8; 32]>) {
     }
     let next_pow2 = n.next_power_of_two();
     leaves.resize(next_pow2, [0u8; 32]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two trees of four leaves, the second with the root of the first at leaf
+    /// 1.
+    #[test]
+    fn a_chain_leads_to_its_last_root_and_nowhere_else() {
+        let tree = |chain_leaf_value| LayerTreeData {
+            leaves: vec![[1; 32], chain_leaf_value, [3; 32], [4; 32]],
+            chain_leaf_position: 1,
+            chain_leaf_value,
+        };
+        let start = [2; 32];
+        let middle = build_tree_and_proof(&tree(start).leaves, 1).0;
+        let end = build_tree_and_proof(&tree(middle).leaves, 1).0;
+
+        let (links, steps) = build_chain_proofs(&[tree(start), tree(middle)]);
+        let links = &links[..steps as usize];
+        ensure_chain_leads_to(links, start, end).unwrap();
+        assert!(ensure_chain_leads_to(links, start, middle).is_err());
+        assert!(ensure_chain_leads_to(links, middle, end).is_err());
+
+        // The second tree has another root at leaf 1.
+        let (links, steps) = build_chain_proofs(&[tree(start), tree([5; 32])]);
+        let end = build_tree_and_proof(&tree([5; 32]).leaves, 1).0;
+        let e = ensure_chain_leads_to(&links[..steps as usize], start, end).unwrap_err();
+        assert!(e.to_string().contains("chain link 2 starts at"), "{e}");
+    }
 }

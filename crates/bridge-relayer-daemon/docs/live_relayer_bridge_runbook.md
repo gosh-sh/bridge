@@ -505,6 +505,14 @@ that rotation is on the contract already or still to be proven. A supervisor sta
 way, the prover follows another BK-set history than the bridge — check that
 `BRIDGE_GQL_ENDPOINT` serves the network the bridge was deployed for.
 
+When another sender's `verifyBlock` gets ahead, the prover drops the bundle it
+is working on, takes the contract's layer windows and goes on with the next
+boundary (`INFO … the bridge is ahead of the prover: took its layer windows and
+cursor from=<L> to=<M>`). The contract takes any later boundary, so that sender
+may have left some out. `daemon-live` needs nothing
+from you then, across a layer-3 boundary either: the next bundle's Circuit 2
+proof goes through the boundaries left out, up to ten in a row.
+
 Between boundaries every tick finds no bundle yet, and every 16th such tick
 logs `INFO … waiting for the next bundle`. `WARN … no new bundle for much
 longer than a bundle interval; check the prover and the chain` comes only
@@ -566,8 +574,9 @@ daemon was down; it takes the contract's BK fields and goes on.
 
 ### 5.2 Hard abort after failed submissions
 
-`daemon: stuck — hard aborting` follows the third submission in a row the
-contract refused: a revert the node simulated before sending
+`daemon: stuck — hard aborting` follows the third submission in a row of one
+bundle or rotation that the contract refused: a revert the node simulated
+before sending
 (`execution reverted`, see [§5.3](#53-hard-abort-after-an-on-chain-revert))
 or a failed post-submit check (`post-submit drift: …`). RPC failures do not
 count — a send the RPC refused (rate limit, connection, nonce) or a receipt
@@ -577,7 +586,9 @@ so a transaction that landed anyway is picked up. The retry resends the
 aggregated proof it already has (`… reusing its aggregated calldata`) rather
 than spending ~2 min aggregating it again; a refused proof is aggregated
 anew. Ticks that only wait for the next bundle count in
-`polls_since_progress`, not toward the abort.
+`polls_since_progress`, not toward the abort. While another sender keeps the
+bridge moving, each new bundle starts the count again, so a broken prover does
+not end in this abort: watch for repeated `bridge reverted` warnings.
 
 ```bash
 ADDR=$(cast wallet address --private-key "$RELAYER_PRIVATE_KEY")
@@ -603,13 +614,13 @@ If `not confirmed` warnings keep recurring, point `RPC_URL` at an
 authenticated endpoint.
 
 `chain drift` errors are not aborts: the daemon keeps retrying, and only an
-operator can clear them. `chain still below our last confirmed write` means the
-chain has stayed behind the relayer's last confirmed transaction for 10 minutes
-— a reorg that dropped it, or another chain behind `RPC_URL`; a lag of a few
-seconds is retried silently. `last_seen_block_seq_no_jumped`,
-`bk_set_commitment_without_update` or `last_bk_set_update_seq_no_uncovered`
-mean the contract moved in a way this relayer did not cause: another sender, or
-another contract behind `BRIDGE_ADDRESS`.
+operator can clear them. `chain still below the last state we saw` means the
+chain has stayed for 10 minutes behind a transaction of the relayer or a
+`verifyBlock` of another sender it has followed — a reorg that dropped it, or
+another chain behind `RPC_URL`; a lag of a few seconds is retried silently.
+`bk_set_commitment_without_update` means another contract behind
+`BRIDGE_ADDRESS`: the bridge changes its BK set only with a rotation. A bridge
+that another sender moved forward, however far, is not drift.
 
 ### 5.3 Hard abort after an on-chain revert
 
@@ -619,7 +630,7 @@ cause before resetting counters:
 | Selector | Error | Lane | Cause |
 |---|---|---|---|
 | `0x87bf1c06` | `AttestationProofRejected()` | both | An attestation public input does not match. On `applyBkSetUpdate` the inputs are `(blockId, oldCommitmentL2, blockSeqNo, attestationLastSeen)`; the proof must be against the outgoing set. |
-| `0xe57f07c1` | `PrevAnchorMismatch(supplied, stored)` | verifyBlock | The bundle's Circuit 2 instance 13 does not match `expectedPrevAnchor(numLayers)`. Either local prover state diverged from the contract ([rebuild per §5.4](#54-new-machine-contract-already-advanced): move the state aside and startup picks `Resurrect`) or the contract moved between the pre-check and the send. Populated windows keep their last hash, so `t` does not fall when later key blocks skip higher layers. |
+| `0xe57f07c1` | `PrevAnchorMismatch(supplied, stored)` | verifyBlock | The bundle's Circuit 2 instance 13 does not match `expectedPrevAnchor(numLayers)`. Usually another sender's `verifyBlock` landed between the pre-check and the send; the next tick takes the contract's windows and goes on. If it repeats, the local prover state diverged from the contract ([rebuild per §5.4](#54-new-machine-contract-already-advanced): move the state aside and startup picks `Resurrect`). Populated windows keep their last hash, so `t` does not fall when later key blocks skip higher layers. |
 | `0xc3438e78` | `BkSetCommitmentMismatch(supplied, stored)` | verifyBlock | The bundle was proven with the wrong set: a missed rotation, a premature switch to the incoming set, or a rotation applied by someone else. |
 | `0x400c4a58` | `NotBundleBoundary(numLayers)` | verifyBlock | The block has fewer layers than a bundle boundary at the bridge's `bundleStride`: at 16384 it needs two. The daemon proves only boundaries, so it means a prover at another anchor level than the bridge's. |
 | `0x33af5682` | `BlockSeqNoNotMonotonic(supplied, stored)` | verifyBlock | The block is at or below `storedLastSeenBlockSeqNo` — usually a state reset against an advanced contract. |
@@ -655,6 +666,12 @@ the contract and resumes — in the rotation hold window too. Nothing has to be
 prepared. Startup stops instead (`Stop`) when local state is ahead of the
 chain, belongs to another contract, or has a different anchor level; archive
 the state dir and investigate.
+
+It also stops with `per-layer windows diverge byte-for-byte` when both sides
+are at the same block but hold different layer roots. Either `BRIDGE_ADDRESS`
+is another bridge, or the state was written by a relayer that kept proving the
+boundaries another sender had left out. Check the address, then move
+`prover_state.json` away and restart: startup picks `Resurrect`.
 
 Another sender may have applied several rotations ahead of the next bundle
 `B`. Startup then builds the set that signs `B`, `expectedBkSetCommitment(B)`,

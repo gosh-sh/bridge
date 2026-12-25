@@ -2,7 +2,11 @@
 //!
 //! [`Relayer::tick`] is the testable single-step entry point. It:
 //!
-//! 1. reads the on-chain anchors (+ Check B vs last observed);
+//! 1. reads the on-chain anchors (+ Check B vs last observed) and, if the
+//!    contract is ahead of the live prover (another sender's `verifyBlock`, or
+//!    ours whose receipt never came), gives the prover the contract's layer
+//!    windows and cursor: it must anchor at the roots the contract has, and the
+//!    contract may have none for a boundary that was passed over;
 //! 2. **Phase 1** — applies a pending BK-set update (`applyBkSetUpdate`). The
 //!    contract keeps every replaced set, so a rotation may land any number of
 //!    bundles ahead of the layer cursor. The live prover is acked only once the
@@ -37,23 +41,10 @@ use crate::{
     state::RelayerState,
 };
 
-/// How far `last_seen` may move between the remembered snapshot and a fresh
-/// read before Check B halts, in bundles of the configured stride
-/// ([`Relayer::max_forward_gap`]). Bundles, not seq_nos: the literal 2048 was
-/// written when `P` was 4 and the stride 512, so it meant "four bundles"; at
-/// `P` = 8 the same literal had quietly become two, and a sibling relayer that
-/// advanced three bundles between our ticks halted this one with
-/// `HistoryDrift` for no reason.
-const MAX_FORWARD_GAP_BUNDLES: u64 = 4;
-
-// The invariant behind the number, checked at build time rather than in a
-// test: tolerate at least the three-bundle advance from that finding.
-const _: () = assert!(MAX_FORWARD_GAP_BUNDLES >= 3);
-
 /// How long a `_rewound` Check B signal may last before it is reported as
 /// drift. Read-after-write lag on a load-balanced RPC lasts seconds; a chain
-/// still below our last confirmed write after ten minutes is a reorg that
-/// dropped the transaction, or a different chain behind the URL.
+/// still below the last state we saw after ten minutes is a reorg that dropped
+/// a transaction, or a different chain behind the URL.
 const MAX_REWIND_WAIT: Duration = Duration::from_secs(600);
 
 /// Static configuration for one relayer instance.
@@ -78,11 +69,10 @@ pub struct RelayerConfig {
     /// applyBkSetUpdate lane (`bk_update_attempts_since_progress`).
     #[serde(default = "default_max_attempts_abort")]
     pub max_attempts_abort: u32,
-    /// The bridge's bundle stride: 1024 at L1, 16384 at L2. Check B's
-    /// forward bound, the set the prover must hold, the deferred ack and the
-    /// stall warning all scale with it, so it has no default; each command
-    /// takes it from the bridge or the anchor level (see
-    /// [`crate::bundle_stride`]).
+    /// The bridge's bundle stride: 1024 at L1, 16384 at L2. The set the
+    /// prover must hold, the deferred ack and the stall warning all scale
+    /// with it, so it has no default; each command takes it from the bridge
+    /// or the anchor level (see [`crate::bundle_stride`]).
     pub bundle_stride: u64,
 }
 
@@ -181,16 +171,6 @@ impl<S: BlockSource, U: BkUpdateSource, B: BridgeClient> Relayer<S, U, B> {
         self
     }
 
-    /// Check B's bound on how far `last_seen` may move between two snapshots:
-    /// [`MAX_FORWARD_GAP_BUNDLES`] bundles of the configured stride (4096
-    /// seq_nos at L1, 65536 at L2). A sibling relayer, or our own
-    /// `verifyBlock` whose receipt we never read, moves it one bundle at a
-    /// time. The rotation cursor has no such bound (see
-    /// [`check_chain_monotonicity`]).
-    pub fn max_forward_gap(&self) -> u64 {
-        MAX_FORWARD_GAP_BUNDLES * self.config.bundle_stride.max(1)
-    }
-
     /// Polls with no new bundle before the wait is reported as a stall:
     /// `max_attempts_warn` per L1-sized stride, so 16 at L1 and 256 at L2.
     /// At L2 the next bundle is ~90 minutes of chain time away, and an
@@ -227,21 +207,19 @@ impl<S: BlockSource, U: BkUpdateSource, B: BridgeClient> Relayer<S, U, B> {
     pub async fn tick(&mut self) -> Result<TickOutcome, RelayerError> {
         let on_chain = self.bridge.read_state_pinned().await?;
 
-        // Check B — chain monotonicity vs last observed snapshot, with a
-        // forward-gap bound sized to the bundle stride. A `_rewound` drift against our
-        // remembered snapshot (populated by a receipt-pinned
-        // `read_state_at(receipt.block_number)` after our own last successful
-        // submit) is almost always read-after-write staleness on the
-        // load-balanced public RPC, so it is retried as `NotYetAvailable`. The
-        // reads are at `latest`, not at a finalized block, so a rewind can also
-        // be a reorg that dropped our transaction: one that lasts
-        // `max_rewind_wait` is reported as drift. Jumps and orphan commitments
-        // are reported at once — a stale backend serves an older snapshot, not a
+        // Check B — chain monotonicity vs last observed snapshot. A `_rewound`
+        // drift against our remembered snapshot (populated by a receipt-pinned
+        // `read_state_at(receipt.block_number)` after our own successful submit,
+        // or by `catch_up_bundles` after another sender's) is almost always
+        // read-after-write staleness on the load-balanced public RPC, so it is
+        // retried as `NotYetAvailable`. The reads are at `latest`, not at a
+        // finalized block, so a rewind can also be a reorg that dropped a
+        // transaction, ours or the other sender's: one that lasts
+        // `max_rewind_wait` is reported as drift. An orphan commitment is
+        // reported at once — a stale backend serves an older snapshot, not a
         // different timeline.
         if let Some(remembered) = &self.state.last_observed_on_chain {
-            if let Err(drift) =
-                check_chain_monotonicity(remembered, &on_chain, self.max_forward_gap())
-            {
+            if let Err(drift) = check_chain_monotonicity(remembered, &on_chain) {
                 if drift.is_transient_rpc_lag() {
                     let since = *self
                         .rewound_since
@@ -258,8 +236,8 @@ impl<S: BlockSource, U: BkUpdateSource, B: BridgeClient> Relayer<S, U, B> {
                     error!(
                         ?drift,
                         for_secs = since.elapsed().as_secs(),
-                        "chain still below our last confirmed write — not RPC lag (a reorg that \
-                         dropped our transaction?)"
+                        "chain still below the last state we saw — not RPC lag (a reorg that \
+                         dropped a transaction, ours or another sender's?)"
                     );
                     return Err(RelayerError::other(format!(
                         "chain drift: {drift} (for {} s)",
@@ -280,6 +258,12 @@ impl<S: BlockSource, U: BkUpdateSource, B: BridgeClient> Relayer<S, U, B> {
                     "local state is ahead of bridge — assuming chain rolled back / wrong endpoint",
                 );
             }
+        }
+
+        if !self.catch_up_bundles(&on_chain).await? {
+            return Ok(TickOutcome::NotYetAvailable {
+                target_seq_no: on_chain.last_seen_block_seq_no.saturating_add(1),
+            });
         }
 
         // ── Phase 1: apply the next rotation as soon as the prover has its
@@ -309,7 +293,7 @@ impl<S: BlockSource, U: BkUpdateSource, B: BridgeClient> Relayer<S, U, B> {
                     // next bundle target is above N. Ack the just-
                     // applied seq, not an unpinned `last_bk` read.
                     // A cursor still behind N is not a failed tick: the
-                    // verifyBlock lane catches those bundles up.
+                    // next one brings it up to the contract's.
                     if self.try_ack_rotation(&new_state, upd.block_seq_no).await? {
                         self.after_ack_consistency(upd.block_seq_no, &new_state)
                             .await?;
@@ -554,8 +538,7 @@ impl<S: BlockSource, U: BkUpdateSource, B: BridgeClient> Relayer<S, U, B> {
     /// Whether the prover may take rotation `r`, already applied on the
     /// contract, now. Below N it waits until its own next bundle is past `r`,
     /// as the driver does: the bundles signed by the set before `r` come
-    /// first, and the contract may have them while the local cursor is
-    /// behind. At N the contract's cursor decides, as for a rotation this
+    /// first. At N the contract's cursor decides, as for a rotation this
     /// relayer applied.
     fn applied_rotation_may_ack(
         local_last_seen: u64,
@@ -593,6 +576,50 @@ impl<S: BlockSource, U: BkUpdateSource, B: BridgeClient> Relayer<S, U, B> {
                 on_chain.bk_set_commitment
             ),
         })
+    }
+
+    /// Give a prover whose bundle cursor is behind the contract the contract's
+    /// layer windows and cursor. The BK set it holds is left to the rotation
+    /// steps of the tick: `verifyBlock` checks a bundle against the set that
+    /// signed it, so a rotation below the new cursor that replaces the set is
+    /// on the contract already ([`Self::catch_up_applied_rotations`]), and
+    /// one that keeps the set can still be proven and applied.
+    ///
+    /// `false`: the two reads saw the contract at different bundles (it moved,
+    /// or a load-balanced RPC answered from a lagging backend), and the next
+    /// tick tries again.
+    async fn catch_up_bundles(
+        &mut self,
+        on_chain: &BridgeOnChainState,
+    ) -> Result<bool, RelayerError> {
+        let Some(local) = self.source.driver_snapshot().await else {
+            return Ok(true);
+        };
+        // A prover still waiting for its seed block has no windows to replace.
+        if !local.initialized
+            || local.stored_last_seen_block_seq_no >= on_chain.last_seen_block_seq_no
+        {
+            return Ok(true);
+        }
+        let contract = self.bridge.read_full_state().await?;
+        if contract.last_seen_block_seq_no != on_chain.last_seen_block_seq_no {
+            info!(
+                on_chain = on_chain.last_seen_block_seq_no,
+                full_state = contract.last_seen_block_seq_no,
+                "the bridge moved between two reads; reading it again next tick"
+            );
+            return Ok(false);
+        }
+        self.source.adopt_contract_windows(&contract).await?;
+        // From here on, a read below this one is a rewind.
+        self.state.last_observed_on_chain = Some(on_chain.clone());
+        self.persist_state()?;
+        info!(
+            from = local.stored_last_seen_block_seq_no,
+            to = contract.last_seen_block_seq_no,
+            "the bridge is ahead of the prover: took its layer windows and cursor"
+        );
+        Ok(true)
     }
 
     /// Hand the prover, one by one, the rotations the contract has already
@@ -660,7 +687,7 @@ impl<S: BlockSource, U: BkUpdateSource, B: BridgeClient> Relayer<S, U, B> {
                         rotation = rotation.seq_no,
                         local_last_seen,
                         "rotation is on the contract; the local bundle cursor is behind it, so \
-                         the ack waits while those bundles are caught up"
+                         the ack waits for the next tick to bring the cursor up"
                     );
                     return Ok(());
                 },
@@ -673,8 +700,8 @@ impl<S: BlockSource, U: BkUpdateSource, B: BridgeClient> Relayer<S, U, B> {
     /// Phase 1: ack the rotation this relayer just applied when the chain
     /// says the next bundle is past N. A prover whose bundle cursor is
     /// still behind N returns [`RelayerError::is_rotation_ack_waiting`];
-    /// that is not a failed tick. The verifyBlock lane then acks the
-    /// bundles the contract already has, and a later tick rotates. Returns
+    /// that is not a failed tick. The next one brings the cursor up to the
+    /// contract's ([`Self::catch_up_bundles`]) and rotates. Returns
     /// whether the prover holds the rotation now (`Acked` or
     /// `AlreadyApplied`).
     async fn try_ack_rotation(
@@ -693,7 +720,7 @@ impl<S: BlockSource, U: BkUpdateSource, B: BridgeClient> Relayer<S, U, B> {
                     rotation = seq_no,
                     chain_last_seen = on_chain.last_seen_block_seq_no,
                     "rotation is on the contract; the local bundle cursor is behind it, so the \
-                     ack waits while those bundles are caught up"
+                     ack waits for the next tick to bring the cursor up"
                 );
                 Ok(false)
             },
@@ -755,6 +782,7 @@ mod tests {
     use std::sync::Arc;
 
     use alloy::primitives::{Bytes, U256};
+    use bridge_prover_lib::bridge_state::EthBridgeContractState;
     use tempfile::tempdir;
 
     use super::*;
@@ -1260,10 +1288,9 @@ mod tests {
     /// are proven when served (`proofs` counts them); `applied` ones are on
     /// the contract already and come back as deltas without a proof. Like the
     /// live driver it refuses a rotation ack while a bundle signed by the
-    /// outgoing set is still owed (`AckTooEarly`), acks a boundary the
-    /// contract already has without serving it, and its snapshot carries the
-    /// cursors Check A compares. `events` records every bundle and rotation
-    /// the prover took, in order.
+    /// outgoing set is still owed (`AckTooEarly`), and its snapshot carries the
+    /// cursors Check A compares. `events` records, in order, every bundle and
+    /// rotation the prover took and every cursor it adopted from the contract.
     struct FakeProver {
         stride: u64,
         current_bk: std::sync::Mutex<U256>,
@@ -1380,22 +1407,7 @@ mod tests {
     impl BlockSource for FakeProver {
         async fn fetch(&self, target: u64) -> Result<Option<AnBlockData>, RelayerError> {
             let hold = *self.current_bk.lock().unwrap();
-            let local = self
-                .local_last_seen
-                .load(std::sync::atomic::Ordering::SeqCst);
-            let next_local = next_bundle_boundary(local, self.stride);
             let blocks = self.blocks.lock().unwrap();
-            if next_local < target {
-                // The contract has this boundary already: take it, serve
-                // nothing (the live source's pre-target bundle).
-                if blocks
-                    .get(&next_local)
-                    .is_some_and(|b| b.bk_set_commitment == hold)
-                {
-                    self.take_bundle(next_local);
-                }
-                return Ok(None);
-            }
             Ok(blocks
                 .values()
                 .find(|b| {
@@ -1413,6 +1425,7 @@ mod tests {
 
         async fn driver_snapshot(&self) -> Option<bridge_prover_lib::bridge_state::BridgeState> {
             let mut s = bridge_prover_lib::bridge_state::BridgeState::new(4);
+            s.initialized = true;
             s.stored_last_seen_block_seq_no = self
                 .local_last_seen
                 .load(std::sync::atomic::Ordering::SeqCst);
@@ -1420,6 +1433,17 @@ mod tests {
             s.stored_last_bk_set_update_seq_no =
                 self.last_bk.load(std::sync::atomic::Ordering::SeqCst);
             Some(s)
+        }
+
+        async fn adopt_contract_windows(
+            &self,
+            contract: &EthBridgeContractState,
+        ) -> Result<(), RelayerError> {
+            let seq_no = contract.last_seen_block_seq_no;
+            self.local_last_seen
+                .store(seq_no, std::sync::atomic::Ordering::SeqCst);
+            self.events.lock().unwrap().push(("adopted", seq_no));
+            Ok(())
         }
     }
 
@@ -1855,6 +1879,10 @@ mod tests {
                 Some(s) => Ok(s),
                 None => self.inner.read_state().await,
             }
+        }
+
+        async fn read_full_state(&self) -> Result<EthBridgeContractState, RelayerError> {
+            self.inner.read_full_state().await
         }
 
         async fn submit_block(&self, block: &AnBlockData) -> Result<SubmitOutcome, RelayerError> {
@@ -2388,11 +2416,17 @@ mod tests {
         ))
     }
 
-    fn l2_relayer(
+    fn flaky_l2_bridge() -> Arc<FlakyBridge> {
+        Arc::new(FlakyBridge::new(
+            Arc::into_inner(l2_bridge()).expect("one owner"),
+        ))
+    }
+
+    fn l2_relayer<B: BridgeClient>(
         dir: &tempfile::TempDir,
         prover: &Arc<FakeProver>,
-        bridge: &Arc<MockBridgeClient>,
-    ) -> Relayer<FakeProver, FakeProver, MockBridgeClient> {
+        bridge: &Arc<B>,
+    ) -> Relayer<FakeProver, FakeProver, B> {
         let cfg = cfg_with(dir.path().join("state.json"), STRIDE_L2, 3);
         Relayer::new(cfg, prover.clone(), prover.clone(), bridge.clone()).unwrap()
     }
@@ -2700,11 +2734,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn catch_up_behind_on_bundles_interleaves_with_applied_rotations() {
+    async fn a_prover_behind_on_bundles_adopts_the_cursor_then_takes_the_rotations() {
         // The prover is at bundle 16384; the contract is at 49152 with
-        // rotations 20000 and 40000 applied. Each rotation waits until the
-        // prover's own bundles before it are taken, and each bundle until the
-        // set that signed it is held.
+        // rotations 20000 and 40000 applied. The prover takes the contract's
+        // cursor without the bundles in between, then both rotations in
+        // order, and proves 65536 with the set they lead to, in one tick.
         let dir = tempdir().unwrap();
         let blocks = boundaries(&[(16_384, BK), (32_768, C1), (49_152, C2), (65_536, C2)]);
         let bridge = l2_bridge();
@@ -2721,27 +2755,124 @@ mod tests {
         prover.queue_applied(40_000, C1, C2);
         let mut r = l2_relayer(&dir, &prover, &bridge);
 
-        // 20000 is taken; 40000 is refused as too early (bundle 32768 is
-        // still owed by C1) and stays pending; bundle 32768 is taken.
-        let out = r.tick().await.expect("an early ack is not a tick error");
-        assert!(
-            matches!(out, TickOutcome::NotYetAvailable { .. }),
-            "{out:?}"
-        );
-        assert_eq!(prover.pending_seq(), Some(40_000));
-        assert!(matches!(
-            r.tick().await.unwrap(),
-            TickOutcome::NotYetAvailable { .. }
-        ));
         assert_verified(r.tick().await.unwrap(), 65_536);
         assert_eq!(prover.proofs(), 0);
         assert_eq!(prover.events(), [
+            ("adopted", 49_152),
             ("rotation", 20_000),
-            ("bundle", 32_768),
             ("rotation", 40_000),
-            ("bundle", 49_152),
             ("bundle", 65_536),
         ]);
+        let last = bridge.accepted_log().pop().unwrap();
+        assert_eq!(last.bk_set_commitment, U256::from(C2));
+    }
+
+    /// A rotation on the very boundary another sender verified, not on the
+    /// contract yet: the prover adopts that boundary, then proves the rotation
+    /// and the next bundle with the set after it.
+    #[tokio::test]
+    async fn a_rotation_on_the_adopted_boundary_is_still_proven() {
+        let dir = tempdir().unwrap();
+        let blocks = boundaries(&[(16_384, BK), (32_768, BK), (49_152, C1)]);
+        let (bridge, prover, mut r) = verified_16384(&dir, &blocks).await;
+        sibling_verifies(&bridge, &blocks[1]).await;
+        prover.queue_update(rotation(32_768, BK, C1));
+
+        assert!(matches!(
+            r.tick().await.unwrap(),
+            TickOutcome::BkUpdateApplied {
+                seq_no: 32_768,
+                ..
+            }
+        ));
+        assert_verified(r.tick().await.unwrap(), 49_152);
+        assert_eq!(prover.proofs(), 1);
+        assert_eq!(prover.events(), [
+            ("bundle", 16_384),
+            ("adopted", 32_768),
+            ("rotation", 32_768),
+            ("bundle", 49_152),
+        ]);
+    }
+
+    /// Rotations at and past the bundle after the adopted boundary: the prover
+    /// keeps the set that signs that bundle until it has proven it.
+    #[tokio::test]
+    async fn rotations_past_the_next_bundle_wait_for_it_after_adopting() {
+        let dir = tempdir().unwrap();
+        let blocks = boundaries(&[(16_384, BK), (32_768, BK), (49_152, BK), (65_536, C1)]);
+        let (bridge, prover, mut r) = verified_16384(&dir, &blocks).await;
+        sibling_verifies(&bridge, &blocks[1]).await;
+        for (seq, old, new) in [(49_152, BK, C1), (70_000, C1, C2)] {
+            sibling_rotates(&bridge, seq, old, new).await;
+            prover.queue_applied(seq, old, new);
+        }
+
+        assert_verified(r.tick().await.unwrap(), 49_152);
+        assert_verified(r.tick().await.unwrap(), 65_536);
+        assert_eq!(prover.proofs(), 0);
+        assert_eq!(prover.events(), [
+            ("bundle", 16_384),
+            ("adopted", 32_768),
+            ("bundle", 49_152),
+            ("rotation", 49_152),
+            ("bundle", 65_536),
+            ("rotation", 70_000),
+        ]);
+    }
+
+    /// Another sender lands every bundle first and ours is refused each time.
+    /// The bridge moves on, so the refusals do not add up to an abort.
+    #[tokio::test]
+    async fn losing_every_bundle_to_another_sender_does_not_stop_the_relayer() {
+        let dir = tempdir().unwrap();
+        let blocks = boundaries(&[1, 2, 3, 4, 5, 6, 7, 8].map(|i| (i * STRIDE_L2, BK)));
+        let bridge = flaky_l2_bridge();
+        let prover = Arc::new(FakeProver::new(STRIDE_L2, U256::from(BK)));
+        for b in &blocks {
+            prover.insert_block(b.clone());
+        }
+        let mut r = l2_relayer(&dir, &prover, &bridge);
+        assert_verified(r.tick().await.unwrap(), STRIDE_L2);
+
+        for b in &blocks[1..7] {
+            let refusal = Some("BlockSeqNoNotMonotonic".to_string());
+            bridge.verify_script.lock().unwrap().push_back(refusal);
+            let out = r.tick().await.unwrap();
+            assert!(matches!(out, TickOutcome::BridgeReverted { .. }), "{out:?}");
+            assert_eq!(r.state().attempts_since_progress, 1);
+            sibling_verifies(&bridge.inner, b).await;
+        }
+        assert_verified(r.tick().await.unwrap(), 8 * STRIDE_L2);
+    }
+
+    /// The bridge moves between the two reads of one tick: the prover is left
+    /// alone and catches up on the next tick.
+    #[tokio::test]
+    async fn a_bridge_that_moves_between_the_reads_is_read_again() {
+        let dir = tempdir().unwrap();
+        let blocks = boundaries(&[(16_384, BK), (32_768, BK), (49_152, BK)]);
+        let bridge = flaky_l2_bridge();
+        sibling_verifies(&bridge.inner, &blocks[0]).await;
+        let lagging = bridge.inner.read_state().await.unwrap();
+        sibling_verifies(&bridge.inner, &blocks[1]).await;
+        *bridge.rewound.lock().unwrap() = Some(lagging);
+        let prover = Arc::new(FakeProver::new(STRIDE_L2, U256::from(BK)));
+        prover.insert_block(blocks[2].clone());
+        let mut r = l2_relayer(&dir, &prover, &bridge);
+
+        let out = r.tick().await.unwrap();
+        assert!(
+            matches!(out, TickOutcome::NotYetAvailable {
+                target_seq_no: 16_385
+            }),
+            "{out:?}"
+        );
+        assert!(prover.events().is_empty());
+
+        *bridge.rewound.lock().unwrap() = None;
+        assert_verified(r.tick().await.unwrap(), 49_152);
+        assert_eq!(prover.events(), [("adopted", 32_768), ("bundle", 49_152)]);
     }
 
     #[tokio::test]

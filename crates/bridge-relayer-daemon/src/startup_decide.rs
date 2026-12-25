@@ -39,8 +39,8 @@ pub enum StartupDecision {
     /// last_seen, same bk-set commitment, same bk-update seq_no, same
     /// layer windows) or it is behind inside the BK-set hold window:
     /// the contract already applied a rotation and the local cursor is
-    /// still on the outgoing set. The tick acks the bundles the
-    /// contract has, then the rotation.
+    /// still on the outgoing set. The tick takes the contract's layer
+    /// windows, then the rotation.
     WarmResume,
 
     /// Local state is either absent-but-chain-has-history, or present
@@ -51,8 +51,9 @@ pub enum StartupDecision {
     Resurrect { fresh_state: Box<BridgeState> },
 
     /// The bundle cursors agree (or both sit at genesis) and the layer
-    /// windows match, but the local BK fields are more than one rotation
-    /// behind the contract: another relayer applied several rotations. The
+    /// windows match, but the local BK fields are behind the contract by more
+    /// than the rotation the tick would take: another relayer applied several,
+    /// or the one missing is below the cursor. The
     /// state carries the local windows unchanged; the startup BK step replaces
     /// its BK fields from the contract and rebuilds the prover BK set.
     ResyncBkFromContract { state: Box<BridgeState> },
@@ -95,35 +96,28 @@ fn hold_window_unacked(local: &BridgeState, chain: &EthBridgeContractState) -> b
         && local.stored_bk_set_commitment == chain.prev_bk_set_commitment
 }
 
-/// Equal bundle cursors: the BK fields decide between resuming inside the
-/// hold window, taking them from the contract, and a window mismatch that
-/// stops. `None` means the BK fields give no reason to act and the caller's
-/// remaining checks apply.
+/// Equal bundle cursors, the contract on a later rotation: resume and take
+/// that rotation in the tick, or take the BK fields from the contract. `None`
+/// means the contract is on no later rotation and the caller's remaining
+/// checks apply.
 fn bk_behind_decision(
     local: &BridgeState,
     chain: &EthBridgeContractState,
-    anchor_level: u8,
 ) -> Option<StartupDecision> {
-    if hold_window_unacked(local, chain) {
-        return Some(StartupDecision::WarmResume);
-    }
     if chain.last_bk_set_update_seq_no <= local.stored_last_bk_set_update_seq_no {
         return None;
     }
-    if windows_match(local, chain, anchor_level) {
-        return Some(StartupDecision::ResyncBkFromContract {
-            state: Box::new(local.clone()),
-        });
+    // A rotation below the cursor is left when the daemon stopped between
+    // taking the contract's windows and taking the rotation. The set to resume
+    // with is then not the one that signed the cursor's block, which a rebuild
+    // of a lost `prover_bk_set.json` would look for.
+    if hold_window_unacked(local, chain)
+        && chain.last_bk_set_update_seq_no >= chain.last_seen_block_seq_no
+    {
+        return Some(StartupDecision::WarmResume);
     }
-    Some(StartupDecision::Stop {
-        reason: format!(
-            "cursor match (last_seen={}) and the contract is on a later BK set update ({} vs \
-             local {}), but per-layer windows diverge byte-for-byte — the BK fields cannot be \
-             taken from the contract over windows that differ",
-            local.stored_last_seen_block_seq_no,
-            chain.last_bk_set_update_seq_no,
-            local.stored_last_bk_set_update_seq_no,
-        ),
+    Some(StartupDecision::ResyncBkFromContract {
+        state: Box::new(local.clone()),
     })
 }
 
@@ -323,11 +317,9 @@ pub fn decide(inputs: DecideInputs<'_>) -> StartupDecision {
     // reachable without an on-disk state at all (fresh install), so this
     // check has to sit above the initialized/uninitialized fork below.
     //
-    // The `last_seen % stride` alignment check in the caller does not catch
-    // either direction — every W² boundary is simultaneously W·P-aligned
-    // (16384 % 1024 == 0), so an L2-advanced cursor slips through as an
-    // L1-daemon target, and an L1-driven cursor that happens to land on a
-    // W² multiple slips through as an L2-daemon target.
+    // The cursor does not tell the levels apart: every W² boundary is also a
+    // W·P one (16384 % 1024 == 0), and an L1-driven cursor can land on a W²
+    // multiple.
     //
     // Failure mode without this gate: Resurrect copies chain windows into
     // local state, stamps `anchor_level = <daemon cfg>` on disk, then the
@@ -421,7 +413,7 @@ pub fn decide(inputs: DecideInputs<'_>) -> StartupDecision {
         if local.stored_bk_set_commitment == chain.bk_set_commitment {
             return StartupDecision::WarmResume;
         }
-        if let Some(decision) = bk_behind_decision(local, chain, anchor_level) {
+        if let Some(decision) = bk_behind_decision(local, chain) {
             return decision;
         }
         return StartupDecision::Stop {
@@ -470,8 +462,9 @@ pub fn decide(inputs: DecideInputs<'_>) -> StartupDecision {
                 return stale_seed_layer_stop(layer, anchor_level);
             }
             // Chain applied N; local still holds the outgoing set and
-            // has not acked. Catch up with that set — do not resurrect
-            // into the new commitment (that would desync prover_bk_set).
+            // has not acked. The tick brings up the cursor and the windows
+            // and keeps that set — do not resurrect into the new
+            // commitment (that would desync prover_bk_set).
             return StartupDecision::WarmResume;
         }
         // Someone else advanced the contract while our local state was
@@ -498,7 +491,20 @@ pub fn decide(inputs: DecideInputs<'_>) -> StartupDecision {
     if let Some(layer) = stale_seed_layer {
         return stale_seed_layer_stop(layer, anchor_level);
     }
-    if let Some(decision) = bk_behind_decision(local, chain, anchor_level) {
+    // Before the BK fields: with a root the contract does not have, the next
+    // bundle of that layer is refused whatever the set.
+    if !windows_match(local, chain, anchor_level) {
+        return StartupDecision::Stop {
+            reason: format!(
+                "cursor match (last_seen={local_seq}) but per-layer windows diverge byte-for-byte \
+                 — local was written by a different verifier, or by an older relayer that kept \
+                 the roots of a boundary another sender skipped. Check --bridge-address, then \
+                 remove the local state (rm prover_state.json) and restart; it is rebuilt from \
+                 the contract.",
+            ),
+        };
+    }
+    if let Some(decision) = bk_behind_decision(local, chain) {
         return decision;
     }
     if local_commit != chain_commit {
@@ -516,15 +522,6 @@ pub fn decide(inputs: DecideInputs<'_>) -> StartupDecision {
             reason: format!(
                 "cursor match (last_seen={}) but bk-update seq_no diverges: local={} chain={}",
                 local_seq, local.stored_last_bk_set_update_seq_no, chain.last_bk_set_update_seq_no,
-            ),
-        };
-    }
-    if !windows_match(local, chain, anchor_level) {
-        return StartupDecision::Stop {
-            reason: format!(
-                "cursor match (last_seen={}) but per-layer windows diverge byte-for-byte — local \
-                 was written by a different verifier or drifted",
-                local_seq,
             ),
         };
     }
@@ -612,7 +609,7 @@ mod tests {
         // The contract already verified the next bundle and rotated. Local
         // still holds the outgoing set, so resurrecting would swap in the
         // new commitment and desync prover_bk_set. Resume, and let the tick
-        // ack the bundle the chain already has.
+        // bring the cursor and the windows up to the chain's.
         let mut local = advanced_state(8);
         local.stored_last_bk_set_update_seq_no = 0;
         let old = local.stored_bk_set_commitment;
@@ -872,15 +869,45 @@ mod tests {
     }
 
     #[test]
-    fn hold_window_still_resumes_with_mismatching_windows() {
+    fn hold_window_with_mismatching_windows_stops() {
+        // The next bundle of a layer whose window has a root the contract
+        // skipped would be refused on every tick.
         let (local, mut chain) = equal_cursor_pair(0);
         chain.bk_set_commitment = [0xABu8; 32];
         chain.prev_bk_set_commitment = local.stored_bk_set_commitment;
         chain.last_bk_set_update_seq_no = 20000;
+        assert!(matches!(
+            run(&local, &chain, 1),
+            StartupDecision::WarmResume
+        ));
         chain.layer_windows[0].data[0] = [0xFF; 32];
         match run(&local, &chain, 1) {
-            StartupDecision::WarmResume => {},
-            d => panic!("expected WarmResume, got {d:?}"),
+            StartupDecision::Stop {
+                reason,
+            } => assert!(reason.contains("rm prover_state.json"), "{reason}"),
+            d => panic!("expected Stop, got {d:?}"),
+        }
+    }
+
+    #[test]
+    fn equal_cursor_with_a_rotation_below_it_untaken_resyncs() {
+        // The daemon stopped after it took the contract's windows and before
+        // it took the rotation they are past.
+        let (local, mut chain) = equal_cursor_pair(0);
+        chain.bk_set_commitment = [0xABu8; 32];
+        chain.prev_bk_set_commitment = local.stored_bk_set_commitment;
+        for (rotation, resyncs) in [(10_000, true), (16_384, false)] {
+            chain.last_bk_set_update_seq_no = rotation;
+            match (run(&local, &chain, 1), resyncs) {
+                (
+                    StartupDecision::ResyncBkFromContract {
+                        ..
+                    },
+                    true,
+                )
+                | (StartupDecision::WarmResume, false) => {},
+                (d, _) => panic!("rotation {rotation}: {d:?}"),
+            }
         }
     }
 
@@ -894,7 +921,7 @@ mod tests {
         match run(&local, &chain, 1) {
             StartupDecision::Stop {
                 reason,
-            } => assert!(reason.contains("windows"), "{reason}"),
+            } => assert!(reason.contains("rm prover_state.json"), "{reason}"),
             d => panic!("expected Stop, got {d:?}"),
         }
     }
@@ -1298,9 +1325,9 @@ mod tests {
 
     #[test]
     fn stop_when_cfg_l2_but_chain_l1_only_at_w2_boundary() {
-        // W=4 → W² = 16. Chain has last_seen=16 (W²-aligned, so any upstream
-        // stride-modulus guard passes) but only layer 1 was ever populated —
-        // classic "L1-driven contract that happens to sit on a W² multiple".
+        // W=4 → W² = 16. Chain has last_seen=16 (W²-aligned, so the cursor
+        // looks right) but only layer 1 was ever populated — classic
+        // "L1-driven contract that happens to sit on a W² multiple".
         // An L2-configured daemon must refuse rather than adopt a chain
         // snapshot missing the layer it was launched to prove.
         let chain = chain_with_layer1_and_optional_l2(16, false);
@@ -1323,6 +1350,34 @@ mod tests {
                 assert!(reason.contains("--anchor-level 1"), "reason: {reason}");
             },
             d => panic!("expected Stop, got {d:?}"),
+        }
+    }
+
+    /// The bridge takes a boundary by its layer count, so its cursor need not
+    /// be a multiple of the stride: the daemon starts there and restarts there.
+    #[test]
+    fn a_cursor_off_the_bundle_grid_starts_and_resumes() {
+        // W=4 → W² = 16.
+        let chain = chain_with_layer1_and_optional_l2(17, true);
+        let decide_from = |local: &BridgeState| {
+            decide(DecideInputs {
+                local,
+                chain: &chain,
+                bootstrap_seqno: None,
+                window_size: W,
+                anchor_level: 2,
+            })
+        };
+        let fresh_state = match decide_from(&BridgeState::new(W)) {
+            StartupDecision::Resurrect {
+                fresh_state,
+            } => fresh_state,
+            d => panic!("expected Resurrect, got {d:?}"),
+        };
+        assert_eq!(fresh_state.stored_last_seen_block_seq_no, 17);
+        match decide_from(&fresh_state) {
+            StartupDecision::WarmResume => {},
+            d => panic!("expected WarmResume, got {d:?}"),
         }
     }
 

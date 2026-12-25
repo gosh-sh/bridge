@@ -1161,9 +1161,10 @@ Read off the code, without a formal audit claim.
    the rotated key and takes no root as input.
 
    So the operational boundary on the pinned shellnet deploy (L1+L2 active) is **≈ 8 days
-   unwithdrawn**. Past L(max) a payout is stranded in `treasuryBalance`. Adding a layer
-   rescues only an event whose T_n the chain has not yet passed; a T_n that went by before
-   that layer was relayed is never appended. Tests: `test/WithdrawAnchorEviction.t.sol` (eviction at 128,
+   unwithdrawn**. Past L(max) a payout is stranded in `treasuryBalance`. An event whose T_n was
+   never appended, because `verifyBlock` skipped it or the layer was not relayed yet, is still
+   provable against one of the next L(n) roots: each has the root before it as a leaf, and a
+   Circuit 4 chain of 11 links reaches T_n + 10·W² on L2 and T_n + 9·W³ on L3. Tests: `test/WithdrawAnchorEviction.t.sol` (eviction at 128,
    a seq_no jump not mass-evicting, re-proving against a still-in-window anchor) and
    `AckiNackiBridgeWithdrawByProof.t.sol:684-866` (L2 and L3 anchors accepted, no-window
    rejected).

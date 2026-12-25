@@ -80,6 +80,12 @@ case "$*" in
   "block-number --rpc-url https://mock") echo 123 ;;
   "call $BRIDGE_ADDRESS owner()(address) --block 123 --rpc-url https://mock") echo "$TEST_OWNER" ;;
   "call $BRIDGE_ADDRESS pendingOwner()(address) --block 123 --rpc-url https://mock") echo "$TEST_PENDING" ;;
+  "call $BRIDGE_ADDRESS usdc()(address) --rpc-url https://mock") echo "$EXPECTED_USDC_ADDRESS" ;;
+  "call $BRIDGE_ADDRESS storedLastSeenBlockSeqNo()(uint64) --rpc-url https://mock") echo "$TEST_CURSOR" ;;
+  "call $BRIDGE_ADDRESS storedBkSetCommitment()(uint256) --rpc-url https://mock") echo 1 ;;
+  "call $BRIDGE_ADDRESS storedPrevBkSetCommitment()(uint256) --rpc-url https://mock") echo 1 ;;
+  "call $BRIDGE_ADDRESS storedLastBkSetUpdateSeqNo()(uint64) --rpc-url https://mock") echo 0 ;;
+  "to-dec "*) echo 2 ;;
   *) exit 1 ;;
 esac
 STUB
@@ -122,5 +128,16 @@ ENV
       die "$service passed preflight with the $getter key"
     fi
     [[ "$output" == *"${prefix}_ADDRESS matches $getter()"* ]] || die "$service ($getter): $output"
+  done
+  [[ $service == daemon-live ]] || continue
+  # The bridge takes a boundary by its layer count, so its cursor need not be a
+  # multiple of 16384: preflight goes on to the BK set, which the stub fails.
+  for check in "16389:on-chain BK commitment mismatch" "16383:is behind bootstrap"; do
+    if output=$(env -i PATH="$host:$PATH" BUNDLE_SENDER_ADDRESS="$bundle" \
+      TEST_OWNER="$other" TEST_PENDING="$zero" TEST_SENDER="$sender" TEST_CURSOR="${check%%:*}" \
+      bash "$dir/preflight.sh" "$fixture" 2>&1); then
+      die "$service passed preflight at cursor ${check%%:*}"
+    fi
+    [[ "$output" == *"${check#*:}"* ]] || die "$service (cursor ${check%%:*}): $output"
   done
 done

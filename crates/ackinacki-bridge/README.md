@@ -191,7 +191,7 @@ export BRIDGE_CONFIG=./config/bridge_config.mainnet   # placeholder (unfilled)
 | `--gql-endpoint`        | `BRIDGE_GQL_ENDPOINT`       | AN GraphQL for account queries + event capture |
 | `--proof-gql-endpoint`  | `BRIDGE_PROOF_GQL_ENDPOINT` | `withdraw proof` only, optional: AN GraphQL the blocks of the proof's witness are read from instead of `--gql-endpoint` (the burn's block, its window and the layer roots, by height) — a server that has a block manager's history proofs store is enough. The burn and the bridge account still come from `--gql-endpoint`. An empty value is refused |
 | `--usdc-bridge-account` | `USDC_BRIDGE_ACCOUNT_ID`    | On-chain USDCBridge acc id (required in profile) |
-| `--anchor-layer`        | `BRIDGE_ANCHOR_LAYER`       | `auto` (default), `1`, or `2` — must match the deploy's anchoring mode |
+| `--anchor-layer`        | `BRIDGE_ANCHOR_LAYER`       | `auto` (default), `1`, or `2` — must match the deploy's anchoring mode. `2` falls forward to a later L2 boundary when the bridge has no root for the burn's own |
 | `--i-know-the-wait`     | `BRIDGE_I_KNOW_THE_WAIT`    | Acknowledge L2's ~91 min chain-time budget when `--anchor-layer 2` |
 | `--rpc-url`             | `RPC_URL`                   | EVM JSON-RPC — used for polling coverage, reading the bridge's windows and submitting `withdrawByProof`; `deposit` also needs `eth_getBlockReceipts`, which the profile's endpoint serves |
 | `--bridge-address`      | `BRIDGE_ADDRESS`            | Deployed `AckiNackiBridge` — the sole source of prover state |

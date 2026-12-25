@@ -133,7 +133,7 @@ impl Checkpoint {
         );
         ensure!(
             !self.trusted_signers.is_empty()
-                && self.trusted_signers.len() <= bridge_poseidon::MAX_SIGNERS,
+                && self.trusted_signers.len() <= bridge_prover_lib::prover::MAX_BK_SET_SIZE,
             "trusted BK set is empty or exceeds registered capacity"
         );
         let mut keys = HashMap::new();

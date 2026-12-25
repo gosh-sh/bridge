@@ -377,6 +377,15 @@ fn map_driver_err(e: DriverError) -> RelayerError {
             seq_no,
             source,
         } => RelayerError::Other(format!("proof-gen failed for {seq_no}: {source:#}")),
+        DriverError::BkSetTooLarge {
+            seq_no,
+            size,
+            max,
+        } => RelayerError::BkSetTooLarge {
+            seq_no,
+            size,
+            max,
+        },
         DriverError::StateInconsistent(inner) => {
             RelayerError::Other(format!("driver state inconsistent: {inner:#}"))
         },
@@ -805,6 +814,56 @@ mod tests {
                 "{msg}"
             );
         }
+    }
+
+    fn too_large() -> DriverError {
+        DriverError::BkSetTooLarge {
+            seq_no: 20_000,
+            size: 301,
+            max: 300,
+        }
+    }
+
+    /// A set the circuits cannot hold must not end the daemon: a supervisor
+    /// would restart it into the same set. It waits at the longest pause.
+    #[tokio::test(start_paused = true)]
+    async fn a_bk_set_too_large_leaves_the_daemon_idling() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = Arc::new(LiveBlockSource::stubbed(AckStubKind::Accept));
+        src.stub.lock().await.as_mut().unwrap().poll_error = Some(too_large);
+        let bridge = Arc::new(MockBridgeClient::with_genesis(
+            U256::from(1u64),
+            U256::ZERO,
+            Arc::new(|_| true),
+        ));
+        let cfg = RelayerConfig::new(
+            dir.path().join("state.json"),
+            bridge_prover_lib::BUNDLE_STRIDE_L1,
+        );
+        let mut relayer = Relayer::new(
+            cfg,
+            Arc::new(InMemoryBlockSource::new()),
+            Arc::clone(&src),
+            bridge,
+        )
+        .unwrap();
+
+        let backoff = BackoffConfig {
+            initial: Duration::from_secs(1),
+            max: Duration::from_secs(60),
+            multiplier: 2,
+        };
+        let summary = relayer
+            .run_until_shutdown(
+                backoff,
+                None,
+                tokio::time::sleep(Duration::from_secs(60 * 10 - 1)),
+            )
+            .await
+            .unwrap();
+        // One tick at the start and one per minute, none after a short pause.
+        assert_eq!(summary.tick_errors, 10, "{summary:?}");
+        assert_eq!(*src.poll_bk_calls.lock().await, 10);
     }
 
     /// Leaf `[2]` of rotation 20000 is `0xc1c1`; the prover holds `0xf0f0`.

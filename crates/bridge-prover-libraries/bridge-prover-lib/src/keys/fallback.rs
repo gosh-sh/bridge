@@ -38,7 +38,9 @@ use halo2_base::halo2_proofs::{
 use tracing::info;
 
 use super::state::KeyManagerState;
-use super::primary::{LIMB_BITS, LOOKUP_BITS, MAX_SIGNERS, NUM_LIMBS, NUM_UNUSABLE_ROWS};
+use super::primary::{
+    keygen_set_size, LIMB_BITS, LOOKUP_BITS, MAX_SIGNERS, NUM_LIMBS, NUM_UNUSABLE_ROWS,
+};
 
 pub(super) const PREFIX: &str = "fallback";
 
@@ -77,7 +79,7 @@ impl FallbackKeyManager {
         info!("running keygen for fallback circuit (this may take a few minutes)...");
 
         let test_data =
-            bridge_test_data_gen::generator::generate_test_data_fallback_all_sign(bk_set.len())
+            bridge_test_data_gen::generator::generate_test_data_fallback_all_sign(keygen_set_size(bk_set.len()))
                 .context("failed to generate reference fallback test data for keygen")?;
         let attestation_fallback_bytes = test_data.attestation_2_bytes.ok_or_else(|| {
             anyhow::format_err!(

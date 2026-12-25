@@ -957,6 +957,25 @@ mod tests {
         });
     }
 
+    /// The cursor is a seq_no that ran ahead of the boundary's height: the
+    /// check stays on a block with leaves, the boundary or the rotation.
+    #[test]
+    fn target_of_a_cursor_off_the_bundle_grid() {
+        let s = 16384;
+        for last_bk_update in [0, 20000] {
+            assert_eq!(bk_target(32773, last_bk_update, s), BkTarget {
+                height: 32767,
+                check: FinalCheck::L2Of(32768)
+            });
+        }
+        for last_bk_update in [32768, 32770, 32773, 40000] {
+            assert_eq!(bk_target(32773, last_bk_update, s), BkTarget {
+                height: last_bk_update,
+                check: FinalCheck::L3Of(last_bk_update)
+            });
+        }
+    }
+
     #[test]
     fn seed_target_for_genesis_checks_block_one() {
         assert_eq!(seed_target(0), BkTarget {

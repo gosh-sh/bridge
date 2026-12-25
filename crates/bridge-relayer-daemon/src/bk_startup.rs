@@ -1786,6 +1786,30 @@ mod tests {
         ));
     }
 
+    /// The bridge's cursor is a seq_no and may run ahead of the height of the
+    /// boundary it verified. The set is checked against the boundary: the
+    /// block at the cursor's number is an ordinary one, without leaves.
+    #[tokio::test]
+    async fn a_cursor_off_the_bundle_grid_does_not_hold_the_build() {
+        let h = world();
+        let chain = chain_state(49157, 40000, S1, c(S0), &[16384, 32768, 49152]);
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StatePaths::under(dir.path());
+        for kind in ["resurrect", "warm"] {
+            let local = load_mirror(&paths);
+            let decision = decide_on(&local, &chain);
+            assert_eq!(decision_kind(&decision), kind);
+            let started = startup_bk(decision, local, &chain, &paths, STRIDE, &h, &no_wait())
+                .await
+                .unwrap();
+            assert_eq!(started.state.stored_last_seen_block_seq_no, 49157);
+            assert_eq!(started.prover_bk_set.pubkeys().unwrap(), set(S1));
+            assert_eq!(started.prover_bk_set.last_applied_update_seq_no, 40000);
+            // The restart has to build the set again.
+            std::fs::remove_file(&paths.prover_bk_set_json).unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn warm_resume_with_good_file_never_queries_graphql() {
         let w3 = [16384, 32768, 49152];

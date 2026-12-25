@@ -1353,6 +1353,34 @@ mod tests {
         }
     }
 
+    /// The bridge takes a boundary by its layer count, so its cursor need not
+    /// be a multiple of the stride: the daemon starts there and restarts there.
+    #[test]
+    fn a_cursor_off_the_bundle_grid_starts_and_resumes() {
+        // W=4 → W² = 16.
+        let chain = chain_with_layer1_and_optional_l2(17, true);
+        let decide_from = |local: &BridgeState| {
+            decide(DecideInputs {
+                local,
+                chain: &chain,
+                bootstrap_seqno: None,
+                window_size: W,
+                anchor_level: 2,
+            })
+        };
+        let fresh_state = match decide_from(&BridgeState::new(W)) {
+            StartupDecision::Resurrect {
+                fresh_state,
+            } => fresh_state,
+            d => panic!("expected Resurrect, got {d:?}"),
+        };
+        assert_eq!(fresh_state.stored_last_seen_block_seq_no, 17);
+        match decide_from(&fresh_state) {
+            StartupDecision::WarmResume => {},
+            d => panic!("expected WarmResume, got {d:?}"),
+        }
+    }
+
     #[test]
     fn cfg_l2_does_not_refuse_post_deploy_empty_windows() {
         // Regression guard for the L2 branch: a just-deployed L2 contract

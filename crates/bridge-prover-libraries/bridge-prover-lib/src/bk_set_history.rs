@@ -363,7 +363,8 @@ pub fn seed_target(seed: u64) -> BkTarget {
 /// The check needs a block whose leaves the store keeps: a rotation or a
 /// bundle boundary. `last_seen` is a seq_no that may run ahead of the height
 /// of the boundary it stands for, so the boundary is the multiple of `stride`
-/// at or below it.
+/// at or below it. That holds while the lead is under one stride; past it the
+/// commitment check refuses the set. `last_bk_update` is taken as a height.
 pub fn bk_target(last_seen: u64, last_bk_update: u64, stride: u64) -> BkTarget {
     let held = stride != 0 && crate::in_hold_window(last_seen, last_bk_update, stride);
     let boundary = last_seen - last_seen.checked_rem(stride).unwrap_or(0);

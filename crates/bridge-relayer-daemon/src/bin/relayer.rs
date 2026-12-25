@@ -2727,9 +2727,11 @@ async fn run_daemon_live(
     //
     // Skip on uninitialized state — the seed will stamp the correct level on
     // its first `apply`. `state` was moved into `LiveProverDriver::new`; we
-    // read the post-decide view via the live-source snapshot. Chain-side
-    // stride check is re-wired to `chain_full` (already read for routing
-    // above; the old pre-decide `bridge.read_state()` is gone).
+    // read the post-decide view via the live-source snapshot.
+    //
+    // The bridge's own level is its `bundleStride()`, checked above. Its
+    // cursor says nothing about the level: the bridge takes a boundary by its
+    // layer count, and the block's seq_no need not be a multiple of the stride.
     let driver_state = live_source.driver_snapshot().await;
     if driver_state.initialized {
         if let Err(drift) = anchor_mode.verify_state_level(driver_state.anchor_level) {
@@ -2745,23 +2747,6 @@ async fn run_daemon_live(
                 cfg_level = drift.cfg_level,
             );
         }
-        // Chain-side sanity: the on-chain lastSeenBlockSeqNo must sit on a
-        // stride-aligned boundary for the level we think we're running.
-        // If not, this is a strong signal we're pointing at a bridge that
-        // was deployed under a different level.
-        if chain_full.last_seen_block_seq_no != 0
-            && chain_full.last_seen_block_seq_no % anchor_mode.stride() != 0
-        {
-            anyhow::bail!(
-                "on-chain last_seen_block_seq_no={} is not a multiple of the L{} bundle stride {} \
-                 — either the bridge was deployed under a different anchor level, or this daemon \
-                 is pointed at the wrong contract.",
-                chain_full.last_seen_block_seq_no,
-                anchor_mode.level(),
-                anchor_mode.stride(),
-            );
-        }
-
         // Chain-shape vs anchor-level mismatch (both directions) is caught
         // inside `startup_decide::decide()` before Resurrect persists any
         // state — see the top-of-decide gate in `startup_decide.rs`.

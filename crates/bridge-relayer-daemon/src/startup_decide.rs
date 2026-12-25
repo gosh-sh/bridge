@@ -317,11 +317,9 @@ pub fn decide(inputs: DecideInputs<'_>) -> StartupDecision {
     // reachable without an on-disk state at all (fresh install), so this
     // check has to sit above the initialized/uninitialized fork below.
     //
-    // The `last_seen % stride` alignment check in the caller does not catch
-    // either direction — every W² boundary is simultaneously W·P-aligned
-    // (16384 % 1024 == 0), so an L2-advanced cursor slips through as an
-    // L1-daemon target, and an L1-driven cursor that happens to land on a
-    // W² multiple slips through as an L2-daemon target.
+    // The cursor does not tell the levels apart: every W² boundary is also a
+    // W·P one (16384 % 1024 == 0), and an L1-driven cursor can land on a W²
+    // multiple.
     //
     // Failure mode without this gate: Resurrect copies chain windows into
     // local state, stamps `anchor_level = <daemon cfg>` on disk, then the
@@ -1327,9 +1325,9 @@ mod tests {
 
     #[test]
     fn stop_when_cfg_l2_but_chain_l1_only_at_w2_boundary() {
-        // W=4 → W² = 16. Chain has last_seen=16 (W²-aligned, so any upstream
-        // stride-modulus guard passes) but only layer 1 was ever populated —
-        // classic "L1-driven contract that happens to sit on a W² multiple".
+        // W=4 → W² = 16. Chain has last_seen=16 (W²-aligned, so the cursor
+        // looks right) but only layer 1 was ever populated — classic
+        // "L1-driven contract that happens to sit on a W² multiple".
         // An L2-configured daemon must refuse rather than adopt a chain
         // snapshot missing the layer it was launched to prove.
         let chain = chain_with_layer1_and_optional_l2(16, false);

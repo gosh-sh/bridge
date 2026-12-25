@@ -203,9 +203,8 @@ impl EthBridgeContractState {
     /// Client-side sanity check on resurrect. If this returns `Some(_)`, the
     /// contract has been fed key blocks with `numLayers >= 2`, so a daemon
     /// configured for L1-only mode is starting against chain state produced
-    /// by a higher-stride mode. The `last_seen % stride` alignment check
-    /// cannot catch this (every W²-aligned cursor is also W·P-aligned), and
-    /// the contract itself is mode-agnostic — so the check belongs on the client.
+    /// by a higher-stride mode. The cursor does not show it: every W²-aligned
+    /// cursor is also W·P-aligned.
     pub fn highest_populated_layer(&self) -> Option<u8> {
         // Layers are 1-indexed on the wire; index i corresponds to layer i+1.
         // We only care about layers >= 2 (L1 is expected populated).

@@ -1,6 +1,12 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use gosh_bls_verification::helpers::{deserialize_g1_pubkey, deserialize_g2_signature, DST};
+use gosh_bls_verification::{
+    compute_all_pub_sum, load_bk_set_pubkeys, verify_bls_attestation_with_assigned_msghash_raw,
+    ThresholdMode,
+};
+use gosh_sha256_chip::Sha256Chip;
 use halo2_base::halo2_proofs::halo2curves::bls12_381::{G1Affine, G2Affine};
 use halo2_base::utils::BigPrimeField;
 use halo2_base::{
@@ -16,37 +22,24 @@ use halo2_base::{
 };
 use halo2_ecc::bls12_381::{Fp2Chip, FpChip};
 use halo2_ecc::ecc::hash_to_curve::{ExpandMsgXmd, HashToCurveChip};
-use gosh_sha256_chip::Sha256Chip;
-use gosh_bls_verification::{
-    compute_all_pub_sum, load_bk_set_pubkeys,
-    verify_bls_attestation_with_assigned_msghash, ThresholdMode,
-};
-use gosh_bls_verification::helpers::{deserialize_g1_pubkey, deserialize_g2_signature, DST};
 
 use crate::attestation_data_parser::{
     parse_attestation_data_bytes, parse_signature_bytes, parse_signer_entries,
 };
-use bridge_poseidon::{compute_bk_set_commitment_padded, PADDING_SIGNER_INDEX};
 use crate::{
-    constraint_block_seqno_gt_last_seen,
-    AttestationBlsCheckerCircuitParams, AttestationBlsCheckerConfig,
-    ATTESTATION_DATA_LEN, BLOCK_SEQ_NO_REL_OFFSET, BLOCK_ID_REL_OFFSET,
-    TARGET_TYPE_REL_OFFSET,
+    constraint_block_seqno_gt_last_seen, AttestationBlsCheckerCircuitParams,
+    AttestationBlsCheckerConfig, ATTESTATION_DATA_LEN, BLOCK_ID_REL_OFFSET,
+    BLOCK_SEQ_NO_REL_OFFSET, TARGET_TYPE_REL_OFFSET,
 };
+use bridge_poseidon::{compute_bk_set_commitment_padded_with_flags, PADDING_SIGNER_INDEX};
 
 // ---------------------------------------------------------------------------
 // Fallback constraint builder
 // ---------------------------------------------------------------------------
 
-/// Build all circuit constraints for Fallback finalization:
-/// - Two attestations (primary-typed + fallback-typed) with matching block_id
-/// - target_type checks: att1 == Primary (0x00000000), att2 == Fallback (0x01000000)
-/// - Hash-to-curve + BLS verification for each attestation with > 50% threshold
-/// - Poseidon(bk_set) → public instance [1]
-/// - block_seq_no > last_seen_block_seqno → public instances [2], [3]
-///
-/// Returns (block_id_fr, bk_set_commitment, block_seq_no_fr, last_seen_seqno).
-fn build_fallback_constraints<F: BigPrimeField>(
+/// Build all circuit constraints for Fallback finalization using canonical witnesses.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_fallback_constraints<F: BigPrimeField>(
     builder: &mut BaseCircuitBuilder<F>,
     attestation_primary_bytes: &[u8],
     signature_primary: G2Affine,
@@ -61,7 +54,70 @@ fn build_fallback_constraints<F: BigPrimeField>(
     num_limbs: usize,
     last_seen_block_seqno: u32,
     actual_bk_set_size: usize,
-) -> (AssignedValue<F>, AssignedValue<F>, AssignedValue<F>, AssignedValue<F>) {
+) -> (
+    AssignedValue<F>,
+    AssignedValue<F>,
+    AssignedValue<F>,
+    AssignedValue<F>,
+) {
+    let to_raw = |entries: &[(u16, u16)]| -> Vec<(F, F)> {
+        entries
+            .iter()
+            .map(|&(idx, count)| (F::from(idx as u64), F::from(count as u64)))
+            .collect()
+    };
+    let signer_entries_primary = to_raw(signer_entries_primary);
+    let signer_entries_fallback = to_raw(signer_entries_fallback);
+    let is_real_flags: Vec<F> = (0..bk_set_pubkeys.len())
+        .map(|k| {
+            if k < actual_bk_set_size {
+                F::ONE
+            } else {
+                F::ZERO
+            }
+        })
+        .collect();
+    build_fallback_constraints_raw(
+        builder,
+        attestation_primary_bytes,
+        signature_primary,
+        &signer_entries_primary,
+        attestation_fallback_bytes,
+        signature_fallback,
+        &signer_entries_fallback,
+        bk_set_pubkeys,
+        sorted_bk_set_indices,
+        max_signers,
+        limb_bits,
+        num_limbs,
+        last_seen_block_seqno,
+        &is_real_flags,
+    )
+}
+
+/// Audit entry point: identical constraints, but raw signer and `is_real` witnesses.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_fallback_constraints_raw<F: BigPrimeField>(
+    builder: &mut BaseCircuitBuilder<F>,
+    attestation_primary_bytes: &[u8],
+    signature_primary: G2Affine,
+    signer_entries_primary: &[(F, F)],
+    attestation_fallback_bytes: &[u8],
+    signature_fallback: G2Affine,
+    signer_entries_fallback: &[(F, F)],
+    bk_set_pubkeys: &[G1Affine],
+    sorted_bk_set_indices: &[u16],
+    max_signers: usize,
+    limb_bits: usize,
+    num_limbs: usize,
+    last_seen_block_seqno: u32,
+    is_real_flags: &[F],
+) -> (
+    AssignedValue<F>,
+    AssignedValue<F>,
+    AssignedValue<F>,
+    AssignedValue<F>,
+) {
     let range = builder.range_chip();
 
     // Load attestation 1 (Primary) bytes as witnesses (exactly ATTESTATION_DATA_LEN bytes).
@@ -99,11 +155,13 @@ fn build_fallback_constraints<F: BigPrimeField>(
     let block_id_fr = {
         let ctx = builder.main(0);
         let gate = range.gate();
-        let block_id_cells_1 =
-            &assigned_msg_1[BLOCK_ID_REL_OFFSET..BLOCK_ID_REL_OFFSET + 32];
+        let block_id_cells_1 = &assigned_msg_1[BLOCK_ID_REL_OFFSET..BLOCK_ID_REL_OFFSET + 32];
         gate.inner_product(
             ctx,
-            block_id_cells_1.iter().rev().map(|&b| QuantumCell::Existing(b)),
+            block_id_cells_1
+                .iter()
+                .rev()
+                .map(|&b| QuantumCell::Existing(b)),
             (0..32).map(|i| QuantumCell::Constant(F::from(256u64).pow([i as u64]))),
         )
     };
@@ -165,7 +223,10 @@ fn build_fallback_constraints<F: BigPrimeField>(
 
     // B'. Constrain block_seq_no > last_seen_block_seqno (from primary attestation).
     let (block_seq_no_fr, last_seen_seqno) = constraint_block_seqno_gt_last_seen(
-        builder, &range, &assigned_msg_1, last_seen_block_seqno,
+        builder,
+        &range,
+        &assigned_msg_1,
+        last_seen_block_seqno,
     );
 
     // C. Load BK set pubkeys as assigned cells once, shared by both verifications.
@@ -182,13 +243,13 @@ fn build_fallback_constraints<F: BigPrimeField>(
 
     // C'. Poseidon commitment to old BK set (yields n_real_pubkeys for threshold).
     //     Must happen before BLS verification so n_real_pubkeys is available.
-    let (bk_set_commitment, n_real_pubkeys) = compute_bk_set_commitment_padded(
+    let (bk_set_commitment, n_real_pubkeys) = compute_bk_set_commitment_padded_with_flags(
         builder,
         &range,
         &assigned_pks,
         sorted_bk_set_indices,
         num_limbs,
-        actual_bk_set_size,
+        is_real_flags,
     );
 
     // D1. Hash-to-curve for attestation 1.
@@ -212,7 +273,7 @@ fn build_fallback_constraints<F: BigPrimeField>(
     // E1. BLS verification for attestation 1 with Fallback threshold (> 50%).
     {
         let pool = builder.pool(0);
-        verify_bls_attestation_with_assigned_msghash(
+        verify_bls_attestation_with_assigned_msghash_raw(
             pool,
             &range,
             signature_primary,
@@ -249,7 +310,7 @@ fn build_fallback_constraints<F: BigPrimeField>(
     // E2. BLS verification for attestation 2 with Fallback threshold (> 50%).
     {
         let pool = builder.pool(0);
-        verify_bls_attestation_with_assigned_msghash(
+        verify_bls_attestation_with_assigned_msghash_raw(
             pool,
             &range,
             signature_fallback,
@@ -265,7 +326,12 @@ fn build_fallback_constraints<F: BigPrimeField>(
         );
     }
 
-    (block_id_fr, bk_set_commitment, block_seq_no_fr, last_seen_seqno)
+    (
+        block_id_fr,
+        bk_set_commitment,
+        block_seq_no_fr,
+        last_seen_seqno,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -391,7 +457,9 @@ impl<F: BigPrimeField> FallbackAttestationBlsCheckerCircuit<F> {
     /// Override the base circuit params (e.g., to use a shared vk/pk).
     pub fn override_base_circuit_params(&mut self, base_params: BaseCircuitParams) {
         self.params.base_circuit_params = base_params.clone();
-        self.base_circuit_builder.borrow_mut().set_params(base_params);
+        self.base_circuit_builder
+            .borrow_mut()
+            .set_params(base_params);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -501,11 +569,7 @@ impl<F: BigPrimeField> Circuit<F> for FallbackAttestationBlsCheckerCircuit<F> {
         unreachable!("Use configure_with_params")
     }
 
-    fn synthesize(
-        &self,
-        config: Self::Config,
-        layouter: impl Layouter<F>,
-    ) -> Result<(), Error> {
+    fn synthesize(&self, config: Self::Config, layouter: impl Layouter<F>) -> Result<(), Error> {
         self.generate_witnesses();
         self.base_circuit_builder
             .borrow()
@@ -605,7 +669,10 @@ mod tests {
                 lbl
             );
         }
-        println!("[timing] off-circuit BLS verification (both): {:?}", t.elapsed());
+        println!(
+            "[timing] off-circuit BLS verification (both): {:?}",
+            t.elapsed()
+        );
 
         let (last_seen_block_seqno, instances) =
             expected_public_instances(&att_primary, &bk_set, case.max_signers);
@@ -668,11 +735,8 @@ mod tests {
             bridge_test_data_gen::generator::generate_test_data_fallback_below_threshold(10)
                 .expect("generate_test_data_fallback_below_threshold failed");
 
-        let (last_seen_block_seqno, instances) = expected_public_instances(
-            &test_data.attestation_bytes,
-            &test_data.bk_set,
-            MAX_SIGNERS,
-        );
+        let (last_seen_block_seqno, instances) =
+            expected_public_instances(&test_data.attestation_bytes, &test_data.bk_set, MAX_SIGNERS);
 
         let circuit = FallbackAttestationBlsCheckerCircuit::<Fr>::new(
             test_data.attestation_bytes,

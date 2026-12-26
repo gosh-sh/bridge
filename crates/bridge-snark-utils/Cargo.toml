@@ -19,7 +19,7 @@ bridge-poseidon = { path = "../bridge-circuits/bridge-poseidon" }
 bridge-test-data-gen = { path = "../bridge-circuits/test-data-gen" }
 bridge-event-prove-circuit = { path = "../bridge-circuits/bridge-event-prove-circuit" }
 historical-layer-hashes-movement-checker-circuit = { path = "../bridge-circuits/historical-layer-hashes-movement-checker-circuit" }
-gosh-dense-balanced-tree = { git = "https://github.com/gosh-sh/gosh-halo2-crypto-lib", tag = "v0.1.0" }
+gosh-dense-balanced-tree = { git = "https://github.com/gosh-sh/gosh-halo2-crypto-lib", branch = "fix/169-c001-circuits-1a1b-quorum" }
 sha2 = "0.10"
 hex = "0.4"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

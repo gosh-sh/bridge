@@ -1991,7 +1991,9 @@ mod tests {
             confirm_timeout_secs: 1,
         });
         if with_code {
-            sub.with_voucher_code(include_str!("../tests/fixtures/deposit_voucher_code.b64").trim())
+            sub.with_voucher_code(
+                include_str!("../tests/fixtures/deposit_voucher_1_7_code.b64").trim(),
+            )
         } else {
             sub.with_voucher_check(Abi::Json("{}".to_string())).unwrap()
         }
@@ -2028,7 +2030,7 @@ mod tests {
             .unwrap_err();
         assert!(error
             .to_string()
-            .contains("requires eccBridge 1.24.0 storage"));
+            .contains("requires eccBridge 1.25.0 storage"));
     }
 
     #[tokio::test]
@@ -2058,7 +2060,7 @@ mod tests {
     async fn a_pending_submit_whose_voucher_was_paid_reads_as_already_finalized() {
         use acki_nacki_interface::{AccountInfo, MockAckiNacki};
 
-        let voucher = "ffd5c4e7770b73e67ad8a44c828c0d2ee2e642cbbff53096ffd0c68ed0f9a80e";
+        let voucher = "6d180c8d86e385dd34d6ea4ef65dc8b597c245731c16a134b3397bd2f583fff0";
         let ev = shellnet_deposit();
         let client = Arc::new(MockAckiNacki::new());
         client.set_children(MockAckiNacki::CALL_TX_HASH, vec![]);
@@ -2152,7 +2154,7 @@ mod tests {
     async fn voucher_precheck_reads_the_voucher_account() {
         use acki_nacki_interface::{AccountInfo, MockAckiNacki};
 
-        let voucher = "ffd5c4e7770b73e67ad8a44c828c0d2ee2e642cbbff53096ffd0c68ed0f9a80e";
+        let voucher = "6d180c8d86e385dd34d6ea4ef65dc8b597c245731c16a134b3397bd2f583fff0";
         let ev = shellnet_deposit();
         let client = Arc::new(MockAckiNacki::new());
         let sub = voucher_submitter(client.clone(), true);

@@ -93,6 +93,7 @@ class BridgeLimits(unittest.TestCase):
         clock = "block.timestamp / 3600"
         assert source.count(clock) == 2
         source = source.replace(clock, "_testNow() / 3600")
+        source = source.replace("block.timestamp / 86400", "_testNow() / 86400")
         hooks = """
     function _testLegacyOutstanding() private view returns (mapping(uint256 => uint128) values) {
         for ((uint256 chainId, mapping(uint32 => BridgeTokenConfig) configs) : _bridgeTokens) {
@@ -257,6 +258,12 @@ class BridgeLimits(unittest.TestCase):
     function testDepositHash(uint256 depositId, uint256 contractAddr, uint256 chainId) public pure returns (uint256) {
         return tvm.hash(abi.encode(depositId, contractAddr, uint256(0), chainId));
     }
+    function testVoucherState(uint256 depositId, uint256 contractAddr, uint256 chainId) public view returns (TvmCell stateInit) {
+        uint256 h = tvm.hash(abi.encode(depositId, contractAddr, uint256(0), chainId));
+        stateInit = abi.encodeStateInit({
+            contr: DepositVoucher, varInit: {_depositHash: h}, code: _depositVoucherCode
+        });
+    }
     function testVoucher(uint256 depositId, uint256 contractAddr, uint256 chainId) public view returns (address voucher) {
         uint256 h = tvm.hash(abi.encode(depositId, contractAddr, uint256(0), chainId));
         voucher = address.makeAddrStd(0, tvm.hash(abi.encodeStateInit({
@@ -296,7 +303,7 @@ class BridgeLimits(unittest.TestCase):
         self.tvc = self.root / "case.tvc"
         shutil.copyfile(self.root / "eccBridge.tvc", self.tvc)
         self.call("constructor", {"pubkey": "0x" + self.keys["public"],
-                                  "usdcWallet": "0:" + "00" * 32})
+                                  "usdcWallet": SENDER})
         self.seed(TVL - TRANSFER)
         self.bind(1)
         self.bind(2)
@@ -398,6 +405,40 @@ class BridgeLimits(unittest.TestCase):
                          "dappId": "0", "chainId": str(chain), "amount": str(amount),
                          "anAccount": "43"}, source=source or self.voucher(deposit, chain), expect=expect)
 
+    def delivered_payout(self, result, recipient=43):
+        message = result["messages"][0]
+        decoded = json.loads(command(["tvm-cli", "-j", "decode", "msg", message["boc"],
+                                      "--abi", str(self.voucher_abi)]))
+        self.assertEqual(decoded["Header"]["destination"], self.payout_address)
+        received = decoded["Header"]["value"]
+        delivered = json.loads(command([
+            DEBUGGER, "run", "-i", str(self.payout_voucher), "-a", str(self.voucher_abi), "--json",
+            "--address", self.payout_address, "--internal", "--message-source", BRIDGE,
+            "--message-value", str(int(received["value"])),
+            "--message-ecc", json.dumps(received["other"]),
+            "-m", "pay", "-p", json.dumps(decoded["BodyCall"]["pay"])]))
+        self.assertEqual(delivered["exit_code"], 0)
+        self.assertEqual(len(delivered["messages"]), 1)
+        header = json.loads(command(["tvm-cli", "-j", "decode", "msg",
+                                     delivered["messages"][0]["boc"], "--abi", str(self.abi)]))["Header"]
+        self.assertEqual(header["destination"], "0:" + f"{recipient:064x}")
+        return header
+
+    def prepare_payout_voucher(self, deposit=0, amount=TRANSFER, token=USDC_TOKEN, chain=1):
+        state = self.call("testVoucherState", {"depositId": str(deposit),
+                          "contractAddr": str(EMITTER[chain]), "chainId": str(chain)})["response"]["stateInit"]
+        deploy = {"destination": self.voucher(deposit, chain), "state_init": state}
+        self.payout_address = deploy["destination"]
+        self.payout_voucher = self.root / "payout-voucher.tvc"
+        self.payout_voucher.write_bytes(base64.b64decode(deploy["state_init"]))
+        params = {"depositId": str(deposit), "contractAddr": str(EMITTER[chain]), "dappId": "0",
+                  "chainId": str(chain), "amount": str(amount), "anAccount": "43", "evmToken": str(token)}
+        result = json.loads(command([
+            DEBUGGER, "run", "-i", str(self.payout_voucher), "-a", str(self.voucher_abi), "--json",
+            "--address", self.payout_address, "--internal", "--message-source", BRIDGE,
+            "--message-value", "2000000000", "-m", "constructor", "-p", json.dumps(params)]))
+        self.assertEqual(result["exit_code"], 0)
+
     def withdraw(self, amount, chain=1, shell=1_000_000_000, recipient="11" * 20):
         return self.call("initiateWithdrawal", {"dstChainId": str(chain), "recipient": recipient},
                          source=SENDER, ecc=amount, shell=shell)
@@ -497,15 +538,11 @@ class BridgeLimits(unittest.TestCase):
         self.assertEqual(int(self.call("testRefused", {"depositId": str(deposit)})["response"]["reason"]),
                          reason)
 
-    def paid(self, result, amount, recipient="0:" + "00" * 31 + "2b"):
-        sent = []
-        for m in result["messages"]:
-            if m.get("destination") != recipient:
-                continue
-            decoded = json.loads(command(["tvm-cli", "-j", "decode", "msg", m["boc"],
-                                          "--abi", str(self.abi)]))["Header"]
-            sent.append(int(decoded["value"]["other"]["1"]))
-        self.assertEqual(sent, [amount])
+    def paid(self, result, amount, deposit=300):
+        self.prepare_payout_voucher(deposit=deposit, amount=amount, token=NACKL_TOKEN)
+        paid = self.delivered_payout(result)
+        self.assertEqual(int(paid["value"]["other"]["1"]), amount)
+        self.assertNotEqual(paid["source"], BRIDGE)
         self.credit(-amount)
 
     def test_nb_an_register_nackl_without_usdc_bounds(self):
@@ -611,7 +648,7 @@ class BridgeLimits(unittest.TestCase):
         self.nackl()
         self.lock(3 * NACKL)
         self.refused(self.confirm_nackl(5 * NACKL, deposit=400), 400, 236)
-        self.paid(self.confirm_nackl(2 * NACKL, deposit=401), 2 * NACKL)
+        self.paid(self.confirm_nackl(2 * NACKL, deposit=401), 2 * NACKL, deposit=401)
         self.finalized(401, 2 * NACKL)
         self.assertEqual(self.locked(), NACKL)
 
@@ -943,6 +980,164 @@ class BridgeLimits(unittest.TestCase):
         self.deployed(self.finalize(deposit=5, amount=TRANSFER), 5)
         self.confirm(deposit=5)
         self.assertEqual(int(self.limits()["outstanding"]), TVL + TRANSFER)
+
+    def tip3_limits(self):
+        return {k: int(v) for k, v in self.call("getTip3MintLimits")["response"].items()}
+
+    def set_tip3_limits(self, cap, daily, **kwargs):
+        return self.call("setTip3MintLimits", {"cap": str(cap), "dailyLimit": str(daily)},
+                         signed=True, **kwargs)
+
+    def tip3_mint(self, amount, *, source=SENDER, expect=0):
+        return self.call("onTransferReceived", {"from": "0:" + "cd" * 32, "value1": BRIDGE,
+                          "value": str(amount), "value3": str(amount)}, source=source, expect=expect)
+
+    def test_tip3_gateway_is_explicitly_configured_and_requires_its_wallet(self):
+        queued = self.tip3_mint(1)
+        self.assertEqual(queued["messages"], [])
+        self.assertEqual(self.pending_tip3(), 1)
+        self.set_tip3_limits(TRANSFER, TRANSFER)
+        self.tip3_mint(1, source="0:" + "ef" * 32, expect=207)
+        self.tip3_mint(0, expect=204)
+        self.tip3_mint(TRANSFER)
+        self.assertEqual(self.tip3_limits()["minted"], TRANSFER)
+        self.tip3_mint(1)
+        self.assertEqual(self.pending_tip3(), 2)
+        self.claim_tip3(1, expect=235)
+        self.assertEqual(self.tip3_limits()["minted"], TRANSFER)
+        self.assertEqual(self.bridged(), (TVL - TRANSFER, 0))
+
+    def test_tip3_gateway_enforces_utc_day_and_never_resets_the_total_budget(self):
+        self.at(10 * 86400 + 86399)
+        self.set_tip3_limits(3 * TRANSFER, TRANSFER)
+        self.tip3_mint(TRANSFER)
+        queued = self.tip3_mint(1)
+        self.assertEqual(queued["messages"], [])
+        self.claim_tip3(1, expect=247)
+        self.set_tip3_limits(3 * TRANSFER, TRANSFER)
+        queued = self.tip3_mint(1)
+        self.assertEqual(queued["messages"], [])
+        self.claim_tip3(1, expect=247)
+        self.at(11 * 86400)
+        self.tip3_mint(TRANSFER)
+        self.assertEqual(self.tip3_limits(), {"cap": 3 * TRANSFER, "dailyLimit": TRANSFER,
+                                             "minted": 2 * TRANSFER, "todayMinted": TRANSFER})
+        self.set_tip3_limits(TRANSFER, TRANSFER, expect=235)
+        self.set_tip3_limits(3 * TRANSFER, 0)
+        self.at(12 * 86400)
+        queued = self.tip3_mint(1)
+        self.assertEqual(queued["messages"], [])
+        self.claim_tip3(1, expect=247)
+
+    def test_tip3_pause_and_upgrade_preserve_the_mint_budget(self):
+        self.set_tip3_limits(3 * TRANSFER, 2 * TRANSFER)
+        self.tip3_mint(TRANSFER)
+        before = self.tip3_limits()
+        self.call("setPaused", {"paused": True}, signed=True)
+        queued = self.tip3_mint(1)
+        self.assertEqual(queued["messages"], [])
+        self.assertEqual(self.pending_tip3(), 1)
+        self.claim_tip3(1, expect=231)
+        self.call("setPaused", {"paused": False}, signed=True)
+        self.call("updateCode", {"newcode": self.bridge_code, "userCell": ""}, signed=True)
+        self.assertEqual(self.tip3_limits(), before)
+        self.tip3_mint(TRANSFER)
+        queued = self.tip3_mint(1)
+        self.assertEqual(queued["messages"], [])
+        self.claim_tip3(1, expect=247)
+
+    def pending_tip3(self):
+        return int(self.call("getPendingTip3Conversion", {"owner": "0:" + "cd" * 32})[
+            "response"]["amount"])
+
+    def claim_tip3(self, amount, *, source="0:" + "cd" * 32, expect=0):
+        return self.call("claimTip3Conversion", {"amount": str(amount)}, source=source, expect=expect)
+
+    def test_tip3_deferred_conversion_can_be_claimed_after_the_utc_reset(self):
+        self.at(10 * 86400 + 86399)
+        self.set_tip3_limits(2 * TRANSFER, TRANSFER)
+        self.tip3_mint(TRANSFER)
+        # The TIP-3 wallet has committed the transfer before this callback.
+        queued = self.tip3_mint(TRANSFER)
+        self.assertEqual(queued["messages"], [])
+        self.assertEqual(self.pending_tip3(), TRANSFER)
+        self.assertEqual(self.tip3_limits()["minted"], TRANSFER)
+        self.claim_tip3(TRANSFER, expect=247)
+        self.claim_tip3(1, source=SENDER, expect=249)
+        self.claim_tip3(0, expect=204)
+        self.assertEqual(self.pending_tip3(), TRANSFER)
+        self.at(11 * 86400)
+        paid = self.claim_tip3(TRANSFER)
+        self.assertEqual(self.pending_tip3(), 0)
+        self.assertEqual(self.tip3_limits()["minted"], 2 * TRANSFER)
+        self.assertEqual(paid["messages"][0]["destination"], "0:" + "cd" * 32)
+        self.claim_tip3(1, expect=249)
+
+    def test_tip3_pending_claim_survives_pause_upgrade_and_closed_budget(self):
+        self.set_tip3_limits(2 * TRANSFER, TRANSFER)
+        self.call("setPaused", {"paused": True}, signed=True)
+        self.tip3_mint(TRANSFER)
+        self.assertEqual(self.pending_tip3(), TRANSFER)
+        self.assertEqual(self.tip3_limits()["minted"], 0)
+        self.claim_tip3(TRANSFER, expect=231)
+        self.call("updateCode", {"newcode": self.bridge_code, "userCell": ""}, signed=True)
+        self.assertEqual(self.pending_tip3(), TRANSFER)
+        self.set_tip3_limits(2 * TRANSFER, 0)
+        self.claim_tip3(TRANSFER, expect=247)
+        self.set_tip3_limits(2 * TRANSFER, TRANSFER)
+        self.claim_tip3(TRANSFER + 1, expect=249)
+        self.claim_tip3(TRANSFER // 2)
+        self.assertEqual(self.pending_tip3(), TRANSFER // 2)
+        self.claim_tip3(TRANSFER // 2)
+        self.assertEqual(self.pending_tip3(), 0)
+        self.assertEqual(self.tip3_limits()["minted"], TRANSFER)
+
+    def test_tip3_transfer_above_mint_width_remains_claimable_in_chunks(self):
+        large = 1 << 64
+        self.set_tip3_limits(large, large)
+        queued = self.tip3_mint(large)
+        self.assertEqual(queued["messages"], [])
+        self.assertEqual(self.pending_tip3(), large)
+        self.claim_tip3(large, expect=214)
+        self.assertEqual(self.pending_tip3(), large)
+        self.claim_tip3(TRANSFER)
+        self.assertEqual(self.pending_tip3(), large - TRANSFER)
+        self.assertEqual(self.tip3_limits()["minted"], TRANSFER)
+
+    def test_deposit_credit_does_not_use_the_tip3_wallet_owner_identity(self):
+        self.prepare_payout_voucher()
+        payout = self.delivered_payout(self.confirm())
+        self.assertEqual(int(payout["value"]["other"]["3"]), TRANSFER)
+        self.assertNotEqual(payout["source"], BRIDGE)
+        self.assertEqual(int(self.limits()["outstanding"]), TVL)
+
+    def voucher_payment(self, *, source=BRIDGE, ecc=None, expect=0, function="pay"):
+        params = {"recipient": "43", "tokenId": 3, "amount": str(TRANSFER)} if function == "pay" else {}
+        result = json.loads(command([
+            DEBUGGER, "run", "-i", str(self.payout_voucher), "-a", str(self.voucher_abi), "--json",
+            "--address", self.payout_address, "--internal", "--message-source", source,
+            "--message-value", "1000000000", "--message-ecc",
+            json.dumps({"3": str(TRANSFER)} if ecc is None else ecc),
+            "-m", function, "-p", json.dumps(params)]))
+        self.assertEqual(result["exit_code"], expect)
+        if expect:
+            self.assertEqual(result["messages"], [])
+        return result
+
+    def test_voucher_payment_requires_the_bridge_and_exact_currency(self):
+        self.prepare_payout_voucher()
+        self.voucher_payment(source=SENDER, expect=207)
+        self.voucher_payment(ecc={}, expect=217)
+        self.voucher_payment(ecc={"4": str(TRANSFER)}, expect=221)
+        self.voucher_payment(ecc={"3": str(TRANSFER - 1)}, expect=204)
+        self.voucher_payment(ecc={"3": str(TRANSFER), "4": "1"}, expect=217)
+        self.assertEqual(len(self.voucher_payment()["messages"]), 1)
+
+    def test_paid_voucher_cannot_pay_again_or_release_the_replay_marker(self):
+        self.prepare_payout_voucher()
+        self.delivered_payout(self.confirm())
+        self.voucher_payment(expect=248)
+        self.voucher_payment(function="release", ecc={}, expect=248)
 
     def test_confirmation_enforces_the_sender_and_no_cap(self):
         self.confirm(source=SENDER, expect=207)

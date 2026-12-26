@@ -371,10 +371,10 @@ fn reader(client: &Arc<FakeClient>) -> SdkWalletRead<FakeClient> {
     SdkWalletRead::new(client.clone(), ctx(), bridge(), bridge_abi()).unwrap()
 }
 
-/// The shellnet voucher of `voucher::tests`: its code, and the deposit
-/// whose voucher it is.
-const VOUCHER_CODE: &str = include_str!("../../tests/fixtures/deposit_voucher_code.b64");
-const VOUCHER: &str = "ffd5c4e7770b73e67ad8a44c828c0d2ee2e642cbbff53096ffd0c68ed0f9a80e";
+/// Current voucher code and the address independently returned by the compiled
+/// bridge for the historical shellnet deposit identity (a fresh deployment).
+const VOUCHER_CODE: &str = include_str!("../../tests/fixtures/deposit_voucher_1_7_code.b64");
+const VOUCHER: &str = "6d180c8d86e385dd34d6ea4ef65dc8b597c245731c16a134b3397bd2f583fff0";
 
 fn shellnet_identity() -> DepositIdentity {
     DepositIdentity {
@@ -390,25 +390,26 @@ async fn voucher_storage_version_is_checked_before_data_and_not_cached_on_refusa
     let client = Arc::new(FakeClient::default());
     let read = reader(&client);
     for value in [
-        json!({"value0":"1.20.0"}),
-        json!({"value0":"1.21.0"}),
-        json!({"value0":"1.22.0"}),
-        json!({"value0":"1.23.0"}),
-        json!({"value0":"1.25.0"}),
+        json!({"value0":"1.20.0", "value1":"eccBridge"}),
+        json!({"value0":"1.21.0", "value1":"eccBridge"}),
+        json!({"value0":"1.22.0", "value1":"eccBridge"}),
+        json!({"value0":"1.23.0", "value1":"eccBridge"}),
+        json!({"value0":"1.24.0", "value1":"eccBridge"}),
+        json!({"value0":"1.26.0", "value1":"eccBridge"}),
         json!({}),
     ] {
         client.script().bridge_version = Some(value);
         let error = read.voucher_code().await.unwrap_err();
         assert!(error
             .to_string()
-            .contains("requires eccBridge 1.24.0 storage"));
+            .contains("requires eccBridge 1.25.0 storage"));
         assert!(read.voucher_code.get().is_none());
     }
     assert!(client
         .calls()
         .iter()
         .all(|call| call.starts_with("run_getter ")));
-    client.script().bridge_version = Some(json!({"value0":"1.24.0", "value1":"eccBridge"}));
+    client.script().bridge_version = Some(json!({"value0":"1.25.0", "value1":"eccBridge"}));
     let error = read.voucher_code().await.unwrap_err();
     assert!(error.to_string().contains("has no data"));
     assert!(client
@@ -950,7 +951,7 @@ async fn a_reader_is_built_without_a_wallet_or_keys() {
 
 #[tokio::test]
 async fn incompatible_storage_is_refused_before_reading_or_signing_from_a_wallet() {
-    for version in ["1.23.0", "1.25.0"] {
+    for version in ["1.23.0", "1.24.0", "1.26.0"] {
         let client = Arc::new(FakeClient::default());
         client.script().bridge_version = Some(json!({"value0": version, "value1": "eccBridge"}));
         let read = with_voucher_code(reader(&client));

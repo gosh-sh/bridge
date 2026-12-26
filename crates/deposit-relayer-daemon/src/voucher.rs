@@ -30,7 +30,7 @@ const VOUCHER_ABI: &str =
 
 /// The bridge storage layout decoded by this build's embedded ABI.
 /// Getter compatibility alone does not make another storage layout readable.
-pub const BRIDGE_STORAGE_VERSION: &str = "1.24.0";
+pub const BRIDGE_STORAGE_VERSION: &str = "1.25.0";
 
 /// Check the deployed layout before reading storage or sending a deposit.
 /// An unreadable version propagates as a read error; a different layout stops
@@ -112,8 +112,17 @@ pub fn voucher_account_id(
     voucher_code: &str,
     id: &DepositIdentity,
 ) -> Result<String, RelayerError> {
+    voucher_account_id_with_abi(ctx, voucher_code, id, VOUCHER_ABI)
+}
+
+fn voucher_account_id_with_abi(
+    ctx: &Arc<ClientContext>,
+    voucher_code: &str,
+    id: &DepositIdentity,
+    voucher_abi: &str,
+) -> Result<String, RelayerError> {
     let data = encode_initial_data(ctx.clone(), ParamsOfEncodeInitialData {
-        abi: Abi::Json(VOUCHER_ABI.to_string()),
+        abi: Abi::Json(voucher_abi.to_string()),
         // The bridge deploys with no pubkey.
         initial_data: Some(json!({
             "_pubkey": uint(U256::ZERO),
@@ -178,8 +187,8 @@ mod tests {
         let bridge =
             ExtendedAddress::parse(&format!("{}::{}", "1a".repeat(32), "1a".repeat(32))).unwrap();
         for answer in [
-            json!({"value0": "1.23.0", "value1": "eccBridge"}),
-            json!({"value0": "1.25.0", "value1": "eccBridge"}),
+            json!({"value0": "1.24.0", "value1": "eccBridge"}),
+            json!({"value0": "1.26.0", "value1": "eccBridge"}),
             json!({"value0": BRIDGE_STORAGE_VERSION, "value1": "another contract"}),
             json!({"value0": BRIDGE_STORAGE_VERSION}),
             json!({"value0": 124, "value1": "eccBridge"}),
@@ -237,9 +246,27 @@ mod tests {
     #[test]
     fn reproduces_a_shellnet_voucher_address() {
         let ctx = offline_context().unwrap();
-        let got =
-            voucher_account_id(&ctx, SHELLNET_VOUCHER_CODE.trim(), &shellnet_identity()).unwrap();
+        let got = voucher_account_id_with_abi(
+            &ctx,
+            SHELLNET_VOUCHER_CODE.trim(),
+            &shellnet_identity(),
+            include_str!("../tests/fixtures/deposit_voucher_legacy.abi.json"),
+        )
+        .unwrap();
         assert_eq!(got, SHELLNET_VOUCHER);
+    }
+
+    #[test]
+    fn current_voucher_matches_the_compiled_bridge_state_init() {
+        // Independent oracle: eccBridge's abi.encodeStateInit via the existing
+        // TVM testVoucher hook, deposit 1, the shellnet identity, current code.
+        let code = include_str!("../tests/fixtures/deposit_voucher_1_7_code.b64").trim();
+        let ctx = offline_context().unwrap();
+        let got = voucher_account_id(&ctx, code, &shellnet_identity()).unwrap();
+        assert_eq!(
+            got,
+            "6d180c8d86e385dd34d6ea4ef65dc8b597c245731c16a134b3397bd2f583fff0"
+        );
     }
 
     #[test]

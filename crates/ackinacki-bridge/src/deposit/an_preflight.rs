@@ -41,7 +41,7 @@ impl std::fmt::Display for BridgeVersion {
 /// receiptProof, logIndex)`, at the gas cost the CLI's estimate is fitted to.
 pub const MIN_BRIDGE_VERSION: Option<BridgeVersion> = Some(BridgeVersion(1, 20, 0));
 /// The newest bridge this build was checked against.
-pub const NEWEST_KNOWN_BRIDGE_VERSION: BridgeVersion = BridgeVersion(1, 24, 0);
+pub const NEWEST_KNOWN_BRIDGE_VERSION: BridgeVersion = BridgeVersion(1, 25, 0);
 
 /// The first bridge with Arbitrum verifiers, `getL2Verifier(l2ChainId)`.
 pub const L2_VERIFIER_BRIDGE_VERSION: BridgeVersion = BridgeVersion(1, 14, 0);
@@ -749,7 +749,7 @@ mod tests {
 
     #[test]
     fn getter_only_cli_keeps_compatible_bridge_versions() {
-        for minor in 20..=24 {
+        for minor in 20..=25 {
             for development in [false, true] {
                 assert!(version_verdict(
                     BridgeVersion(1, minor, 0),

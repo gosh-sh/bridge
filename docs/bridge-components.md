@@ -83,6 +83,8 @@ Paths are relative to the repository root.
 | `ArbitrumBlockVerifier` | `eccBridge` | `acceptBlockHashFromL2Verifier` | `contracts/an/exchange/ArbitrumBlockVerifier.sol:136` |
 | `EthBeaconLightClient` | `eccBridge` | `acceptBlockHashFromLightClient` | `contracts/an/exchange/EthBeaconLightClient.sol`: `_notifySink` |
 | `DepositVoucher` | `eccBridge` | `confirmTokenDeposit` | `contracts/an/exchange/DepositVoucher.sol:54` |
+| `eccBridge` | `DepositVoucher` | `pay` | `_sendEcc` in `contracts/an/exchange/eccBridge.sol` attaches the registered currency to the confirming voucher. |
+| `DepositVoucher` | deposit recipient | currency transfer | `pay` in `contracts/an/exchange/DepositVoucher.sol` forwards the payment once. |
 | `eccBridge` | `DepositVoucher` | `release` | `_confirmTokenDeposit` in `contracts/an/exchange/eccBridge.sol` calls `release` when `_depositRefusal` returns a refusal code. |
 
 `deposit-receipt` also tells which way a deposit can go: an external message (up to 500,000 gas of receipt
@@ -171,3 +173,10 @@ container layout is in [`docker/README.md`](../docker/README.md).
   with `transfer` on `withdraw`, and mints and burns aUSDC. That is AAVE's code, not this
   repository's.
 - `finalizeDeposit` deploying the `DepositVoucher`: the creation arrow is left out.
+
+The AN deposit payout is forwarded by `DepositVoucher.pay`, whose sender is
+independent of the bridge's TIP-3 wallet-owner identity. The voucher remains
+active as the deposit replay marker. TIP-3 conversion shares the bridge pause
+and requires an explicitly configured cumulative budget and UTC daily limit.
+Transfers received while minting is unavailable remain recorded for their
+original owner, who can retry with `claimTip3Conversion`.

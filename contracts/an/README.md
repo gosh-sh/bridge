@@ -1,7 +1,7 @@
 # Acki Nacki contracts
 
 The TVM side of the bridge, deployed on Acki Nacki. These are the contracts in
-`exchange/` — `eccBridge` at version 1.24.0, `DepositVoucher` at 1.6.0,
+`exchange/` — `eccBridge` at version 1.25.0, `DepositVoucher` at 1.7.0,
 `EthBeaconLightClient` at 1.8.1 and `ArbitrumBlockVerifier` at 1.0.0:
 
 - `eccBridge`, which walks receipts with the `EthTrieFast` library (CI checks it against the `EthTrie` reference) — premined into the zerostate. Mints USDC on a proven
@@ -17,7 +17,7 @@ The TVM side of the bridge, deployed on Acki Nacki. These are the contracts in
   burned. The owner can stop `finalizeDeposit` and `initiateWithdrawal`
   with `setPaused(true)`, which makes them throw `ERR_PAUSED` (231) until
   it is lifted; `confirmDeposit`, owner mint (`mintAndSend`,
-  `mintAndSendBridged`, `mintAndSendAccumulator`) and TIP-3 mint keep running.
+  `mintAndSendBridged`, `mintAndSendAccumulator`) keep running. TIP-3 minting stops too; already transferred TIP-3 is recorded as a deferred claim.
   That switch is independent of `AckiNackiBridge.pause()` on Ethereum and
   of a Circle freeze of USDC — see *Two pause domains* below.
 - `DepositVoucher` — deployed once per finalized deposit at an address derived
@@ -25,7 +25,11 @@ The TVM side of the bridge, deployed on Acki Nacki. These are the contracts in
   finalization of the same deposit collides with it and does not mint again.
   The bridge holds that code in `_depositVoucherCode`, and it is what makes the
   collision happen — part of the replay protection rather than an
-  implementation detail. It can be changed, see *Upgrading the bridge* below.
+  implementation detail. Its `pay(recipient, tokenId, amount)` accepts only the
+  bridge, forwards the attached currency once, and retains the replay marker.
+  The deposit recipient sees the voucher as sender, without the authority of
+  the bridge's TIP-3 wallet owner. A paid voucher cannot be released.
+  It can be changed, see *Upgrading the bridge* below.
 - `EthBeaconLightClient`, with the `EthKeccak` library — deployed by the bridge
   (`deployLightClient`) from the code the zerostate installs
   (`setLightClientCode`). It verifies Ethereum sync-committee step proofs and
@@ -198,7 +202,7 @@ outstanding, depositsEnabled)` and `getTokenWithdrawalConfig(chainId, tokenId)` 
 `listed = false`, `maxTvl = 0`, `dailyLimit = 0` and deposits disabled; `outstanding` for id 3 is
 still the chain's USDC counter. Closing or throttling deposits does not touch withdrawals.
 `finalizeDeposit` reads the token from the `Deposit` log, and DepositVoucher
-1.6.0 calls `confirmTokenDeposit` to mint its registered ECC currency. `initiateWithdrawal`
+1.7.0 calls `confirmTokenDeposit` to mint its registered ECC currency and forwards the payment through `pay`. `initiateWithdrawal`
 burns the attached currency and decrements only that currency's destination-chain inventory.
 A withdrawal of any token whose recipient is not 20 bytes, the only form Circuit 4 proves, is
 refunded with 246 before any burn or lock.
@@ -631,6 +635,71 @@ layouts still require a separately reviewed migration.
 Do not downgrade format-2 state to older builds that only understand the old
 registry formats. Install the matching encoder and bridge artifacts together.
 
+#### New deployments with 1.25.0
+
+Use `eccBridge` 1.25.0, `DepositVoucher` 1.7.0 and client binaries from this
+same build. There is one bridge/Exchange contract; its address and TIP-3
+wallet ownership are unchanged. This release targets a fresh deployment.
+It does not provide migration of deposits from a previously deployed voucher.
+
+The TIP-3 gateway starts closed: `getTip3MintLimits()` returns zero limits.
+After verifying custody and backing, the owner calls
+`setTip3MintLimits(cap, dailyLimit)`, in micro-USDC. `cap` is the cumulative
+conversion budget; it is not replenished by withdrawals or by another day.
+`dailyLimit` is the maximum converted between 00:00 and 24:00 UTC. Setting the
+daily limit to zero closes the gateway. Changing either limit never clears
+usage; lowering the cap below already minted usage fails. `getTip3MintLimits`
+returns `cap`, `dailyLimit`, `minted` and `todayMinted`. Pausing the bridge also
+defers TIP-3 conversion. Limits, usage and deferred balances survive `updateCode`; initialization
+from older state without this extension starts with a closed gateway.
+
+Converted ECC[3] remains fungible with EVM-backed ECC[3]. The operator must
+provision matching EVM custody for the conversion budget before enabling it.
+The limits bound exposure; they do not prove TIP-3 collateral or segregate
+ECC by its origin. They do not credit EVM deposit inventory. Credit the newly
+provisioned custody once with `fundTreasury(chainId, 3, amount, nonce)` so the
+additional circulating ECC has its own withdrawal inventory; never credit
+the same backing twice. This deployment
+has no inferred or automatic conversion allowance.
+
+The TIP-3 wallet commits an incoming transfer before notifying the bridge.
+If the gateway is paused, its limits are exhausted, or the transfer exceeds
+one mint's `uint64` width, the bridge records the amount for the original
+wallet owner without minting ECC. Read it with
+`getPendingTip3Conversion(owner)`. From that same owner's wallet, call
+`claimTip3Conversion(amount)` to retry all or part once the gateway has room.
+The caller receives the ECC; the call cannot use another owner's pending
+balance or redirect a payment. Claims obey the same pause, cumulative budget
+and UTC daily limit, and subtract pending usage before sending currency.
+A daily reset or configuration change does not itself send deferred payments.
+A closed cumulative budget still needs explicit owner-approved backing and
+configuration; it is never replenished automatically. Error 249 means the
+caller has less pending conversion than requested; failed claims keep the
+pending balance. Initializing older state without deferred balances starts
+with an empty pending ledger.
+
+Keep the following public role information in the deployment manifest,
+together with the observation block and time; never record a private key:
+
+| Role or field | Required deployment record |
+| --- | --- |
+| `_usdcWallet` | Address, code hash, root address, owner and `getSubscriber()` result; this callback can mint ECC[3] within the budget. |
+| TIP-3 USDC root | Address, code hash, `mintDisabled`, public owner key and named key custodian. The root key can mint when enabled, replace code and rotate its key. |
+| Bridge owner | Public key and custodian; can configure the gateway budget and administer its wallet through `triggerTransaction`. |
+| Gateway backing | Approved `cap`, `dailyLimit`, corresponding EVM custody and reconciliation reference. |
+
+These roles belong in the audit SYS-5 key table as well. Root identity,
+`mintDisabled`, key custody and backing are deployment facts: until the new
+network is deployed and read, record them as **not yet verified**, rather than
+copying values from another network. Root code upgrades remain a trust power
+even when minting is disabled.
+
+The new storage layout requires `deposit-relayer` 1.25.0-layout binaries.
+Its version gate refuses 1.24.0 storage. The getter-only CLI recognizes
+1.25.0; its voucher-code check requires the matching 1.7.0 artifact for this
+deployment. Install matching contracts and binaries before starting deposits.
+The historical upgrade instructions below describe older releases.
+
 #### Coordinated upgrade to 1.24.0
 
 The persistent storage layout differs from released `eccBridge` 1.23.0.
@@ -650,10 +719,10 @@ its released binary must not run against the new layout. Released CLI
    saved deposit operations. Do not mix the released 1.23.0-layout relayer
    with the new bridge, or the new-layout relayer with the old bridge.
 
-The CLI supports the compatible getter interfaces of 1.20.0 through 1.24.0;
+The CLI supports the compatible getter interfaces of 1.20.0 through 1.25.0;
 it uses its bundled voucher code after checking `getDepositVoucherCodeHash`,
 rather than reading the bridge storage. This `deposit-relayer` build requires
-`eccBridge` 1.24.0: it checks `getVersion` at live daemon startup, before
+`eccBridge` 1.25.0: it checks `getVersion` at live daemon startup, before
 decoding bridge storage, and before sending or signing deposits. An unreadable
 version prevents the operation; a different version or contract name stops
 the daemon with `incompatible bridge storage`. This also applies to

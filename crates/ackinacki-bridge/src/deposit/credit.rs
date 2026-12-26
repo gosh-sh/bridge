@@ -6,7 +6,8 @@
 //!
 //! Primary path: the voucher's deploy transaction → its `confirmDeposit`
 //! to the bridge → the bridge transaction that ran it → the ECC[3]
-//! transfer to the recipient and `DepositFinalized` → the transfer's
+//! `DepositFinalized` and `DepositVoucher.pay` → the voucher's transfer
+//! to the recipient → the transfer's
 //! delivery. Fallback, in parallel: the bridge's `DepositFinalized`
 //! events filtered by identity. The bridge pins `dappId` to zero.
 
@@ -18,7 +19,7 @@ use serde_json::{json, Value};
 use crate::{
     deposit::{
         an::{AccStatus, AnRead, ExtDir, TxView},
-        identity::BRIDGE_ABI,
+        identity::{offline_context, voucher_account_id, DepositIdentity, BRIDGE_ABI, VOUCHER_ABI},
         retry::{deadline_after, once, until},
         store::CreditInfo,
         ui::Ui,
@@ -166,6 +167,65 @@ pub async fn bridge_tx_verdict(
     if !event_ok {
         return Ok(Credit::NotYet);
     }
+    // Current deployments pay through the identity-bound voucher. Follow
+    // that exact message chain, not another deposit's equal-sized transfer.
+    let voucher = voucher_account_id(&offline_context(), &DepositIdentity {
+        deposit_id: id.deposit_id,
+        contract: alloy_primitives::Address::from_word(B256::from(id.contract)),
+        chain_id: id.chain_id,
+    })?;
+    if let Some(pay) = tx.out.iter().find(|m| {
+        is_recipient(&m.dst, &voucher)
+            && m.bounce == Some(false)
+            && m.ecc == [(id.token_id, id.amount)]
+            && m.body
+                .as_deref()
+                .and_then(|b| an.decode(VOUCHER_ABI, b, true))
+                .is_some_and(|(name, v)| {
+                    name == "pay"
+                        && u256(&v["recipient"]) == Some(U256::from_be_bytes(id.account))
+                        && u256(&v["tokenId"]) == Some(U256::from(id.token_id))
+                        && u256(&v["amount"]) == Some(U256::from(id.amount))
+                })
+    }) {
+        let Some(handled) = an.message(&pay.hash).await?.and_then(|m| m.dst_tx) else {
+            return Ok(Credit::NotYet);
+        };
+        let Some(payout) = an.transaction(&handled.hash).await? else {
+            return Ok(Credit::NotYet);
+        };
+        if handled.aborted || payout.aborted || !is_recipient(&payout.account, &voucher) {
+            return Ok(Credit::NotYet);
+        }
+        for transfer in &payout.out {
+            if !is_recipient(&transfer.dst, &id.account)
+                || transfer.ecc != [(id.token_id, id.amount)]
+                || transfer.bounce != Some(false)
+            {
+                continue;
+            }
+            let Some(delivered) = an.message(&transfer.hash).await?.and_then(|m| m.dst_tx) else {
+                return Ok(Credit::NotYet);
+            };
+            let Some(delivery) = an.transaction(&delivered.hash).await? else {
+                return Ok(Credit::NotYet);
+            };
+            if is_recipient(&delivery.account, &id.account)
+                && delivery
+                    .ecc_delta
+                    .iter()
+                    .any(|(c, v)| *c == id.token_id && *v == id.amount as i128)
+            {
+                return Ok(Credit::Confirmed(CreditInfo {
+                    confirm_tx: tx.hash.clone(),
+                    delivery_tx: delivery.hash,
+                    via_events,
+                }));
+            }
+        }
+        return Ok(Credit::NotYet);
+    }
+    // Historical deposits paid directly by the bridge remain readable.
     let same_payout = |v: &Value| {
         u256(&v["amount"]) == Some(U256::from(id.amount))
             && u256(&v["anAccount"]) == Some(U256::from_be_bytes(id.account))
@@ -942,6 +1002,170 @@ mod tests {
             .entry(BRIDGE)
             .or_default()
             .push(ev_full);
+    }
+
+    /// The new path includes a funded pay call and a separate voucher
+    /// transaction before delivery. Reuse the legacy chain's identity/events.
+    fn voucher_payout_chain(an: &FakeAn, i: &Identity) -> [u8; 32] {
+        chain(an, i, false, false);
+        let voucher = voucher_account_id(&offline_context(), &DepositIdentity {
+            deposit_id: i.deposit_id,
+            contract: alloy_primitives::Address::from_word(B256::from(i.contract)),
+            chain_id: i.chain_id,
+        })
+        .unwrap();
+        let address = format!("0:{}", hex::encode(voucher));
+        let mut pay = msg(
+            "pay",
+            "Internal",
+            &format!("0:{}", hex::encode(BRIDGE)),
+            &address,
+            Some("B-pay"),
+        );
+        pay.ecc = vec![(i.token_id, i.amount)];
+        pay.bounce = Some(false);
+        an.bodies.lock().unwrap().insert(
+            "B-pay".into(),
+            (
+                "pay".into(),
+                json!({
+                    "recipient": U256::from_be_bytes(i.account).to_string(),
+                    "tokenId": i.token_id.to_string(), "amount": i.amount.to_string(),
+                }),
+            ),
+        );
+        let mut txs = an.transactions.lock().unwrap();
+        let bridge = txs.get_mut("btx").unwrap();
+        let mut transfer = std::mem::replace(&mut bridge.out[0], pay.clone());
+        transfer.src = address.clone();
+        txs.insert("vtx".into(), TxView {
+            hash: "vtx".into(),
+            aborted: false,
+            exit_code: Some(0),
+            account: address.clone(),
+            now: 4,
+            out: vec![transfer],
+            ecc_delta: vec![],
+        });
+        txs.get_mut("rtx").unwrap().account = format!("0:{}", hex::encode(i.account));
+        drop(txs);
+        pay.dst_tx = Some(TxRef {
+            hash: "vtx".into(),
+            aborted: false,
+            account: address,
+            now: 4,
+        });
+        an.messages.lock().unwrap().insert("pay".into(), pay);
+        let history = an.txs.lock().unwrap().remove(&VOUCHER).unwrap();
+        an.txs.lock().unwrap().insert(voucher, history);
+        voucher
+    }
+
+    #[tokio::test]
+    async fn voucher_payout_confirms_both_token_types_through_both_read_paths() {
+        for token_id in [3, 4] {
+            let an = FakeAn::default();
+            let mut deposit = id(7);
+            deposit.token_id = token_id;
+            let voucher = voucher_payout_chain(&an, &deposit);
+            for verdict in [
+                by_voucher(&an, voucher, BRIDGE, &deposit).await.unwrap(),
+                by_events(&an, BRIDGE, &deposit, 0).await.unwrap(),
+            ] {
+                let Credit::Confirmed(credit) = verdict else {
+                    panic!("{verdict:?}")
+                };
+                assert_eq!(credit.confirm_tx, "btx");
+                assert_eq!(credit.delivery_tx, "rtx");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn voucher_payout_requires_every_hop_and_exact_payment_identity() {
+        for defect in [
+            "pending_pay",
+            "aborted_pay",
+            "missing_pay_tx",
+            "wrong_voucher",
+            "wrong_recipient",
+            "wrong_token",
+            "wrong_amount",
+            "pending_delivery",
+            "wrong_delivery_account",
+            "lost_currency",
+            "bouncing_transfer",
+            "unrelated_deposit",
+        ] {
+            let an = FakeAn::default();
+            let deposit = id(7);
+            let voucher = voucher_payout_chain(&an, &deposit);
+            match defect {
+                "pending_pay" => an.messages.lock().unwrap().get_mut("pay").unwrap().dst_tx = None,
+                "aborted_pay" => {
+                    an.transactions
+                        .lock()
+                        .unwrap()
+                        .get_mut("vtx")
+                        .unwrap()
+                        .aborted = true
+                },
+                "missing_pay_tx" => {
+                    an.transactions.lock().unwrap().remove("vtx");
+                },
+                "wrong_voucher" => {
+                    an.transactions.lock().unwrap().get_mut("btx").unwrap().out[0].dst =
+                        format!("0:{}", hex::encode([0x99; 32]))
+                },
+                "wrong_recipient" | "wrong_token" | "wrong_amount" => {
+                    let key = match defect {
+                        "wrong_recipient" => "recipient",
+                        "wrong_token" => "tokenId",
+                        _ => "amount",
+                    };
+                    an.bodies.lock().unwrap().get_mut("B-pay").unwrap().1[key] = json!("1");
+                },
+                "pending_delivery" => {
+                    an.messages.lock().unwrap().get_mut("xfer").unwrap().dst_tx = None
+                },
+                "wrong_delivery_account" => {
+                    an.transactions
+                        .lock()
+                        .unwrap()
+                        .get_mut("rtx")
+                        .unwrap()
+                        .account = format!("0:{}", hex::encode(BRIDGE))
+                },
+                "lost_currency" => an
+                    .transactions
+                    .lock()
+                    .unwrap()
+                    .get_mut("rtx")
+                    .unwrap()
+                    .ecc_delta
+                    .clear(),
+                "bouncing_transfer" => {
+                    an.transactions.lock().unwrap().get_mut("vtx").unwrap().out[0].bounce =
+                        Some(true)
+                },
+                "unrelated_deposit" => {
+                    // Same recipient and amount, but the event names another deposit.
+                    // Its voucher cannot confirm this deposit's payment.
+                    an.bodies.lock().unwrap().get_mut("B-event").unwrap().1 = fields(&id(8), "0");
+                },
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                by_voucher(&an, voucher, BRIDGE, &deposit).await.unwrap(),
+                Credit::NotYet,
+                "{defect}"
+            );
+            assert_eq!(
+                by_events(&an, BRIDGE, &deposit, 0).await.unwrap(),
+                Credit::NotYet,
+                "{defect}"
+            );
+        }
     }
 
     #[tokio::test]

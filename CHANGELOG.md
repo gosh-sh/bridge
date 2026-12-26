@@ -23,6 +23,8 @@ assigns it when the release is tagged.
 
 ### Breaking Changes
 
+- Fresh AN deployments use `eccBridge` 1.25.0 and `DepositVoucher` 1.7.0 with matching relayer/CLI binaries. TIP-3 conversion starts closed; configure `setTip3MintLimits(cap, dailyLimit)` only after provisioning the corresponding EVM backing. Paused or over-limit TIP-3 transfers remain claimable through `claimTip3Conversion(amount)` from the original owner wallet. Deposit payouts now come from the voucher.
+
 - `bridge-owner set-committee`, `re-anchor-committee` and `re-anchor-checkpoint` now require two beacon URLs run by different operators and the matching `export_step_vk_blob` before reading the owner key. Install Python 3 and supply `BEACON_URL`, `INDEPENDENT_BEACON_URL` and `--step-prover-bin` on the owner machine.
 
 - Owner deployments through `DeployRealBridge` now require `--ffi`, a trusted `verify_bridge_bootstrap` executable, an independently approved AN checkpoint and two independent public GraphQL providers through `BRIDGE_BOOTSTRAP_*`. The checkpoint must match all five genesis inputs before the script reads the deployment key.

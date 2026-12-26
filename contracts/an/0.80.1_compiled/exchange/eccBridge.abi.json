@@ -24,6 +24,43 @@
 			]
 		},
 		{
+			"name": "claimTip3Conversion",
+			"inputs": [
+				{"name":"amount","type":"uint128"}
+			],
+			"outputs": [
+			]
+		},
+		{
+			"name": "getPendingTip3Conversion",
+			"inputs": [
+				{"name":"owner","type":"address"}
+			],
+			"outputs": [
+				{"name":"amount","type":"uint128"}
+			]
+		},
+		{
+			"name": "setTip3MintLimits",
+			"inputs": [
+				{"name":"cap","type":"uint128"},
+				{"name":"dailyLimit","type":"uint128"}
+			],
+			"outputs": [
+			]
+		},
+		{
+			"name": "getTip3MintLimits",
+			"inputs": [
+			],
+			"outputs": [
+				{"name":"cap","type":"uint128"},
+				{"name":"dailyLimit","type":"uint128"},
+				{"name":"minted","type":"uint128"},
+				{"name":"todayMinted","type":"uint128"}
+			]
+		},
+		{
 			"name": "mintAndSend",
 			"inputs": [
 				{"name":"recipient","type":"address"},
@@ -585,6 +622,12 @@
 		{"init":false,"name":"_ownerPubkey","type":"uint256"},
 		{"init":false,"name":"_usdcWallet","type":"address"},
 		{"init":false,"name":"_totalMinted","type":"uint128"},
+		{"init":false,"name":"_tip3MintCap","type":"uint128"},
+		{"init":false,"name":"_tip3DailyLimit","type":"uint128"},
+		{"init":false,"name":"_tip3Minted","type":"uint128"},
+		{"init":false,"name":"_tip3DayMinted","type":"uint128"},
+		{"init":false,"name":"_tip3Day","type":"uint32"},
+		{"init":false,"name":"_tip3Pending","type":"map(address,uint128)"},
 		{"init":false,"name":"_mintNonce","type":"uint64"},
 		{"init":false,"name":"_mintAccumulatorNonce","type":"uint64"},
 		{"init":false,"name":"_totalMintedBridgeByToken","type":"map(uint32,uint128)"},

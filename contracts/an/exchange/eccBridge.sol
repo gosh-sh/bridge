@@ -56,7 +56,7 @@ interface IShellAccumulator {
 ///
 ///         Deployed at fixed address in zerostate.
 contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
-    string constant version = "1.24.0";
+    string constant version = "1.25.0";
 
     uint32 constant WITHDRAWAL_WINDOW_HOURS = 25;
 
@@ -137,6 +137,15 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
 
     // Total ECC[3] USDC minted by the stripe (TIP-3) bridge
     uint128 _totalMinted;
+
+    // Explicit owner-funded TIP-3 conversion budget, independent of EVM inventory.
+    // Zero limits leave the gateway closed until the operator configures it.
+    uint128 _tip3MintCap;
+    uint128 _tip3DailyLimit;
+    uint128 _tip3Minted;
+    uint128 _tip3DayMinted;
+    uint32 _tip3Day;
+    mapping(address => uint128) _tip3Pending;
 
     // Nonces for double-spend protection
     uint64 _mintNonce;
@@ -273,7 +282,8 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
 
     /// @notice ISubscriber callback invoked by the bridge's TIP-3 USDC TokenWallet
     ///         when it receives a TIP-3 transfer. Mints equivalent ECC[3] USDC and sends
-    ///         it to the original depositor. Only callable by _usdcWallet.
+    ///         it to the original depositor when limits allow it; otherwise retains
+    ///         a claim for that depositor. Only callable by _usdcWallet.
     /// @param from — address of the original depositor (wallet owner who sent TIP-3 USDC)
     /// @param value — amount of TIP-3 USDC received (in micro-USDC, 6 decimals)
     function onTransferReceived(
@@ -282,14 +292,53 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
         uint128 value,
         uint128 /*balance*/
     ) external override {
-        require(msg.sender == _usdcWallet, ERR_INVALID_SENDER);
+        require(_usdcWallet != address(0) && msg.sender == _usdcWallet, ERR_INVALID_SENDER);
+        require(value > 0, ERR_ZERO_AMOUNT);
         tvm.accept();
         ensureBalance();
+        // The wallet committed its transfer before sending this callback.
+        // A closed budget must retain the owner's claim, not discard it.
+        _tip3Pending[from] += value;
+        if (_tip3MintRefusal(value) == 0) {
+            _payTip3Conversion(from, value);
+        }
+    }
 
-        // TIP-3 USDC deposited -> mint ECC[3] and send to depositor
-        require(value <= uint128(type(uint64).max), ERR_OVERFLOW);
+    /// @notice Retries all or part of the caller's deferred conversion.
+    /// A caller cannot claim another owner's balance or redirect its payment.
+    function claimTip3Conversion(uint128 amount) external {
+        require(msg.sender != address(0), ERR_INVALID_SENDER);
+        require(amount > 0, ERR_ZERO_AMOUNT);
+        require(amount <= _tip3Pending[msg.sender], ERR_TIP3_PENDING_TOO_SMALL);
+        uint16 refusal = _tip3MintRefusal(amount);
+        require(refusal == 0, refusal);
+        tvm.accept();
+        ensureBalance();
+        _payTip3Conversion(msg.sender, amount);
+    }
+
+    function getPendingTip3Conversion(address owner) external view returns (uint128 amount) {
+        return _tip3Pending[owner];
+    }
+
+    function _tip3MintRefusal(uint128 value) private view returns (uint16) {
+        if (_paused) return ERR_PAUSED;
+        if (value > uint128(type(uint64).max)) return ERR_OVERFLOW;
+        if (_tip3Minted > _tip3MintCap || value > _tip3MintCap - _tip3Minted) return ERR_TVL_CAP;
+        uint128 today = _tip3Day == block.timestamp / 86400 ? _tip3DayMinted : 0;
+        if (today > _tip3DailyLimit || value > _tip3DailyLimit - today) return ERR_DAILY_LIMIT;
+        return 0;
+    }
+
+    function _payTip3Conversion(address from, uint128 value) private {
+        uint32 day = block.timestamp / 86400;
+        uint128 today = day == _tip3Day ? _tip3DayMinted : 0;
+        _tip3Pending[from] -= value;
         gosh.mintecc(uint64(value), USDC_ECC_ID);
         _totalMinted += value;
+        _tip3Minted += value;
+        _tip3Day = day;
+        _tip3DayMinted = today + value;
 
         mapping(uint32 => varuint32) ecc;
         ecc[USDC_ECC_ID] = varuint32(value);
@@ -297,6 +346,26 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
 
         address addrExtern = address.makeAddrExtern(UsdcMigratedEmit, bitCntAddress);
         emit UsdcMigrated{dest: addrExtern}(from, value);
+    }
+
+    /// @notice Sets the cumulative TIP-3 conversion budget and UTC daily limit.
+    /// A zero daily limit closes the gateway. Changing limits never resets usage.
+    /// These ECC remain fungible with EVM-backed ECC: the operator must provision
+    /// matching EVM backing for every unit of the approved conversion budget.
+    function setTip3MintLimits(uint128 cap, uint128 dailyLimit)
+        public onlyOwnerPubkey(_ownerPubkey) accept saveMsg
+    {
+        require(cap >= _tip3Minted, ERR_TVL_CAP);
+        ensureBalance();
+        _tip3MintCap = cap;
+        _tip3DailyLimit = dailyLimit;
+    }
+
+    function getTip3MintLimits() external view returns (
+        uint128 cap, uint128 dailyLimit, uint128 minted, uint128 todayMinted
+    ) {
+        return (_tip3MintCap, _tip3DailyLimit, _tip3Minted,
+                _tip3Day == block.timestamp / 86400 ? _tip3DayMinted : 0);
     }
 
     // ========================================================
@@ -763,7 +832,8 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
     /// @notice Stops and resumes the cross-chain lane: while paused,
     ///         `finalizeDeposit` and `initiateWithdrawal` throw
     ///         `ERR_PAUSED` (231) before doing any work. Reversible, and
-    ///         deliberately narrow — the TIP-3 inbound callback, the owner
+    ///         `claimTip3Conversion` also throws `ERR_PAUSED`; TIP-3 inbound
+    ///         callbacks retain deferred balances without minting. The owner
     ///         mints, `confirmDeposit` and every anchor and allowlist call stay
     ///         available, so a deposit already proven can still be paid out and
     ///         the owner can keep the bridge's configuration current while it
@@ -1144,12 +1214,12 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
         }
 
         if (tokenId == NACKL_ECC_ID) {
-            require(_unlockNackl(chainId, amount, anAccount), ERR_CHAIN_BALANCE_EXCEEDED);
+            require(_unlockNackl(chainId, amount), ERR_CHAIN_BALANCE_EXCEEDED);
         } else {
             gosh.mintecc(uint64(amount), tokenId);
             _creditToken(chainId, tokenId, amount);
-            _sendEcc(anAccount, tokenId, amount);
         }
+        _sendEcc(anAccount, tokenId, amount);
 
         address addrExtern = address.makeAddrExtern(DepositFinalizedEmit, bitCntAddress);
         emit DepositFinalized{dest: addrExtern}(
@@ -1157,7 +1227,7 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
         );
     }
 
-    function _unlockNackl(uint256 chainId, uint128 amount, uint256 anAccount)
+    function _unlockNackl(uint256 chainId, uint128 amount)
         private returns (bool)
     {
         uint128 locked = _bridgeTokens[chainId][NACKL_ECC_ID].outstanding;
@@ -1165,19 +1235,15 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
             return false;
         }
         _bridgeTokens[chainId][NACKL_ECC_ID].outstanding = locked - amount;
-        _sendEcc(anAccount, NACKL_ECC_ID, amount);
         return true;
     }
 
     function _sendEcc(uint256 anAccount, uint32 tokenId, uint128 amount) private pure {
         mapping(uint32 => varuint32) ecc;
         ecc[tokenId] = varuint32(amount);
-        address.makeAddrStd(0, anAccount).transfer({
-            value: 1 vmshell,
-            bounce: false,
-            flag: 1,
-            currencies: ecc
-        });
+        DepositVoucher(msg.sender).pay{
+            value: 1 vmshell, flag: 1, bounce: false, currencies: ecc
+        }(anAccount, tokenId, amount);
     }
 
     // DepositVoucher code rotation is intentionally not exposed as a
@@ -1223,7 +1289,9 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
         TvmCell registryState = abi.encode(
             userCell.toSlice().empty() ? _depositVoucherCode : userCell,
             _bridgeTokens, _bridgeTokenIds,
-            abi.encode(_nacklLockedTo, REGISTRY_FORMAT, _withdrawalWindow));
+            abi.encode(_nacklLockedTo, REGISTRY_FORMAT, _withdrawalWindow,
+                       abi.encode(_tip3MintCap, _tip3DailyLimit, _tip3Minted,
+                                  _tip3DayMinted, _tip3Day, _tip3Pending)));
         // Reserved wire slot for legacy decoders; all live counters are in registryState.
         mapping(uint256 => uint128) legacyOutstanding;
         TvmCell migrationCell = abi.encode(
@@ -1314,6 +1382,14 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
                 if (!extra.empty()) {
                     (format, _withdrawalWindow) = extra.load(uint8,
                         mapping(uint256 => mapping(uint32 => mapping(uint8 => WithdrawalBucket))));
+                    if (extra.refs() != 0) {
+                        TvmSlice budget = extra.load(TvmCell).toSlice();
+                        (_tip3MintCap, _tip3DailyLimit, _tip3Minted, _tip3DayMinted, _tip3Day) =
+                            budget.load(uint128, uint128, uint128, uint128, uint32);
+                        if (!budget.empty()) {
+                            _tip3Pending = budget.load(mapping(address => uint128));
+                        }
+                    }
                 }
             }
             require(format <= REGISTRY_FORMAT, ERR_TOKEN_CONFIG);

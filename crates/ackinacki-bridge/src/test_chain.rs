@@ -348,7 +348,10 @@ fn with_bridged_totals(boc: &str, minted: u128, burned: u128) -> String {
             token.value = u32_u128_map(burned);
         }
         if token.name == "_bridgeTokens" {
-            let field = contract.fields().iter().find(|field| field.name == token.name)
+            let field = contract
+                .fields()
+                .iter()
+                .find(|field| field.name == token.name)
                 .expect("the registry field is in the shipped ABI");
             token.value = tvm_abi::token::Tokenizer::tokenize_parameter(
                 &field.kind,
@@ -358,7 +361,8 @@ fn with_bridged_totals(boc: &str, minted: u128, burned: u128) -> String {
                     "depositsEnabled": false
                 }}}),
                 &token.name,
-            ).expect("the initial USDC registry counter matches the shipped ABI");
+            )
+            .expect("the initial USDC registry counter matches the shipped ABI");
         }
     }
     let builder = tvm_abi::TokenValue::pack_values_into_chain(
@@ -1385,7 +1389,7 @@ mod tests {
         .account;
         assert_eq!(
             getter(boc.clone(), "getVersion", json!({})).await["value0"],
-            "1.24.0"
+            "1.25.0"
         );
         assert_eq!(
             getter(
@@ -1529,16 +1533,31 @@ mod tests {
         let ctx = Arc::new(ClientContext::new(ClientConfig::default()).unwrap());
         let (id, boc) = deployed_usdc_bridge(false).await;
         let answer = crate::preflight::call_bridge_getter(
-            &ctx, &format!("0:{id}"), &boc, "getVersion", json!({}),
-        ).await.unwrap();
+            &ctx,
+            &format!("0:{id}"),
+            &boc,
+            "getVersion",
+            json!({}),
+        )
+        .await
+        .unwrap();
         let version = BridgeVersion::parse(answer["value0"].as_str().unwrap()).unwrap();
         let released = version_verdict(
-            version, Some(BridgeVersion(1, 20, 0)), BridgeVersion(1, 23, 0), false,
-        ).expect_err("the released deposit CLI must refuse the changed storage-layout version");
+            version,
+            Some(BridgeVersion(1, 20, 0)),
+            BridgeVersion(1, 23, 0),
+            false,
+        )
+        .expect_err("the released deposit CLI must refuse the changed storage-layout version");
         assert!(released.contains("newer than"), "{released}");
         assert!(version_verdict(
-            version, MIN_BRIDGE_VERSION, NEWEST_KNOWN_BRIDGE_VERSION, false,
-        ).unwrap().is_empty());
+            version,
+            MIN_BRIDGE_VERSION,
+            NEWEST_KNOWN_BRIDGE_VERSION,
+            false,
+        )
+        .unwrap()
+        .is_empty());
     }
 
     /// A signed body cannot be replayed by changing unsigned envelope fields.

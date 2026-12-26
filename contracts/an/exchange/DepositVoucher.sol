@@ -20,7 +20,7 @@ interface IDepositConfirmation {
 ///         replay protection. If eccBridge cannot pay the deposit, it calls
 ///         `release` and the voucher deletes itself, so the deposit can be finalized again.
 contract DepositVoucher is eccBridgeModifiers {
-    string constant version = "1.6.0";
+    string constant version = "1.7.0";
 
     /// @notice Hash of the proof-bound deposit identity (deposit_id,
     ///         contract_addr, dapp_id, chain_id). Forms the deterministic
@@ -30,6 +30,28 @@ contract DepositVoucher is eccBridgeModifiers {
     ///         and a replay can never re-route the payout (same identity ⇒ same
     ///         voucher).
     uint256 static _depositHash;
+    bool _paid;
+
+    /// @notice Pays the proven recipient without the bridge's wallet-owner identity.
+    /// The voucher stays deployed as the permanent deposit replay marker.
+    function pay(uint256 recipient, uint32 tokenId, uint128 amount) external {
+        require(msg.sender == USDC_BRIDGE_ADDRESS, ERR_INVALID_SENDER);
+        require(!_paid, ERR_VOUCHER_PAID);
+        require(recipient != 0, ERR_ZERO_RECIPIENT);
+        require(amount > 0, ERR_ZERO_AMOUNT);
+        uint32[] keys = msg.currencies.keys();
+        require(keys.length == 1, ERR_MULTIPLE_ECC);
+        require(keys[0] == tokenId, ERR_UNSUPPORTED_TOKEN);
+        require(msg.currencies[tokenId] == varuint32(amount), ERR_ZERO_AMOUNT);
+        tvm.accept();
+        _paid = true;
+        mapping(uint32 => varuint32) ecc;
+        ecc[tokenId] = varuint32(amount);
+        address.makeAddrStd(0, recipient).transfer({
+            value: 0.1 vmshell, bounce: false, flag: 1, currencies: ecc
+        });
+    }
+
 
     /// @notice Deploy callback: forwards confirmation to eccBridge so it mints
     ///         the registered ECC for the proof-bound recipient. Only callable by eccBridge.
@@ -58,6 +80,7 @@ contract DepositVoucher is eccBridgeModifiers {
 
     function release() external {
         require(msg.sender == USDC_BRIDGE_ADDRESS, ERR_INVALID_SENDER);
+        require(!_paid, ERR_VOUCHER_PAID);
         selfdestruct(USDC_BRIDGE_ADDRESS);
     }
 

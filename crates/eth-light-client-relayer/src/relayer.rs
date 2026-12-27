@@ -4003,6 +4003,36 @@ mod tests {
         assert_eq!(r.state().last_finalized_slot, Some(96));
     }
 
+    /// A rotate the contract's schedule would refuse is not started.
+    #[tokio::test]
+    async fn a_rotate_outside_the_fork_schedule_is_not_started() {
+        use crate::types::ForkSchedule;
+        let p = SLOTS_PER_SYNC_PERIOD;
+        for (schedule, code) in [
+            (ForkSchedule::default(), "263"),
+            (ForkSchedule([(0, [0x90, 0, 0, 0x74])].into()), "265"),
+        ] {
+            let dir = tempdir().unwrap();
+            let mut rig = rotate_rig(
+                vec![with_chain(update(p + 70, p + 64), 0xd8)],
+                crate::rotate::MockRotateRunner::new([0xC0; 32]),
+                dir.path(),
+            );
+            let r = &mut rig.relayer;
+            r.tick().await.unwrap();
+            rig.submitter.set_fork_schedule(schedule);
+            r.tick().await.unwrap();
+            assert!(r.rotate_status(1).contains(code), "{}", r.rotate_status(1));
+            assert!(rig.runner.runs().is_empty());
+            // The owner's call lets it start.
+            rig.submitter
+                .set_fork_schedule(ForkSchedule([(0, [0x90, 0, 0, 0x75])].into()));
+            r.tick().await.unwrap();
+            r.wait_for_rotate().await;
+            assert_eq!(rig.runner.runs().len(), 3);
+        }
+    }
+
     /// A schedule that changes under a finished rotate keeps the proof.
     #[tokio::test]
     async fn a_rotate_waits_for_the_fork_schedule_and_is_not_proven_again() {

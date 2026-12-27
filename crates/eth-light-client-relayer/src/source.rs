@@ -30,7 +30,7 @@ pub trait BeaconSource: Send + Sync {
     async fn fetch_finality(&self) -> Result<FinalityUpdate, RelayerError>;
 
     /// `GET /eth/v1/beacon/light_client/updates?start_period=P&count=1`, with
-    /// the signing domain at its `signature_slot`. What a rotate proves.
+    /// the domain it was signed under. What a rotate proves.
     async fn period_update(&self, period: u64) -> Result<PeriodUpdate, RelayerError>;
 }
 
@@ -195,6 +195,17 @@ impl ChainSpec {
             genesis_validators_root: self.genesis_validators_root,
             gloas_fork_slot: self.gloas_fork_slot,
         })
+    }
+
+    /// Whether an update attested at `attested_slot` was signed under a later
+    /// fork's version ([`FinalityUpdate::crosses_fork`]).
+    pub fn crosses_fork(
+        &self,
+        attested_slot: u64,
+        signature_slot: u64,
+    ) -> Result<bool, RelayerError> {
+        let signed_under = self.params_signed_at(signature_slot)?.fork_version;
+        Ok(signed_under != self.fork_version_at_slot(attested_slot)?)
     }
 }
 
@@ -389,10 +400,8 @@ impl BeaconSource for HttpBeaconSource {
         let prev = update.committee_update_period();
         update.committee_json = self.fetch_period_update(prev).await?;
         let spec = self.chain_spec().await?;
-        let chain = spec.params_signed_at(update.signature_slot)?;
-        update.crosses_fork =
-            chain.fork_version != spec.fork_version_at_slot(update.attested_slot)?;
-        update.chain = Some(chain);
+        update.crosses_fork = spec.crosses_fork(update.attested_slot, update.signature_slot)?;
+        update.chain = Some(spec.params_signed_at(update.signature_slot)?);
         Ok(update)
     }
 
@@ -929,8 +938,20 @@ mod tests {
         // Signed in the first Fulu slot: the domain is still Electra's.
         let p = spec.params_signed_at(272_640 * 32).unwrap();
         assert_eq!(p.fork_version_hex(), "0x90000074");
-        let p = spec.params_signed_at(272_640 * 32 + 1).unwrap();
+        let fulu = 272_640 * 32;
+        let p = spec.params_signed_at(fulu + 1).unwrap();
         assert_eq!(p.fork_version_hex(), "0x90000075");
+        for (attested, signed, crosses) in [
+            (fulu - 1, fulu, false),
+            (fulu - 1, fulu + 1, true),
+            (fulu, fulu + 1, false),
+        ] {
+            assert_eq!(
+                spec.crosses_fork(attested, signed).unwrap(),
+                crosses,
+                "{attested}"
+            );
+        }
     }
 
     /// Sepolia after Gloas was scheduled for epoch 353_024.

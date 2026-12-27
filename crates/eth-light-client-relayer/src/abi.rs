@@ -88,7 +88,9 @@ mod tests {
                         | "disableOwnerRotation"
                         | "disableOwnerAnchorsOn"
                         | "setGloasForkSlot"
+                        | "setForkSchedule"
                         | "reAnchorCheckpoint"
+                        | "reAnchorCommittee"
                         | "setPubkey"
                         | "updateCode"
                 ));

@@ -32,7 +32,9 @@ use tracing::info;
 use crate::{
     error::RelayerError,
     types::{
-        BeaconChainParams, RotateProofBundle, ROTATE_ACCUMULATOR_LIMBS, ROTATE_ATTESTED_SLOT_INDEX,
+        fork_version_word, BeaconChainParams, RotateProofBundle, ROTATE_ACCUMULATOR_LIMBS,
+        ROTATE_ATTESTED_SLOT_INDEX, ROTATE_FORK_VERSION_INDEX,
+        ROTATE_GENESIS_VALIDATORS_ROOT_HI_INDEX, ROTATE_GENESIS_VALIDATORS_ROOT_LO_INDEX,
         ROTATE_GLOAS_FORK_SLOT_INDEX, ROTATE_INSTANCE_LEN, ROTATE_PERIOD_INDEX,
         SLOTS_PER_SYNC_PERIOD,
     },
@@ -94,12 +96,16 @@ pub struct RotateInputs {
     pub period: u64,
     pub update_json: String,
     pub committee_json: String,
-    /// Signing domain at the update's `signature_slot`, with the contract's
+    /// Signing domain the update was signed under, with the contract's
     /// Gloas slot. `None` leaves the provers on their own environment.
     pub chain: Option<BeaconChainParams>,
 }
 
 impl RotateInputs {
+    pub fn attested_slot(&self) -> Result<u64, RelayerError> {
+        attested_slot(&self.update_json).map_err(RelayerError::other)
+    }
+
     /// Both updates are there and the update is attested in `period`: a
     /// beacon node early in a period may still answer with an older update,
     /// and that proof would be for the wrong period.
@@ -120,6 +126,14 @@ impl RotateInputs {
                 attested / SLOTS_PER_SYNC_PERIOD
             )));
         }
+        let finalized = header_slot(&self.update_json, "finalized_header").map_err(refuse)?;
+        if finalized / SLOTS_PER_SYNC_PERIOD != self.period {
+            return Err(refuse(format!(
+                "the update finalizes slot {finalized}, period {}; the circuit takes only a \
+                 checkpoint of the attested period",
+                finalized / SLOTS_PER_SYNC_PERIOD
+            )));
+        }
         let before = attested_slot(&self.committee_json)
             .map_err(|e| refuse(format!("the update of the period before: {e}")))?;
         if before / SLOTS_PER_SYNC_PERIOD + 1 != self.period {
@@ -135,6 +149,10 @@ impl RotateInputs {
 /// `attested_header.beacon.slot` of a `/updates` answer (an array) or of a
 /// single update.
 fn attested_slot(json: &str) -> Result<u64, String> {
+    header_slot(json, "attested_header")
+}
+
+fn header_slot(json: &str, header: &str) -> Result<u64, String> {
     let v: Value = serde_json::from_str(json).map_err(|e| format!("not JSON: {e}"))?;
     let data = match v.as_array() {
         Some(items) => items
@@ -144,10 +162,10 @@ fn attested_slot(json: &str) -> Result<u64, String> {
         None if v.get("data").is_some() => &v["data"],
         None => &v,
     };
-    let slot = &data["attested_header"]["beacon"]["slot"];
+    let slot = &data[header]["beacon"]["slot"];
     slot.as_u64()
         .or_else(|| slot.as_str().and_then(|s| s.parse().ok()))
-        .ok_or_else(|| "no attested_header.beacon.slot".to_string())
+        .ok_or_else(|| format!("no {header}.beacon.slot"))
 }
 
 /// `<work>/rotate-<P>/`: the inputs and the stages of one rotate.
@@ -328,6 +346,11 @@ impl RotateOutput {
     pub fn gloas_fork_slot(&self) -> u64 {
         let w = word(&self.bundle.public_inputs, ROTATE_GLOAS_FORK_SLOT_INDEX);
         u64::from_le_bytes(w[..8].try_into().expect("8 bytes"))
+    }
+
+    /// The fork version the proven update was signed under.
+    pub fn fork_version(&self) -> [u8; 4] {
+        fork_version_word(&self.bundle.public_inputs, ROTATE_FORK_VERSION_INDEX)
     }
 }
 
@@ -734,6 +757,15 @@ impl RotateStageRunner for MockRotateRunner {
                 .map_or(crate::types::GLOAS_NOT_SCHEDULED, |c| c.gloas_fork_slot);
             put(ROTATE_GLOAS_FORK_SLOT_INDEX, &gloas.to_le_bytes());
             put(ROTATE_ATTESTED_SLOT_INDEX, &attested.to_le_bytes());
+            let root = inputs.chain.map_or([0; 32], |c| c.genesis_validators_root);
+            put(ROTATE_GENESIS_VALIDATORS_ROOT_HI_INDEX, &root[..16]);
+            put(ROTATE_GENESIS_VALIDATORS_ROOT_LO_INDEX, &root[16..]);
+            // The version `MockAnSubmitter` has unless told otherwise.
+            let version = inputs.chain.map_or([0x90, 0, 0, 0x75], |c| c.fork_version);
+            put(
+                ROTATE_FORK_VERSION_INDEX,
+                &u32::from_be_bytes(version).to_le_bytes(),
+            );
             fs::write(out.join("rotate_public_inputs.bin"), &pi)?;
             fs::write(out.join("rotate_proof_blake2b.bin"), [0xCD; 64])?;
             fs::write(out.join("rotate_vk_blob.bin"), Self::VK_BLOB)?;
@@ -745,6 +777,27 @@ impl RotateStageRunner for MockRotateRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_update_finalized_in_another_period_is_not_proven() {
+        let p = SLOTS_PER_SYNC_PERIOD;
+        let update = |attested: u64, finalized: u64| {
+            serde_json::json!([{"data": {
+                "attested_header": {"beacon": {"slot": attested.to_string()}},
+                "finalized_header": {"beacon": {"slot": finalized.to_string()}},
+            }}])
+            .to_string()
+        };
+        let inputs = |finalized| RotateInputs {
+            period: 3,
+            update_json: update(3 * p + 40, finalized),
+            committee_json: update(2 * p + 40, 2 * p),
+            chain: None,
+        };
+        inputs(3 * p).check().unwrap();
+        let e = inputs(3 * p - 1).check().unwrap_err().to_string();
+        assert!(e.contains(&(3 * p - 1).to_string()), "{e}");
+    }
 
     /// The stages' transcripts bypass `redact_urls`, so the daemon's
     /// endpoints never reach their environment.

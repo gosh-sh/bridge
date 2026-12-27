@@ -1,11 +1,14 @@
 //! Beacon REST source (`/eth/v1/beacon/light_client/finality_update`).
 //!
-//! Also resolves the network's signing domain once per process
-//! (`/eth/v1/beacon/genesis` + the fork schedule from `/eth/v1/config/spec`)
-//! so the prover gets the `fork_version` that was active at each update's
+//! Also resolves the network's signing domain (`/eth/v1/beacon/genesis` + the
+//! fork schedule from `/eth/v1/config/spec`) so the prover gets the
+//! `fork_version` that was active in the slot before each update's
 //! `signature_slot` instead of a compiled-in mainnet constant.
 
-use std::sync::Mutex;
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use alloy::{
     primitives::B256,
@@ -161,7 +164,7 @@ impl ExecutionSource for InMemoryExecution {
 }
 
 /// Network constants of a beacon node. Genesis root and `SLOTS_PER_EPOCH`
-/// do not change. `gloas_fork_slot` does, when a fork that was
+/// do not change. The forks do, when one that was
 /// `FAR_FUTURE_EPOCH` gets a real epoch: a cached
 /// [`GLOAS_NOT_SCHEDULED`] is therefore fetched again.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -184,9 +187,11 @@ impl ChainSpec {
         })
     }
 
-    pub fn params_at_slot(&self, slot: u64) -> Result<BeaconChainParams, RelayerError> {
+    /// The domain of an update signed at `signature_slot`: the committee signs
+    /// with the version of the slot before.
+    pub fn params_signed_at(&self, signature_slot: u64) -> Result<BeaconChainParams, RelayerError> {
         Ok(BeaconChainParams {
-            fork_version: self.fork_version_at_slot(slot)?,
+            fork_version: self.fork_version_at_slot(signature_slot.saturating_sub(1))?,
             genesis_validators_root: self.genesis_validators_root,
             gloas_fork_slot: self.gloas_fork_slot,
         })
@@ -297,7 +302,7 @@ fn parse_slots_per_epoch(spec_json: &str) -> u64 {
 pub struct HttpBeaconSource {
     client: Client,
     base_url: String,
-    spec: Mutex<Option<ChainSpec>>,
+    spec: Mutex<Option<(Instant, ChainSpec)>>,
 }
 
 impl HttpBeaconSource {
@@ -338,10 +343,11 @@ impl HttpBeaconSource {
     /// Genesis root + fork schedule of the connected network. A spec whose
     /// Gloas slot is still [`GLOAS_NOT_SCHEDULED`] is fetched again so a
     /// daemon started before the epoch was published picks it up without a
-    /// restart.
+    /// restart; any other is fetched again after [`SPEC_MAX_AGE`], for the
+    /// forks scheduled later.
     pub async fn chain_spec(&self) -> Result<ChainSpec, RelayerError> {
-        if let Some(s) = self.spec.lock().expect("poisoned").as_ref() {
-            if spec_cache_holds(s) {
+        if let Some((at, s)) = self.spec.lock().expect("poisoned").as_ref() {
+            if spec_cache_holds(s, at.elapsed()) {
                 return Ok(s.clone());
             }
         }
@@ -358,7 +364,7 @@ impl HttpBeaconSource {
             slots_per_epoch,
             gloas_fork_slot: parse_gloas_fork_slot(&spec, slots_per_epoch)?,
         };
-        *self.spec.lock().expect("poisoned") = Some(resolved.clone());
+        *self.spec.lock().expect("poisoned") = Some((Instant::now(), resolved.clone()));
         Ok(resolved)
     }
 
@@ -367,7 +373,7 @@ impl HttpBeaconSource {
         &self,
         signature_slot: u64,
     ) -> Result<BeaconChainParams, RelayerError> {
-        self.chain_spec().await?.params_at_slot(signature_slot)
+        self.chain_spec().await?.params_signed_at(signature_slot)
     }
 }
 
@@ -382,7 +388,11 @@ impl BeaconSource for HttpBeaconSource {
         let mut update = parse_finality_update(&body)?;
         let prev = update.committee_update_period();
         update.committee_json = self.fetch_period_update(prev).await?;
-        update.chain = Some(self.chain_params_at(update.signature_slot).await?);
+        let spec = self.chain_spec().await?;
+        let chain = spec.params_signed_at(update.signature_slot)?;
+        update.crosses_fork =
+            chain.fork_version != spec.fork_version_at_slot(update.attested_slot)?;
+        update.chain = Some(chain);
         Ok(update)
     }
 
@@ -684,10 +694,13 @@ fn parse_exec_link(json: &str) -> Result<ExecLink, RelayerError> {
     })
 }
 
+/// How long a cached spec is used.
+const SPEC_MAX_AGE: Duration = Duration::from_secs(3600);
+
 /// A cached spec is only reusable once Gloas has a real slot. Until then
 /// `/eth/v1/config/spec` is fetched on every tick.
-fn spec_cache_holds(s: &ChainSpec) -> bool {
-    s.gloas_fork_slot != GLOAS_NOT_SCHEDULED
+fn spec_cache_holds(s: &ChainSpec, age: Duration) -> bool {
+    s.gloas_fork_slot != GLOAS_NOT_SCHEDULED && age < SPEC_MAX_AGE
 }
 
 /// What `submitUpdate` anchors when this block is the finalized one: the
@@ -885,17 +898,18 @@ mod tests {
     }
 
     #[test]
-    fn an_unscheduled_gloas_slot_is_not_kept() {
+    fn an_unscheduled_gloas_slot_or_an_old_spec_is_not_kept() {
         let pending = ChainSpec {
             genesis_validators_root: [0; 32],
             fork_schedule: Vec::new(),
             slots_per_epoch: 32,
             gloas_fork_slot: GLOAS_NOT_SCHEDULED,
         };
-        assert!(!spec_cache_holds(&pending));
+        assert!(!spec_cache_holds(&pending, Duration::ZERO));
         let mut scheduled = pending.clone();
         scheduled.gloas_fork_slot = 11_296_768;
-        assert!(spec_cache_holds(&scheduled));
+        assert!(spec_cache_holds(&scheduled, Duration::ZERO));
+        assert!(!spec_cache_holds(&scheduled, SPEC_MAX_AGE));
     }
 
     #[test]
@@ -909,12 +923,14 @@ mod tests {
         assert_eq!(spec.slots_per_epoch, 32);
         assert_eq!(spec.gloas_fork_slot, GLOAS_NOT_SCHEDULED);
         // Sepolia slot 11_065_463 → epoch 345_795 → Fulu.
-        let p = spec.params_at_slot(11_065_463).unwrap();
+        let p = spec.params_signed_at(11_065_463).unwrap();
         assert_eq!(p.fork_version_hex(), "0x90000075");
         assert_eq!(p.genesis_validators_root, [0xd8; 32]);
-        // Last Electra slot: 272640*32 - 1.
-        let p = spec.params_at_slot(272_640 * 32 - 1).unwrap();
+        // Signed in the first Fulu slot: the domain is still Electra's.
+        let p = spec.params_signed_at(272_640 * 32).unwrap();
         assert_eq!(p.fork_version_hex(), "0x90000074");
+        let p = spec.params_signed_at(272_640 * 32 + 1).unwrap();
+        assert_eq!(p.fork_version_hex(), "0x90000075");
     }
 
     /// Sepolia after Gloas was scheduled for epoch 353_024.
@@ -931,10 +947,10 @@ mod tests {
             gloas_fork_slot: parse_gloas_fork_slot(&spec_json, 32).unwrap(),
         };
         assert_eq!(spec.gloas_fork_slot, 353_024 * 32);
-        let p = spec.params_at_slot(11_335_777).unwrap();
+        let p = spec.params_signed_at(11_335_777).unwrap();
         assert_eq!(p.fork_version_hex(), "0x90000076");
         assert_eq!(p.gloas_fork_slot, 11_296_768);
-        let p = spec.params_at_slot(353_024 * 32 - 1).unwrap();
+        let p = spec.params_signed_at(353_024 * 32).unwrap();
         assert_eq!(p.fork_version_hex(), "0x90000075");
         assert!(parse_gloas_fork_slot(r#"{"data":{"GLOAS_FORK_EPOCH":"x"}}"#, 32).is_err());
         assert_eq!(

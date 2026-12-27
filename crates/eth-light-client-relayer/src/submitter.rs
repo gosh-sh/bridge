@@ -13,7 +13,7 @@ use serde_json::json;
 use crate::{
     error::RelayerError,
     rotate::CommitteeState,
-    types::{RotateProofBundle, StepProofBundle},
+    types::{ForkSchedule, RotateProofBundle, StepProofBundle},
 };
 
 #[derive(Clone, Debug)]
@@ -92,6 +92,9 @@ pub trait AnSubmitter: Send + Sync {
     /// `(gloasForkSlot, isSet)` from `getGloasForkSlot`. The daemon proves
     /// against this value, not the beacon spec's `GLOAS_FORK_EPOCH`.
     async fn get_gloas_fork_slot(&self) -> Result<(u64, bool), RelayerError>;
+
+    /// `getForkSchedule`: the fork version a proof has to be signed under.
+    async fn get_fork_schedule(&self) -> Result<ForkSchedule, RelayerError>;
 
     /// `currentCommittee` and `committeePeriod` from `getCommitteeState`:
     /// what a rotate proof is checked against before it is sent.
@@ -174,6 +177,7 @@ struct MockInner {
     rotate_submits: u32,
     gloas_fork_slot: u64,
     gloas_fork_slot_set: bool,
+    fork_schedule: ForkSchedule,
     gloas_gets: u32,
     gloas_get_fails_from: Option<u32>,
     committee_period_read_fails: bool,
@@ -227,6 +231,7 @@ impl MockAnSubmitter {
                 rotate_submits: 0,
                 gloas_fork_slot: crate::types::GLOAS_NOT_SCHEDULED,
                 gloas_fork_slot_set: true,
+                fork_schedule: ForkSchedule([(0, [0x90, 0, 0, 0x75])].into()),
                 gloas_gets: 0,
                 gloas_get_fails_from: None,
                 committee_period_read_fails: false,
@@ -253,6 +258,11 @@ impl MockAnSubmitter {
         let mut inner = self.inner.lock().expect("poisoned");
         inner.gloas_fork_slot = slot;
         inner.gloas_fork_slot_set = is_set;
+    }
+
+    /// What `getForkSchedule` returns. Default is Sepolia Fulu from slot 0.
+    pub fn set_fork_schedule(&self, schedule: ForkSchedule) {
+        self.inner.lock().expect("poisoned").fork_schedule = schedule;
     }
 
     /// What `getCommitteeState.committeePeriod` returns. Used to pretend a
@@ -639,6 +649,10 @@ impl AnSubmitter for MockAnSubmitter {
             ));
         }
         Ok((inner.gloas_fork_slot, inner.gloas_fork_slot_set))
+    }
+
+    async fn get_fork_schedule(&self) -> Result<ForkSchedule, RelayerError> {
+        Ok(self.inner.lock().expect("poisoned").fork_schedule.clone())
     }
 
     async fn get_committee_state(&self) -> Result<CommitteeState, RelayerError> {
@@ -1162,6 +1176,24 @@ mod ancestry_submit_tests {
         assert_eq!(mock.re_push_count(), 1);
     }
 
+    #[test]
+    fn a_fork_schedule_getter_answer_is_read_whatever_base_its_keys_are_in() {
+        let want = ForkSchedule([(0, [0x90, 0, 0, 0x69]), (8_724_480, [0x90, 0, 0, 0x75])].into());
+        for answer in [
+            json!({"0": "2415919209", "8724480": "2415919221"}),
+            json!({"0x0": 2415919209u32, "0x852000": 2415919221u32}),
+        ] {
+            assert_eq!(json_fork_schedule(Some(&answer)), Some(want.clone()));
+        }
+        assert_eq!(
+            json_fork_schedule(Some(&json!({}))),
+            Some(ForkSchedule::default())
+        );
+        for bad in [json!({"x": "1"}), json!({"1": "4294967296"}), json!([])] {
+            assert_eq!(json_fork_schedule(Some(&bad)), None, "{bad}");
+        }
+    }
+
     #[tokio::test]
     async fn mock_late_register_is_refused_and_keeps_head() {
         let mock = MockAnSubmitter::accepting();
@@ -1175,6 +1207,8 @@ mod ancestry_submit_tests {
                 execution_block_hash: [0xAA; 32],
                 attested_state_root: [0; 32],
                 gloas_fork_slot: crate::types::GLOAS_NOT_SCHEDULED,
+                genesis_validators_root: [0; 32],
+                fork_version: [0; 4],
             },
             public_inputs: vec![0u8; crate::types::PUBLIC_INPUT_BYTES],
             proof: vec![0xAB; 8],
@@ -1190,6 +1224,8 @@ mod ancestry_submit_tests {
                 execution_block_hash: [0xBB; 32],
                 attested_state_root: [0; 32],
                 gloas_fork_slot: crate::types::GLOAS_NOT_SCHEDULED,
+                genesis_validators_root: [0; 32],
+                fork_version: [0; 4],
             },
             public_inputs: vec![0u8; crate::types::PUBLIC_INPUT_BYTES],
             proof: vec![0xAB; 8],
@@ -1371,6 +1407,7 @@ pub enum OwnerFunction {
     ReAnchorCheckpoint,
     ReAnchorCommittee,
     SetGloasForkSlot,
+    SetForkSchedule,
     SetCommitteeCommitment,
     DisableOwnerAnchorsOn,
     DisableOwnerRotation,
@@ -1389,6 +1426,7 @@ impl AnSubmitConfig {
             OwnerFunction::ReAnchorCheckpoint => "reAnchorCheckpoint",
             OwnerFunction::ReAnchorCommittee => "reAnchorCommittee",
             OwnerFunction::SetGloasForkSlot => "setGloasForkSlot",
+            OwnerFunction::SetForkSchedule => "setForkSchedule",
             OwnerFunction::SetCommitteeCommitment => "setCommitteeCommitment",
             OwnerFunction::DisableOwnerAnchorsOn => "disableOwnerAnchorsOn",
             OwnerFunction::DisableOwnerRotation => "disableOwnerRotation",
@@ -1589,6 +1627,16 @@ impl<C: IAckiNacki> AnSubmitter for AnInterfaceSubmitter<C> {
         Ok((slot, is_set))
     }
 
+    async fn get_fork_schedule(&self) -> Result<ForkSchedule, RelayerError> {
+        let v = self
+            .client
+            .run_getter(&self.config.light_client, "getForkSchedule", json!({}))
+            .await
+            .map_err(RelayerError::from)?;
+        json_fork_schedule(v.get("forkSchedule"))
+            .ok_or_else(|| RelayerError::other(format!("getForkSchedule answered {v}")))
+    }
+
     async fn get_committee_state(&self) -> Result<CommitteeState, RelayerError> {
         let v = self
             .client
@@ -1679,6 +1727,23 @@ fn json_u64(v: Option<&serde_json::Value>) -> Option<u64> {
     let v = v?;
     v.as_u64()
         .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+}
+
+/// The `mapping(uint64 => uint32)` of `getForkSchedule`: an object whose keys
+/// are slots.
+fn json_fork_schedule(v: Option<&serde_json::Value>) -> Option<ForkSchedule> {
+    v?.as_object()?
+        .iter()
+        .map(|(slot, version)| {
+            let slot = match slot.strip_prefix("0x") {
+                Some(hex) => u64::from_str_radix(hex, 16).ok()?,
+                None => slot.parse().ok()?,
+            };
+            let version = u32::try_from(json_u64(Some(version))?).ok()?;
+            Some((slot, version.to_be_bytes()))
+        })
+        .collect::<Option<_>>()
+        .map(ForkSchedule)
 }
 
 /// A `uint256` getter output (decimal or `0x` hex) as the 32-byte

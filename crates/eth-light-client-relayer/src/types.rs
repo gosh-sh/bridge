@@ -1,7 +1,9 @@
 //! Beacon `LightClientFinalityUpdate` parse + step public-input packing.
 //!
 //! Layout matches `eth-light-client-prover/src/step.rs` (`STEP_INSTANCE_LEN =
-//! 11`) and `EthBeaconLightClient._parsePublicInputs`.
+//! 14`) and `EthBeaconLightClient._parsePublicInputs`.
+
+use std::collections::BTreeMap;
 
 use serde_json::Value;
 
@@ -10,20 +12,30 @@ use crate::error::RelayerError;
 /// 32 slots/epoch × 256 epochs/period.
 pub const SLOTS_PER_SYNC_PERIOD: u64 = 32 * 256;
 /// Step circuit public inputs.
-pub const STEP_INSTANCE_LEN: usize = 11;
+pub const STEP_INSTANCE_LEN: usize = 14;
 pub const PUBLIC_INPUT_BYTES: usize = STEP_INSTANCE_LEN * 32;
 /// Index of `gloas_fork_slot` in the step public inputs.
 pub const STEP_GLOAS_FORK_SLOT_INDEX: usize = 10;
+/// Indices of the signing domain in the step public inputs: the two halves
+/// of `genesis_validators_root` and the fork version.
+pub const STEP_GENESIS_VALIDATORS_ROOT_HI_INDEX: usize = 11;
+pub const STEP_GENESIS_VALIDATORS_ROOT_LO_INDEX: usize = 12;
+pub const STEP_FORK_VERSION_INDEX: usize = 13;
 /// Rotate PI: 12 accumulator limbs +
-/// current/next/period/gloas_fork_slot/attested_slot.
+/// current/next/period/gloas_fork_slot/attested_slot, then the two halves of
+/// `genesis_validators_root` and the fork version.
 pub const ROTATE_ACCUMULATOR_LIMBS: usize = 12;
-pub const ROTATE_INSTANCE_LEN: usize = ROTATE_ACCUMULATOR_LIMBS + 5;
+pub const ROTATE_INSTANCE_LEN: usize = ROTATE_ACCUMULATOR_LIMBS + 8;
 /// Index of `period` in the rotate public inputs.
 pub const ROTATE_PERIOD_INDEX: usize = ROTATE_ACCUMULATOR_LIMBS + 2;
 /// Index of `gloas_fork_slot` in the rotate public inputs.
 pub const ROTATE_GLOAS_FORK_SLOT_INDEX: usize = ROTATE_ACCUMULATOR_LIMBS + 3;
 /// Index of `attested_slot` in the rotate public inputs.
 pub const ROTATE_ATTESTED_SLOT_INDEX: usize = ROTATE_ACCUMULATOR_LIMBS + 4;
+/// Indices of the signing domain in the rotate public inputs.
+pub const ROTATE_GENESIS_VALIDATORS_ROOT_HI_INDEX: usize = ROTATE_ACCUMULATOR_LIMBS + 5;
+pub const ROTATE_GENESIS_VALIDATORS_ROOT_LO_INDEX: usize = ROTATE_ACCUMULATOR_LIMBS + 6;
+pub const ROTATE_FORK_VERSION_INDEX: usize = ROTATE_ACCUMULATOR_LIMBS + 7;
 /// `gloas_fork_slot` of a network that has not scheduled Gloas.
 pub const GLOAS_NOT_SCHEDULED: u64 = u64::MAX;
 
@@ -33,14 +45,15 @@ pub fn gloas_is_scheduled(slot: u64, is_set: bool) -> bool {
 }
 
 /// Signing-domain inputs the beacon source resolved for one update: the
-/// `fork_version` active at `signature_slot` (fork schedule from
-/// `/eth/v1/config/spec`) and the network `genesis_validators_root`
-/// (`/eth/v1/beacon/genesis`).
+/// `fork_version` active in the slot before `signature_slot`, which is the one
+/// the committee signs with (fork schedule from `/eth/v1/config/spec`) and the
+/// network `genesis_validators_root` (`/eth/v1/beacon/genesis`).
 ///
 /// Handed to the prover subprocess as `BEACON_FORK_VERSION` /
-/// `BEACON_GENESIS_VALIDATORS_ROOT` (both are circuit witnesses, the VK does
-/// not change). `None` leaves the prover on its own environment, whose default
-/// is mainnet Fulu.
+/// `BEACON_GENESIS_VALIDATORS_ROOT`. Both are public inputs of the proof: the
+/// contract takes the root of its own network and the version its
+/// `getForkSchedule` gives for the attested slot. `None` leaves the prover on
+/// its own environment, whose default is mainnet Fulu.
 ///
 /// `gloas_fork_slot` goes out as `BEACON_GLOAS_FORK_SLOT`. The daemon
 /// overwrites the beacon-spec value with `getGloasForkSlot()` before prove:
@@ -67,14 +80,45 @@ impl BeaconChainParams {
     }
 }
 
+/// `getForkSchedule`: the first slot of each fork and its version.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ForkSchedule(pub BTreeMap<u64, [u8; 4]>);
+
+impl ForkSchedule {
+    /// The version the contract expects of a header attested at `slot`.
+    pub fn version_at(&self, slot: u64) -> Option<[u8; 4]> {
+        self.0.range(..=slot).next_back().map(|(_, v)| *v)
+    }
+
+    /// Why the contract would refuse a proof signed under `fork_version` for
+    /// a header attested at `slot`, `None` when it would not.
+    pub fn refusal(&self, fork_version: [u8; 4], slot: u64) -> Option<String> {
+        if self.0.is_empty() {
+            return Some(
+                "getForkSchedule is empty (exit 263); run bridge-owner set-fork-schedule".into(),
+            );
+        }
+        let expected = self.version_at(slot);
+        if expected == Some(fork_version) {
+            return None;
+        }
+        Some(format!(
+            "the update is signed under fork version 0x{}, the contract expects {} at attested \
+             slot {slot} (exit 265); if Ethereum has forked, run bridge-owner set-fork-schedule",
+            hex::encode(fork_version),
+            expected.map_or("none".into(), |v| format!("0x{}", hex::encode(v)))
+        ))
+    }
+}
+
 /// Parsed Altair light-client finality update (beacon REST shape).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FinalityUpdate {
     pub attested_slot: u64,
     pub finalized_slot: u64,
     /// Slot the sync aggregate was signed in (`signature_slot`); the fork
-    /// version of the signing domain is the one active at this slot. Falls
-    /// back to `attested_slot + 1` when the JSON omits it.
+    /// version of the signing domain is the one active in the slot before it.
+    /// Falls back to `attested_slot + 1` when the JSON omits it.
     pub signature_slot: u64,
     pub attested_state_root: [u8; 32],
     pub finalized_beacon_root: [u8; 32],
@@ -87,6 +131,9 @@ pub struct FinalityUpdate {
     pub committee_json: String,
     /// Signing domain for the prover; filled by [`crate::HttpBeaconSource`].
     pub chain: Option<BeaconChainParams>,
+    /// A fork activated between the attested header and the signature: the
+    /// contract reads the version at the attested slot and refuses it.
+    pub crosses_fork: bool,
 }
 
 impl FinalityUpdate {
@@ -152,6 +199,11 @@ impl StepProofBundle {
                         .try_into()
                         .unwrap(),
                 ),
+                genesis_validators_root: hi_lo_root(
+                    &public_inputs,
+                    STEP_GENESIS_VALIDATORS_ROOT_HI_INDEX,
+                ),
+                fork_version: fork_version_word(&public_inputs, STEP_FORK_VERSION_INDEX),
             },
             public_inputs,
             proof,
@@ -159,7 +211,7 @@ impl StepProofBundle {
     }
 }
 
-/// Decoded step PI (same order as the 11 LE Fr words).
+/// Decoded step PI (same order as the 14 LE Fr words).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StepPublicInputs {
     pub attested_slot: u64,
@@ -170,6 +222,8 @@ pub struct StepPublicInputs {
     pub execution_block_hash: [u8; 32],
     pub attested_state_root: [u8; 32],
     pub gloas_fork_slot: u64,
+    pub genesis_validators_root: [u8; 32],
+    pub fork_version: [u8; 4],
 }
 
 /// Opcode operands for `submitRotate`.
@@ -253,6 +307,7 @@ pub fn parse_finality_update(json: &str) -> Result<FinalityUpdate, RelayerError>
         raw_json: json.to_string(),
         committee_json: String::new(),
         chain: None,
+        crosses_fork: false,
     })
 }
 
@@ -291,7 +346,7 @@ fn popcount_bits(hex_bits: &str) -> Result<u64, RelayerError> {
     Ok(raw.iter().map(|b| u64::from(b.count_ones())).sum())
 }
 
-/// Pack 11 LE-Fr words. 32-byte roots are split `hi = root[0..16] ‖ 0`,
+/// Pack 14 LE-Fr words. 32-byte roots are split `hi = root[0..16] ‖ 0`,
 /// `lo = root[16..32] ‖ 0` (circuit `node_hi_lo` / contract `(hi<<128)|lo`).
 pub fn pack_step_public_inputs(
     update: &FinalityUpdate,
@@ -308,6 +363,8 @@ pub fn pack_step_public_inputs(
         gloas_fork_slot: update
             .chain
             .map_or(GLOAS_NOT_SCHEDULED, |c| c.gloas_fork_slot),
+        genesis_validators_root: update.chain.map_or([0; 32], |c| c.genesis_validators_root),
+        fork_version: update.chain.map_or([0; 4], |c| c.fork_version),
     };
     let mut out = Vec::with_capacity(PUBLIC_INPUT_BYTES);
     out.extend_from_slice(&u64_le_fr(parsed.attested_slot));
@@ -324,6 +381,12 @@ pub fn pack_step_public_inputs(
     out.extend_from_slice(&sh);
     out.extend_from_slice(&sl);
     out.extend_from_slice(&u64_le_fr(parsed.gloas_fork_slot));
+    let (gh, gl) = root_hi_lo(&parsed.genesis_validators_root);
+    out.extend_from_slice(&gh);
+    out.extend_from_slice(&gl);
+    out.extend_from_slice(&u64_le_fr(u64::from(u32::from_be_bytes(
+        parsed.fork_version,
+    ))));
     (out, parsed)
 }
 
@@ -339,6 +402,23 @@ fn root_hi_lo(root: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
     hi[..16].copy_from_slice(&root[..16]);
     lo[..16].copy_from_slice(&root[16..]);
     (hi, lo)
+}
+
+/// The 32-byte root whose halves are the words `hi_index` and the one after.
+pub(crate) fn hi_lo_root(public_inputs: &[u8], hi_index: usize) -> [u8; 32] {
+    let mut root = [0u8; 32];
+    root[..16].copy_from_slice(&public_inputs[hi_index * 32..hi_index * 32 + 16]);
+    root[16..].copy_from_slice(&public_inputs[(hi_index + 1) * 32..(hi_index + 1) * 32 + 16]);
+    root
+}
+
+/// A fork version, which the circuits expose as a big-endian number.
+pub(crate) fn fork_version_word(public_inputs: &[u8], index: usize) -> [u8; 4] {
+    let mut version: [u8; 4] = public_inputs[index * 32..index * 32 + 4]
+        .try_into()
+        .expect("4 bytes");
+    version.reverse();
+    version
 }
 
 #[cfg(test)]
@@ -380,7 +460,7 @@ mod tests {
     }
 
     #[test]
-    fn packed_pi_is_11_words() {
+    fn packed_pi_is_14_words() {
         let mut u = parse_finality_update(&sample_json(5, 4)).unwrap();
         let (bytes, parsed) = pack_step_public_inputs(&u, [0xAB; 32]);
         assert_eq!(bytes.len(), PUBLIC_INPUT_BYTES);
@@ -401,6 +481,40 @@ mod tests {
             &bytes[STEP_GLOAS_FORK_SLOT_INDEX * 32..STEP_GLOAS_FORK_SLOT_INDEX * 32 + 8],
             &11_296_768u64.to_le_bytes()
         );
+        assert_eq!(bytes.len(), 14 * 32);
+        assert_eq!(&bytes[13 * 32..13 * 32 + 4], &0x9000_0076u32.to_le_bytes());
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("step_public_inputs.bin"), &bytes).unwrap();
+        std::fs::write(dir.path().join("step_proof_blake2b.bin"), [1]).unwrap();
+        let read = StepProofBundle::from_dir(dir.path()).unwrap().parsed;
+        assert_eq!(read.genesis_validators_root, [0xd8; 32]);
+        assert_eq!(read.fork_version, [0x90, 0, 0, 0x76]);
+    }
+
+    #[test]
+    fn the_two_halves_of_the_genesis_root_keep_their_order() {
+        let root: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let (hi, lo) = root_hi_lo(&root);
+        assert_eq!(hi_lo_root(&[hi, lo].concat(), 0), root);
+    }
+
+    #[test]
+    fn the_fork_schedule_is_read_at_the_attested_slot() {
+        let (fulu, gloas) = ([0x90, 0, 0, 0x75], [0x90, 0, 0, 0x76]);
+        let schedule = ForkSchedule([(100, fulu), (200, gloas)].into());
+        assert_eq!(schedule.version_at(99), None);
+        assert_eq!(schedule.refusal(fulu, 100), None);
+        assert_eq!(schedule.refusal(fulu, 199), None);
+        assert_eq!(schedule.refusal(gloas, 200), None);
+        let why = schedule.refusal(fulu, 200).unwrap();
+        assert!(
+            why.contains("0x90000075") && why.contains("0x90000076"),
+            "{why}"
+        );
+        assert!(schedule.refusal(fulu, 99).unwrap().contains("none"));
+        let unset = ForkSchedule::default().refusal(fulu, 100).unwrap();
+        assert!(unset.contains("263"), "{unset}");
     }
 
     #[test]

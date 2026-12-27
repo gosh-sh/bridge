@@ -76,7 +76,8 @@ pub struct RelayerConfig {
     /// checkpoint. Default one slot ([`crate::watcher::WATCH_INTERVAL`]).
     pub watch_interval: Duration,
     /// Use the beacon spec's Gloas slot instead of `getGloasForkSlot`.
-    /// `--dry-run` sets this: `MockAnSubmitter` has no contract, and on
+    /// `--dry-run` sets this, and `getForkSchedule` is not read either:
+    /// `MockAnSubmitter` has no contract, and on
     /// Sepolia its default `GLOAS_NOT_SCHEDULED` would refuse every live
     /// update (`gloas_under_beacon` is already true).
     pub pin_fork_slot_from_beacon: bool,
@@ -161,7 +162,7 @@ const MAX_SPAN_CALLS_PER_TICK: usize = 4;
 /// that did not go through.
 enum StepJob {
     Running(StepTask),
-    Ready(StepProofBundle),
+    Ready(Box<StepProofBundle>),
 }
 
 /// A job dropped with the daemon, or with the checkpoint it proves, is
@@ -748,6 +749,11 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                 Ok(None)
             },
             PreSubmit::Send => {
+                if let Some(why) = self.fork_version_blocks(&out).await {
+                    warn!(from_period = from, %why, "rotate proof not sent yet");
+                    self.rotate_note(why);
+                    return Ok(None);
+                }
                 if let Some(why) = self.gloas_slot_blocks(&out).await {
                     self.rotate_note(why);
                     return Ok(None);
@@ -768,6 +774,19 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                 self.settle_rotate(from, out.bundle.period, outcome)
                     .map(Some)
             },
+        }
+    }
+
+    /// Why `out` cannot go out against the contract's `getForkSchedule` now.
+    /// The version was checked before the rotate was proven, so it is the
+    /// contract that has to change: the proof is kept.
+    async fn fork_version_blocks(&self, out: &RotateOutput) -> Option<String> {
+        if self.config.pin_fork_slot_from_beacon {
+            return None;
+        }
+        match self.submitter.get_fork_schedule().await {
+            Ok(schedule) => schedule.refusal(out.fork_version(), out.bundle.attested_slot),
+            Err(e) => Some(format!("getForkSchedule before submitRotate: {e}")),
         }
     }
 
@@ -955,6 +974,17 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
             chain,
         };
         inputs.check().map_err(|e| e.to_string())?;
+        if let (Some(chain), false) = (&inputs.chain, self.config.pin_fork_slot_from_beacon) {
+            let attested = inputs.attested_slot().map_err(|e| e.to_string())?;
+            let schedule = self
+                .submitter
+                .get_fork_schedule()
+                .await
+                .map_err(|e| format!("getForkSchedule: {e}"))?;
+            if let Some(why) = schedule.refusal(chain.fork_version, attested) {
+                return Err(why);
+            }
+        }
         Ok(inputs)
     }
 
@@ -977,10 +1007,14 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
             );
         }
         if let Some(out) = &rotate.ready {
-            return format!(
+            let waiting = format!(
                 "the rotate proof from period {} is waiting to be sent",
                 out.from_period
             );
+            return match &rotate.note {
+                Some(note) => format!("{waiting}: {note}"),
+                None => waiting,
+            };
         }
         rotate
             .note
@@ -1194,6 +1228,30 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
         Ok(beacon_slot)
     }
 
+    /// Refuse before proving what the contract's `getForkSchedule` would
+    /// refuse after it.
+    async fn check_fork_version(&self, update: &FinalityUpdate) -> Result<(), TickOutcome> {
+        if self.config.pin_fork_slot_from_beacon {
+            return Ok(());
+        }
+        let Some(chain) = update.chain else {
+            return Ok(());
+        };
+        let schedule =
+            self.submitter
+                .get_fork_schedule()
+                .await
+                .map_err(|e| TickOutcome::AnRejected {
+                    reason: format!("getForkSchedule: {e}"),
+                })?;
+        match schedule.refusal(chain.fork_version, update.attested_slot) {
+            Some(reason) => Err(TickOutcome::AnRejected {
+                reason,
+            }),
+            None => Ok(()),
+        }
+    }
+
     fn mark_rotate_in_flight(&mut self, period: u64) -> Result<(), RelayerError> {
         if self.state.rotate_in_flight_period == Some(period) {
             return Ok(());
@@ -1246,7 +1304,11 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
             if self.proofs.contains_key(&slot) {
                 continue;
             }
-            if let Err(outcome) = self.pin_gloas_fork_slot(&mut update).await {
+            let forks = match self.check_fork_version(&update).await {
+                Ok(()) => self.pin_gloas_fork_slot(&mut update).await.map(|_| ()),
+                Err(outcome) => Err(outcome),
+            };
+            if let Err(outcome) = forks {
                 if slot == front.finalized_slot {
                     return Ok(FrontProof::Refused(outcome));
                 }
@@ -1284,7 +1346,7 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
         let job = self.proofs.remove(&slot).expect("present above");
         Ok(match finished {
             None => match job {
-                StepJob::Ready(bundle) => FrontProof::Ready(bundle),
+                StepJob::Ready(bundle) => FrontProof::Ready(*bundle),
                 StepJob::Running(_) => unreachable!("matched as ready"),
             },
             Some(Ok(Ok(bundle))) => FrontProof::Ready(bundle),
@@ -1309,7 +1371,8 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
 
     /// Keep a proof whose send did not go through, for the next tick.
     fn keep_proof(&mut self, finalized_slot: u64, bundle: StepProofBundle) {
-        self.proofs.insert(finalized_slot, StepJob::Ready(bundle));
+        self.proofs
+            .insert(finalized_slot, StepJob::Ready(Box::new(bundle)));
     }
 
     /// A failed proof of the front checkpoint, or Acki Nacki not taking it.
@@ -2457,7 +2520,7 @@ mod tests {
     /// `/updates?start_period=P` answer with an update attested at `slot`.
     fn period_update(slot: u64) -> String {
         format!(
-            r#"[{{"version":"fulu","data":{{"attested_header":{{"beacon":{{"slot":"{slot}"}}}}}}}}]"#
+            r#"[{{"version":"fulu","data":{{"attested_header":{{"beacon":{{"slot":"{slot}"}}}},"finalized_header":{{"beacon":{{"slot":"{slot}"}}}}}}}}]"#
         )
     }
 
@@ -3872,6 +3935,101 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(r.state().last_finalized_slot, None);
+    }
+
+    /// What the contract's `getForkSchedule` would refuse is not proven.
+    #[tokio::test]
+    async fn an_unset_or_outdated_fork_schedule_refuses_before_prove() {
+        use crate::types::ForkSchedule;
+        for (schedule, code) in [
+            (ForkSchedule::default(), "263"),
+            (ForkSchedule([(0, [0x90, 0, 0, 0x74])].into()), "265"),
+        ] {
+            let mock = Arc::new(MockAnSubmitter::accepting());
+            mock.set_fork_schedule(schedule);
+            let dir = tempdir().unwrap();
+            let mut cfg = RelayerConfig::new(dir.path().join("s.json"));
+            cfg.poll_interval = Duration::from_millis(1);
+            cfg.enable_rotate = false;
+            let mut r = Relayer::new(
+                cfg,
+                Arc::new(InMemoryBeaconSource::new(vec![with_chain(
+                    update(100, 96),
+                    0xd8,
+                )])),
+                Arc::new(MockProofGenerator::new()),
+                mock.clone(),
+            )
+            .unwrap();
+            match r.tick().await.unwrap() {
+                TickOutcome::AnRejected {
+                    reason,
+                } => assert!(reason.contains(code), "{reason}"),
+                other => panic!("{other:?}"),
+            }
+            // The owner's call lets the same checkpoint through.
+            mock.set_fork_schedule(ForkSchedule([(0, [0x90, 0, 0, 0x75])].into()));
+            let out = r.tick().await.unwrap();
+            assert!(
+                matches!(out, TickOutcome::SubmittedUpdate { .. }),
+                "{out:?}"
+            );
+        }
+    }
+
+    /// Attested before a fork and signed after it: left to the next version
+    /// of the same checkpoint.
+    #[tokio::test]
+    async fn a_checkpoint_signed_across_a_fork_waits_for_its_next_version() {
+        let dir = tempdir().unwrap();
+        let mut cfg = RelayerConfig::new(dir.path().join("s.json"));
+        cfg.poll_interval = Duration::from_millis(1);
+        cfg.enable_rotate = false;
+        let mut crossing = with_chain(update(100, 96), 0xd8);
+        crossing.crosses_fork = true;
+        let mut r = Relayer::new(
+            cfg,
+            Arc::new(InMemoryBeaconSource::new(vec![
+                crossing,
+                with_chain(update(102, 96), 0xd8),
+            ])),
+            Arc::new(MockProofGenerator::new()),
+            Arc::new(MockAnSubmitter::accepting()),
+        )
+        .unwrap();
+        r.tick().await.unwrap();
+        assert_eq!(r.state().last_finalized_slot, None);
+        r.tick().await.unwrap();
+        assert_eq!(r.state().last_finalized_slot, Some(96));
+    }
+
+    /// A schedule that changes under a finished rotate keeps the proof.
+    #[tokio::test]
+    async fn a_rotate_waits_for_the_fork_schedule_and_is_not_proven_again() {
+        use crate::types::ForkSchedule;
+        let p = SLOTS_PER_SYNC_PERIOD;
+        let dir = tempdir().unwrap();
+        let mut rig = rotate_rig(
+            vec![
+                with_chain(update(p + 70, p + 64), 1),
+                with_chain(update(p + 102, p + 96), 1),
+            ],
+            crate::rotate::MockRotateRunner::new([0xC0; 32]),
+            dir.path(),
+        );
+        let r = &mut rig.relayer;
+        r.tick().await.unwrap();
+        r.tick().await.unwrap();
+        r.wait_for_rotate().await;
+        rig.submitter.set_fork_schedule(ForkSchedule::default());
+        r.tick().await.unwrap();
+        assert_eq!(rig.submitter.rotate_submits(), 0);
+        assert!(r.rotate_status(1).contains("263"), "{}", r.rotate_status(1));
+        rig.submitter
+            .set_fork_schedule(ForkSchedule([(0, [0x90, 0, 0, 0x75])].into()));
+        let out = r.tick().await.unwrap();
+        assert!(matches!(out, TickOutcome::Rotated { .. }), "{out:?}");
+        assert_eq!(rig.runner.runs().len(), 3);
     }
 
     #[tokio::test]

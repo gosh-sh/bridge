@@ -65,7 +65,7 @@ pub use submitter::{
 };
 pub use types::{
     gloas_is_scheduled, pack_step_public_inputs, parse_finality_update, BeaconChainParams,
-    FinalityUpdate, RotateProofBundle, StepProofBundle, GLOAS_NOT_SCHEDULED, SLOTS_PER_SYNC_PERIOD,
-    STEP_INSTANCE_LEN,
+    FinalityUpdate, ForkSchedule, RotateProofBundle, StepProofBundle, GLOAS_NOT_SCHEDULED,
+    SLOTS_PER_SYNC_PERIOD, STEP_INSTANCE_LEN,
 };
 pub use watcher::Watcher;

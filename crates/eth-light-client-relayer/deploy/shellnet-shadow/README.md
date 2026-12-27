@@ -73,7 +73,8 @@ On the owner's machine, use the compiled shadow contract and run
 `$K/deploy-contract.sh --keys /path/to/owner.keys.json` with the giver and owner keys. Build
 [`bridge-owner`](../../README.md#owner-operations) there. Set the printed light-client and
 sender addresses on both machines. Set `AN_KEYS_PATH` to the owner's file only on the owner
-machine. Run `bridge-owner set-gloas-fork-slot --slot 11296768` there for Sepolia.
+machine. Run `bridge-owner set-gloas-fork-slot --slot 11296768` there for Sepolia, then
+`bridge-owner set-fork-schedule` with two beacon URLs of different operators.
 
 On the service host, generate a fresh sender key for the path in the service env file.
 Prove a bootstrap bundle.

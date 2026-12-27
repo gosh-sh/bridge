@@ -87,6 +87,8 @@ tvm_json runx --abi "$ABI" --addr "$DAPP_ADDR" -m getConfig
 tvm_json runx --abi "$ABI" --addr "$DAPP_ADDR" -m getCommitteeState
 log "pin the Gloas fork slot before prove-one / submit-one (256 until set)"
 echo "  bridge-owner set-gloas-fork-slot --slot 11296768   # Sepolia"
+log "write the fork schedule too (263 until set)"
+echo "  bridge-owner set-fork-schedule --beacon-url <url> --independent-beacon-url <url of another operator>"
 
 cat <<EOF
 

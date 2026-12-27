@@ -45,7 +45,7 @@ different language dialect and a different chain.
 
 | Component | Source | Runs on | Notes |
 |---|---|---|---|
-| `EthBeaconLightClient` | `contracts/an/EthBeaconLightClient.sol`, `contracts/an/EthKeccak.sol` | Acki Nacki | Compiled with `sold` (Linux release `gosh_0.81.0` or newer, `--tvm-version gosh`). **This copy is not what shellnet runs**, and there is no patch that turns one into the other. Shellnet runs the variant maintained in `acki-nacki` `contracts/exchange`: sink as the `0:1a1a…` constant with a constructor sender check, versus the settable `_usdcBridge` here, which also means an extra field in the `updateCode` migration cell. The two have also drifted on ancestry: this copy still hashes with the software `EthKeccak.hash` and still takes `submitAncestry` newest-first, at most 32 headers, so the payload the relayer now builds fails on it — the shadow kit cannot exercise on-chain ancestry until the copy is ported. The standalone copy still accepts only the committee in force on `submitUpdate` and still requires a strictly later period on `submitRotate` (`ERR_STALE_PERIOD`, 245). The placed `exchange/` client authorizes the current Ethereum committee and the previous one for two hours after its period ends; it may also retain a prepared next commitment, which cannot sign early. Historical roots require ancestry from an authorized checkpoint. Both refuse a hand-off that does not change the committee (`ERR_SELF_ROTATION`, 253), both check the Gloas fork slot, and both carry `_piForm`, `provenQueue` and the rotate decider. What this repo hands over is not a patch: `contracts/an/place.json` places our own `contracts/an/exchange/EthKeccak.sol` and `contracts/an/exchange/EthBeaconLightClient.sol` onto `contracts/exchange/` wholesale. `scripts/check_place_manifest.py` checks that manifest, not the contents of the files it places. |
+| `EthBeaconLightClient` | `contracts/an/EthBeaconLightClient.sol`, `contracts/an/EthKeccak.sol` | Acki Nacki | Compiled with `sold` (Linux release `gosh_0.81.0` or newer, `--tvm-version gosh`). **This copy is not what shellnet runs**, and there is no patch that turns one into the other. Shellnet runs the variant maintained in `acki-nacki` `contracts/exchange`: sink as the `0:1a1a…` constant with a constructor sender check, versus the settable `_usdcBridge` here, which also means an extra field in the `updateCode` migration cell. The two have also drifted on ancestry: this copy still hashes with the software `EthKeccak.hash` and still takes `submitAncestry` newest-first, at most 32 headers, so the payload the relayer now builds fails on it — the shadow kit cannot exercise on-chain ancestry until the copy is ported. The standalone copy still accepts only the committee in force on `submitUpdate` and still requires a strictly later period on `submitRotate` (`ERR_STALE_PERIOD`, 245). The placed `exchange/` client authorizes the current Ethereum committee and the previous one for two hours after its period ends; it may also retain a prepared next commitment, which cannot sign early. Historical roots require ancestry from an authorized checkpoint. Both refuse a hand-off that does not change the committee (`ERR_SELF_ROTATION`, 253), both check the Gloas fork slot and the signing domain (§3.2), though only the `exchange/` copy carries its fork schedule across `updateCode`, and both carry `_piForm`, `provenQueue` and the rotate decider. What this repo hands over is not a patch: `contracts/an/place.json` places our own `contracts/an/exchange/EthKeccak.sol` and `contracts/an/exchange/EthBeaconLightClient.sol` onto `contracts/exchange/` wholesale. `scripts/check_place_manifest.py` checks that manifest, not the contents of the files it places. |
 | `ZKHALO2VERIFYWITHVK` | tvm-sdk (node VM) | every Acki Nacki node | Verifies a SHPLONK proof against a caller-supplied VkBlob (dispatch `0xC7 0x4A`, see `AGENTS.md`). The rotate proof additionally needs the KZG accumulation decider of tvm-sdk PR #284, released in tvm-sdk tag `v3.1.0.an` (the tag `acki-nacki` `dev` pins). A node built against an older tvm-sdk accepts a rotate proof without checking the inner proofs it aggregates. |
 | `USDCBridge` | `contracts/an/exchange/eccBridge.sol` (this repo) | Acki Nacki | Consumer. The zerostate installs the light-client code (`setLightClientCode`), the owner deploys it from the bridge per source chain (`deployLightClient`), and the bridge derives each address from that code salted with the chain id (`getLightClient(l1ChainId)`). Writers besides the owner's `setAcceptedBlockHash`: `acceptBlockHashFromLightClient`, `forgetBlockHashFromLightClient` (sender must be that address; idempotent `delete`), and `acceptBlockHashFromL2Verifier` (`eccBridge.sol:1016`) from the `ArbitrumBlockVerifier` deployed for an Arbitrum chain (`deployL2Verifier`), which admits a block only once its parent-chain block is accepted. `disableOwnerAnchorsOn(chainId)` refuses `setAcceptedBlockHash` for one chain that has a light client or an L2 verifier (`:755-757`, through `_disableOwnerAnchors` at `:759-769`); every other chain keeps the owner writer. |
 | `eth-lc-relayer` | `crates/eth-light-client-relayer/` | relayer host | `cargo build --release --features live-submit` for a binary that talks to Acki Nacki; without the feature it can only `--dry-run`. |
@@ -86,7 +86,7 @@ flowchart LR
   D -- "witness JSON + env" --> P
   P -- "proof + public inputs" --> D
   D --- S
-  O["Owner machine<br/>bridge-owner"] -- "committee, Gloas, checkpoint, rotation switch" --> LC
+  O["Owner machine<br/>bridge-owner"] -- "committee, Gloas, fork schedule, checkpoint, rotation switch" --> LC
   O -- "disableOwnerAnchorsOn" --> UB
   D -- "submitUpdate / submitRotate<br/>(signed external message)" --> LC
   EN -. "eth_getBlockByNumber<br/>(the assertion's epoch)" .-> AA
@@ -148,7 +148,7 @@ sequenceDiagram
   Note over R: oldest queued checkpoint, P = period of its signature slot
   R->>B: GET /eth/v1/beacon/light_client/updates?start_period=P-1&count=1
   B-->>R: next_sync_committee of P-1, the committee that signed (512 pubkeys)
-  R->>B: GET /eth/v1/beacon/genesis, GET /eth/v1/config/spec (once, cached)
+  R->>B: GET /eth/v1/beacon/genesis, GET /eth/v1/config/spec (cached for an hour)
   R->>P: FINALITY_UPDATE_PATH, COMMITTEE_JSON_PATH,<br/>BEACON_FORK_VERSION, BEACON_GENESIS_VALIDATORS_ROOT,<br/>BEACON_GLOAS_FORK_SLOT
   P-->>R: step_proof.bin + step_public_inputs.bin (in the background, --parallel-proofs at once)
   R->>LC: submitUpdate(proof, publicInputs), signed external message
@@ -166,7 +166,10 @@ sequenceDiagram
 What the contract checks, in order (`contracts/an/exchange/EthBeaconLightClient.sol`, the copy
 shellnet runs): the public inputs parse; at least 342 of 512 committee members signed (also
 enforced in-circuit); a committee is anchored at all; the Gloas fork slot is set (`ERR_FORK_SLOT_UNSET`,
-256) and the proof was made for it (`ERR_WRONG_FORK_SLOT`, 255); the finalized slot is not after
+256) and the proof was made for it (`ERR_WRONG_FORK_SLOT`, 255); the update was signed on the
+contract's own network (`ERR_WRONG_NETWORK`, 264) under the fork version its fork schedule has at the
+attested slot (`ERR_FORK_SCHEDULE_UNSET`, 263, while the schedule is empty; `ERR_WRONG_FORK_VERSION`,
+265); the finalized slot is not after
 the attested one (`ERR_BAD_PUBLIC_INPUTS`, 240); the finalized slot moves the head
 forward (`ERR_STALE_UPDATE`, 244), and the attested slot is not in the future (261); then the proof's
 committee commitment equals one the contract holds for the attested slot's period or the next
@@ -181,7 +184,7 @@ The contract pays for the verification itself, which is why it holds a balance a
 proof only wastes the contract's gas. `submitUpdate` is permissionless: the proof is the
 authorization.
 
-The 11 public inputs (`STEP_INSTANCE_LEN` in `eth-light-client-prover/src/step.rs`), each a 32-byte little-endian
+The 14 public inputs (`STEP_INSTANCE_LEN` in `eth-light-client-prover/src/step.rs`), each a 32-byte little-endian
 field element:
 
 | # | Word | Meaning |
@@ -194,6 +197,8 @@ field element:
 | 6, 7 | `execution_block_hash` hi, lo | the finalized execution (EL) block hash, the value the deposit path consumes |
 | 8, 9 | `attested_state_root` hi, lo | signed state root, used by the rotate join |
 | 10 | `gloas_fork_slot` | first Gloas slot the proof assumed (`GLOAS_FORK_EPOCH × 32`, `2^64 − 1` if not scheduled); must equal `getGloasForkSlot()` |
+| 11, 12 | `genesis_validators_root` hi, lo | the network the committee signed on; must equal the root the contract has for its `l1ChainId` |
+| 13 | `fork_version` | the four bytes read as a big-endian number (`0x90000076`); must equal what `getForkSchedule()` has at `attested_slot` |
 
 Gloas (ePBS) moves the fields the circuit proves against: the finalized checkpoint from
 generalized index 169 to 735, the next sync committee from 87 to 2946, and the execution block
@@ -204,9 +209,22 @@ exposes the same slot after `period`. The owner sets it with `setGloasForkSlot` 
 `updateCode` user cell (`abi.encode(uint64)`); until then `submitUpdate` and `submitRotate` fail
 with exit code 256, and a proof for a different slot fails with 255.
 
-The signing domain (`fork_version`, `genesis_validators_root`) is a circuit witness, not a public
-input, so one verification key serves mainnet and Sepolia. The relayer resolves both from the
-beacon node (`crates/eth-light-client-relayer/src/source.rs:218`) and passes them to the prover.
+The signing domain (`genesis_validators_root`, `fork_version`) is public, in the step proof and,
+taken from the step proof it folds, in the rotate proof (words 17 to 19). The circuits accept any
+values, so one verification key serves mainnet, Sepolia and Hoodi, and the contract decides which
+are right: the root is a constant per `l1ChainId`, the version comes from the fork schedule the
+owner writes with `setForkSchedule`. The relayer resolves both from the beacon node
+(`crates/eth-light-client-relayer/src/source.rs`) and passes them to the prover.
+
+The committee signs with the version of the slot before `signature_slot`, while the contract looks
+the version up at `attested_slot`. An update attested before a fork and signed after the fork's
+first slot is therefore refused; the daemon does not take such an update and waits for the next one,
+which carries the same checkpoint.
+
+The rotate circuit also requires the finalized slot of the folded step to be in the same
+sync-committee period as its attested slot. A beacon node's best update of a period satisfies this
+unless nothing was finalized in the period; the daemon refuses such an update before proving, and
+the owner moves the committee instead.
 
 ### 3.3 Sync-committee periods, bootstrap and rotation
 
@@ -261,7 +279,9 @@ flowchart TD
   rotate alone, and the log says so. A `submitRotate` whose outcome stays unknown (the wait
   timed out, the node did not answer) does not hold up the steps of P: it is sent again on
   the following ticks until it lands or the contract moves past it. A bundle proven for another Gloas fork
-  slot than the contract's `getGloasForkSlot` is not sent; it is proven again. To prove a
+  slot than the contract's `getGloasForkSlot` is not sent; it is proven again. One whose fork version
+  the contract's `getForkSchedule` does not have at its attested slot is kept until the owner runs
+  `bridge-owner set-fork-schedule`. To prove a
   period again by hand once the cause is fixed, stop the daemon, remove
   `<work-dir>/rotate-<P>/` and start it again.
 - **Missed rotation.** The daemon reports `RotateRequired`, retains the queue and waits
@@ -311,7 +331,9 @@ committee retained by migration is eligible at the time of the upgrade. Migratio
 1.8.0 or the earlier 1.8.1 build with code hash `4b383b84…` carries only the latest installed
 committee, which may be the prepared next committee after an early rotation. In that case,
 prepare a verified checkpoint for the current period and install it as part of the upgrade.
-Upgrades from this release preserve the held committee set. Owner
+Upgrades from this release preserve the held committee set. The fork schedule is preserved from
+1.9.0 on; after an upgrade from an earlier version it is empty, and every proof reverts 263 until
+`bridge-owner set-fork-schedule`. Owner
 recovery replaces the ancestry authorization set; old cached endpoints do not acquire it
 merely because they remain in the 14-day window. Ancestry checks the fixed window relative
 to the finalized head, so deposits older than that window require a separate retention decision.
@@ -450,6 +472,17 @@ The daemon still returns `ProofFailed` (and names `setGloasForkSlot`) when
 the beacon spec slot disagrees with the pin, instead of proving into 255.
 Slot table in §4.5.
 
+**Fork schedule.** `setForkSchedule` replaces the whole table of fork versions and is
+owner-callable for the contract's lifetime, including after `disableOwnerRotation`. It has to
+hold an Ethereum fork before the fork activates: from then on the committees sign under the new
+version, and every `submitUpdate` and `submitRotate` reverts 265 until the owner writes it. An
+entry for a future slot changes nothing until that slot, so write it as soon as the network
+publishes the fork's epoch. `bridge-owner set-fork-schedule` reads the table from two beacon
+providers and sends it only if they agree. If the call comes late, the daemon keeps its queue and
+catches up, as long as the committee has not expired (§3.3). A wrong version stops the light client
+but cannot make it accept a header no committee signed; the owner can already replace the code
+with `updateCode`.
+
 ```mermaid
 stateDiagram-v2
   direction LR
@@ -534,7 +567,7 @@ flowchart LR
   end
   SVC -- "GET light_client/finality_update<br/>GET light_client/updates<br/>GET beacon/genesis, config/spec" --> BN
   SVC -. "eth_getBlockByHash" .-> EN
-  ADMIN["Separate owner machine<br/>bridge-owner"] -- "committee, Gloas, checkpoint, flip" --> GW
+  ADMIN["Separate owner machine<br/>bridge-owner"] -- "committee, Gloas, fork schedule, checkpoint, flip" --> GW
   SVC -- "signed external messages:<br/>submitUpdate, submitRotate, rePushAnchor,<br/>submitAncestry across missed checkpoints" --> GW
 ```
 
@@ -544,7 +577,7 @@ flowchart LR
 |---|---|---|---|---|
 | relayer → beacon node | HTTPS 443 (public), HTTP on the client's REST port when self-hosted | `GET /eth/v1/beacon/light_client/finality_update` | every poll | `src/source.rs:1` |
 | | | `GET /eth/v1/beacon/light_client/updates?start_period=&count=1` | once per period, before a prove | `src/source.rs:248` |
-| | | `GET /eth/v1/beacon/genesis`, `GET /eth/v1/config/spec` | once, cached | `src/source.rs:218` |
+| | | `GET /eth/v1/beacon/genesis`, `GET /eth/v1/config/spec` | at most once an hour | `src/source.rs` |
 | relayer → execution node | HTTPS 443 (public), 8545 self-hosted default | JSON-RPC `eth_getBlockByHash` | ancestry, one call per span header | `src/source.rs:340` |
 | relayer → Acki Nacki | HTTPS 443 | `/graphql` on the network gateway (`AN_GRAPHQL_URL`); tvm_client sends signed external messages and reads accounts | every submit | `src/an_config.rs:15` |
 | operator → Acki Nacki | HTTPS 443 | `tvm-cli --url <gateway host>` (REST) for deploy, funding, getters | deploy kit | `deploy/shellnet-shadow/lib.sh` |
@@ -623,8 +656,12 @@ Production (`scripts/ursus/eth_lc_shellnet_e2e.md`, `scripts/ursus/flip_deposit_
    | Network | `--slot` | `getGloasForkSlot()` |
    |---|---|---|
    | Sepolia (Gloas live 2026-10-06) | `11296768` | `(11296768, true)` |
-   | Ethereum mainnet, Gloas unscheduled | `18446744073709551615` (`u64::MAX`) | `(18446744073709551615, true)` — proofs work against that pin; when a real slot is published, `set-gloas-fork-slot` updates it, including after `disableOwnerRotation`. No on-chain proof with PI #10 = `u64::MAX` has been verified yet (the k=19 runs are `#[ignore]`d). |
+   | Ethereum mainnet (Gloas from epoch 505600) | `16179200` | `(16179200, true)` |
+   | A network with Gloas unscheduled | `18446744073709551615` (`u64::MAX`) | `(18446744073709551615, true)` — proofs work against that pin; when a real slot is published, `set-gloas-fork-slot` updates it, including after `disableOwnerRotation`. No on-chain proof with PI #10 = `u64::MAX` has been verified yet (the k=19 runs are `#[ignore]`d). |
    | Fresh deploy, never set | — | `(0, false)` — every step/rotate reverts 256 |
+   Then write the fork schedule: `bridge-owner set-fork-schedule` with `BEACON_URL` and
+   `INDEPENDENT_BEACON_URL` naming providers of different operators. Until it is set, every
+   `submitUpdate` and `submitRotate` reverts 263. Run it again before every Ethereum fork (§3.5).
 6. Run `eth-lc-relayer prove-one`, check the signing committee independently, and bootstrap
    on the owner's machine with `bridge-owner set-committee --bundle-dir <bundle>`.
    Use the sender key for `eth-lc-relayer submit-one` and check `getHead`.
@@ -739,6 +776,8 @@ Measured on a 48-thread host with the shadow deployment against Sepolia (Septemb
 
 - `submitRotate` needs the tvm-sdk #284 decider in the node VM; networks without it run
   step-only with manual committee changes.
+- An Ethereum fork stops the light client until the owner has written its version with
+  `bridge-owner set-fork-schedule` (§3.5).
 - Any change to the step circuit changes `VK_BLOB`; the contract is upgraded in place with
   `updateCode` (`EthBeaconLightClient.sol`), which carries head, committee and the proven
   FIFO across the upgrade (this encoding is not compatible with the old

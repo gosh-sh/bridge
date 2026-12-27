@@ -51,9 +51,9 @@ are **not disturbed**.
 > BLS cost is moot: rotate is memory-bound on the SSZ committee root regardless
 > (§Hardware blocker).
 
-## Public-input layout (5 rotate PIs after 12 accumulator limbs)
+## Public-input layout (8 rotate PIs after 12 accumulator limbs)
 
-The outer instance column is 17 × 32 B LE Fr: 12 KZG accumulator limbs, then
+The outer instance column is 20 × 32 B LE Fr: 12 KZG accumulator limbs, then
 
 ```text
 [12] current_committee_commitment   — Poseidon commitment to the SIGNING committee
@@ -61,11 +61,16 @@ The outer instance column is 17 × 32 B LE Fr: 12 KZG accumulator limbs, then
 [14] period                         — attested_slot / 8192 + 1 (the period installed)
 [15] gloas_fork_slot                — picks next_sync_committee gindex 87 | 2946
 [16] attested_slot                  — signed header; period = attested_slot / 8192 + 1
+[17] genesis_validators_root_hi     — the network the folded step was signed on
+[18] genesis_validators_root_lo
+[19] fork_version                   — the version it was signed under, big-endian number
 ```
 
 Decoded by `EthBeaconLightClient._parseRotatePublicInputs` (little-endian, same as
 the step / deposit decoders). Commitments are full-width Poseidon outputs;
-`period` and `attested_slot` are `u64`. `NUM_ROTATE_PUBLIC_INPUTS = 5`.
+`period` and `attested_slot` are `u64`. `NUM_ROTATE_PUBLIC_INPUTS = 8`. The circuit takes
+`[17..19]` from the folded step proof and requires that proof's finalized slot to be in the
+sync-committee period of `attested_slot`.
 
 ## Contract surface (`EthBeaconLightClient.sol`)
 
@@ -80,7 +85,9 @@ function getCommitteeState() external view returns (uint256, uint256, uint64, bo
 
 `submitRotate` logic:
 
-1. parse 17 Fr (12 accumulator limbs + 5 rotate PIs);
+1. parse 20 Fr (12 accumulator limbs + 8 rotate PIs), require the Gloas fork slot, the
+   network's genesis validators root and the fork version of `getForkSchedule()` at
+   `attested_slot`;
 2. `require(_currentCommittee != 0)` (fail-closed) and
    `require(currentCommitteeCommitment == _currentCommittee)` — chain to trusted;
 3. `require(nextCommitteeCommitment != _currentCommittee)` (`ERR_SELF_ROTATION`,

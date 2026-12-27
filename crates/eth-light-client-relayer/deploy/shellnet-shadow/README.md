@@ -149,9 +149,10 @@ emitted, `getCommitteeState` shows the new period).
 
 - The prover's signing domain (`fork_version`, `genesis_validators_root`) is
   resolved by the relayer from the beacon node (`/eth/v1/beacon/genesis`,
-  `/eth/v1/config/spec` at `signature_slot`) and passed to the prover as
-  `BEACON_FORK_VERSION` / `BEACON_GENESIS_VALIDATORS_ROOT`. Both are
-  witnesses, the VK does not depend on the network.
+  `/eth/v1/config/spec` for the slot before `signature_slot`) and passed to the
+  prover as `BEACON_FORK_VERSION` / `BEACON_GENESIS_VALIDATORS_ROOT`. Both are
+  public inputs of the proof, which the light client compares with its own
+  network and `getForkSchedule()`; the VK does not depend on the network.
 - The state file is pinned to the first network it sees
   (`genesis_validators_root`); pointing the daemon at another network fails
   instead of mixing heads.

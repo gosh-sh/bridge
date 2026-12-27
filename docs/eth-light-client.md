@@ -333,7 +333,9 @@ committee, which may be the prepared next committee after an early rotation. In 
 prepare a verified checkpoint for the current period and install it as part of the upgrade.
 Upgrades from this release preserve the held committee set. The fork schedule is preserved from
 1.9.0 on; after an upgrade from an earlier version it is empty, and every proof reverts 263 until
-`bridge-owner set-fork-schedule`. Owner
+`bridge-owner set-fork-schedule`. To upgrade from an earlier version, stop `eth-lc-relayer daemon`,
+call `updateCode`, run `bridge-owner set-fork-schedule`, remove `<work-dir>/rotate-*` (stages of the
+earlier circuit) and start the relayer and prover binaries of the same release. Owner
 recovery replaces the ancestry authorization set; old cached endpoints do not acquire it
 merely because they remain in the 14-day window. Ancestry checks the fixed window relative
 to the finalized head, so deposits older than that window require a separate retention decision.
@@ -659,6 +661,7 @@ Production (`scripts/ursus/eth_lc_shellnet_e2e.md`, `scripts/ursus/flip_deposit_
    | Ethereum mainnet (Gloas from epoch 505600) | `16179200` | `(16179200, true)` |
    | A network with Gloas unscheduled | `18446744073709551615` (`u64::MAX`) | `(18446744073709551615, true)` — proofs work against that pin; when a real slot is published, `set-gloas-fork-slot` updates it, including after `disableOwnerRotation`. No on-chain proof with PI #10 = `u64::MAX` has been verified yet (the k=19 runs are `#[ignore]`d). |
    | Fresh deploy, never set | — | `(0, false)` — every step/rotate reverts 256 |
+
    Then write the fork schedule: `bridge-owner set-fork-schedule` with `BEACON_URL` and
    `INDEPENDENT_BEACON_URL` naming providers of different operators. Until it is set, every
    `submitUpdate` and `submitRotate` reverts 263. Run it again before every Ethereum fork (§3.5).

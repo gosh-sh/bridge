@@ -26,7 +26,7 @@ use eth_light_client_prover::committee::{
     PUBKEYS_PER_SHARD, SYNC_COMMITTEE_SIZE,
 };
 use eth_light_client_prover::rotate::{
-    combine_committee_commitment, commit_committee_shard, commit_sync_committee_2level,
+    assert_same_sync_period, combine_committee_commitment, commit_committee_shard, commit_sync_committee_2level,
     new_committee_hasher, verify_shard, NEXT_SYNC_COMMITTEE_GINDEX, SHARD_INSTANCE_LEN,
 };
 use eth_light_client_prover::ssz::{load_bytes, load_node, verify_merkle_branch, Node};
@@ -363,4 +363,32 @@ fn shard_circuit_instances_match_native() {
 
     let prover = MockProver::run(k, &builder, vec![vals]).unwrap();
     prover.assert_satisfied();
+}
+
+// --------------------------------------------------------------------------
+// Finality of the hand-off: finalized and attested slots in one period.
+// --------------------------------------------------------------------------
+
+fn same_period_case(attested: Fr, finalized: Fr, period: u64, expect_ok: bool) {
+    base_test().k(12).lookup_bits(11).expect_satisfied(expect_ok).run(|ctx, range| {
+        let a = ctx.load_witness(attested);
+        let f = ctx.load_witness(finalized);
+        let got = assert_same_sync_period(ctx, range, a, f);
+        assert_eq!(*got.value(), Fr::from(period));
+    });
+}
+
+/// The boundaries of the period on both sides.
+#[test]
+fn a_hand_off_needs_its_finalized_header_in_the_attested_period() {
+    let first = 1451 * 8192u64;
+    let last = first + 8191;
+    for (attested, finalized) in [(first, first), (last, first), (last, last)] {
+        same_period_case(Fr::from(attested), Fr::from(finalized), 1451, true);
+    }
+    // The first epochs of a period: the newest finalized header is still in the
+    // period before.
+    same_period_case(Fr::from(first), Fr::from(first - 1), 1451, false);
+    same_period_case(Fr::from(first + 64), Fr::from(first - 32), 1451, false);
+    same_period_case(Fr::from(last), Fr::from(last + 1), 1451, false);
 }

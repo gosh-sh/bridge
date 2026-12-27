@@ -41,7 +41,7 @@ use crate::{
     step::{HeaderVals, StepWitness},
 };
 
-/// Env var: 4-byte `fork_version` active at the update's `signature_slot`
+/// Env var: 4-byte `fork_version` active in the slot before the update's `signature_slot`
 /// (`0x`-hex, e.g. `0x90000075` for Sepolia Fulu).
 pub const ENV_FORK_VERSION: &str = "BEACON_FORK_VERSION";
 /// Env var: 32-byte `genesis_validators_root` of the beacon network (`0x`-hex).
@@ -459,7 +459,7 @@ pub fn step_witness_from_beacon(
 }
 
 /// [`step_witness_from_beacon`] with an explicit signing domain
-/// (`fork_version` at `signature_slot` + `genesis_validators_root`).
+/// (`fork_version` in the slot before `signature_slot` + `genesis_validators_root`).
 pub fn step_witness_from_beacon_with_params(
     finality_json: &str,
     committee_json: &str,

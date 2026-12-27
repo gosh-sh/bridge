@@ -116,6 +116,10 @@ pub struct StepWitness {
 /// another network or fork pass as this network's.
 pub const STEP_INSTANCE_LEN: usize = 14;
 
+/// Indices of the attested and the finalized slot in the step instances.
+pub const STEP_ATTESTED_SLOT_INDEX: usize = 0;
+pub const STEP_FINALIZED_SLOT_INDEX: usize = 1;
+
 /// Index of the Gloas fork slot in the step instances.
 pub const STEP_GLOAS_FORK_SLOT_INDEX: usize = 10;
 

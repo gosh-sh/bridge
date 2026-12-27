@@ -34,6 +34,11 @@
 use crate::committee::{committee_subtree_root, sync_committee_root, SYNC_COMMITTEE_SIZE};
 use crate::mainnet::SLOTS_PER_SYNC_PERIOD;
 use crate::ssz::{verify_merkle_branch, Node};
+use crate::step::{
+    STEP_ATTESTED_SLOT_INDEX, STEP_FINALIZED_SLOT_INDEX, STEP_FORK_VERSION_INDEX,
+    STEP_GENESIS_VALIDATORS_ROOT_HI_INDEX, STEP_GENESIS_VALIDATORS_ROOT_LO_INDEX,
+    STEP_INSTANCE_LEN,
+};
 use gosh_sha256_chip::Sha256Chip;
 use halo2_base::gates::{GateInstructions, RangeChip, RangeInstructions};
 use halo2_base::poseidon::hasher::{spec::OptimizedPoseidonSpec, PoseidonHasher};
@@ -153,6 +158,34 @@ pub fn assert_same_sync_period<F: BigPrimeField>(
     let finalized = sync_period(ctx, range, finalized_slot);
     ctx.constrain_equal(&attested, &finalized);
     attested
+}
+
+/// What a rotate takes from the instances of the step proof it folds: the
+/// attested header's period, with the finalized header constrained to it, and
+/// the signing domain `[genesis_validators_root_hi, genesis_validators_root_lo,
+/// fork_version]` its signature was checked under.
+///
+/// Only a finalized header of the attested period finalizes a state of the
+/// period whose `next_sync_committee` the hand-off installs. With one of the
+/// period before, the committee rests on the attested header alone.
+pub fn step_period_and_domain<F: BigPrimeField>(
+    ctx: &mut Context<F>,
+    range: &RangeChip<F>,
+    step: &[AssignedValue<F>],
+) -> (AssignedValue<F>, [AssignedValue<F>; 3]) {
+    assert_eq!(step.len(), STEP_INSTANCE_LEN, "step instances");
+    let period = assert_same_sync_period(
+        ctx,
+        range,
+        step[STEP_ATTESTED_SLOT_INDEX],
+        step[STEP_FINALIZED_SLOT_INDEX],
+    );
+    let domain = [
+        step[STEP_GENESIS_VALIDATORS_ROOT_HI_INDEX],
+        step[STEP_GENESIS_VALIDATORS_ROOT_LO_INDEX],
+        step[STEP_FORK_VERSION_INDEX],
+    ];
+    (period, domain)
 }
 
 // ---------------------------------------------------------------------------

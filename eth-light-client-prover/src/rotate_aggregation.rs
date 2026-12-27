@@ -41,7 +41,7 @@
 
 use crate::committee::{native_sync_committee_root_from_subtrees, sync_committee_root_from_subtrees};
 use crate::rotate::{
-    assert_same_sync_period, combine_committee_commitment, new_committee_hasher, sync_period,
+    combine_committee_commitment, new_committee_hasher, step_period_and_domain, sync_period,
     SHARD_INSTANCE_LEN,
 };
 use crate::fork::{
@@ -53,10 +53,7 @@ use crate::ssz::{
     load_bytes, load_node, merkle_depth, native_merkle_branch_root_either,
     verify_merkle_branch_either, Node,
 };
-use crate::step::{
-    STEP_FORK_VERSION_INDEX, STEP_GENESIS_VALIDATORS_ROOT_HI_INDEX,
-    STEP_GENESIS_VALIDATORS_ROOT_LO_INDEX, STEP_GLOAS_FORK_SLOT_INDEX, STEP_INSTANCE_LEN,
-};
+use crate::step::{STEP_ATTESTED_SLOT_INDEX, STEP_GLOAS_FORK_SLOT_INDEX, STEP_INSTANCE_LEN};
 
 use gosh_sha256_chip::Sha256Chip;
 
@@ -91,14 +88,6 @@ pub const NUM_ACCUMULATOR_INSTANCES: usize = 12;
 /// them. The circuit accepts any `gloas_fork_slot` and any domain, so the
 /// consumer must require its network's.
 pub const NUM_ROTATE_PUBLIC_INPUTS: usize = 8;
-
-/// Index of the attested slot in a verified step proof's public instances. When
-/// a step snark is folded, the `next_sync_committee` index is chosen by it.
-pub const STEP_ATTESTED_SLOT_INDEX: usize = 0;
-
-/// Index of the finalized slot in a verified step proof's public instances. When
-/// a step snark is folded, it must lie in the attested slot's period.
-pub const STEP_FINALIZED_SLOT_INDEX: usize = 1;
 
 /// Index of the signing committee's Poseidon `committee_commitment` in a verified
 /// step proof's public instances (`crate::step::pack_step_instances`). When a step
@@ -399,32 +388,20 @@ impl RotateAggregationCircuit {
             } else {
                 ctx.load_witness(witness.current_commit)
             };
-            // period = attested_slot / 8192 + 1. The step's finalized header must lie
-            // in the attested period: only then does it finalize a state of the
-            // period whose `next_sync_committee` this hand-off installs. With a
-            // finalized header of the period before, the committee rests on the
-            // attested header alone.
-            let attested_period = if has_step {
-                let finalized_slot =
-                    out.previous_instances[n_committee_inputs][STEP_FINALIZED_SLOT_INDEX];
-                assert_same_sync_period(ctx, &range, attested_slot, finalized_slot)
-            } else {
-                sync_period(ctx, &range, attested_slot)
-            };
-            // The domain the folded step's signature was checked under.
-            let (gvr_hi, gvr_lo, fork_version) = if has_step {
-                let sp = &out.previous_instances[n_committee_inputs];
-                (
-                    sp[STEP_GENESIS_VALIDATORS_ROOT_HI_INDEX],
-                    sp[STEP_GENESIS_VALIDATORS_ROOT_LO_INDEX],
-                    sp[STEP_FORK_VERSION_INDEX],
-                )
+            // period = attested_slot / 8192 + 1. The period and the signing domain
+            // come from the folded step proof when there is one.
+            let (attested_period, [gvr_hi, gvr_lo, fork_version]) = if has_step {
+                step_period_and_domain(ctx, &range, &out.previous_instances[n_committee_inputs])
             } else {
                 let gvr = &witness.genesis_validators_root;
                 (
-                    ctx.load_witness(native_le16(&gvr[..16])),
-                    ctx.load_witness(native_le16(&gvr[16..])),
-                    ctx.load_witness(Fr::from(u32::from_be_bytes(witness.fork_version) as u64)),
+                    sync_period(ctx, &range, attested_slot),
+                    [
+                        native_le16(&gvr[..16]),
+                        native_le16(&gvr[16..]),
+                        Fr::from(u32::from_be_bytes(witness.fork_version) as u64),
+                    ]
+                    .map(|v| ctx.load_witness(v)),
                 )
             };
             let period = gate.add(ctx, attested_period, QuantumCell::Constant(Fr::ONE));

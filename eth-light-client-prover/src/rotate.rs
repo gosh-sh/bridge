@@ -32,9 +32,10 @@
 //! points aggregated), so this module ships the anchor + commitment standalone.
 
 use crate::committee::{committee_subtree_root, sync_committee_root, SYNC_COMMITTEE_SIZE};
+use crate::mainnet::SLOTS_PER_SYNC_PERIOD;
 use crate::ssz::{verify_merkle_branch, Node};
 use gosh_sha256_chip::Sha256Chip;
-use halo2_base::gates::GateInstructions;
+use halo2_base::gates::{GateInstructions, RangeChip, RangeInstructions};
 use halo2_base::poseidon::hasher::{spec::OptimizedPoseidonSpec, PoseidonHasher};
 use halo2_base::utils::BigPrimeField;
 use halo2_base::{AssignedValue, Context, QuantumCell};
@@ -126,6 +127,32 @@ pub fn commit_sync_committee<F: BigPrimeField>(
 ) -> AssignedValue<F> {
     let elems = pack_committee(ctx, gate, pubkeys, aggregate);
     hasher.hash_fix_len_array(ctx, gate, &elems)
+}
+
+/// Sync-committee period of `slot` (`slot / 8192`). `slot` is range-checked to
+/// 64 bits here, so the division is exact.
+pub fn sync_period<F: BigPrimeField>(
+    ctx: &mut Context<F>,
+    range: &RangeChip<F>,
+    slot: AssignedValue<F>,
+) -> AssignedValue<F> {
+    range.range_check(ctx, slot, 64);
+    range.div_mod(ctx, slot, SLOTS_PER_SYNC_PERIOD, 64).0
+}
+
+/// Constrain the finalized slot to the attested slot's sync-committee period and
+/// return that period: the consensus-spec rule for installing an update's
+/// `next_sync_committee` as finalized (`update_has_finalized_next_sync_committee`).
+pub fn assert_same_sync_period<F: BigPrimeField>(
+    ctx: &mut Context<F>,
+    range: &RangeChip<F>,
+    attested_slot: AssignedValue<F>,
+    finalized_slot: AssignedValue<F>,
+) -> AssignedValue<F> {
+    let attested = sync_period(ctx, range, attested_slot);
+    let finalized = sync_period(ctx, range, finalized_slot);
+    ctx.constrain_equal(&attested, &finalized);
+    attested
 }
 
 // ---------------------------------------------------------------------------

@@ -53,14 +53,12 @@ pub const ENV_GLOAS_FORK_SLOT: &str = "BEACON_GLOAS_FORK_SLOT";
 
 /// Network-specific inputs of the sync-committee signing domain (m0_spec §5).
 ///
-/// Both values are circuit **witnesses** (not public inputs and not constants),
-/// so the step VK / VkBlob / `EthBeaconLightClient` do not change between
-/// networks; only the witness has to carry the right pair. The committee
-/// commitment pins the proof to a network anyway: a committee of one network
-/// never signs a domain of another.
-///
-/// `gloas_fork_slot` is different: it is a step public input, and the
-/// `EthBeaconLightClient` deployment pins it to its network's value.
+/// All three values are step public inputs, not constants, so one step VK
+/// serves every network. `EthBeaconLightClient` requires its own network's:
+/// `genesis_validators_root` from the chain id, `fork_version` from its fork
+/// schedule at the attested slot, `gloas_fork_slot` as set by the owner. Nothing
+/// else ties a signature to a network: validator keys can be used on several,
+/// and the committee commitment covers the keys only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChainParams {
     pub fork_version: [u8; 4],

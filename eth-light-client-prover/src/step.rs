@@ -26,8 +26,8 @@
 //!
 //! Outputs [`StepPublicInputs`] (attested/finalized slot, finalized beacon root,
 //! participation, committee commitment, execution block hash, attested state
-//! root, Gloas fork slot) and packs them into
-//! the canonical [`StepPublicInputs::instances`] layout (see [`pack_step_instances`])
+//! root, Gloas fork slot, and the signing domain's `genesis_validators_root`
+//! and `fork_version`) and packs them into the canonical [`StepPublicInputs::instances`] layout (see [`pack_step_instances`])
 //! ready to be committed to the circuit's single instance column — the public-input
 //! shape the `ZKHALO2VERIFYWITHVK` VkBlob will pin.
 
@@ -97,7 +97,8 @@ pub struct StepWitness {
 /// Layout (see [`pack_step_instances`]):
 /// `[attested_slot, finalized_slot, finalized_beacon_root_hi, finalized_beacon_root_lo,
 ///   participation, committee_commitment, execution_block_hash_hi, execution_block_hash_lo,
-///   attested_state_root_hi, attested_state_root_lo, gloas_fork_slot]`.
+///   attested_state_root_hi, attested_state_root_lo, gloas_fork_slot,
+///   genesis_validators_root_hi, genesis_validators_root_lo, fork_version]`.
 ///
 /// Indices 8/9 expose the **attested beacon `state_root`** — the state the current
 /// committee's BLS signature commits to (it is hashed into the signing root and is
@@ -107,10 +108,25 @@ pub struct StepWitness {
 ///
 /// Index 10 is the Gloas fork slot the proof picked its generalized indices by.
 /// The circuit accepts any value, so the consumer must require its network's.
-pub const STEP_INSTANCE_LEN: usize = 11;
+///
+/// Indices 11..13 are the two inputs of the sync-committee signing domain. The
+/// circuit accepts any pair the committee signed under, so the consumer must
+/// require its network's `genesis_validators_root` and the `fork_version` its
+/// network has at the attested slot. Otherwise signatures the same keys made on
+/// another network or fork pass as this network's.
+pub const STEP_INSTANCE_LEN: usize = 14;
 
 /// Index of the Gloas fork slot in the step instances.
 pub const STEP_GLOAS_FORK_SLOT_INDEX: usize = 10;
+
+/// Indices of the signing domain's `genesis_validators_root` (hi/lo) in the step
+/// instances.
+pub const STEP_GENESIS_VALIDATORS_ROOT_HI_INDEX: usize = 11;
+pub const STEP_GENESIS_VALIDATORS_ROOT_LO_INDEX: usize = 12;
+
+/// Index of the signing domain's `fork_version` in the step instances: the four
+/// bytes as a big-endian number, so `0x90000076` reads as the beacon API prints it.
+pub const STEP_FORK_VERSION_INDEX: usize = 13;
 
 /// The step circuit's public outputs.
 ///
@@ -134,6 +150,10 @@ pub struct StepPublicInputs<F: BigPrimeField> {
     pub attested_state_root: Node<F>,
     /// The Gloas fork slot the generalized indices were chosen by.
     pub gloas_fork_slot: AssignedValue<F>,
+    /// `genesis_validators_root` of the signing domain.
+    pub genesis_validators_root: Node<F>,
+    /// `fork_version` of the signing domain, big-endian.
+    pub fork_version: AssignedValue<F>,
     /// Canonical ordered public inputs, ready for the instance column.
     pub instances: Vec<AssignedValue<F>>,
 }
@@ -176,12 +196,13 @@ fn node_hi_lo<F: BigPrimeField>(
 /// [4] participation                 [5] committee_commitment
 /// [6] execution_block_hash_hi       [7] execution_block_hash_lo
 /// [8] attested_state_root_hi        [9] attested_state_root_lo
-/// [10] gloas_fork_slot
+/// [10] gloas_fork_slot              [11] genesis_validators_root_hi
+/// [12] genesis_validators_root_lo   [13] fork_version
 /// ```
 ///
-/// 32-byte roots are split hi/lo via [`node_hi_lo`]; slots / participation are
-/// already single field elements, and the committee commitment is a Poseidon
-/// output field element.
+/// 32-byte roots are split hi/lo via [`node_hi_lo`]; slots / participation /
+/// `fork_version` are already single field elements, and the committee commitment
+/// is a Poseidon output field element.
 #[allow(clippy::too_many_arguments)]
 pub fn pack_step_instances<F: BigPrimeField>(
     ctx: &mut halo2_base::Context<F>,
@@ -194,10 +215,13 @@ pub fn pack_step_instances<F: BigPrimeField>(
     execution_block_hash: &Node<F>,
     attested_state_root: &Node<F>,
     gloas_fork_slot: AssignedValue<F>,
+    genesis_validators_root: &Node<F>,
+    fork_version: AssignedValue<F>,
 ) -> Vec<AssignedValue<F>> {
     let (fbr_hi, fbr_lo) = node_hi_lo(ctx, gate, finalized_beacon_root);
     let (bh_hi, bh_lo) = node_hi_lo(ctx, gate, execution_block_hash);
     let (sr_hi, sr_lo) = node_hi_lo(ctx, gate, attested_state_root);
+    let (gvr_hi, gvr_lo) = node_hi_lo(ctx, gate, genesis_validators_root);
     vec![
         attested_slot,
         finalized_slot,
@@ -210,6 +234,9 @@ pub fn pack_step_instances<F: BigPrimeField>(
         sr_hi,
         sr_lo,
         gloas_fork_slot,
+        gvr_hi,
+        gvr_lo,
+        fork_version,
     ]
 }
 
@@ -277,6 +304,8 @@ pub fn verify_step<F: BigPrimeField>(
         f_body,
         gloas_fork_slot,
         finalized_is_gloas,
+        genesis_validators_root,
+        fork_version,
     ) = {
         let ctx = pool.main();
 
@@ -294,7 +323,11 @@ pub fn verify_step<F: BigPrimeField>(
         // signing_root = SHA256( htr(attested.beacon) ‖ domain )
         let attested_object_root =
             beacon_header_root(sha, ctx, &a_slot, &a_prop, &a_parent, &a_state, &a_body);
+        // The domain hash range-checks every byte of `fork` and `gvr`, so the
+        // numbers exposed below fix those bytes.
         let domain = compute_domain(sha, ctx, &fork, &gvr);
+        let fork_be: Vec<AssignedValue<F>> = fork.iter().rev().copied().collect();
+        let fork_version = le_to_field(ctx, gate, &fork_be);
         let signing_node = ssz_signing_root(sha, ctx, &attested_object_root, &domain);
 
         // finality: htr(finalized.beacon) + finality_branch reconstructs the attested
@@ -352,6 +385,8 @@ pub fn verify_step<F: BigPrimeField>(
             f_body,
             gloas_fork_slot,
             finalized_is_gloas,
+            gvr,
+            fork_version,
         )
     };
 
@@ -450,6 +485,8 @@ pub fn verify_step<F: BigPrimeField>(
         &execution_block_hash,
         &attested_state_root,
         gloas_fork_slot,
+        &genesis_validators_root,
+        fork_version,
     );
     debug_assert_eq!(instances.len(), STEP_INSTANCE_LEN);
 
@@ -462,6 +499,8 @@ pub fn verify_step<F: BigPrimeField>(
         execution_block_hash,
         attested_state_root,
         gloas_fork_slot,
+        genesis_validators_root,
+        fork_version,
         instances,
     }
 }

@@ -55,19 +55,20 @@ sys.exit(int(os.environ["TEST_OWNER_EXIT"]))
     def test_both_operators_reach_the_owner_gate_without_server_profile(self):
         result, calls = self.run_job()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(len(calls), 2)
-        args = calls[1]["args"]
-        self.assertEqual(args[0], "set-committee")
+        self.assertEqual([call["args"][0] for call in calls],
+                         ["set-gloas-fork-slot", "set-fork-schedule", "set-committee"])
+        args = calls[2]["args"]
         for flag, value in [("--step-prover-bin", "./chosen-prover"), ("--an-keys-path", "/run/input")]:
             self.assertEqual(args[args.index(flag) + 1], value)
-        self.assertEqual(calls[1]["beacon"], "https://primary.invalid")
-        self.assertEqual(calls[1]["independent"], "https://ethereum-sepolia-beacon-api.publicnode.com")
-        self.assertFalse(any("https://" in arg for arg in args))
+        for call in calls[1:]:
+            self.assertEqual(call["beacon"], "https://primary.invalid")
+            self.assertEqual(call["independent"], "https://ethereum-sepolia-beacon-api.publicnode.com")
+            self.assertFalse(any("https://" in arg for arg in call["args"]))
 
     def test_empty_prover_override_uses_the_same_default_as_lc_prove(self):
         result, calls = self.run_job(prover="")
         self.assertEqual(result.returncode, 0, result.stderr)
-        args = calls[1]["args"]
+        args = calls[2]["args"]
         self.assertEqual(args[args.index("--step-prover-bin") + 1], "/bin-ci/export_step_vk_blob")
 
     def test_failed_owner_command_does_not_continue_or_echo_its_arguments(self):

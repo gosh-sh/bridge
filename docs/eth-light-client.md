@@ -335,7 +335,9 @@ Upgrades from this release preserve the held committee set. The fork schedule is
 1.9.0 on; after an upgrade from an earlier version it is empty, and every proof reverts 263 until
 `bridge-owner set-fork-schedule`. To upgrade from an earlier version, stop `eth-lc-relayer daemon`,
 call `updateCode`, run `bridge-owner set-fork-schedule`, remove `<work-dir>/rotate-*` (stages of the
-earlier circuit) and start the relayer and prover binaries of the same release. Owner
+earlier circuit) and start the relayer and prover binaries of the same release. `eccBridge` builds
+the initial data of the clients it deploys, so before `deployLightClient` upgrade the bridge to the
+build of the same release and call `setLightClientCode` with the new code. Owner
 recovery replaces the ancestry authorization set; old cached endpoints do not acquire it
 merely because they remain in the 14-day window. Ancestry checks the fixed window relative
 to the finalized head, so deposits older than that window require a separate retention decision.

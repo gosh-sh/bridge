@@ -168,7 +168,7 @@ pi_path = rotate_path.parent / "rotate_public_inputs.bin"
 if not pi_path.is_file():
     fail(f"missing {pi_path}")
 pi = pi_path.read_bytes()
-want_pi = 17 * 32
+want_pi = 20 * 32
 if len(pi) < want_pi:
     fail(f"rotate_public_inputs.bin too short ({len(pi)} < {want_pi})")
 period = int.from_bytes(pi[14 * 32 : 14 * 32 + 8], "little")

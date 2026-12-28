@@ -88,6 +88,15 @@
 			]
 		},
 		{
+			"name": "setForkSchedule",
+			"inputs": [
+				{"name":"forkSlots","type":"uint64[]"},
+				{"name":"forkVersions","type":"uint32[]"}
+			],
+			"outputs": [
+			]
+		},
+		{
 			"name": "reAnchorCommittee",
 			"inputs": [
 				{"name":"committeeCommitment","type":"uint256"},
@@ -238,6 +247,14 @@
 			]
 		},
 		{
+			"name": "getForkSchedule",
+			"inputs": [
+			],
+			"outputs": [
+				{"name":"forkSchedule","type":"map(uint64,uint32)"}
+			]
+		},
+		{
 			"name": "getVersion",
 			"inputs": [
 			],
@@ -346,6 +363,7 @@
 		{"init":false,"name":"_reAnchorsApplied","type":"uint64"},
 		{"init":false,"name":"_gloasForkSlot","type":"uint64"},
 		{"init":false,"name":"_gloasForkSlotSet","type":"bool"},
+		{"init":false,"name":"_forkSchedule","type":"map(uint64,uint32)"},
 		{"init":false,"name":"_provenEthSlot","type":"map(uint256,uint64)"},
 		{"init":false,"name":"_provenQueue","type":"map(uint64,uint256)"},
 		{"init":false,"name":"_provenQueueHead","type":"uint64"},

@@ -702,7 +702,8 @@ contract EthBeaconLightClient {
     ///         network's beacon spec; forks that are not scheduled are
     ///         left out). Read back with `getForkSchedule()`.
     ///         Owner-callable for the contract's lifetime.
-    /// @dev Call it before every Ethereum fork, once its epoch is published.
+    /// @dev Call it before every Ethereum fork, once its epoch is published,
+    ///      and again if the epoch is moved.
     ///      From the fork on the committees sign under the new version, and
     ///      without its entry every update and rotation reverts
     ///      `ERR_WRONG_FORK_VERSION`. A scheduled entry changes nothing until

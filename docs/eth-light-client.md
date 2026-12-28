@@ -481,7 +481,8 @@ owner-callable for the contract's lifetime, including after `disableOwnerRotatio
 hold an Ethereum fork before the fork activates: from then on the committees sign under the new
 version, and every `submitUpdate` and `submitRotate` reverts 265 until the owner writes it. An
 entry for a future slot changes nothing until that slot, so write it as soon as the network
-publishes the fork's epoch. `bridge-owner set-fork-schedule` reads the table from two beacon
+publishes the fork's epoch, and again if the network moves the epoch: between the slot written
+earlier and the real fork every proof reverts 265. `bridge-owner set-fork-schedule` reads the table from two beacon
 providers and sends it only if they agree. If the call comes late, the daemon keeps its queue and
 catches up, as long as the committee has not expired (§3.3). A wrong version stops the light client
 but cannot make it accept a header no committee signed; the owner can already replace the code
@@ -661,7 +662,7 @@ Production (`scripts/ursus/eth_lc_shellnet_e2e.md`, `scripts/ursus/flip_deposit_
    |---|---|---|
    | Sepolia (Gloas live 2026-10-06) | `11296768` | `(11296768, true)` |
    | Ethereum mainnet (Gloas from epoch 505600) | `16179200` | `(16179200, true)` |
-   | A network with Gloas unscheduled | `18446744073709551615` (`u64::MAX`) | `(18446744073709551615, true)` — proofs work against that pin; when a real slot is published, `set-gloas-fork-slot` updates it, including after `disableOwnerRotation`. No on-chain proof with PI #10 = `u64::MAX` has been verified yet (the k=19 runs are `#[ignore]`d). |
+   | A network with Gloas unscheduled | `18446744073709551615` (`u64::MAX`) | `(18446744073709551615, true)` — proofs work against that pin; when a real slot is published, `set-gloas-fork-slot` updates it, including after `disableOwnerRotation`. The committed mainnet step and rotate proofs carry `u64::MAX` in PI #10 and pass on `tvm-debugger`; none has been verified on a live network yet. |
    | Fresh deploy, never set | — | `(0, false)` — every step/rotate reverts 256 |
 
    Then write the fork schedule: `bridge-owner set-fork-schedule` with `BEACON_URL` and

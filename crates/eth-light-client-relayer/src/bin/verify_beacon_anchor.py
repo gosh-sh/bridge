@@ -23,6 +23,8 @@ GENESIS_VALIDATORS_ROOT = {
     11155111: "0xd8ea171f3c94aea21ebc42a1ed61052acf3f9209c00e4efbaaddac09ed9b8078",
     560048: "0x212f13fc4df078b6cb7db228f1c8307566dcecf900867401a92023d7ba99cb5f",
 }
+SLOTS_PER_EPOCH = 32
+FAR_FUTURE_EPOCH = 2**64 - 1
 COMMITTEE_INDEX = {"altair": 54, "bellatrix": 54, "capella": 54, "deneb": 54,
                    "electra": 86, "fulu": 86, "gloas": 2945}
 
@@ -147,6 +149,45 @@ def verify_network(fetch, network, genesis_root, genesis_time):
             and uint64(config["DEPOSIT_CHAIN_ID"]) == network, "beacon provider is on the wrong network")
 
 
+def known_network(peers):
+    require(len(peers) == 2, "two independent beacon providers are required")
+    network = uint64(peers[0]("/eth/v1/config/spec")["data"]["DEPOSIT_CHAIN_ID"])
+    require(network in GENESIS_TIME, "unsupported beacon chain id")
+    genesis_root = root(GENESIS_VALIDATORS_ROOT[network])
+    for fetch in peers:
+        verify_network(fetch, network, genesis_root, GENESIS_TIME[network])
+    return network
+
+
+def scheduled_forks(config):
+    """First slot of each fork the provider has an epoch for, and its version."""
+    require(uint64(config["SLOTS_PER_EPOCH"]) == SLOTS_PER_EPOCH, "unexpected SLOTS_PER_EPOCH")
+    forks = {}
+    for key in config:
+        name = re.fullmatch(r"(\w+)_FORK_VERSION", key)
+        if name is None:
+            continue
+        name = name.group(1)
+        epoch = 0 if name == "GENESIS" else uint64(config.get(name + "_FORK_EPOCH", FAR_FUTURE_EPOCH))
+        if epoch == FAR_FUTURE_EPOCH:
+            continue
+        version = int.from_bytes(hex_bytes(config[key], 4), "big")
+        # Forks of the same epoch: only the last of them is ever signed under.
+        forks[epoch * SLOTS_PER_EPOCH] = max(version, forks.get(epoch * SLOTS_PER_EPOCH, 0))
+    require(0 in forks, "beacon provider reports no genesis fork version")
+    slots = sorted(forks)
+    versions = [forks[slot] for slot in slots]
+    require(versions == sorted(set(versions)), "fork versions do not grow with their epochs")
+    return slots, versions
+
+
+def fork_schedule(peers):
+    network = known_network(peers)
+    first, second = (scheduled_forks(fetch("/eth/v1/config/spec")["data"]) for fetch in peers)
+    require(first == second, "beacon providers disagree about the fork schedule")
+    return {"chainId": network, "forkSlots": first[0], "forkVersions": first[1]}
+
+
 def committee_block(fetch, period):
     # Choose one block with the first provider; the second must corroborate it.
     reply = fetch("/eth/v1/beacon/headers/finalized")
@@ -162,13 +203,8 @@ def committee_block(fetch, period):
 
 
 def verify(expected, peers, commitment, now):
-    require(len(peers) == 2, "two independent beacon providers are required")
-    network = uint64(peers[0]("/eth/v1/config/spec")["data"]["DEPOSIT_CHAIN_ID"])
-    require(network in GENESIS_TIME, "unsupported beacon chain id")
-    genesis_root = root(GENESIS_VALIDATORS_ROOT[network])
+    network = known_network(peers)
     genesis_time = GENESIS_TIME[network]
-    for fetch in peers:
-        verify_network(fetch, network, genesis_root, genesis_time)
     require(now >= genesis_time, "system clock precedes beacon genesis")
     slot_now = (now - genesis_time) // 12
     period_now = slot_now // SLOTS_PER_PERIOD
@@ -281,7 +317,9 @@ def main():
     parser.add_argument("--beacon-url")
     parser.add_argument("--independent-beacon-url")
     parser.add_argument("--request-stdin", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--step-prover-bin", required=True)
+    parser.add_argument("--step-prover-bin")
+    parser.add_argument("--fork-schedule", action="store_true",
+                        help="print the fork schedule both providers report")
     args = parser.parse_args()
     try:
         request = json.load(sys.stdin)
@@ -295,14 +333,19 @@ def main():
         require(provider_host(beacon) != provider_host(independent),
                 "beacon providers must use distinct hosts")
 
+        peers = [remote(beacon), remote(independent)]
+        if args.fork_schedule:
+            print(json.dumps(fork_schedule(peers)))
+            return 0
+        require(args.step_prover_bin is not None, "--step-prover-bin is required")
+
         def commitment(material):
             result = subprocess.run([args.step_prover_bin, "--committee-commitment"], input=material,
                                     capture_output=True, timeout=30, check=False)
             require(result.returncode == 0, "trusted step prover could not compute the committee commitment")
             return root(result.stdout.decode("ascii").strip())
 
-        print(verify(proposal,
-                     [remote(beacon), remote(independent)], commitment, int(time.time())))
+        print(verify(proposal, peers, commitment, int(time.time())))
     except (ValueError, KeyError, TypeError, OSError, HTTPException, subprocess.TimeoutExpired) as error:
         # URL and OS exceptions can carry operator configuration. Keep them out of logs.
         reason = str(error) if isinstance(error, (ValueError, KeyError, TypeError)) else "could not read provider or prover"

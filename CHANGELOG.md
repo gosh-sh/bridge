@@ -23,6 +23,11 @@ assigns it when the release is tagged.
 
 ### Breaking Changes
 
+- `EthBeaconLightClient` 1.9.0 has new step and rotate verification keys (`VK_BLOB`, `ROTATE_VK_BLOB`): proofs and bundles of earlier `export_step_vk_blob`, `export_shard_snark`, `export_step_snark` and `rotate_tree_n8` builds no longer verify. Stop `eth-lc-relayer daemon`, upgrade the light client with `updateCode`, run `bridge-owner set-fork-schedule`, remove `<work-dir>/rotate-*`, then start the relayer and prover binaries of this release together; the first step and rotate proofs generate new proving keys.
+- `EthBeaconLightClient` accepts only proofs signed on its own network under the fork version `getForkSchedule()` has at the attested slot. The owner writes the versions with `setForkSchedule(uint64[] forkSlots, uint32[] forkVersions)`: after a deployment, after an upgrade from an earlier version, and before every Ethereum fork. New exit codes: 263 no schedule, 264 another network, 265 another fork version, 266 bad schedule.
+- Step proofs have 14 public inputs and rotate proofs 20: both now end with `genesis_validators_root` (two halves) and `fork_version`.
+- `eccBridge` 1.24.0 (code hash `31a855f6…`) embeds the light-client deployment layout of `EthBeaconLightClient` 1.9.0. Before `deployLightClient`, upgrade the bridge to it and then call `setLightClientCode` with the 1.9.0 code; a bridge of an earlier build writes initial data 1.9.0 cannot read.
+
 - `bridge-owner set-committee`, `re-anchor-committee` and `re-anchor-checkpoint` now require two beacon URLs run by different operators and the matching `export_step_vk_blob` before reading the owner key. Install Python 3 and supply `BEACON_URL`, `INDEPENDENT_BEACON_URL` and `--step-prover-bin` on the owner machine.
 
 - Owner deployments through `DeployRealBridge` now require `--ffi`, a trusted `verify_bridge_bootstrap` executable, an independently approved AN checkpoint and two independent public GraphQL providers through `BRIDGE_BOOTSTRAP_*`. The checkpoint must match all five genesis inputs before the script reads the deployment key.
@@ -33,7 +38,7 @@ assigns it when the release is tagged.
 
 - AN `eccBridge` 1.24.0 changes its persistent storage layout. Stop deposit relayers and CLI deposit jobs, upgrade the bridge with its matching encoder, then install matching `deposit-relayer` and `ackinacki-bridge` binaries before resuming. The former USDC counters migrate into the token registry; do not downgrade format-2 state.
 
-- AN `eccBridge` (code hash `7510236a…`) replaces `setOutstandingByChain` with owner-only `fundTreasury(chainId, tokenId, amount, nonce)`. Use the updated ABI and the next mint nonce (`getNonces().mintNonce + 1`) to credit new, confirmed EVM treasury backing; retain the same nonce when retrying an uncertain submission.
+- AN `eccBridge` (code hash `31a855f6…`) replaces `setOutstandingByChain` with owner-only `fundTreasury(chainId, tokenId, amount, nonce)`. Use the updated ABI and the next mint nonce (`getNonces().mintNonce + 1`) to credit new, confirmed EVM treasury backing; retain the same nonce when retrying an uncertain submission.
 - Deploy a new `AckiNackiBridge` and move `relayer` to this release with it. `daemon`, `daemon-bridge`, `daemon-live`, `smoke-fixture`, `submit-verify-block` (without `--dry-run`), `verify-fixture` and `verify-prover-proof` refuse a bridge without `expectedBkSetCommitment(uint64)`. Withdrawals from an older bridge keep working.
 - `verifyBlock` reverts `NotBundleBoundary(numLayers)` (`0x400c4a58`) for a block with fewer layers than a bundle boundary at the bridge's `bundleStride`: at 16384 a block needs at least two, the first block included. Deploy mainnet bridges with a non-zero genesis seed.
 - `applyBkSetUpdate` no longer reverts `PrevSlotStillOwedForBundle` (`0x4613e279`); remove handling of that error. `storedPrevBkSetCommitment()` keeps its selector, but storage slot 16 now holds every replaced BK set: regenerate slot-based readers.
@@ -41,6 +46,8 @@ assigns it when the release is tagged.
 
 ### New / Improvements
 
+- `bridge-owner set-fork-schedule` reads the network's fork versions from `BEACON_URL` and `INDEPENDENT_BEACON_URL` and writes them to the light client if both providers agree.
+- `eth-lc-relayer daemon` reads `getForkSchedule()` and, if the light client would refuse an update's fork version, logs the owner command to run instead of proving it. It now sees a fork scheduled after its start without a restart.
 - AN zerostate supports immediate USDC withdrawals against initial backing. Set `BRIDGE_ZS_INITIAL_USDC_BACKING`, `BRIDGE_ZS_USDC_TOKEN`, and `BRIDGE_ZS_USDC_DAILY_LIMIT` when generating a funded [zerostate](contracts/an/README.md#the-zerostate-module).
 - `AckiNackiBridge.expectedBkSetCommitment(uint64 blockSeqNo)` returns the BK-set commitment `verifyBlock` requires for a block. The bridge keeps every replaced set, so rotations can be applied any number of bundles ahead, and `daemon-live` keeps running and starts when another sender has applied several.
 - `daemon-live` takes the bridge's layer windows when another sender's `verifyBlock` gets ahead and goes on with the next boundary, however far ahead the bridge is. No restart or state rebuild is needed; `chain drift: last_seen_block_seq_no_jumped` is gone.
@@ -49,6 +56,8 @@ assigns it when the release is tagged.
 
 ### Fixes
 
+- Rotate proofs require the finalized and attested slots in the same sync-committee period; `eth-lc-relayer daemon` refuses other updates before proving.
+- `eth-lc-relayer` proves an update signed in the first slot of an Ethereum fork under the version before the fork, as the committee signs it.
 - `daemon-live` no longer stalls at the next layer-3 boundary with `PrevAnchorMismatch` after another sender skipped one. If it now stops at startup with `per-layer windows diverge`, check `--bridge-address`, move `prover_state.json` away and restart.
 - `daemon-withdraw-live` parks an unanchored claim only once the bridge is past every boundary a proof can still reach. To retry claims parked earlier, set them back to `"pending"` in `withdraw-claims.json` and restart the claimer.
 - Relayer daemons abort with `stuck — hard aborting` after three refusals of the same bundle or rotation. Refusals of earlier ones that another sender landed no longer add up.

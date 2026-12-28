@@ -2,7 +2,7 @@
 
 The TVM side of the bridge, deployed on Acki Nacki. These are the contracts in
 `exchange/` — `eccBridge` at version 1.24.0, `DepositVoucher` at 1.6.0,
-`EthBeaconLightClient` at 1.8.1 and `ArbitrumBlockVerifier` at 1.0.0:
+`EthBeaconLightClient` at 1.9.0 and `ArbitrumBlockVerifier` at 1.0.0:
 
 - `eccBridge`, which walks receipts with the `EthTrieFast` library (CI checks it against the `EthTrie` reference) — premined into the zerostate. Mints USDC on a proven
   Ethereum deposit (`finalizeDeposit`, confirmed back by the voucher through

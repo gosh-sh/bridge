@@ -32,11 +32,17 @@ struct Args {
 }
 
 #[derive(clap::Args, Debug)]
-struct BeaconTrustArgs {
+struct BeaconProviders {
     #[arg(long, env = "BEACON_URL", hide_env_values = true)]
     beacon_url: String,
     #[arg(long, env = "INDEPENDENT_BEACON_URL", hide_env_values = true)]
     independent_beacon_url: String,
+}
+
+#[derive(clap::Args, Debug)]
+struct BeaconTrustArgs {
+    #[command(flatten)]
+    providers: BeaconProviders,
     #[arg(long, env = "LIGHT_CLIENT_STEP_PROVER_BIN")]
     step_prover_bin: PathBuf,
 }
@@ -75,6 +81,13 @@ enum Cmd {
     SetGloasForkSlot {
         #[arg(long)]
         slot: u64,
+    },
+    /// Write the network's fork versions, read from two beacon providers. Run
+    /// it after deployment, and again before every Ethereum fork: past the
+    /// fork the light client refuses updates until the schedule holds it.
+    SetForkSchedule {
+        #[command(flatten)]
+        providers: BeaconProviders,
     },
     /// Disable bridge owner anchors for this L1, then light-client owner
     /// rotation.
@@ -161,6 +174,9 @@ async fn run(args: Args) -> anyhow::Result<()> {
         }
         | Cmd::ReAnchorCommittee {
             ..
+        }
+        | Cmd::SetForkSchedule {
+            ..
         } => {
             let prepared = prepared.context("manual write was not verified")?;
             owner.require_l1_chain_id(prepared.chain_id).await?;
@@ -214,6 +230,15 @@ struct PreparedOwnerWrite {
 }
 
 async fn prepare_manual_write(command: &Cmd) -> anyhow::Result<Option<PreparedOwnerWrite>> {
+    if let Cmd::SetForkSchedule {
+        providers,
+    } = command
+    {
+        let schedule = verify_beacon_write(providers, None, json!({})).await?;
+        let prepared = fork_schedule_write(&schedule)?;
+        info!(schedule = %prepared.params, "fork schedule both beacon providers report");
+        return Ok(Some(prepared));
+    }
     let (function, params, trust, proposal) = match command {
         Cmd::ReAnchorCheckpoint {
             checkpoint,
@@ -255,7 +280,9 @@ async fn prepare_manual_write(command: &Cmd) -> anyhow::Result<Option<PreparedOw
         },
         _ => return Ok(None),
     };
-    let chain_id = verify_beacon_write(trust, proposal).await?;
+    let answer =
+        verify_beacon_write(&trust.providers, Some(&trust.step_prover_bin), proposal).await?;
+    let chain_id = serde_json::from_value(answer)?;
     Ok(Some(PreparedOwnerWrite {
         function,
         params,
@@ -263,7 +290,22 @@ async fn prepare_manual_write(command: &Cmd) -> anyhow::Result<Option<PreparedOw
     }))
 }
 
-fn beacon_verifier_command(trust: &BeaconTrustArgs) -> tokio::process::Command {
+fn fork_schedule_write(schedule: &serde_json::Value) -> anyhow::Result<PreparedOwnerWrite> {
+    use anyhow::Context;
+    Ok(PreparedOwnerWrite {
+        function: OwnerFunction::SetForkSchedule,
+        params: json!({
+            "forkSlots": schedule["forkSlots"],
+            "forkVersions": schedule["forkVersions"],
+        }),
+        chain_id: schedule["chainId"]
+            .as_u64()
+            .context("the beacon check answered no chain id")?,
+    })
+}
+
+/// With a step prover: check a committee. Without one: read the fork schedule.
+fn beacon_verifier_command(step_prover_bin: Option<&std::path::Path>) -> tokio::process::Command {
     use std::process::Stdio;
     let mut command = tokio::process::Command::new("python3");
     command
@@ -271,20 +313,23 @@ fn beacon_verifier_command(trust: &BeaconTrustArgs) -> tokio::process::Command {
         .arg("-c")
         .arg(include_str!("verify_beacon_anchor.py"))
         .arg("--request-stdin")
-        .arg("--step-prover-bin")
-        .arg(&trust.step_prover_bin)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true);
+    match step_prover_bin {
+        Some(bin) => command.arg("--step-prover-bin").arg(bin),
+        None => command.arg("--fork-schedule"),
+    };
     command
 }
 
 async fn verify_beacon_write(
-    trust: &BeaconTrustArgs,
+    providers: &BeaconProviders,
+    step_prover_bin: Option<&std::path::Path>,
     proposal: serde_json::Value,
-) -> anyhow::Result<u64> {
+) -> anyhow::Result<serde_json::Value> {
     use tokio::io::AsyncWriteExt;
-    let mut child = beacon_verifier_command(trust).spawn()?;
+    let mut child = beacon_verifier_command(step_prover_bin).spawn()?;
     let mut input = child
         .stdin
         .take()
@@ -292,8 +337,8 @@ async fn verify_beacon_write(
     input
         .write_all(&serde_json::to_vec(&json!({
             "proposal": proposal,
-            "beaconUrl": trust.beacon_url,
-            "independentBeaconUrl": trust.independent_beacon_url,
+            "beaconUrl": providers.beacon_url,
+            "independentBeaconUrl": providers.independent_beacon_url,
         }))?)
         .await?;
     drop(input);
@@ -617,9 +662,12 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let trust = || BeaconTrustArgs {
+        let providers = || BeaconProviders {
             beacon_url: "https://same.invalid".into(),
             independent_beacon_url: "https://same.invalid".into(),
+        };
+        let trust = || BeaconTrustArgs {
+            providers: providers(),
             step_prover_bin: dir.path().join("unused-prover"),
         };
         let mut inputs = vec![0u8; eth_light_client_relayer::types::PUBLIC_INPUT_BYTES];
@@ -642,6 +690,9 @@ mod tests {
                 period: Some(1500),
                 trust: trust(),
             },
+            Cmd::SetForkSchedule {
+                providers: providers(),
+            },
         ] {
             let error = run(Args {
                 cmd,
@@ -663,6 +714,21 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn a_fork_schedule_becomes_the_parameters_of_the_owner_call() {
+        let write = fork_schedule_write(&json!({
+            "chainId": 11155111, "forkSlots": [0, 8724480], "forkVersions": [2415919209u32, 2415919221u32],
+        }))
+        .unwrap();
+        assert_eq!(write.chain_id, 11155111);
+        assert_eq!(
+            write.params,
+            json!({"forkSlots": [0, 8724480], "forkVersions": [2415919209u32, 2415919221u32]})
+        );
+        assert!(RecordingClient::in_abi(&lc(), "setForkSchedule"));
+        assert!(fork_schedule_write(&json!({"forkSlots": []})).is_err());
     }
 
     fn lc() -> String {
@@ -1187,22 +1253,20 @@ mod tests {
 
     #[test]
     fn provider_credentials_are_not_in_the_child_process_arguments() {
-        let trust = BeaconTrustArgs {
-            beacon_url: "https://operator:private-primary@primary.invalid".into(),
-            independent_beacon_url: "https://operator:private-secondary@independent.invalid".into(),
-            step_prover_bin: "./chosen-prover".into(),
-        };
-        let command = beacon_verifier_command(&trust);
-        let args: Vec<_> = command
-            .as_std()
-            .get_args()
-            .map(|arg| arg.to_string_lossy())
-            .collect();
-        assert!(args.iter().any(|arg| arg == "--request-stdin"));
-        for arg in args {
-            assert!(!arg.contains("private-primary"));
-            assert!(!arg.contains("private-secondary"));
-            assert!(!arg.contains("https://operator:"));
+        // The builder never sees the providers: they go to the child's stdin.
+        let prover = std::path::Path::new("./chosen-prover");
+        for (step_prover_bin, last) in
+            [(Some(prover), "./chosen-prover"), (None, "--fork-schedule")]
+        {
+            let command = beacon_verifier_command(step_prover_bin);
+            let args: Vec<_> = command
+                .as_std()
+                .get_args()
+                .map(|arg| arg.to_string_lossy())
+                .collect();
+            assert!(args.iter().any(|arg| arg == "--request-stdin"));
+            assert_eq!(args.last().unwrap(), last);
+            assert!(!args.iter().any(|arg| arg.starts_with("--beacon-url")));
         }
     }
 
@@ -1214,6 +1278,7 @@ mod tests {
             "set-committee",
             "re-anchor-committee",
             "re-anchor-checkpoint",
+            "set-fork-schedule",
         ] {
             let subcommand = command.find_subcommand(operation).unwrap();
             for (name, environment) in [

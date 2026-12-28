@@ -26,9 +26,10 @@ use eth_light_client_prover::committee::{
     PUBKEYS_PER_SHARD, SYNC_COMMITTEE_SIZE,
 };
 use eth_light_client_prover::rotate::{
-    combine_committee_commitment, commit_committee_shard, commit_sync_committee_2level,
-    new_committee_hasher, verify_shard, NEXT_SYNC_COMMITTEE_GINDEX, SHARD_INSTANCE_LEN,
+    assert_same_sync_period, combine_committee_commitment, commit_committee_shard, commit_sync_committee_2level,
+    new_committee_hasher, verify_shard, NEXT_SYNC_COMMITTEE_GINDEX, SHARD_INSTANCE_LEN, step_period_and_domain,
 };
+use eth_light_client_prover::step::STEP_INSTANCE_LEN;
 use eth_light_client_prover::ssz::{load_bytes, load_node, verify_merkle_branch, Node};
 use gosh_sha256_chip::Sha256Chip;
 use halo2_base::gates::circuit::builder::BaseCircuitBuilder;
@@ -363,4 +364,52 @@ fn shard_circuit_instances_match_native() {
 
     let prover = MockProver::run(k, &builder, vec![vals]).unwrap();
     prover.assert_satisfied();
+}
+
+// --------------------------------------------------------------------------
+// Finality of the hand-off: finalized and attested slots in one period.
+// --------------------------------------------------------------------------
+
+fn same_period_case(attested: Fr, finalized: Fr, period: u64, expect_ok: bool) {
+    base_test().k(12).lookup_bits(11).expect_satisfied(expect_ok).run(|ctx, range| {
+        let a = ctx.load_witness(attested);
+        let f = ctx.load_witness(finalized);
+        let got = assert_same_sync_period(ctx, range, a, f);
+        assert_eq!(*got.value(), Fr::from(period));
+    });
+}
+
+/// The boundaries of the period on both sides.
+#[test]
+fn a_hand_off_needs_its_finalized_header_in_the_attested_period() {
+    let first = 1451 * 8192u64;
+    let last = first + 8191;
+    for (attested, finalized) in [(first, first), (last, first), (last, last)] {
+        same_period_case(Fr::from(attested), Fr::from(finalized), 1451, true);
+    }
+    // The first epochs of a period: the newest finalized header is still in the
+    // period before.
+    same_period_case(Fr::from(first), Fr::from(first - 1), 1451, false);
+    same_period_case(Fr::from(first + 64), Fr::from(first - 32), 1451, false);
+    same_period_case(Fr::from(last), Fr::from(last + 1), 1451, false);
+}
+
+/// A rotate takes its period and signing domain from the step proof it folds,
+/// each from its own word, and refuses one finalized in another period.
+#[test]
+fn a_rotate_takes_the_period_and_the_domain_of_the_folded_step() {
+    let slot = 1451 * 8192 + 100;
+    for (finalized, expect_ok) in [(slot - 64, true), (slot - 101, false)] {
+        base_test().k(12).lookup_bits(11).expect_satisfied(expect_ok).run(|ctx, range| {
+            let mut words: Vec<Fr> = (0..STEP_INSTANCE_LEN as u64).map(|i| Fr::from(700 + i)).collect();
+            words[0] = Fr::from(slot);
+            words[1] = Fr::from(finalized);
+            let step = ctx.assign_witnesses(words);
+            let (period, domain) = step_period_and_domain(ctx, range, &step);
+            assert_eq!(*period.value(), Fr::from(1451));
+            assert_eq!(domain.map(|c| *c.value()), [711, 712, 713].map(Fr::from));
+            // The step's own cells, not copies of their values.
+            assert_eq!(domain.map(|c| c.cell), [11, 12, 13].map(|i: usize| step[i].cell));
+        });
+    }
 }

@@ -12,7 +12,8 @@
 //!        │  ROOT: RotateAggregationCircuit — fold 2 L2 + committee glue
 //!   1 ×  ▼  (8 subtree roots surface as prev[12..]; SHA top → merkle branch
 //!           gindex 87 | 2946 → Poseidon commit; emit [acc12, current, next, period,
-//!           gloas_fork_slot, attested_slot])
+//!           gloas_fork_slot, attested_slot, genesis_validators_root_hi,
+//!           genesis_validators_root_lo, fork_version])
 //! ```
 //!
 //! The 8 leaves are **distinct** (`shard_{0..7}_*` from `export_shard_snark`):
@@ -308,7 +309,8 @@ fn main() -> anyhow::Result<()> {
     let subtree_roots: Vec<[u8; 32]> =
         source.shards.iter().map(|s| native_committee_subtree_root(s)).collect();
     // Must match the folded step proof's (BEACON_GLOAS_FORK_SLOT, default per network).
-    let gloas_fork_slot = ChainParams::from_env()?.gloas_fork_slot;
+    let chain = ChainParams::from_env()?;
+    let gloas_fork_slot = chain.gloas_fork_slot;
     let witness = match &source.update {
         Some(fx) => {
             RotateGlueWitness {
@@ -318,6 +320,8 @@ fn main() -> anyhow::Result<()> {
                 state_root: fx.state_root,
                 attested_slot: fx.attested_slot,
                 gloas_fork_slot,
+                genesis_validators_root: chain.genesis_validators_root,
+                fork_version: chain.fork_version,
                 // R2 passthrough: bound by a BLS/finality proof later (id: bls-bind).
                 current_commit: Fr::from(0x1234_5678u64),
             }
@@ -434,6 +438,9 @@ fn main() -> anyhow::Result<()> {
         );
         l1.push(node);
     }
+    // A level's key takes several GB and serves no later level. Keeping it
+    // through the next keygen would add it to the peak.
+    drop(l1_pk);
 
     // ---- L2 (×2): fold L1 pairs {0,1}{2,3} (recursive accumulator fold) -----
     let mut l2: Vec<Snark> = Vec::with_capacity(2);
@@ -454,6 +461,7 @@ fn main() -> anyhow::Result<()> {
         );
         l2.push(node);
     }
+    drop(l2_pk);
 
     // ---- ROOT: fold 2×L2 (8 distinct shards surface) + committee glue -------
     let emit_vkblob = std::env::var("EMIT_VKBLOB").map(|v| v == "1" || v == "true").unwrap_or(false);
@@ -538,7 +546,8 @@ fn main() -> anyhow::Result<()> {
     println!("saved root.snark ({} B) + root_instances.bin to {}\n", root.proof().len(), tree_out.display());
 
     // rotate PIs sit after the 12 accumulator limbs:
-    // [current, next, period, gloas_fork_slot, attested_slot].
+    // [current, next, period, gloas_fork_slot, attested_slot,
+    //  genesis_validators_root_hi, genesis_validators_root_lo, fork_version].
     let pis = &root.instances[0];
     let hexbe = |f: &Fr| hex::encode(f.to_bytes().iter().rev().copied().collect::<Vec<u8>>());
     let (current, next, period, gloas, attested) = (
@@ -553,6 +562,9 @@ fn main() -> anyhow::Result<()> {
     println!("            period         = 0x{}", hexbe(&period));
     println!("            gloas_fork     = 0x{}", hexbe(&gloas));
     println!("            attested_slot  = 0x{}", hexbe(&attested));
+    println!("            genesis_vr hi  = 0x{}", hexbe(&pis[NUM_ACCUMULATOR_INSTANCES + 5]));
+    println!("            genesis_vr lo  = 0x{}", hexbe(&pis[NUM_ACCUMULATOR_INSTANCES + 6]));
+    println!("            fork_version   = 0x{}", hexbe(&pis[NUM_ACCUMULATOR_INSTANCES + 7]));
 
     // ---- EMIT (opcode): Blake2b outer proof + ROTATE_VK_BLOB ----------------
     if emit_vkblob {
@@ -628,7 +640,8 @@ fn main() -> anyhow::Result<()> {
         "Full N=8 committee proved via 2-to-1 tree at k={k} (8 shards → 4 L1 → 2 L2 → 1 root).\n\
          Root folded 2 accumulator-carrying L2 snarks{}, surfaced all 8 subtree roots,\n\
          ran committee glue (SHA top → merkle branch gindex 87|2946 → Poseidon commit), and\n\
-         emitted rotate PIs [current, next, period, gloas_fork_slot, attested_slot] after the 12 accumulator limbs\n\
+         emitted rotate PIs [current, next, period, gloas_fork_slot, attested_slot, genesis_validators_root_hi,\n\
+         genesis_validators_root_lo, fork_version] after the 12 accumulator limbs\n\
          (root = {root_inst} inst). Peak RSS from `/usr/bin/time -v` — NOT the k=23 monolith.",
         if bound_current { " + 1 step snark (current_commit BOUND to its committee_commitment)" } else { "" }
     );

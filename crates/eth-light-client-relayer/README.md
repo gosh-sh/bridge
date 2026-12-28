@@ -115,6 +115,11 @@ is still current. The aborted transaction does not advance the committee.
 For a failed deployment see [light client recovery](../../docker/README.md#recover-an-incomplete-light-client-deployment).
 
 - Run `bridge-owner set-gloas-fork-slot --slot <slot>` after deployment.
+- Run `bridge-owner set-fork-schedule` after deployment, after an upgrade from a light client
+  older than 1.9.0, and before every Ethereum fork, once its epoch is published. It reads the
+  fork versions from `--beacon-url` and `--independent-beacon-url`, stops if the two providers
+  disagree or are on another network than the light client, and replaces the contract's table.
+  Past a fork the table does not hold, the light client refuses every update (`265`).
 - To bootstrap, or to advance a still-active committee with owner rotation enabled, independently
   check the signing committee and period before running `bridge-owner set-committee --bundle-dir <bundle>`.
   Supply `--period <signing-period>` for attestations in the last epoch. Manual committee and
@@ -220,8 +225,10 @@ eth-lc-relayer prove-one --beacon-url … \
 #     ahead of the first prove and stops.
 
 # 5. Pin the Gloas fork slot (after deploy, and again on mainnet once Gloas
-#    is scheduled; Sepolia 11296768, mainnet max until then)
+#    is scheduled; Sepolia 11296768, mainnet 16179200)
 bridge-owner set-gloas-fork-slot --slot 11296768 …
+#    and the fork versions (after deploy, and before every Ethereum fork)
+bridge-owner set-fork-schedule --beacon-url … --independent-beacon-url … …
 
 # 6. Submit step / rotate
 eth-lc-relayer submit-one --bundle-dir ./bundle …
@@ -274,6 +281,9 @@ is fixed, remove `<work-dir>/rotate-<P>/` and restart the daemon to prove
 period P again.
 Pin the Gloas slot with `bridge-owner set-gloas-fork-slot` before proving (`256` until it
 is set). A later published date is the same call, including after the flip.
+Write the fork schedule with `bridge-owner set-fork-schedule` too (`263` until it is set). The
+daemon reads both before it proves and refuses, naming the owner command, what the contract would
+refuse after the proof.
 `gloas-slot-user-cell --slot <n>` prints an `updateCode` user cell that
 carries the slot (`docs/eth-light-client.md` §4.5).
 

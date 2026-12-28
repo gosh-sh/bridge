@@ -73,7 +73,8 @@ On the owner's machine, use the compiled shadow contract and run
 `$K/deploy-contract.sh --keys /path/to/owner.keys.json` with the giver and owner keys. Build
 [`bridge-owner`](../../README.md#owner-operations) there. Set the printed light-client and
 sender addresses on both machines. Set `AN_KEYS_PATH` to the owner's file only on the owner
-machine. Run `bridge-owner set-gloas-fork-slot --slot 11296768` there for Sepolia.
+machine. Run `bridge-owner set-gloas-fork-slot --slot 11296768` there for Sepolia, then
+`bridge-owner set-fork-schedule` with two beacon URLs of different operators.
 
 On the service host, generate a fresh sender key for the path in the service env file.
 Prove a bootstrap bundle.
@@ -148,9 +149,10 @@ emitted, `getCommitteeState` shows the new period).
 
 - The prover's signing domain (`fork_version`, `genesis_validators_root`) is
   resolved by the relayer from the beacon node (`/eth/v1/beacon/genesis`,
-  `/eth/v1/config/spec` at `signature_slot`) and passed to the prover as
-  `BEACON_FORK_VERSION` / `BEACON_GENESIS_VALIDATORS_ROOT`. Both are
-  witnesses, the VK does not depend on the network.
+  `/eth/v1/config/spec` for the slot before `signature_slot`) and passed to the
+  prover as `BEACON_FORK_VERSION` / `BEACON_GENESIS_VALIDATORS_ROOT`. Both are
+  public inputs of the proof, which the light client compares with its own
+  network and `getForkSchedule()`; the VK does not depend on the network.
 - The state file is pinned to the first network it sees
   (`genesis_validators_root`); pointing the daemon at another network fails
   instead of mixing heads.

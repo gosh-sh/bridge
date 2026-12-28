@@ -27,8 +27,9 @@ interface IAcceptedBlockHashSink {
 ///         What the step proof establishes (all bound in-circuit — see
 ///         `eth-light-client-prover/src/step.rs`):
 ///           * the finalized beacon header is the one a supermajority
-///             (≥ 2/3 of 512) of a sync committee signed, over the correct
-///             `DOMAIN_SYNC_COMMITTEE` / fork / genesis;
+///             (≥ 2/3 of 512) of a sync committee signed under
+///             `DOMAIN_SYNC_COMMITTEE` with the genesis validators root in
+///             PI #11/#12 and the fork version in PI #13;
 ///           * that committee's Poseidon commitment equals public input #5;
 ///           * the finalized block's execution block hash sits in the signed
 ///             `body_root` (PI #6/#7). Before Gloas that is the payload
@@ -36,6 +37,12 @@ interface IAcceptedBlockHashSink {
 ///             `parent_block_hash`;
 ///           * the Merkle indices were chosen by the header slots against the
 ///             Gloas fork slot in PI #10, which must equal `_gloasForkSlot`.
+///
+///         The circuit accepts any genesis validators root and fork version.
+///         This contract requires the root of its own network (by
+///         `_l1ChainId`) and the version its fork schedule has at the attested
+///         slot (`setForkSchedule`): validator keys can be used on several
+///         networks, and the committee commitment covers the keys only.
 ///
 ///         What the proof CANNOT establish, and this contract asserts from
 ///         outside it:
@@ -53,8 +60,10 @@ interface IAcceptedBlockHashSink {
 ///         head: `isProven` / the sink forget that window. Deposits older than
 ///         a year cannot `finalizeDeposit` against this oracle.
 contract EthBeaconLightClient {
-    string constant version = "0.1.1";
+    string constant version = "0.2.0";
 
+    // Most entries `setForkSchedule` takes; an Ethereum network has a dozen.
+    uint constant MAX_FORKS = 32;
     // Sync committee size on Ethereum mainnet — the supermajority denominator.
     uint256 constant SYNC_COMMITTEE_SIZE = 512;
     // 365 * 24 * 3600 / 12. A proven execution hash older than this many
@@ -96,6 +105,11 @@ contract EthBeaconLightClient {
     uint16 constant ERR_ZERO_PUBKEY        = 254;
     uint16 constant ERR_WRONG_FORK_SLOT    = 255;
     uint16 constant ERR_FORK_SLOT_UNSET    = 256;
+    uint16 constant ERR_UNKNOWN_L1          = 260;
+    uint16 constant ERR_FORK_SCHEDULE_UNSET = 263;
+    uint16 constant ERR_WRONG_NETWORK       = 264;
+    uint16 constant ERR_WRONG_FORK_VERSION  = 265;
+    uint16 constant ERR_BAD_FORK_SCHEDULE   = 266;
 
     event HeadUpdated(
         uint64  finalizedSlot,
@@ -127,14 +141,16 @@ contract EthBeaconLightClient {
     /// Hashes dropped from the one-year proven window (and forgotten at the sink).
     event AnchorsExpired(uint64 count);
 
-    /// @notice Deposit-style struct of the 11 proven public inputs
+    /// @notice Deposit-style struct of the 14 proven public inputs
     ///         (`step.rs::pack_step_instances`), all little-endian 32-byte Fr:
     ///           [0] attested_slot            [1] finalized_slot
     ///           [2] beacon_root_hi           [3] beacon_root_lo
     ///           [4] participation            [5] committee_commitment
     ///           [6] exec_block_hash_hi       [7] exec_block_hash_lo
     ///           [8] attested_state_root_hi   [9] attested_state_root_lo
-    ///           [10] gloas_fork_slot
+    ///           [10] gloas_fork_slot         [11] genesis_validators_root_hi
+    ///           [12] genesis_validators_root_lo
+    ///           [13] fork_version (big-endian number, e.g. 0x90000076)
     ///         `committee_commitment` is the **2-level** Poseidon scheme
     ///         (`commit_sync_committee_2level`), byte-identical to the value the
     ///         rotate proof emits as `next_commit` — so the committee that a
@@ -150,12 +166,14 @@ contract EthBeaconLightClient {
         uint256 executionBlockHash;     // hi << 128 | lo
         uint256 attestedStateRoot;      // hi << 128 | lo
         uint64  gloasForkSlot;          // first Gloas slot the proof assumed
+        uint256 genesisValidatorsRoot;  // hi << 128 | lo; signing domain
+        uint32  forkVersion;            // signing domain
     }
 
     /// @notice The proven public inputs of the **rotate** circuit. The rotate
     ///         root is a recursive 2-to-1 aggregation over 8 committee shards +
     ///         a step snark (`eth-light-client-prover`, milestone M6), so its
-    ///         instance column is 17 little-endian 32-byte Fr:
+    ///         instance column is 20 little-endian 32-byte Fr:
     ///           [0..12)  KZG accumulator limbs (lhs/rhs G1, 3×88-bit per coord)
     ///           [12] current_committee_commitment  — 2-level Poseidon commitment
     ///               to the committee that SIGNED (must equal the trusted current
@@ -169,7 +187,12 @@ contract EthBeaconLightClient {
     ///               index (87 before Gloas, 2946 from it); bound to the folded
     ///               step's PI #10, must equal `_gloasForkSlot`
     ///           [16] attested_slot                 — signed header of the rotate
-    ///               proof; `period` must equal `attestedSlot / 8192 + 1`
+    ///               proof; `period` must equal `attestedSlot / 8192 + 1`. The
+    ///               circuit also requires the step's finalized slot to lie in
+    ///               the same period
+    ///           [17] genesis_validators_root_hi    [18] genesis_validators_root_lo
+    ///           [19] fork_version                  — the folded step's signing
+    ///               domain, checked like its PI #11..#13
     ///
     ///         ⚠ The 12 accumulator limbs are the recursion's KZG accumulator.
     ///         `ZKHALO2VERIFYWITHVK` verifies the aggregation proof with a plain
@@ -183,6 +206,8 @@ contract EthBeaconLightClient {
         uint64  period;
         uint64  gloasForkSlot;
         uint64  attestedSlot;
+        uint256 genesisValidatorsRoot;
+        uint32  forkVersion;
     }
 
     uint256 _ownerPubkey;
@@ -233,6 +258,11 @@ contract EthBeaconLightClient {
     // `userCell`. Fail-closed while unset.
     uint64 _gloasForkSlot;
     bool _gloasForkSlotSet;
+
+    // Fork versions of the followed network by the first slot each applies to.
+    // A proof's signing domain must carry the version in force at its attested
+    // slot. Fail-closed while empty, and for a slot before the first entry.
+    mapping(uint64 => uint32) _forkSchedule;
 
     // Canonicality registry: proven execution hashes with the Ethereum slot
     // they were admitted at. 0 = absent. Live iff slot >= head - SLOTS_PER_YEAR.
@@ -288,7 +318,7 @@ contract EthBeaconLightClient {
     ///         wastes the light client's own gas.
     /// @param proof        — SHPLONK proof bytes (no header), the `proof_cell`
     ///                        operand of ZKHALO2VERIFYWITHVK.
-    /// @param publicInputs — the circuit instance column: 11 × 32-byte LE Fr in
+    /// @param publicInputs — the circuit instance column: 14 × 32-byte LE Fr in
     ///                        the `step.rs::pack_step_instances` order. Verified
     ///                        verbatim; fields read at fixed offsets.
     function submitUpdate(bytes proof, bytes publicInputs) public {
@@ -303,6 +333,7 @@ contract EthBeaconLightClient {
         require(pi.committeeCommitment == _currentCommittee, ERR_WRONG_COMMITTEE);
         require(_gloasForkSlotSet, ERR_FORK_SLOT_UNSET);
         require(pi.gloasForkSlot == _gloasForkSlot, ERR_WRONG_FORK_SLOT);
+        _requireSigningDomain(pi.genesisValidatorsRoot, pi.forkVersion, pi.attestedSlot);
         require(pi.finalizedSlot <= pi.attestedSlot, ERR_BAD_PUBLIC_INPUTS);
         // Head only moves forward. A slot behind the head is still admitted
         // when its execution hash is not yet in the proven set (late-register
@@ -384,9 +415,10 @@ contract EthBeaconLightClient {
     ///
     ///         Permissionless: the proof is the authorization.
     /// @param proof        — SHPLONK proof bytes, the `proof_cell` operand.
-    /// @param publicInputs — 17 × 32-byte LE Fr: 12 accumulator limbs then
+    /// @param publicInputs — 20 × 32-byte LE Fr: 12 accumulator limbs then
     ///                       [current_commit, next_commit, period, gloas_fork_slot,
-    ///                       attested_slot].
+    ///                       attested_slot, genesis_validators_root_hi,
+    ///                       genesis_validators_root_lo, fork_version].
     function submitRotate(bytes proof, bytes publicInputs) public {
         RotatePI pi = _parseRotatePublicInputs(publicInputs);
         // Chain to the trusted committee; fail-closed until bootstrapped.
@@ -394,6 +426,7 @@ contract EthBeaconLightClient {
         require(pi.currentCommitteeCommitment == _currentCommittee, ERR_WRONG_COMMITTEE);
         require(_gloasForkSlotSet, ERR_FORK_SLOT_UNSET);
         require(pi.gloasForkSlot == _gloasForkSlot, ERR_WRONG_FORK_SLOT);
+        _requireSigningDomain(pi.genesisValidatorsRoot, pi.forkVersion, pi.attestedSlot);
         // The last header of a period is signed in the next one and its
         // state's `next_sync_committee` is still the signer: a genuine
         // hand-off that changes nothing.
@@ -663,6 +696,39 @@ contract EthBeaconLightClient {
         _gloasForkSlotSet = true;
     }
 
+    /// @notice Replaces the fork schedule proofs are checked against:
+    ///         `forkVersions[i]` applies from slot `forkSlots[i]`
+    ///         (`*_FORK_EPOCH × SLOTS_PER_EPOCH` and `*_FORK_VERSION` of the
+    ///         network's beacon spec; forks that are not scheduled are
+    ///         left out). Read back with `getForkSchedule()`.
+    ///         Owner-callable for the contract's lifetime.
+    /// @dev Call it before every Ethereum fork, once its epoch is published,
+    ///      and again if the epoch is moved.
+    ///      From the fork on the committees sign under the new version, and
+    ///      without its entry every update and rotation reverts
+    ///      `ERR_WRONG_FORK_VERSION`. A scheduled entry changes nothing until
+    ///      its slot. The version is picked by the attested slot, while the
+    ///      signature uses the slot before `signature_slot`: an update attested
+    ///      before a fork and signed after its first slot is refused, and the
+    ///      next one passes. Not an extra owner power: `updateCode` stays
+    ///      `onlyOwnerPubkey` with no other gate.
+    /// @param forkSlots    — strictly ascending, 1..`MAX_FORKS` entries.
+    /// @param forkVersions — as many versions, each the four bytes read as a
+    ///                       big-endian number (`0x90000076`).
+    function setForkSchedule(uint64[] forkSlots, uint32[] forkVersions)
+        public onlyOwnerPubkey accept
+    {
+        uint count = forkSlots.length;
+        require(count > 0 && count <= MAX_FORKS && count == forkVersions.length,
+            ERR_BAD_FORK_SCHEDULE);
+        ensureBalance();
+        delete _forkSchedule;
+        for (uint i = 0; i < count; i++) {
+            require(i == 0 || forkSlots[i] > forkSlots[i - 1], ERR_BAD_FORK_SCHEDULE);
+            _forkSchedule[forkSlots[i]] = forkVersions[i];
+        }
+    }
+
     /// @notice Weak-subjectivity recovery: owner sets a fresh committee after
     ///         `disableOwnerRotation()`, when `submitRotate` cannot trustlessly
     ///         bridge a gap of more than one period. Not the routine bootstrap
@@ -703,7 +769,9 @@ contract EthBeaconLightClient {
     ///         step again. Mirrors `USDCBridge.updateCode`.
     /// @param userCell — `abi.encode(uint64 gloasForkSlot)` for the new code, or
     ///                   an empty cell to keep the current one (unset stays
-    ///                   unset: fail-closed until `setGloasForkSlot`).
+    ///                   unset: fail-closed until `setGloasForkSlot`). The fork
+    ///                   schedule is not carried over: no proof is accepted
+    ///                   until `setForkSchedule` is called on the new code.
     function updateCode(TvmCell newcode, TvmCell userCell) public onlyOwnerPubkey accept {
         ensureBalance();
         if (userCell.toSlice().empty() && _gloasForkSlotSet) {
@@ -852,17 +920,54 @@ contract EthBeaconLightClient {
         return (_gloasForkSlot, _gloasForkSlotSet);
     }
 
+    /// @notice Fork versions by the first slot each applies to. Empty until
+    ///         `setForkSchedule`: no update or rotate is accepted until then.
+    function getForkSchedule() external view returns (mapping(uint64 => uint32) forkSchedule) {
+        return _forkSchedule;
+    }
+
     function getVersion() external pure returns (string, string) {
         return (version, "EthBeaconLightClient");
+    }
+
+    // ========================================================
+    // Signing domain
+    // ========================================================
+
+    /// The signature a proof carries was made on the followed network, under
+    /// the fork version in force at the attested slot.
+    function _requireSigningDomain(
+        uint256 genesisValidatorsRoot, uint32 forkVersion, uint64 attestedSlot
+    ) private view {
+        uint256 root = _genesisValidatorsRoot(_l1ChainId);
+        require(root != 0, ERR_UNKNOWN_L1);
+        require(genesisValidatorsRoot == root, ERR_WRONG_NETWORK);
+        require(!_forkSchedule.empty(), ERR_FORK_SCHEDULE_UNSET);
+        optional(uint64, uint32) fork = _forkSchedule.prevOrEq(attestedSlot);
+        require(fork.hasValue(), ERR_WRONG_FORK_VERSION);
+        (, uint32 version_) = fork.get();
+        require(forkVersion == version_, ERR_WRONG_FORK_VERSION);
+    }
+
+    /// `genesis_validators_root` of the beacon chain behind each supported L1,
+    /// in the packing the public inputs give (`_piForm` of the root).
+    function _genesisValidatorsRoot(uint256 chainId) private pure returns (uint256) {
+        // Mainnet: 0x4b363db94e286120d76eb905340fdd4e54bfe9f06bf33ff6cf5ad27f511bfe95
+        if (chainId == 1) { return 0x4edd0f3405b96ed72061284eb93d364b95fe1b517fd25acff63ff36bf0e9bf54; }
+        // Sepolia: 0xd8ea171f3c94aea21ebc42a1ed61052acf3f9209c00e4efbaaddac09ed9b8078
+        if (chainId == 11155111) { return 0x2a0561eda142bc1ea2ae943c1f17ead878809bed09acddaafb4e0ec009923fcf; }
+        // Hoodi: 0x212f13fc4df078b6cb7db228f1c8307566dcecf900867401a92023d7ba99cb5f
+        if (chainId == 560048) { return 0x7530c8f128b27dcbb678f04dfc132f215fcb99bad72320a901748600f9ecdc66; }
+        return 0;
     }
 
     // ========================================================
     // Halo2 public-inputs decode (consumer side of opcode 0xC7 0x4A)
     // ========================================================
 
-    /// @dev Reads the 11 step public inputs out of the PROVEN blob (the proof was
+    /// @dev Reads the 14 step public inputs out of the PROVEN blob (the proof was
     ///      verified over this exact byte string, so every value is proof-bound).
-    ///      Layout = 11 × 32-byte LE Fr; 32-byte roots are split hi/lo (hi first)
+    ///      Layout = 14 × 32-byte LE Fr; 32-byte roots are split hi/lo (hi first)
     ///      and recombined `hi << 128 | lo`, as `USDCBridge._parseBlockHash`
     ///      does. The step circuit fills each half little-endian (`node_hi_lo`),
     ///      so `executionBlockHash` comes out as the stored key (`_piForm`), not
@@ -870,7 +975,7 @@ contract EthBeaconLightClient {
     function _parsePublicInputs(bytes publicInputs) private pure returns (StepPI pi) {
         TvmSlice s = publicInputs.toSlice();
         uint256[] fr;
-        for (uint k = 0; k < 11; k++) {
+        for (uint k = 0; k < 14; k++) {
             uint256 v = 0;
             for (uint i = 0; i < 32; i++) {
                 if (s.bits() < 8) { s = s.loadRef().toSlice(); }
@@ -883,6 +988,7 @@ contract EthBeaconLightClient {
         require(fr[1] <= uint256(type(uint64).max), ERR_BAD_PUBLIC_INPUTS);
         require(fr[4] <= SYNC_COMMITTEE_SIZE, ERR_BAD_PUBLIC_INPUTS);
         require(fr[10] <= uint256(type(uint64).max), ERR_BAD_PUBLIC_INPUTS);
+        require(fr[13] <= uint256(type(uint32).max), ERR_BAD_PUBLIC_INPUTS);
 
         pi.attestedSlot         = uint64(fr[0]);
         pi.finalizedSlot        = uint64(fr[1]);
@@ -892,12 +998,15 @@ contract EthBeaconLightClient {
         pi.executionBlockHash   = (fr[6] << 128) | fr[7];
         pi.attestedStateRoot    = (fr[8] << 128) | fr[9];
         pi.gloasForkSlot        = uint64(fr[10]);
+        pi.genesisValidatorsRoot = (fr[11] << 128) | fr[12];
+        pi.forkVersion          = uint32(fr[13]);
     }
 
-    /// @dev Reads the 17 rotate public inputs out of the PROVEN blob. Layout =
-    ///      17 × 32-byte LE Fr: 12 KZG accumulator limbs, then
+    /// @dev Reads the 20 rotate public inputs out of the PROVEN blob. Layout =
+    ///      20 × 32-byte LE Fr: 12 KZG accumulator limbs, then
     ///      [current_committee_commitment, next_committee_commitment, period,
-    ///      gloas_fork_slot, attested_slot].
+    ///      gloas_fork_slot, attested_slot, genesis_validators_root_hi,
+    ///      genesis_validators_root_lo, fork_version].
     ///      Same little-endian Fr decoding as `_parsePublicInputs`; the two
     ///      commitments are full-width field elements (Poseidon outputs),
     ///      `period` and `attested_slot` are small u64s. The 12 accumulator
@@ -905,8 +1014,15 @@ contract EthBeaconLightClient {
     ///      hand-off) — see the soundness note on `submitRotate`.
     function _parseRotatePublicInputs(bytes publicInputs) private pure returns (RotatePI pi) {
         TvmSlice s = publicInputs.toSlice();
+        uint limbBits = ROTATE_ACCUMULATOR_LIMBS * 256;
+        while (limbBits > 0) {
+            if (s.bits() < 8) { s = s.loadRef().toSlice(); }
+            uint10 part = uint10(math.min(limbBits, uint(s.bits())));
+            s.skip(part);
+            limbBits -= part;
+        }
         uint256[] fr;
-        for (uint k = 0; k < ROTATE_ACCUMULATOR_LIMBS + 5; k++) {
+        for (uint k = 0; k < 8; k++) {
             uint256 v = 0;
             for (uint i = 0; i < 32; i++) {
                 if (s.bits() < 8) { s = s.loadRef().toSlice(); }
@@ -914,22 +1030,24 @@ contract EthBeaconLightClient {
             }
             fr.push(v);
         }
-        uint acc = ROTATE_ACCUMULATOR_LIMBS;
-        require(fr[acc + 2] <= uint256(type(uint64).max), ERR_BAD_PUBLIC_INPUTS);
-        require(fr[acc + 3] <= uint256(type(uint64).max), ERR_BAD_PUBLIC_INPUTS);
-        require(fr[acc + 4] <= uint256(type(uint64).max), ERR_BAD_PUBLIC_INPUTS);
-        pi.currentCommitteeCommitment = fr[acc];
-        pi.nextCommitteeCommitment    = fr[acc + 1];
-        pi.period                     = uint64(fr[acc + 2]);
-        pi.gloasForkSlot              = uint64(fr[acc + 3]);
-        pi.attestedSlot               = uint64(fr[acc + 4]);
+        require(fr[2] <= uint256(type(uint64).max), ERR_BAD_PUBLIC_INPUTS);
+        require(fr[3] <= uint256(type(uint64).max), ERR_BAD_PUBLIC_INPUTS);
+        require(fr[4] <= uint256(type(uint64).max), ERR_BAD_PUBLIC_INPUTS);
+        require(fr[7] <= uint256(type(uint32).max), ERR_BAD_PUBLIC_INPUTS);
+        pi.currentCommitteeCommitment = fr[0];
+        pi.nextCommitteeCommitment    = fr[1];
+        pi.period                     = uint64(fr[2]);
+        pi.gloasForkSlot              = uint64(fr[3]);
+        pi.attestedSlot               = uint64(fr[4]);
+        pi.genesisValidatorsRoot      = (fr[5] << 128) | fr[6];
+        pi.forkVersion                = uint32(fr[7]);
     }
 
     // ZK verifying key (VkBlob) for the beacon light-client STEP circuit —
-    // Base v1 (Blake2b transcript), 11 public inputs. Hermez SRS (k=19), Base
+    // Base v1 (Blake2b transcript), 14 public inputs. Hermez SRS (k=19), Base
     // circuit shape num_advice_per_phase=[92]. Source:
     //   acki-nacki-bridge/eth-light-client-prover/fixtures/step_vkblob/step_vk_blob.bin
-    //   sha256 581910a739788e1e4269c9cbf848c29f57a9e9a49e60f5e0178cc1ed67f397db
+    //   sha256 8f5d9e20160ad392590765ff4659ab657a17c63ad7ba6b203f70d1bc9afe2d1c
     // Magic "VKBLOB\x00\x00" + version 1.
     //
     // To rotate: regenerate the fixture in acki-nacki-bridge
@@ -954,97 +1072,97 @@ contract EthBeaconLightClient {
         hex"cd9857ab32c7189567b453859897be9e92f6e91b110766e4a47e8395e7ae97a676cc0e239354db3cca5ce7d1470da2d0ac42c81c3bc34dee778ff4de"
         hex"9cb45d3999e285ec3a79a5ae8e14b7f38da90cf9896eac097e12115e9ffbedb8db68db925b93fb5870e295de8f4abcc214948cdb70960b28366367d7"
         hex"043a0f3d587759b23cda0d4475048702c153d56310b3e2c4fa89241177bb9047edfecac610d9dd97f04f63797b4bced76b925e8908a48519aebbeb1c"
-        hex"e9281eb80f988820a8b29a5a794345a156e88da6bccb70a28c8140fd37cc9419959a0465c61d5e5cbf68e4f20e7d445d495529b238585abecf2742ca"
-        hex"ff1ef722dfdd515f1cd6b047bde4876410f18cff6e8de27002b1a6d5c6031917d0656d2b8fa494d47bc914af45ce76a8c67be2c13424729f246ff93d"
-        hex"a4d06f4b7551210fe6deafa508fef6aae62eb4dd490ce3e2f0e35dfd667d73667a9431b749e4b40135a1dbc0ba9cef46de31b6206a2da88466f03bf4"
-        hex"67b71ce2d9db8b8918192c2256055a5aafca57813c7b8aea5c7c2f344461280b4a0e3f4190113fada5402c2eba638e07620541c1c97f04b00b04ef43"
-        hex"f354945d829c28e1911d85001df4b80ce5ae66039e292801b6b4f9c0d27281da28c4b4e40f866f79c47499c0d9da8c2022878f19eaf4e40dac9c33e1"
-        hex"dadaf8dbf21cd05d5b505caa5d9dfa420093ad1a42606ad931a724891ee96ffb1a61c328cb5d252893c50b190d4fcb400fd63f123c47b06c3e011617"
-        hex"208ce8b5d331d1db955cc888d5491a8e45c1e2f984347823e6ad7d40862aa02990b2cfb9d987ce4ca64c7a771ac737b3de1d983a8e12272a08a6768c"
-        hex"d05406a5d35d454aca470121dd7fca8a2f594040672290a8f7504806dfafe6d3df98ac219fa86304aab4adaf1f04d9fff504ba27c2a0b4f474cf921c"
-        hex"9a28b5e93b1036b5b5dc954e4d24c8b5e27c5a6c0140b0da5a586e592d3410108886fced574d8b577c0e927b320963d203e9b028f3566342e6380e1c"
-        hex"403b770d026a8c693287d86cc10a7c9885456902bdac75b91627f073936ebe05bb5d5e25b15e48482302abc6ac25b70e490c7642c823693da1decb8e"
-        hex"908115ad8c07f72e9d3c74fb6eb7915dfa21cb30cbdf9793ea108d5bfc3222aca0a0e68ba72e7d07e54bf5e7d26fc306d6a313ca94177c777b0ae4a8"
-        hex"ff0d95135f78fc66989daa1af40a0a8e5bdd700f4fb09ffa84a45dab0688db8553d652119593fc3fa2d5c31852946f3175e2e320ba9e8b98cfd413c7"
-        hex"174d3b06d9f8f7811a8c613d090a680a0352bb20372f5d188546153c3ede55ba51d56a1b2975ff065456d5d6f8a19521727168eba11e9728cf8068a5"
-        hex"6f34d6e7992452d631f5bb0730d1eb0c4e3a5f1d26afbdda716f9dadd2f94ed965add2821ca9715e5b95aac38c64b66ad983110906b740f2d56a2bd5"
-        hex"5f9bdc3b93956dfa2cf97e667635a30a67a2423668c6c70a201b20fb03a69780a3b1f34f57494296849c837cbe689d7929dd0f1dbbfcd909e4ab3977"
-        hex"fd5b7edd0f0d009419d6d549a4d05bfd75f78036ae7fedfcab2c3700481cac94edbc905a225dd7d7074742bc93d0254ab0e8bcc9e02dc190719d5114"
-        hex"f2c1455aa88db251d6d147df5bd9b6e50d57280c0597927e7d08aa8a4543c50aaac53bf6481ea44d9af6e8f814f0b6cf2c6f33418ce80702e882e343"
-        hex"d7c1662642e2db28b5dc2f9c22738a2a16c0c1557f7e439a41059551acd2f326283c821a64fcf8a29654e0a5bbfb19b9d80956433b610ebe6b305da8"
-        hex"538175792ec1e11e0da9884debfbd5e7dd64d219fcf03210e282914423302ea7f8a6251d7836b10422e1d2bf20631c96fc46f1b1d43ff698d41fcec7"
-        hex"683b864639a7232dc091f32898e8f3472eba0570698d1ff98c9033dd4a65c76df444b8068b96fe33c026a510005627785d14ba53edf9a095d7721e0d"
-        hex"8c8af0aecb056aa1b553441b5ac9611a8e1b88af6420a1c9168ba546d9df7e8ffb5f2334c63554fc798c7626b4f56f1c53d5d81dec59784529768767"
-        hex"65116cae2bb5f79a74f06d9ee5cf02a78e9dba1028b72b9d24f9391115615913f2e573c796ec7dd7527400b37be90d77f087f41d974ffae60424701c"
-        hex"9a3282f496df46f8cc98229975a70b2c3c70f33b3c410f21a137734831f1cee1c5452bd11792f9f7b939313ab964126cc99dd0fc7617a303f54b5dfb"
-        hex"c0e0f7c5e454a0db289d053ad7ee51491c6a28f9226cee1389fd062e0c86ddd4c50c55d95ed297edfc3b6cf1143e7f848e775dc4df4120f609127327"
-        hex"80ef9de7d91a30b6795adbb5b8f9ed3b9f5e18d663e51c4d0b57ce4b16c24a116d2c5a2a1023fb41c56cb398e9bd10f78d7c5423c1e960670f6926d6"
-        hex"f2d9732bc52b4d41d99c8b2bb0a115f8e65e24b227b3ff1025fdf2ad2bd467a000be082d0315f19422f46b528766d8ed36efaf925720faf8eafb0d06"
-        hex"0a9b6a70e004121ce6bc683b418947b4801e3e17ec544ca5b6302149b2fa9457b6df48c37809171abb4f3197fd5f3bc4727da607a0c166748275e095"
-        hex"bd1dcff35fbf50ca1b95ad0510b338c3a6a74511a590b748bee7d9f0a7fb8b358412bfcc83a456d0fb63061fe75957c395b2ac7df0348029cb288b2b"
-        hex"b4c4b167a2c0ebdcca3a97e4ab8ff4264c0f647f5365e495704a4e2fa7b2658e3f6578ea25c0cf54588047556f7ee821dbcd9eefd3b779ef6eba2d4f"
-        hex"50bf08d78c4d924e46215c3e3521b5c6357770111c0b2073af09f6133702d8412e601fd3d7f1027f488a502466dca93db353590432f9ab8da991b062"
-        hex"7318121e689c60d4816f794aa9bb214f57865f9a9f0bfa2d440dd35fb7aef8e1d577e0c92a4e82abf7788bcb99c1a33774d0d241be9c9c1e5d96e83a"
-        hex"effd3ad725669f2043d541e2ada6d8c62f1858cdcb459c9197cf4f2190f47296e8cf3eb075bd919efaa6bd83bdc16e0ee872916df1072f67164b2222"
-        hex"94af030b7e2b73216720f90e704586423fae7dad01f829617675312f18ec990303e462dda15f38cf66b5d44527118f3cba5bf9da07faf601af624cbf"
-        hex"f08cfb1eeea1c6ea1fbe22c9d337a60ca0006ea1327ecf732568b594aa798140edf03b1d012195480865e095c5a3752fe41d855494c45b83d0f77d44"
-        hex"33900fb8a6536f1934c0abe660b4708dc4ced131bf1d1596048925e973b49042b325a86bedd89205f3c417b26bb8babe5594ba9d350184697cbf2901"
-        hex"1eb818746cfc4ab796b0b20f1fe4124d182a0c11ba64977dd792070b0ab80013e1723208d5f2444cbd44fd146e3c7c507fd1efd2fa77da3290c1197c"
-        hex"cb2a9f0a2899a304d708b2e90ac5140c9c08927a8e75f387eeee3248168cf94e0a0186b48e9bea80f91dd06995649f1001dba8c545cb84ef2bae4a99"
-        hex"3b02e11863d28551b0a16ec46fc42ea097f05927634b504c9b4c74a9db04fb5bf30fb8160b0b884f5b580faefdb24e2415a51212cdea07c4124c4e20"
-        hex"66f83d09740472ce4b509246335da8c1d46b1a3bc25749176de6eab8ab5ed3b156cdb2895287e245f62484bd26199e6ff1c4541c5d8afd2ee9cbc820"
-        hex"c7841a8b7f11b014edea5903f390dca48bfa23ff69b9fe0d14f8632c921641b0d6a8f039b44ab6c5142da58ccef9cd1f413b8e4aab41b7778c122210"
-        hex"fe82224d7109635d6196952357a73ac09f579a0a9ad4ec486583c069f1dbb20fb8e6675af6431f90c9295ec67963f902f0c14d1ff90c5bf34bfec5a4"
-        hex"79aec72e85410e921d82116b7fc138979bbdaef4b9460797c3042025d452302b78e4850990a2284a419b7895c316e16b489895c33036e65b872c2c6d"
-        hex"cb58e71718c694232bda8f5a753aa585f6f85465714daaf39f1c38e740a41f5f8d3e7f01e0788c1ff48acbe4c80918fc020eb1d93dbd6855ee462dac"
-        hex"c2fc9c6f68d6a658a7b85c0dfa1471c80c3017fd4ccd275083b6ba95cb7de23ee3c15a309b3e04bceb5e6502c565f67e614859b0572fedfbfc58953a"
-        hex"9343a50f3373f7db1f89cd96efa22c0d2b3822c94a605c98613c14c93e280187d0fa362eb97c402a2c660493de80b71920886baebf935b322ab5f393"
-        hex"5d3daaffeef7ebf3f2025adab412ec075570bb033a01f15ff008f7d5f7289971a5953b60207190c3f9e68c356d7a65c80c0edc19384f4e68f435a87a"
-        hex"3ba3f61f7e581e156986a0fd881e64f6525296c5f4d3bb0c10c672521b60807a9af2f0c4c55a755b66a9a0f578d7d9bcc67eaf21d77f4330812612dc"
-        hex"db8c04b448be54826fe06ad5d385e463bca621d132cc3ba8727c06210e21a5ed867ac5aaa4c3e8d4f00f2f96cd83148dbc396d57658747861dc02625"
-        hex"e5a499a5926e9139ffc51c8e38d0f0ff355f6de0b29a81efb2b5be1e8af6d40a898c2a360d54652ccf6e929df6cf588dc8936b2d3d0de2dd33cdb80a"
-        hex"ae2ca10aab7f584fc3a25eef7b48011f46b9ef7815b6a6bcf6bdc99345750bfa7a59bf0bcddbd08601ab9f8db07f6c2be3adaaf48210e5ed81cee23d"
-        hex"19a518ec4a029e116e10af5ba3d14ff6e2c97a5b64e8b5cced1a34ae1ed5bf4d8e0be6fcf899930752671c2cc7220292d32dfb68a3120c6429289a34"
-        hex"f688077f082e307f5e117b28c10e3e94e70738995c8d8d71bc976272a6395b57781b2336ca88776bc4ac020111b937af8e4d47bfe15c02412172ca53"
-        hex"b235996b104a03c4edaad520b8672a075bd210220e3c9abf488552cd05f68bac8a11e667cc783158ed0b9a610f489027e8ec7d4046334294f65efd1c"
-        hex"dccf8b4cd74cce4711e6b4668e086511f5c330164bc3cefa72f25489c5bae5d7dc515fd9dea8a6e5138e802271c40f0239a5120ed0d0df54b7ea3316"
-        hex"1174fe4251fd9ec4cd1ba9f027a645d92673f01074cb5e2e08798c2dfdd5fd4201ffbf8ef3bca48d558729bda04d75893e345f78dd99ee189bec7053"
-        hex"474fc6eb6a85c86cee2ad67a1e64442724e04dd343b1fe4bd37f4013e67fa4e59c232ad5fa1deb09f69853a55100b3a050232716d69120f03f72fe2b"
-        hex"1fb47bd938b038b9558d6ec736ee02f6d6a22c75944f0b01273a11725d989b1b69e7e853b23f16c02aeb29480ee3d2721f2a8d0e7e1dbadd8032af40"
-        hex"336c4830b5baa69dfc8133bf9473c63ed69f33c4700e3d629383fd380045b62d386215255d0e0b79dfad3cacd441ba65eecb39c924153db182313b0e"
-        hex"07e34ab5f2ed202f86c0dc27d919f9238affe24c3a66a428f99d0b358e41a42ef52584ea2413eb267441add740845bddc793901621db5bb773c466ff"
-        hex"c370d1884ed3106871f85226b7c941adbab954dd04340e2636becc40dfcd99c2039fa4971e2be07144b00e00e72f33460671f10421525e5be0a2a208"
-        hex"a111aa757beef4ce6f18396a4c6a6a0dcb40775b25c9ae4c78d4eed495300568e9ae9562a4dfb4db9f45c7c8eaa3221310061cdd874f08762ac22d0a"
-        hex"e5dbd499fc9760035f7130dba2a3acebf6a50e08ed18784d71dcffc65e37eb7a18cacc68ff3399adff6e46d83ebb485c9c130010314f37aab469af65"
-        hex"739dca5b2cbeef15b610347e03f1b228ada84cc2a50e80230782ed3a6645ad429a2354b69279c86e609d28f50b0f1194479334f9fe443a0cbbea8e81"
-        hex"0134cbcc38fc5140009df2deb96aa813c52d1b50f6ccd9d75cb19b08d99659cd71b8f4df8ca95a24db129d408e6a9bb4915a7ab63630a9a01bb1260d"
-        hex"41251e3eefe155125a608425219d801c988e8dfff4deb75d98162ba93da58a26f46ba1edb8d13eebcae293b41ebf2def90eb292e3349d59494d1da12"
-        hex"cf54a50dea82f246f0ea00d4c6590a5a6a9834d349e2bd59f3d4cbb8d3009ab10650832bd62249b1778d6d60b2a35ca8b639df7c264051d7f2598021"
-        hex"85d0108c6f5903267551960066ae8d32397e01d341c079311f3744dd6d772ad58154d9cb14c9621a69d6dab946050199c6cc4fcdf199d87b9312bf4b"
-        hex"0c320ad7bd741b110124e914d5fec9bf22f80d0b8a373fca2e1d08a814bfcb09ae2bedb56a2cf581edab120b0291ec6a863394b50e16ebeb6ad514bb"
-        hex"dcb412da41de27087f0891e9fd902025ec2b7aef0a48eff85161bcf2ea291a43044f96c2fc93fe47eb5520e481c29526be32f0f18b46514309eb7312"
-        hex"d4bb07355dc3a6a6bf36e63b4e080f023ecfc103824af90dc887a5a1903909261bd67d098e9263d662970fa5a238c3905c00531e27911773d07b5467"
-        hex"7a0a69eff8cacc76ab0870f593a1c7fbf284f29744f6902bc4f710985ab43cd200c8faf7e67b4f14710d4feed4f4ccc1ce396ceaae270a002ade4585"
-        hex"59d7531c99559d3c6dfa8995e0b40f05d07b4f2eb030f98981f154098c614ea15bda0d855376971fc7af3ddae9c8f3fdc47c6b11bfb00d523a475c30"
-        hex"fb45b1487a2e06ad2ac9a79753e0d4498b49d80c0e223ad6dc284f8038e0f01b2a08bbe46f8f9082c265f24ff2e9c1f9176bf2d39cb6ad5aa8fbffec"
-        hex"f8bac52d7c988543b08e4c0c38c2b2fa42752cbd2440a5afeae604595803ecdcc475a30a7c8fca2e2b04df82fa2350ea5b781a086079fc6c866bd849"
-        hex"8cba135e45be680a8d8c442044f3d6fbc10b34b73635eba40198289f1ce50f9ce432b9f1fccc0e077e2332573416576895922c9d63762f4a547130ab"
-        hex"ef4e4810d54ce86ff5f68e0478f4b6403ad9500d46386dc970b18925640775e0d8be2a24974c40d6794caf02d8dc262db08442a5568fea318fc3fb9f"
-        hex"4613242f160be7cff6ef5afbc3ea6905428b718f864af1a0a771dbda8deef229c9de345f357ace0e1db91b1bbf9f481b8f529ad6988825b979bc4355"
-        hex"09e8d92f31402e070030640b3b564b74e5c0e005ad9070fb41fbe650c33f5e0d78109fedad24dbab06eff22330abc9b5156dc62382ef6d8edcdc291b"
-        hex"bf98bff9381bec37ff225e0c6312f2a87687f92976ab1028b8d6ab50a1cc8c1f7918c4afcf4260b3db8fa5e1d0197ce7d526f6b709185a1e93c9e50e"
-        hex"c90f80e845b062c8e85f07fc651cd0ca7edccdc266211462a89e07238c365683bbb8a63f40b89b0629a592382db7c10c2bfc7bf79b27814a43d29a22"
-        hex"b9846e80dd73d1e1fa43ac45e46f3c1ae0d2a7c14cb0f66f060035a020a55d2dbfbdb2184ad4ca1af01ae39e140b7695c388d00c085b8e96354a1a12"
-        hex"d7b28601cf0bce5116032fdc09023748240bc03ade780d5adc4c68db009fea4b3ef04516cdc1be5f41487d530fb4b1a9cd4cbaf27f0230b6f22c1978"
-        hex"275a410f2765c3015688487bc3987d390474567dd6b3980384f3379bd0812eec9dd21c9d0c73101773c98df1dd91620d86949490034bae2fdb223842"
-        hex"69e1d28baaf2496bcf768d1810ce2a5d423198220fbe6bdb84f639a55717425e96ea1b7d622a0807af13eb03ca03cdadb60573ded518ee3463f04c93"
-        hex"ef118bbbeb81fcf8a449e7e8b1c5de14d98861c46db120335d72379b5bfcde6d98bf3acab969cb49382c5e6b9cdd8a0187bff940e213c409785057e3"
-        hex"cf93add94dc0ed18f35d8b33a541c9335067ca26ee10eb8c35228e160cffa1d4d64dbb119d2898e623bd4be41ad6fee54be2d906261a96500880e693"
-        hex"754816d0accb468e79700bdb84fd7155067051bb46510f2bc4b56caaca10f956119b16286b5f0dbd748ba28818b40737741b5c66f90dd80aa387db9f"
-        hex"ae6984c8a9722d49c1383e505b130c94be9d9196dea91db76db62212225a39cbd48634f84fb7866eec6a304003d8aa72d463d13b45e722e48c81481d"
-        hex"ce4977e67e6500e0b318c17d86b786e30a5039c44198cbd1ceda77674a4c470e5807e129fab8fca9ab52d91c483511c33bf0f4456b3341bf3d29c1da"
-        hex"ba59d10b2b7f0c621cd92a381fc6c51cba0e4d95a78f286385f0ba0ccf4fc5753fd7b51fba56b6f2e3e773ac293846684f461794b933852878fb89bc"
-        hex"a5c57883ce3c002a2a9124c73c526daec2d68db77e7b0f50c67684c86e441d452c09e5be971f942b75b87dbc5473190dfcd0c18817aafee6bd83068e"
+        hex"e9281eb80f988820a8b29a5a794345a156e88da6bccb70a28c8140fd37cc94197fee2af92a3ebf512be42f8eab9ea8da012562f7422ecdfdf2fa58a3"
+        hex"d9498002820154f903804fb04bbdf6a4cecb470e572f9ae2a0964c791b5caa728d3beb2606211cb5faa591d02e72498bc32caaf3e73332565e796302"
+        hex"dfcdab66bb84bd1d8574c447983f3fea8ce34f2afd4f875fcecd89d6230e10c46137a87eff8f3507fa7fc2c9a7a468d47ae600b6bffa9d01eb4126b7"
+        hex"8b5474b8ac822675197e860849b6da51b0df2baf3cf30b660ee88944a633ec532b92635555d98bfbb05fd50256d1b57d7b2eba88c5976f03791d0cf2"
+        hex"92b07513e07a095b9406945e6ab02c23729b123dc9eb6cd3fc17224907c903c1246153d068536d32020c6af054e4380c1439d9f2f4988e4c880f7063"
+        hex"e048cfd1a089b2430909c70dabcb181670ddf5034f270365ba81c8b0f00c6f9553c0e53e2a5777da13dec8c075b4c918b3ca2b1b21d17abe065c5e92"
+        hex"fc9ea00ecbe4cc4b26b8f5b24275d4ce9be57206e8b6420d3e7e8901ff10b09cce329d0a3cc595e1807e3852c5dd5e5a0dc991b0001e560d7f74d02d"
+        hex"987d61ca001fc29cba8a23293df3e0fc513c7dbfde4559f8708b1613036aee7b38185fb4985b700b9e347a90f58158f47d1527579ab7b911f30ba612"
+        hex"3bb0f1df141ce4f2022c610f06d7984d3e2a0e00126c47dba96ddc6e41157b0c84f38ca3d7768b0bd452b185c0064193757cf7fdc3fc1f32a32bd6b2"
+        hex"e32b9e218bf162bacdadff96bcf6f70c2cee440b5c4432fd554ab79bc78b109ab1b1261d762661a03a94049907f64d8ec612e5c3825f85905477c796"
+        hex"20f5325eb87c7a23ec15d48bbec66f6f8b64c446aa0aa8fa992b7f3af64d3133ed4a90d92ee4132d6b36562eb32a0d1ee259e14347e768ab679581e2"
+        hex"82c23a2bab07e4d4129cbd29a7753670a5d6d784504b3d1ef1de6b983c5dd536f94dac2388ecb36097b5ce01526b5f011d38ee798829bae127062d37"
+        hex"821ad35612e2b25d7e951d56bd09512f8cce3fb70a4655569c593010fa432370e8bdf070557c3a28178bb63ac58ab42a8a51ac0927dad3324d38710d"
+        hex"d9bc2a58e9f6fa0d12833a80a67a1bfe187584216d68b073e2b05bd0c11f2778b8bacf252c9d37bef3950145d53a1273d156f60d8b7ccdb8480d72f1"
+        hex"5dae58cdc989a6338a32b458f8de30ab5c903955669ab903b622f9f3aa8d4ef916d1a7b1eab03c73a17ad5b893ed359f027e460cee77150f2a3ed84a"
+        hex"488eeada3b3926e3fd333a5043620e7a0c20b6ea6157275aca4f2a136d5fe2652ab065d325cb2dbcfd7046117b3ecb531f45b0d0810cb3e78f043e1c"
+        hex"b1f8e47982323c2115e9a39ba0da7a7df648796789ada6ed97b4f3efe08e670ac5cb0b276db9d21f6920471dbd0eeb085fc16923b8b4663d57ae63b2"
+        hex"4beb161c10a7fc892a2aedf1feadbd27bc2f1ba19b0e194de3d92e77309c3c5ac2a8051f1f41d06b59d040de87e16b8134c550f74d73594b7c7dd53a"
+        hex"06d33266a615f20b4eba08fbdf83f4daa8b2f7e3a5624180afe48bbee41a2476f1c60e41e7eddc1ebec51b59afc1eb6a391bbd9101ced3957b72216a"
+        hex"9e9c5ff683109bab46647612e37848aed9d7b051f9cbeb3c3b4276f5ec6092bdfea92010c4ec563cb0178e1188be2b88dc45ca632bc6629491c93c2d"
+        hex"050c72e1f6432890698ec8fdeb45f409583e16df34d8bdad4dd9b14aaebbca6dee4105be43c2c5f68b3bbe6b31a9e00bd4501e3eb643176d14b7b182"
+        hex"6951ea183919a979f6074153e0096b3f35d8401b2daea894034c1a87de0f7c02f60b442ee49ce660ae236a60a6f2217c07cc852a57cc3c97771c6083"
+        hex"26ca7cb8e5b5b8155e0839af44cf860ba32879313f2b641efb033190573e21cca8d8091d2f2a6e7020e97382841e9713eb66d02fdac6730ae9de2b56"
+        hex"7344c7cf8d2cfae836bd2b15c01bcf60d770e951b28ddec4463a0d068257eda68350bbd58210274171f29adae1b419fa18d6deffc85f4a91f18f9500"
+        hex"5683e06217da0d6771363e32c967109136bca23b7571134b1e4147b467fa240cdbb0ec51ecbefdc7f2d1bb942b7d4bbf9f9ce07dad7f679ac1f3d642"
+        hex"ffac4301f066f784ce50c19199d5d7bb6236cd421e4e14e57fbd36d73209cf04a0c53a0775d0802c854ff1c3b6bfffa2caec047579c73f41ad31510a"
+        hex"ff1a38c61ba9cc089a625daa903d919027e64399cdfb3ec1aa8fc99b21d055e45ffa15e3b072b11250395b4a7657ed60976ac34a8396a3be49bab3a8"
+        hex"a035a37c7c18e4680cee660924e4de641a265a0dd6e43e1894760f11bc8e1cc8e6ad1e7cdf4255ea9b89f11202fb7a50d302a63daee6128c779d65eb"
+        hex"613cecb3af2518db5c09f136fb9a2620c10e29c10a0abc9302ad5657a94e40cbc57ddf88ddb678d3c340adff55a01b2a98230dec18d1f9c13b9040f7"
+        hex"19d268ba125b11cf51a729e9234a60ab70e4aa0a64c40b5fb5963a740430334f93f75b9ec50d33ad65563e3759ab0597ab5dc2121a2eac6be9d09679"
+        hex"e73c2ab0f98344444d2d127a35e7654035c2035356ad0610ed96ad1a0be75be772026e7e10083ca66960eee2037a2b2a287cf0beb84a240e8fe73cff"
+        hex"2f0a32ead923c88c2b019aae967a02fde630286345780e587d9fa0250d59a6d197c090025010362bb624a744b0e32a3fc44434b2b49c65afd632fb09"
+        hex"a2b0ea849baca25ed64f4a74dddd07c1f73d73dfd3c7ec5b537e560f1426400ad85e19861450a2e8f616469a5429c6b4ee1c0bab530493af8e29cb4f"
+        hex"65114f01003cb099239dd0e7699eff853047f539297c2d50fe44e7524f7a696cc03e3c255235e8b57147b960af4f4f7f6f253e9c286ef616827cf9a5"
+        hex"ef33f59e863dab1010f1100b717fce3f9aded08345e9d0cbe3db5c08ef14540738457bab8c6cbc1dc29c7f038fabc06775c21a4129e9dac582a7d3c2"
+        hex"9731830c6e069d143af1180dccf37d1632ce4273fcb7d4013212067098f4c8acdf7e1d08bf8ac7f3fd09a40f284e0ebf5b4f94f40068604acee3da81"
+        hex"945f5bf7c0a0c5d189cf230b37b377069349b1bba67c0b41bd570244427fb161ff7b0620599b8d25d3f47c670974951a32a74b8c51cf9c5dac7400a3"
+        hex"a2b6d15508b437135a6e1a4060fad59a60c96908f360a2307db3adf59faa16785160aa4f9bf91667af1b16891313c45757d2d30edf543f688ab5a4ab"
+        hex"4af1300d73e5c554bbd25e5f40c8ee20751e58f98219371c5488b07bf34d729473da3f510f89ec9cfcdc50aba73df3bbe44a2f37c819e91d60243cbc"
+        hex"a08197c1f22d570438ca982c86c4791226370e7bcdd450530e23df2a14540ac7f4d37bb5b382e9a2656b58baf283132bf3d70fdf86e5bdb81d37cd18"
+        hex"6a4c96cbd89f2e8bc327b75242e91c0120b151f7bf7ff9f22cbca88a863e3a04da4d90549d532b39a013245c3bfd11a5fc682a8879624e37941a224a"
+        hex"e88db30a3039561c485c5775634025212a15aa3e4689bcc8a12dc74559d88511cee54b167704d9ad54e1f2455bb9df370f9bceb5d99b6f5fa9d08c3b"
+        hex"9684579f31ab0227d52f2d63a598495da73551a57025b6511ae766f1d3de116632695d311bfce90af28da64edd9f3a8a8c57b66870377d45ba111914"
+        hex"239ac94bab262e89b7ddb70ea890cfbd9943a0da9039b90460c5ddad6d426c6ba5d964773d5a24305f1b511b32b582b41312379633b61b039884b659"
+        hex"cc4acfb0c6b477c7b55e137e711b3c22e4fee8afe81aa608f37367d851ce7cfb170c5bf2aaf321ab1940d9814af0db1d8680660beb5e4408df8180f9"
+        hex"c2a68d03d4db613b97a2330c19749cb946ce0d23b2449676803792b081aab320f71f951619f66def8df8822829370c02adf9cf19f98c3487bfba9579"
+        hex"1a050def33f89a2bdd78b429cc40f05fa91016002e7052150f28e0c8c3ad2207f1b91e486b3537fb6cba23b9230c1fe6ea05e8ff906c81103084e71e"
+        hex"a355b3539c8c41be4be4a679da099d48417f5641bd60999fd359140685ebc976cfe45968bb4a82ca6c82e3d70c9f1e40b6569ee9f1c02e3b2f621f00"
+        hex"40f644c2cd538343073468ebd633ced76d278dfbda3712c82a48097c5aa5850900ff072e66d6161ba80cc3fc819aa81c017edddafe621dee031fb5ba"
+        hex"00592802929c38b4a6f6950402caf37b8cf2a9787f3deadcda6677e1e3aedaf5e878082962d90cac5a76d8fed0825bd32d43228b6d8dac7a4f4c7d8f"
+        hex"808da2ebaa78800b6b6d68eb2204eccb4d56110266187e0caf9514bd544a2f84ca8322b3c76e580ebf8e8c638e444f56374ecda91e5c2d046c11ff0a"
+        hex"70862325ca9774804e8bfa067865352263533f45ab1a64b400e2264d39bdfb6d94a534f167130e7489455c2256a6d337230006d039a6acb2e5fa3070"
+        hex"42019991a90ae478024ddcc55995560d33091a3aaee0aa366d91cf766d8d388d7ebac319071515cfc949e7768926ca210867523279124edb4cd8f639"
+        hex"371b7eaed558268c1652fb3304cc1739b2ddc80ae1a6773b2290733a4d898a0a5b5050a3629f92bcc2b8e8893313bbda8ce9992466dfb47c9b6b34fa"
+        hex"4b2e940f0bf402dd1d4694ece4cc294a390163a595f82a1b90f0efc61ef87e1a51534fe463a4ed7bfb5a36f17801215c5702e0b5a2108e1a181e2f29"
+        hex"12295cec8b055c0d9418e3fbf59df5f8f9e5f4f8ac80fa26352c6210ec9e205cf8def51d316fc0fdd2bbf18e128b2afec92dddc0a1cc576fbbfa8c0e"
+        hex"5c3fe3e873f44af5a44a288c9fc08ab655744900f79a96cdc7f5a314cb579023e759cb41fe400968e5a81f0a6b24f2a2d2e2b93b639f59b393e0cd08"
+        hex"07d2b31afa16338fd86cbeb68396c7036fff1dc80a16137932fbc612676c6e3f3d912115e19480eca39c2ad9b9652c1648bbbb852393abf00214f144"
+        hex"7b1f345bfc4af62189b74005e82a307b578974bcc8f5bb24d0e9a329071af493529c5cf4bc8f421c340b3112a3c273912ba1954802f7575c2885052b"
+        hex"75e60ffde0eedbf3539cc61fdc246daf8c685a052c7017b6c5431297b9cb3ee27e91fa4fac2bc97fe1bd480b26c086af0697ee361b2231e25eb3c7dd"
+        hex"52298f846d28818062b38e1d837ec723b479cf109ec716858946dbc6ce45cb26bc611b87561f28e2787bffb3e0663d08f1713129a005b28b8a5d0112"
+        hex"ed81961f99d6d109bedeefdfb109624fcb057d2308953ef54af8555b8ca9aef3b04f7d82f97d12038d0643382b01a2179c95241a24328abec3b18215"
+        hex"33d5f26ff02074a262c0e2accd71a932d3e3bf58abf84b06aec76a46977403dc5e49bb610b9a78732b580dee86391c94c0d001b999a8f325c763d70f"
+        hex"cab52ff3f3cd31829170a3ad0a1503f0ca7ee9716911d65612104d05e1b5b1876b2d6412fa87e702720b1abaf68b156ac9d2a4ba09e6017bef99c419"
+        hex"5b96b1fd0023553a5b8b4d252ca4ce8077009b3b43aaa5cc49dc4ccf4449891bd67203799d083366999b135cf1f60b8ff67c1d07eafbf7b7ea09bb26"
+        hex"7e68961040cb637d9b8defe54cf01d21a92282a7a38b34fd231d2f60d0534abd752c630fb3f1764b9fae546ece66dbfab4ceeb21ab5463d53ddcc1f2"
+        hex"85eb84c581017920029b9dd23f661e0070dfa3e7f229209e77956243a330d96cc9fc40841c158f0ca21a41aaa4c700f60b9d1de06b80c8a16272f021"
+        hex"297bb54f599164169755e72a50bd33ddb14abf1b8cc77acbde94c351e7257fe0aeca36928d1718d44a840e0aec45ced1dcdb056a8836fbaab513c12e"
+        hex"7854a7a7792b9a0f033ecc93542fe72bf5b6c92f93b0e031ac815684de65c178a22859d94447bbecc120f1b0708f661779771c6c770d69368191f86c"
+        hex"02bad29e957ff66ea61d82b05a110829c3753905d26527b0677ad86017e8d7c860dfeb4a9406de44e761671ab8a3f7f44c58132287227654a1a6f5e2"
+        hex"498e6af3afb8cc4b65c5ffcb3ecf2b1021f26f5566cadb2b096542c27700da9872b9c5b970048f59b5be2dcc1cab499663aa976664c18a08e4171d75"
+        hex"b9c686100a8a31738beaf4af6efebefdfc40e5a5ab8fe22a7297031ddfd55543824be504da5b24b9242c104d02320bc4f9565d28eacfb43ca1e9ce08"
+        hex"6ee1033e5283f80b632595a8aeb00b29fd16d33c81e4cb31c823eb4ae63f070734a0c86026d78c1fd3827a8e1991ca0b624e3fe8a206ba57cfca9af4"
+        hex"4bf3d31ca82e7e3ddb562d403d0e73363db46d675c1c85647edb57dcdba14285c257132879c0738575a7b6a74298fa386db7c3db41d9e0f63f0e956e"
+        hex"ca4b07ed7bc233264035bbe83b37ead0ee242478295c010503115aa83a47a7a1a5c8598b0a16c7217bd4fbca22dbae3cf40d8d8c3d7d3d4ec7a7ae14"
+        hex"39e911df1127f5bc3f5c8d210fa5156b084e583f41308950d5e96e52d901ae9b26492330b917e6fe3562a3178ee8a1dde51cec621b970971715d13a5"
+        hex"1390a386b77929f10896a64ff1d6220e3ee3620532da7a63fa9966eb93d3b72a997c5ed634aa397f3487bd48409a08218004ac6a3c5a9473d6b960a1"
+        hex"234f8a1b45081867dc5e67db7cac9539d8a571248b9e27387b1396ad9fb66d617feeecae5c36c9f5c76ee09ab6c06eccb192891d22826880d0475e75"
+        hex"d64b3a94f854864c9d3991c48e03c3954814ebc11612f11d40647ecd858c434aa6814b0ec5295d52ae3e808039c65012f7a62d48782d7a1dea20a6d3"
+        hex"1978ec0c60938ebef5691d95d2d8ec060d325a2ec6fb62654556a9097dbf6031e27d7a06a9906d5c91ceef2afdad0268d0859b45a6d80cd5d757a009"
+        hex"cd37b9c63204c60974ab31cbf3e32126edd11ca10e9b59c66c807fcc9bb3c5268c5208be6961be3325eb227191bb0f7a1e3fe96dccbf669a18936e09"
+        hex"7a3a77247dbd75aa8ac0dc47c69fbd06515655b0c8e7a1fa1f91c0c2cb6c6d9ff482a20d564d8143f1f593db77928b5c87cb984c9d3e69d7cd135485"
+        hex"e3c616e2d695902f1a68533da10930bbe656303883059c786e328ba3dae8e887d490713263285506097878642ec7767ec7e776bfcae8445789c0df27"
+        hex"fe9735b09f0dd00b9462a309934b3e6f6ccc2c0bca58aac65e4d96dbbab9638cd206a3a04c2481ba50be36091eca89ec38801b6ac4ac39a42ffd6379"
+        hex"5143a536a2e6b62a19596792afb8951729f61e67a088df671920f0c1296e492f3d49fe347b2c63b2cbe0fc707614c00ae22a5eb6a0d42f0e5d02f0e2"
+        hex"e5e81d31bbd1ef6d4d811c7f9d80d7a1ad5fc30530a288f2337d2c5469c88062fcd41cca3a7ba6161b39085835c837f83a1c2903d621c09c211c8070"
+        hex"8196b70faec21db95b973effa38c7f99cd660ff1bbf5e00eeedbbc3f54b68fc46cbf486dcda91562f19215587741245302e745c2258cf5141e6cf274"
+        hex"05ac388b061b432daf4f463178a05463e5589b3629c9fd222dd67c0b8da7182ce8576408f1f42389439ccf8143ce8b102ec69b2f910f43cdd36c6320"
+        hex"c6434bdcc543850998ae16b9c34a0e589c17f84eae59462bf486b49ab560b61ea5c365a537374e6195ad43efe610ad00484ac81c3610622c6973795c"
+        hex"5978db2ce1274511da5107d19b9f34efcbe768703acc23e5fb395f7d6096491bb41902248e946270872c0846b809e0eb083653eb0a7e283dfb061fd8"
+        hex"49c0630a256f390a2a9124c73c526daec2d68db77e7b0f50c67684c86e441d452c09e5be971f942b75b87dbc5473190dfcd0c18817aafee6bd83068e"
         hex"8de1dae508e88822c5ce110e1b0de305b9d384a286a63be62d2e72be3904854e571a4098ff28efe1a5f3752642ad86bb25ce0e3a4b8bfb772fb6d0ac"
         hex"3234316fcf72dce162079d2af57cf425a6110918e737f3aa22e120a5a1927da1f93403197c2fa4364dda4d34c201db1bcb26d44e66591a1aa23681fb"
         hex"7f267224c9cc1ee997690e7e02a0771266a4962d3aff9fef75ceebc86b3f08935fd4292965dad84ad6c02aff68ff8f88100bc311640367e7af812934"
@@ -1052,107 +1170,108 @@ contract EthBeaconLightClient {
         hex"6712ed6d06db2b0957f3b0f6cfe379f9c2e4b2bcd70387fb2e4b301b4df7dfed0af096f94c1e6924f4aa7c21012ec87bd64512986a2c9737a1f59210"
         hex"e20a282ec8c342e5d511af71e32f66d5473a1bd7e1070e08b48a1328faa83211aada0da0015aaf9c670f028f82e9fb3754a8ccab234fa53217cd0631"
         hex"461e221f285c573d5a3fdca8f5cef23b33991b418c47270861cfd8770a85e1f327955f093d21372746396460d08457ed604dc0fb237ad6bd953450e6"
-        hex"2215c05f8f348d225b7c924d2e4fc93677c0ee9749ffbf05fafc65ef6a4ca41865325bdbbfa49e03540a83b3ac904866aa78e6bbbdd5700bdea051b9"
-        hex"85098dcf5b520f7104bd8609df01e70da79c098fe4b5c7abca7060a7a0a0675ecf043eca0e43d61badbd4d24b0c780e31a2293eae55b0a60b17d58ec"
-        hex"1282f868d15528102065fea562fb5c201da18c34b973dcd98412e28ba302b9c5f0b8c08df7db3f993ad13afe164a731c190291f253de8b8852f66f9a"
-        hex"9b10d087c861fa641b01c347650d7d676d34161e528a6476ec8c97004d8f6a066a7c8f8a75f43d7bc5ca8dc7e8f53fb6718d8c01f0a61d29bacff8a5"
-        hex"2f869595c035dbc34e182d0f018d466bf864a8d1bea483012d7b279a942979c973c505eb793250c288664d12719bf6fbd7582a4bc73f5802dd937c0c"
-        hex"dab112fb6f0aea19111d45146c6b72cd9f2ee161a3b54d5635e890261999e034574ca2ea4111a6265adb5f508dea24016eb71ece834ea2343c21660c"
-        hex"f6faa57f67af0d5341871d2d1efc0cb4c186f0c8911fb38af69dfb9912e84f1bd1e942a3e28c6865db617f17784b057e91e233478eb7da14cedc2133"
-        hex"f1c0c3181f5ed394ded8b82704ceaed430fa3ecfe10a98cd75d92bc75f069af8757e240ff086665ac3fb29153f12c29ea74a2ca63ae476d277bee32a"
-        hex"21e5f9ff7ca1330b56c6b339ebe9fd68a680384ab5d13cf7bbbd43eb378a1b1069e049baae2b540c854c92cef6c567123db58e3c371d6438cfa16b8a"
-        hex"eddaaa927111dd2281a6e8125e8a5bb76f84e206c4b2c1ef210237777784060558f82dbaefb1711e293f850e86549d303c4b587db2d759501e53d377"
-        hex"b4e625309e3cd38fce3fea16c01529082695edd602bab731f4c71c2f4bd21cfb098040bba3b895644b8fffddd106d227de4e357334b411d6e8875245"
-        hex"9114fff8747dd5ff16f93d19dcbb0f5e958c4d05bd0d65f23cee72b24b957f5553c71d699e68b77d128d56e6416746c7d605a21ddda9fc0646e77e27"
-        hex"6b801fdaa8908cd8deafbc7c9150452158e7d740a49d1215e7a6fa5f464bf32eff710b21304e8e13f5158cac8df2e69b037cb72bf551393047471023"
-        hex"fbcee9257da3f4937067881d74eafb3cfc38f2122e21c159d7ae7112a552be13c86793be2ecc20787e71a5c73215997dfaa887bcde56216e1c0c0413"
-        hex"02a5b0f7829d2559bbbbcd205e025aa3996cb63c0a23e0397f16507f75554e1fb2502bd9c92a4181290253e2df05f80a4a50ab535da62dcfffb39aa6"
-        hex"bee9580596b613416236a083508ec31eb4acfa890a912f4fb1b9351fafe64b1b53a4e307842b918199eeba095b5c7a49291e6eecc35aa804e0baa04b"
-        hex"9bcf969cf8769c07182ee82d2281263661536524032cbec1386c594525b1b1a7a106b6ba177405010f76ea1afd85b8b70b34abf794a1e350ee8aa9a7"
-        hex"c5e55555f083b755322bea22284d816b1501f6aef6fffefdde614d9773043d514173447f2fb595377a9d9909b3729304d514d7f8d13da09d59b220a2"
-        hex"00f071316a0e8bb79738584b4f6e340e10e780e689ac5f26e081164f2dc64b2a5be43dc573845a0f3dc13d0007a4a3161de1c2495963766553e1f624"
-        hex"930f2ef6f57bbb508aeb0f940af0eee9d69ef11a7fc6b43ee93ebfc46e423bb5d0e0087e8cc78eaf70238e9d04fe318128c2c402df9214f35f0bcff8"
-        hex"3527e4fad5d61038c51fb15678305072823c1f22d3ee811f8eb1f44273f2c9bff3cea85286e0f7e24188e3cd43492db4b506424eeaf3c3139740c9cf"
-        hex"ca8b34c0f929a36af725c6c5e34940b780224279226789b2077b260a9fe3642e8c2187873de1511c18ee1bcec6e978136523520b13686548e4b73929"
-        hex"b2ef1aff84f448b4c4f2729d461449b66a53ac62d37d5527f5b450a9b96ddd267fc042656cdebb67318586483632b66801a3e11db211f127f2378059"
-        hex"8a11280b5ddffee9105646ec63fb66016ad47ca353fab424204ea793b2ad07c8eaa50b1e9ab78557ab0c3a16fe408dc01f241c1775c73b616825269d"
-        hex"37ece72941855220bb33052a9aa201bcac8b702e0580c2e2ba1bd9a2ec062aa1c3b76e30893d9a1653e278fc7d56720af26fe87dd4e1ea9a279a8415"
-        hex"0044ba870f688e5fe42dc907832a14c8f9fae5f6cc35b1d3c5d4949da2d0140090d593324e8d5c4cd628eb27b544cb931b571488ca158ec5cbb61dee"
-        hex"967c0ed2fcb988619d0007d7260bc31b91450c0adf85f54fe8ebeaee499ac288ff9fb0b4abf3867877c735686c1ac402cfe0495b7b60b3a408405033"
-        hex"395cff3b0cc403cf53872dadd359b66f9b2901025d38e6dac8303252b791d971e8dfe09b6a3c587e690e7b52258e3bf4323d502b9b7ddac44646ae62"
-        hex"c0c55c7d2746b6dd6a8f52ab0cc7219f0b18875810b5dd0c9ecd85df443d1089d2a07664b5938cc77014b66f14e6f6a0197ce1d99878990286933ca2"
-        hex"2a11e7511ba99aa2b9a84a9372b68f3587377b857168ba2378c00c1f6970f535cbd75133c4fd627704a82667f5f76def6fd4547a8eece054d98f7328"
-        hex"93c4df5fa2f017f4e397a63010554a4031489150acc6cfd3b75d1d09c48a892fb0e5391c45af4f5f211c2a5e52a652a37a0dfdbc8bfe8b679824e93b"
-        hex"9cac2a05cc1924ee2b8008c077f7fda39982e60f050d7c946c1430f41a0bad94d9c20622b4b8e2fe46b696fd28f7725246fb4bf7e70256caa5acc6ec"
-        hex"c984ae71ac729913c87f5cf344453eeba6191dad311ccd0103e3fb468748c130593a6e80d21a1a1291b69abd7bbcf257617cab3489fcd83c89803f54"
-        hex"65c0d5954d38c96bd3ef99279ed468e9054cda574b847734a9fe318343294463b84191a7df3218b2911c4b13d99c3bb34bf6bb6ce1335afa74ad5383"
-        hex"b7812e21be6b2b6dff9a7a28d89a85246ea9b22986f4b7826a76109c8f647c303ce2d604fedecd790be4eb39cfd37329fd9b44e2bfdb5aca4db69e78"
-        hex"d97f93112235bea641dbff7e4792f8d23b44c61d5efd2b02816ed18b0070bd8a333229722b553620dc8a689c41ebfba077d9a909d64214448f4f3ac5"
-        hex"e541e71bc34095e7f1d40ada2814bbf17fca0a3f0c6f202dadffb50d6b89702f5b38660f2a4a17d6fa231d8f4692564c6c29e0db244c260c50aa7a40"
-        hex"abffec3ad055271cc1d796d8c5016dfcb9cb2ab8bebeff109d9e2b0f660d70c4be110fab588e7209fda86b7a6b8fe5d6903db3a63ae2158d8c0bd827"
-        hex"c9d48b95fb53ef2a7364821640305e5edb472877e31f658026832adc1d3c330db1960e4c484e68cad85c94c8d90ba5da3f7dcad80b17dca205f6d93f"
-        hex"811054135c7afb270fd7c10fa37d7a0156e71ba278f137abd0765840aa723db08693bc2d0f019f1791acb74154d39a7dc85cc71fad04a3692ca39b61"
-        hex"55f6dc753ea56816ecc95d0ff44c75dc611d86995b1be5d10902fc9472cb65c3bd3a2538938b731410078cca671bdb441e38cbec56eada90ba1ddd4f"
-        hex"c2340a375bf2feb7d7dfe903173d06656f009f57d77e17dd3d311e8d8194e14b443880827a10ecb9c4590c14081cbc9435c57b89adca244374e7f559"
-        hex"8e5b42e4572d20898fb3deaa2721bb0976ebd6508b1b84d881f5f659668f9b6a7deb06387a19dfb481157c8fd0f2ca246ac0cd409cb8be745598b4df"
-        hex"0c373b3a1b5a57ced6035896526ff8593542581f77732bd79e53e7560f7f830d653afeb8ebd1a3778819b70da689ce5302087304fc3c140ad301e2ca"
-        hex"d59ad6f94a879e56b9ceaa4f54490abffd2be6c4dab06914b90f5441d7f6c3ca5398df64f09bf789ddab0c0e36cde8d9d0f4c7a4384e542aeef62fcb"
-        hex"d7a4c835c27047159d748785d332c61e092a953cecd0f104d3e63c137781479dc1ca45db1b7305ff146175c494f0e6adfe9a7520022d33757b1c871a"
-        hex"7e373f6d86827ca8c1d5d0b4228c2d0052711378125d62c44c3eb84c9648e22ba5a1c01e5b6fbb2f956b13b6dd4c528c3afb68e6882fa08a3e5c1ac2"
-        hex"e3ae842d2be33b681b6ac716a57182b280605738d80d71c7c6c4f8dc45e0f8d6ea93831846c83a2d006fd7d842673b8fa8cc45db1eeec40d03fe2a75"
-        hex"fb23d901877aff137757846dd1f5ae5d527c8b2e333638a8bb8f409173e9e33ed845722850921c0709fad7b9217798d4165a0d855b9af344414670b9"
-        hex"c6eb0b9403b0252c06d91407590450b03bddaf3d698183ba8c589693e1cd55d5239ca66c1125fbdf83d284081ab25032c0bcb1d3a74be2398ef6cfa1"
-        hex"a25c63d00c775498303ebb07db74d504e2a0114620a15d80e6d8af26f4eb5da4d240a052176898ed4d69dd302b7b8e03d74c3e8bdda15b1249328ddd"
-        hex"0257ba4af2d503bcbaeae8c6bde937fd063c16166a4e7f2f07f6d1b268fbe19bcc6d1b6697bc9ffe3631e1967eb49e15019de62ebfcba75989dc9223"
-        hex"944678f41e7bc782ba9219732bb446d4dbf56daca5cd1a1dae9d96eb0f8977425d01daa1c4fec30bba3d5b0eb81061b51596dee0666f371b17e448c0"
-        hex"62e75e1a4786324c1db0e5fbc2d93c8bb5b81d11fd021b7728efb3098bba1c15fc7074ac47b21d97862d32b4c3c126f0dfe285fd866aaf1f04868a2e"
-        hex"c1ab6d5690b39b165ca77c26f244b09075e5ad0ab3babd8f45b163c8a6d19f14e505dcb268a866a783d6cbbbec780d078376b7f016c35f9575202e39"
-        hex"4672a32e1a5d0500d89d23b4934fadb87915a872e9c4d58c03039930bcd4b77d3090952f7ce078c73b61be5efa0bea803b450b679b5db991212c210e"
-        hex"ee9fa4e352ced0063305d5772e74adc51399b065c480417396755538d5ed0e3517ae231064ad8f0ca8c4efc451f947eaae850eb44daee599b319c764"
-        hex"1b925d66abebed8a655b4f1769ad3ec429a606cac41c2daf85acbc9c43a4a8b5002c9c2180c29cc2731fcb2aed98c8d662810704050d9e2201bd848f"
-        hex"771ccf8fc9d588da25a8d147c51ec9049811685a9c3f55c456f24eaac05410f3c9e4766f3eda3d4ea2881658108874253505d5e634b6ef7a45705438"
-        hex"d89aa30d082ece48577e06dc00df7dbf5fb91726b2d96f3aa78322719923fe8205cb55cd7c9debbaa9afb79003bab2e84576660cd38124656a84f766"
-        hex"167278828a5b25d42ad0a706d78bf0ae37892740325faa0c5b3586e58f4df59c7a7e8abe0b37173501f85e5f12df40de97172c73b8746a09d8a7d376"
-        hex"9b1b67f91053a296a9911cc5ae4b69aaf21215fce6f6e5521a545f2c0928f2707a00f29175b608285671a21e0ed4d54cfca2f4e7221b180037de810d"
-        hex"3a21af9022697b5622c430435b29204fc94c82eb0eefed5b7ef9acf2d446d50e368a792fa658c9f8736363b061e3b698a069a0c1ce2bddd590feadb0"
-        hex"c2bc27084cf026ccc3ba6a0406936958e1b4e754e398a23a09b6bdbb9d7a076492971111207c08e21ea9bc2e9e8024e522fb60a92f12dbf0214cf93f"
-        hex"16c46da907f5c7076c8ad09f5933fc2a09dc2b3d919eb12e30fae3259cec067a15a45572dc73b92f7d213060614c11a35ecfb422bbde36e683c441d1"
-        hex"864c72a854b1e12ef0a9ee08bd1325faf5889313377b6155925f1a161e908aa9242f3b126658506221373a122d7ed500987bc248bbac42d69f60bf3f"
-        hex"5e31066e4490e55a9e35b73730ebdc12d3bd6f9df149e593f4620b25443c5b8639fa18a809c7adab03fac1b7b1a0c81b55b51a6f83b48ed9fb6d3f40"
-        hex"f61cdafac8c9b3192b16fc78e1ca20c5559cf31f81b08152236d191b6f949424cfbb34e31939e40a1f704c0633ee4de24873ae04f27e8544ca8ee291"
-        hex"11a1a9b70cf6b3660a28c5d8d0e4b25be69d6d71f1fa60056abd58e2bc5997a6b26d6d623b90fcba5c159349e85b48421968ea3910ef5a230deab71d"
-        hex"691f2216ca9d2cf95ab0f6d97325e79f403bdbfb51b027ebcdc3741eb1e194098ee7f396ccf446aa59773c3dcc73114084902c0db3b8fc879caaa825"
-        hex"94d9a1dd84676762019f760647aa357bfc31eb524bb32e28d8c4d122c41c2d19e0e40daf8b3a8a0fdf104237963dddf704ee57fd28fa56fe645bad44"
-        hex"bb9f702914218c93bd0f5fd1093a74f2dac03434bee96344e84dc8ad55db8abd591c8d27f0cec615523078c4580ac107fd4d36d2b45fd7d118b6ad99"
-        hex"3ba09aa7147225106d600d1d53e1f0dfda9de8f18a06710e8c481c3b78c222ed337a8116d0b05929aafaa0d2ec1a4bc2ad0ce2cfeb8310830ec66082"
-        hex"e7d52e997cfdb85b83f05f1dfad6a191abe2d50559d22f0ae78bd3538f4d25d5315fa5dfbfc6a7b08856680446b7759ce8d468b4aade769f1d577fef"
-        hex"564f01bd29a79c31c7115e32142fa926d00eab6428a4df4a4717a7652449d11eb44483447706494cbcb45517b79fb01a5b8950fcc08698883d545ffe"
-        hex"bd7e6d8a74119082c0b67f88c359ec43742e5f0c90eab382c98cce7c8eac75ebf38790680ae25866cdecd87f471bb796a2fd2b0153f252c583cc2a5c"
-        hex"cc9cc3effcb39abd7bce88943985e6eec86298df48de7f01bef9012df9cdc9b69b281ae1381483494958e14758c9ffd1b5d3ce8e293ad41be5401d1a"
-        hex"7e5e11fff6ec136e446e45b851938cd0fdd38b9e8e874ecd653ac02aff72afb60ee1b40aea277961445ee125f1a42a4cfa36b1c3bce7b9a84238b209"
-        hex"f3d27bd627cd2340058087533607e5a28d462969f95d4fe582bae7ba5d27a122bb705ac22309c56a610fd9d78152802b8d17a717dab25379acd9f10a"
-        hex"df058b1daa98e041045473baa07d6bc8bd5325221970123b8d37cead1c801aed9a3baa162706563f80a1cfd7793c0f3b5b791c9ef719843b0f3d2e88"
-        hex"26a8adb4b068db0bb6639c41e9bb2c1b91a8af95178721e511b13195b2a5260381cde00eb53f8624718dee8f989cee91afaf7fb87171b34f52a0ee77"
-        hex"917522fa35677707f9929b0dfd0ca8b129b1feab20f722cf389c76a681e5e4c5268bce20486dceebcf0b6a181b0b3edafd717a12792713b7676c9295"
-        hex"8b56203c7a3b88087a25fe403d73432b6b350c6fa334e10d5982b56337e081b5fab1ab8ff02d782212d73cf1aa5a2a022b115808a3ea2259b6ad675e"
-        hex"b257a4f8cd8b84f4dec7c93d5aa1a49eecdf270e31d7775f1c478dd8dc9980387c566abdfce74716975b8760182a87512e6cc91564904fe9a34b5ba7"
-        hex"d03572edc07b7931e3612d3160b044224980a3c21bafae097b41fcc8e3e09eb7b79ce33fbac7bfac8987c91e8634ea5404a20738c97dd624a9335b1e"
-        hex"acaf24aecbabce97ba976efa2265303917c57492eeede25e5d970c05cecc04ff2ef0cf4ecb6e1ea0bdbe65aeefef72080767bd5c47eee56481dc9a0d"
-        hex"7a5ef94d455e0818d826af108d2790da3ca3681b75e3e68bd1dc2c5051392a04006a44b1ad162b267b0f0b355d334cd2a8c7fb7d97c57f8178f35e75"
-        hex"665f0023a0de5080e6e33e9371164eaa58409ff5ae993097a548ea6b9c2d3437c98341008195555fd08fa85b95deff67f95c1962786ffc413e7fdccb"
-        hex"95b39c4663961007eddd415e88a5b5d1eeebbad94c7eeb536f2334db3bf727a0bae774b825aad61390d93c1afd2c41b69b00c05ba153cf3f9adc8954"
-        hex"2ee2f632514b0b68589cf01a8c05896fbbad6735b59178da70ac4e80d6a87343e08b8c12422a008be3dade16a3ce6123df339f37e913890d8d6156d8"
-        hex"86068ad530725695dc4f952bf5ce642c08ab697fd3818df2d6b60d1567718f168908d36be16491c8f7e2236fc59d3c1dd5a88a65cf8ab867f7964e86"
-        hex"cb9d6b9aaf88c888b88308c2eb490379ae7e9b1e8005e6624c631310df8ff53aac76b59a38f6a1b4961e7a43fed41bf670ede41176f46c107b8063aa"
-        hex"1ae1e168e752fac0063f10319e796e8b9ec82db1afc65f211115337794e1793e70e3fb726787811ecbf0d8c84ae801bda5a24ee9059ef92d31b33841"
-        hex"63f4f482c9e06e10082c62b6fd1afd92e98b606665d5a72bcc54c60c751315c1ed7327f1a5268d7b99b965ba9c2f6e7c16f3af94316f4293e6e2602c"
-        hex"c19d21a7805a9d2e63553cb5c0eb47c91fcbe2683dd430ca0cfbcf4bfd78c01c";
+        hex"2215c05f8f348d225b7c924d2e4fc93677c0ee9749ffbf05fafc65ef6a4ca41865325bdbbfa49e03edfcd197fbdfb2707b77d9e0ed6c89dd291ff858"
+        hex"e57022a1b3bc39d1f88837304f85cbeacc92dffa3639a94193aca3ffc903b3bfb13d0d11b4b8172e79fcf6044e339750bc8bcd9e6efa686b7e70cee5"
+        hex"0a2539ae4595f35310d2f822e8fd3e1c2a287428d3337c0ae0779981a7628a5e9f3040628d64b8ac3c930e543012a22bfd1eba190a7ab1a6036bf047"
+        hex"2d8eb0579651b94f01fa7e21c835a867238f012850a6b24293b4f12423e767c6e99826d19141334c581c7ef40fb8b8725323f910cb2c831188b80bfe"
+        hex"c35ea7b2809dba8250cf281e1c77173350b3c57b6a648403c5cbd05cbc334e7c73b04a12c80c4cfba6534e8782c89615f6c4efaf1151e11019b7b98a"
+        hex"6bc77c6e67dfbc2b89178a1c86fbb9bc573dd17a298f0b72e5087c0ae905e3f38df96a73436f5da514758aa6603b0cf8e35e400acd5239a8f662c605"
+        hex"8643185e5f8fcb4344802e69350be8077395cd8dda82aa4772b035a0cdb9340dbf30d5b4e232454ef08cda2676a9acb4403e733111bbdc6dba57ce08"
+        hex"59bd3e28d9a9f39d8c81686f63c048404750f24b2e9169ec3347a45bcc32cfb85f928f24adf33c3d8b29227c49bdb943891fbb854c28ca561de4188b"
+        hex"02ee964b17f18d255a941d0ac7544daec43507510b46611ab4de39e8f098f59ccb25d223eb7d41262e43c8d02f2ee4825648e5e5c362096322d1eeb2"
+        hex"01e38b9cf1d796274fefab24381768fcf9f1d6986dc9b8aabb0e2c11b4044884185940fae15aad811a7fe8164ac2df6e705d596dcfb188653adde652"
+        hex"8189239b7b563dc8c19dcc1279b6012ae7e064251330d77bdf243f8c9554be699b43220101cd32953dcfa65f417128190b4d71df27c4d61b801525ed"
+        hex"077d76a7a5516a91e4be55ea363e299c7bf142091766852b07c614d3d2184030928e32b71fb5853e69df84fb66a61a324493ac0aa7bd24a33d06e722"
+        hex"cd205660eacee5588ad6fb37f5102bd658657e06d5e3452a01f932f92de147353852b868a8ac58d157583903b772ef21da05aee4779ee02a72112743"
+        hex"73af0d98f476190058b20a89d433a7ab45b7106d1704fd837c6f0116b5d20e97f46565489eb4ffdcb0f05924cbbface76c2bd51daa292bc407fd2825"
+        hex"647e033fda3144bcbb2c58c30e8690c0dfef72b9cf38793ecde6776a50b864109f28418198f24acea49db027cbb545fee9bad5d4d4eb01fd80519c84"
+        hex"8afd122035a65ee70a79be3ef3415d234b497df5f556191291c5e95682aa39412a638507ececbab5dea891a682d6a85cd0512933cf3c46de2a9c4c76"
+        hex"6c224dc56347060dd9cd735b65d2230dd57b1493f6cd66e3749024933716c54222e2c46598528218f50301cf928446269b7d27604ddc70275b0d8d85"
+        hex"952aaf35eb8250d5559cd1044a66a7b6d172a7a9962d20c68d8dfa7b217d3f14a6261af3a21c38f1f5fdb828645ccb38d7ef1da57d7e010da816556d"
+        hex"d2fa2648a16be508edc3963f7642b523d7b891505ccfe56a5ceff890e83eaae59eb66d12d36da5da5460bbdc986a00284d33c05c3d6fffd8dd4df410"
+        hex"e7d382934d5a2ac9a5aed3113c9646cbd125f214472dc93e63caf420de95e6319ce37d58d3acafd3e59e54e91de4f09648fdaf12480ad61ddb418b03"
+        hex"d3fa4e3a010aa7667958a7fc563ba54b045ceda399d0f30dc02692fe68b49faffb3d538e5ac56067aa4023323266a56c18522fe873cbdc01821f0fc7"
+        hex"6c4e8245ace2c24665c94bc28ef017654e6dcd53336c1189124e120cd83d99b6cc6f31d4d3054c6d8e79079b49550d6c60e019362c48fd40a1bf391c"
+        hex"9498e54205d36cf6090f47c12e24dd1ee36b9b829099c382d26cf1320c763e1866d56f3f02e6e0765fe3c08d5055cfd47c34fc296d1ed8dfeb1ca0d3"
+        hex"1262c412047730182cda80cae0122971255860e4fdeddade4e469d50abf65ffecede2812a2519e98f2a5736e34c6bcebebc89a52369bc8e369e601f8"
+        hex"b3dda859dc8ab4286cc0d04f5ed0ce881306e1ebad23b71b7bbabfdec45c404b71d8fbb9699cc510deafc210651c47e4e7afb1c000c9ec46e4df43cc"
+        hex"93859a02a7b64c896077651dfb65a436ce124592aeeef0fe9a6d0d370b3ad7004b5a8bbd7c55294cef78922d3b8f7479d29deaae5a06a6b260c4cd09"
+        hex"1b0920ee8f42e07fabfb5cc0106eea245eb60143f1cc1119f1db2ba46276263952ee27f94798eb8ec33e7e2528c91a0c529304b3f43591f46d4d2d13"
+        hex"e026ce8bb8a64b928ffa78d3200b272558f2152bb44ef793fea2ebf796ace04b4164792ae8fb8a4a0483e690e35c997ffa8e51134c1953a66f51b0fd"
+        hex"84dd2ae8e02a44705dabc5e11531fed8ea365c912778511306861eb2edd17a595dab4ce18078968d3da82b2b326f12abd080d4dca35b742ef9c12cd9"
+        hex"442c4b968e16fb93a21f1ec61b29ad7717181a194cdb3d57ebe3e500a97558746943dc0ad7c5d19f26679d19795d0bcd4c8badf82bc590adfa687001"
+        hex"3d0b45d0c70f55db40a5a1d28bfe592b84c9a69d952fa13da8d62d790894240b851adfd7282baea622f1a54c071d1ef257904d3be308445c3323eeaa"
+        hex"0bcf45005397fa03dbca4153d8bfe336461ec696d96771c19d51d460e64daa51171a1e2b33881f82a16987a25f7de1e086c637d7271c25ef4da48ce2"
+        hex"bca07b38d1b8591e472f0c64eaf62b744c6db6fb2d39ff7662b7c64703debfe2eb267555f1ec420c4b31eef8a87086bd7abc025797d2f549fdc5fef6"
+        hex"d647107c6ff4df1381564f0bdb5bd469f8d3d5287d9897c922492d4fcefb4b94865684a6f7843517c5fce926027dc02f8b139af579163d010a62bba9"
+        hex"38fd7665b45f929ad242f09314a7f426aec1cee1c1b994757f706e6023692f4ed1d86cef0232cd8dc290e1f5f17b99226590ebf3ec179a1a3bbe51b4"
+        hex"eae93c49504c418c34b6747c2a64db11a0769823b82d940a064e89a6577c7ab3e4f95cb8bc3712e753ed63ca13341a113b7ee90d810b1e45a84af5f3"
+        hex"6475fe718fbcf96e8ec70ff0667411b23aca6e3063a7a62e71bfc6d1afdcbaf481f0738fae05d2bf6ffe4d4003033ebc554518f2c75d7b20e4e1e4d5"
+        hex"f7c6950d888cb38c9543f275e693372d38127dcf2e6260fc45c0640ccc2fe398f3fd0adedb32821f4d0517a90e9eed2421f069ba8798f6bd4e4cfe1a"
+        hex"b2f6f6d26f43631ea258ca68e96f94545b13771d5d7cb1013e68be30efb66b2ce01e53d7f6d31441192eaa9a0ef78135c31f88ddb6ee5ca2858119c1"
+        hex"f60e411c0f7ba05f08dc498c814817c4c7e173d2b7a2afc79dbd4a3ff45b15a4e1ebcf15ebe1fa00a94ee9ec65534373061de8754abb73ae63e34b37"
+        hex"726afe8f4b5b5c0ada6f64b9428f73136fb8b9af51a9e00bb5854c9098bc28972adf9274b190a30470420e3e19df40751f764b36b79a42ac4a839fce"
+        hex"e57d8e9240c07b92076cf0104791e25ac9cd11c617be58f4db4014957dfd912b7910152eaffcb29ccfdc4429121fbe380a9fc8945ee9d39bed38c092"
+        hex"b584b80c79a7adb18efb50f94fe3f81cf77104c05326f46a351798ffd55301f1fcc19111d8871b138aa99cf99f5c332543fd2935eaa17eaa355cc3f3"
+        hex"21585b7a970081f8a0252ca41eb4e8cd9ca83b25a610eed1ebb13b80ff0137bc2c5b833a4938522500e6274b1f0b46768b2ec11841ab0bb3d57cb4f0"
+        hex"baae1e6a7823ac879f746c1974b30e7e1d95bcb10cc4ea15b3a9a672725a2f95dc23978d401ce5d977172314210fb505179b6debf92e9e036b3edee8"
+        hex"6ed76b875f8b741f4e93ef97df7e3a98ee0ad984c33e41417edec71e39e57819978f43e44616caae3a9fcf79c01f671ee45d78112cfcfc3a9d848227"
+        hex"c208750a6893a2ebcaf023382f95bf560a3537b74ee835cb15b2ac4ca6c6c111ca99f00ce98fe3b6323fcab703931d1fe17d3699601c8741e3124d7d"
+        hex"ddc2db2aa21220c8280de70228ea44a873b34702aa85e723b8db2232d5235d22de7fc61ed0fb3346b1ea90ba329fd9a7b1c8675e8e7652bc41a3cebd"
+        hex"ca42c17dd91b4802e7015ae97a24e4e263aff5d1d8b0cb97c0f683d996e7393f3b1f8ed522b01f0314976bdb5dcdf9b5895ff7d5af31f68f64659a91"
+        hex"ece3f47ed6f3e4771cc67718953fcc17a45a4a5220d4badedc92fd98d5129222e86bb7f70d5e917ed4b4b72b261d6ff4c5d01353640f35a97015108b"
+        hex"10c4f331057701cdfe78752c092c5004f9aea860de3bcb7d7dbaffa1e0c799793645cb88d6d5eea2d3ad7cf655d3fc2281f61a12d00a210120a6bba1"
+        hex"c836cb1ebc424f34b64be777faebfb171e7d161c466561c98f1fd7d66099b54a623bdb73884441a0404dd1e8e749d5420185990c723ffce72fb6b283"
+        hex"87692be71c2ef34d845e7f5b00976d9c7bb76cc80e756009bf35eaf9ccc5313a28f74799c6ee1c52e032351c3f6b9b24c69c7efcf92c822baa3188ee"
+        hex"b8eecde466b8d50ed8892ccac869b48a00c0b1038165e5ee111be91a5f36abc9f723970a3f8c20570de669d98093d9a0d8e557b0ffce4dbf105b992d"
+        hex"892a2860e7c422fdbca6a540cde98f0c82f0fefd5558c4c62020fc79b4f9130d668199378bbf5142d80d64f6ee38dfac918ec9a51a4181b9a4579cb4"
+        hex"d88f5b16f653aaeb3db7117294ed3767ae77cb77382cd55f79938ec8fcafcf0baa990724d7b5a08bd7a31c27076fc5ad9a42de0e7671b5945f61f651"
+        hex"5865a17cc625120faa379ce4f0fea7a5ccbba069644a8a22892ac854bd04818b542048719c7b3407aab384c226467b6c76732d3473a8bba99259c9da"
+        hex"b9a4de40c7c15d024ffbe0211677aa9075ccbcd5bcfc9f4e13955dd5d017aec7fb9331e3aaee314d875c1f0cc0c25b02023a1916050dcacdb94f98c5"
+        hex"2233c99efb3e900fd85ece1297a37109119956caeb645c4c07a971d386f4c08e4491003012d027c598091796ee987509bacf476d72d694b36a2d488f"
+        hex"d0cbc5557bc0435c7d44877defec4d1316b8fb2fc6fe736657ab745f492e18c0e80ac6fc2d86b3997d88330f10cf6f7809107d144fb0dc2a1fe489d5"
+        hex"a4c03cbb2d1dbca859a24cbf2f35d21fd319aece39942800d529eb446edaa8e886545ad9e53e3cbfdd599657ef22f59c3d4406e38b4c880c3084042d"
+        hex"edaea93375f5bfe42da5b0078025bb299237896f3187dde8f3b66e2c33ca68c81a1f1bc5702b480f236237d997af84535cc7fb09e5d72c37cc91b720"
+        hex"4527e837767e5c9abfaf20d28c4a98ba5d4e50864c79ffabddf402c983c9ef2c20fad01614e5e66d5bb28707d52d2b70c5278efdd226241972e738ab"
+        hex"ce35ca06cc095e0e78c7342be7fb6da8241fdf6cb2de0e15be6cb030293eef38540add1e3f38eeb2520a44892d3e74783b00c1fd1fb31c86287d5f58"
+        hex"bae8154eaf73a229c3d9910a8b5456dfe0f3ec3529926a67fb5a21d296cb70b3544ba69cae8304068b4c8608381a234628ef8367e3484ad72f175c9d"
+        hex"560cf6ccc4eaac0b68da1b01ef4c30e9b24547f7a3c7a9fe122116c675403fdc91d0d86846a901d68f471f02b89c0d170371a1c1fc498a86b71630cd"
+        hex"84f504a51c94e79e531a397ef3e7d729a5c011141d5ca309e1a6bf61e61738c59a64517547ddf45d251164395db2f70d7c1c895c2451c5db7938f98e"
+        hex"87904b76f2162994e2810f49a9ca8c208f787a0d63e2862caa0afe1bcbefc521cbb415964e9cd267e783ce1a81f3baa4a883021a198476373f3614e8"
+        hex"59557116f536b40382597913ea165d034b95ba5967ce5212a4ef9185fe637a3a0a32d09701f829e546e8e6be794bb93e374a3a193d2d1d09b7bb222c"
+        hex"8fbede767f474e76f197f20d19c51fa6d8b29919df6da11b82b69114f34ce7052bfe9af652ef80cb8f0726875dceca062877059bbc53ca0a49b9322e"
+        hex"53275e46cac386974c41ff9ed4d2c1f0ea7e78d89e491a9e0e2e25338af25c23843ae4a9bd0f32c088235b7425c1677e3f1b0291385a936c8003bbb8"
+        hex"c5e3f404fa7313ea56061a47b9a57021a2e51e5ad7b41a7a278045d789abb0f932841d1c05152cc0422e971030e341a76e8c44a79da761bef9eb9b85"
+        hex"21380f4567714608f241608284a5a947ed17347248c6d29ad796512631ecb7d05c92703b151440209a76ffc30d77b588b333f863e2553633a508c699"
+        hex"5880237bc2bf22c665947e020433a6d1ded78f5d584f3e932a3341a6cbcf7e8174857f19f36540664ece741107368b2c1ea802bcd5cde783c916d424"
+        hex"992cdce08a0d006bcff44c989430fd2a128f9f8b80ce6630e74a2f9d6e71e5b7d8f3f411816b10a572ea93e48bc1d60f3f3e29223360b367dd07af0b"
+        hex"f767f3d9c9dfd8d79a567a401476f10fb4841b18f0591c0cab41ff98074c1e52bbf4e1a75f3d96540c10684aabab6d76db94ac12adec1eb211fad27f"
+        hex"73191290b62db2843bff89090452e4c193b1e28d5900e72e673745f53cd1a46c922b64a91f464f7992df0697e56c0e61a9042302123e0e0bf861fd2e"
+        hex"104dbb154193a2fb475cf5e97d1535420e6b46186066d88a18df1d29fc162503bebeb13f2bc4cf25ed2b2f3afc555b348a78228de46df2526b7f531d"
+        hex"33d53bac93802ad85db3980574180a2fa4ac02c4e1f921d7e6f6cb68950a3f1e8bec4fbd8d9c136b7ba45a1e7e30eef379b7b7e050c00625b5b35772"
+        hex"7ba8180ead184e7ef2fe4a042dd542af0a44cb495dedac1d861a56389ba98ca8667e2a0d7e6e00f0487f428bc81bda9a7acf53a7acea2a24b1c87464"
+        hex"616b8e6e57675c2f18ccf9bc764d5ce09869553acbececde12c89e3633e7b7e97b3929a39c7fc521ca7224675dd650958fa6609c48db051707846fd5"
+        hex"05d3eb3a4cb4437e29d5d62bc7f0cffe1124921b9bc4753fb25ed7b1da2b99c13b5608d48fbcc8fd197c780eeb1f1cd506fc81fedc2eddf923ca5260"
+        hex"c91274824523dc90f525de7b726817214026a6e87e4b790496b090aeaed83e80286149bdffa4754cd2b36d6be0817b2baf887d6112df6d957a380cd5"
+        hex"1182663042bc6cff7661ca78f62f21ddfc3b091f125f51b614a0d026b54bb1bdf327cc5ebc0660c6e7f49c2e5a54f48f3709512cd411c8c7949a800b"
+        hex"3560e127fc8b07f108bf553ec60c87a60ac8c23887722f0ebf8a572a84e0a6bf43ccdaefd34179ba59b4fa4d2bc2144894ff67de7542810acb61e45c"
+        hex"ccaeb08cf8a6eac9bd912543ecc257981de0ebe1824901c1001ee51bcd5ae235f3467d5908b6639493f0a4f5e31eedde2f8af050564ba985db1bae12"
+        hex"e37ed6c52d758e3519bf26988cb581e95764b7bad37d027fbb5fc26292cd240c50b2e66ef28ba53516633658645dc03f0a2ade52b7e2582b66de3481"
+        hex"1fae472cfaf74ac939f6cb2c8e22b22294c99b168e9af2a1b8866f7c45548c260dabe826f086151c6b746145919ce23824ec18159c1defa2fc847fdb"
+        hex"7b071b0e2aa37d124ece9bd0a8f3b3e4b000de2a7a0fda792a810c7494312dc3fc3c539a861d862d7f95c98510e70f0ce01c1da5dce71dc02bf35afd"
+        hex"ad250760f93d4b95ddb15511e774e1653257f920f954bd795d28b2548742d09a3744ed18f3f18c64cd05640cd75315b5d3f182311b7c5e0bd74e4b3a"
+        hex"0af0705c43f101c574c4cfea4caefe17642f73282477c516af158461f97e29c1ad5d6a0b85e2a0375e1c6fad743882164cffe5e067b25d47dcae5eee"
+        hex"5427bbb9069fb56961bf51c0625fb7aa4887f62db85a0adb7461332347ff79d3e304638dfb4e1fc959b5c50a01d953f167a4112946885c5a45a2bb57"
+        hex"844e584152349a32d5d77d865390619d7556424a522dd320a88919158b026ce92d62b37b13919c9efb6c2dc0e5fce2264889d9ed00a5cf16026e841c"
+        hex"dabbd7668654b9dbe47f407ad29239910815530a0e5e35fddf43a41ea6a4d0f5b7161fc9c0b155fd606824bd074857e744483b96c979a4a674375a25"
+        hex"5bb2ad0cccf9603bfe766cc2246c72da4fb24977ec6fd239ac3d48900bfb2626";
 
     // ZK verifying key (VkBlob) for the beacon light-client ROTATE circuit —
     // recursive 2-to-1 aggregation root over 8 committee shards + a step snark
-    // (17 public inputs: 12 KZG accumulator limbs + current_commit, next_commit,
-    // period, gloas_fork_slot, attested_slot). Base v1 (Blake2b transcript). Hermez SRS (outer k=21, shard
-    // inners k=20). Source:
+    // (20 public inputs: 12 KZG accumulator limbs + current_commit, next_commit,
+    // period, gloas_fork_slot, attested_slot, genesis_validators_root_hi,
+    // genesis_validators_root_lo, fork_version). Base v1 (Blake2b transcript).
+    // Hermez SRS (outer k=21, shard inners k=20). Source:
     //   acki-nacki-bridge/eth-light-client-prover/fixtures/rotate_vkblob/rotate_vk_blob.bin
     //
     // ⚠ SOUNDNESS: the opcode does a plain SHPLONK verify and does NOT pair the
@@ -1168,13 +1287,13 @@ contract EthBeaconLightClient {
     // refresh the tvm-sdk opcode fixtures
     //   (acki-nacki-bridge/scripts/sync_rotate_opcode_fixtures_to_tvm_sdk.sh).
     // Do NOT hand-edit the hex.
-    //   sha256 60c0af2af9e231b31325800ef260bad28a66261df7582dfb2e24bb4ce2df58d3
+    //   sha256 77473a9431da007b47d5887bebb6ab906ab7d7b325acf4855112cdd27b3a2f6e
     bytes constant ROTATE_VK_BLOB =
         hex"564b424c4f4200000100000c000000007e0000007b226b223a32312c226e756d5f6164766963655f7065725f7068617365223a5b32315d2c226e756d"
         hex"5f6669786564223a312c226e756d5f6c6f6f6b75705f6164766963655f7065725f7068617365223a5b325d2c226c6f6f6b75705f62697473223a3230"
         hex"2c226e756d5f696e7374616e63655f636f6c756d6e73223a317d0a0c00000215000000001700000078d954a4152ede302e415658146c54f2100aa5cc"
-        hex"7cf5347a457200b12e38de28d1331f3ae14f45dc9a79f4b9895f681a9c9daba02b61c0fa0bbf0166ae0c020e4b8c9d0177a326d5a901ff4c9605f3ea"
-        hex"3717e57bab01d903b468ce188e44b42c7eeaece01656bb6ed85bb9dd9ed80e810909cd4f762a5ddcf4c9f8a764710614f7729708653603842eb9fe4e"
+        hex"7cf5347a457200b12e38de28d1331f3ae14f45dc9a79f4b9895f681a9c9daba02b61c0fa0bbf0166ae0c020edb47ad382a2b122e0753106a00b207ef"
+        hex"2ccd301f7f29a6c4ba23649508df491d769cfaeb5883f2a2f9a0e9e6db736835e8e0bc8b3929959d297785fd1632f228f7729708653603842eb9fe4e"
         hex"c8326ce8cafea0e257c1be63568b918ae6ec361eb309b606de89e790a567641617daf13305f6a4bef3f779dd796169b08f8d402b8a1bebe283a8b1be"
         hex"67390514071840329780c648a5e4786a82276dd6d2a4571e6f11c6b2f316934ef3256879596acfb6353e475a6c02542bc1bd1a995a3ef50326b34cb7"
         hex"fb7847514c0159c52427b2c8b1f6b970b9f64c621cb6dd586c8316124c48151793217acf2524d92294234cef1033480573fa386bd66a9762c5cba824"
@@ -1183,45 +1302,45 @@ contract EthBeaconLightClient {
         hex"8733269bf70291271897f4ed9dbff56cd445050ca1aefe35d0e97a52bc766ad543dc216cd6f600242c57bf13f6e8990d7d2feb6122025542272870a9"
         hex"44a98f31b278708c70b3df06c03fb7bd7649b0084e79841af815f5a6a9f01da9a5bae5bb0a9027aad3466b161358f76cebd12005acec9549d1b0a423"
         hex"dda279708255549ea0c7895eb6958022ea4b848fa295beb8dfd5b71a417009791e408a3a4e95ca1c15f8435a7c36e50fdffabbd185cbc64d6fdcebd4"
-        hex"1a26533b4ddd228932967f0ea4bf23ad25ef972d73ab0010ba5995d5717db4284c34020dad111939e7d85f54752703600199ae0f82d0044829757219"
-        hex"af2a8a56dc91eea6eb0c9ce1bf2779a560db4640826e8a2c7f9db5c647a292fad6037609dfe3524f826233efb85e28406298229c445b770bdbd97bdd"
-        hex"eccc6748b7243d2eeedbdfccc8ce0b5b43f929debc0db419a7b20b2ef04d982831d8c82c66597802eb96a23cd2667d7c35910116a2cf716ecdaefe23"
-        hex"0be03770e08ec7d140d72188e40c358f43595919f785b0ea184caf2609e468221702d08f79711a15c76a8660d8aff3452664ffc36a1c6fa00909b0a2"
-        hex"fa03c10f1f136a75afc3f35f5fbd3e81ba28703be72669e850ae8b424b66226171e9000fb4d252a6167178335687bc3a6376a7f560250219cb47044a"
-        hex"5382ba7c473eaa2b4674b829c4d35c043d0a24fbf8a92627a094576f360ac121334c8f494bd89012b2481919136eb78a2bad0f091019656e2fe46661"
-        hex"a962ab15e46234478b98c221c9e9d7bb94423b1312dfdcf0ea08206300efe8617be1bdaaabbd4afd5976bc035a45eb90375a2d5250230784e2bb7762"
-        hex"dc7ac054fe2bab0ba9abc1b57b374e165f38d7c8f580642e90fd0abdc4df0c1595b6cd42469ac9d1deccee1c1f32f0080e85cbd9270fdca8670b2846"
-        hex"f6b21b2352bb7b600ae61f4edd20b0794cd658226e435fec0b52ffe91e2a1df82c65bd7cfc159a21c3ca206540ef94369cd9dd1b2d9b97b4346b50c5"
-        hex"70bc64d00a739aff2c4d4a346dce7422624fa5cb0a862f126f68b9349ab3ad128225da4c3ba857cf4b58173498533668b41ae1c33ffc160242f1e206"
-        hex"17ad08040ce8d4667cf5ec68c317539b2b47c27e1cb75903e25ad820b173c3e61615aae3ca1e6d742d96aec24e768aa037f1487c9b41827e4973ab1d"
-        hex"3ed2622703afe87e4b836c70cec34a32624f8c03f10016bddb9f71b8611e36165f76a116cce40758ec13084367631ec4b7771d828ee9a8cfb72a8a8d"
-        hex"0d792c1f07f8b1292dc69444f1f8bd4ee89f886469597c7c0977a4ea27298d0816aca11d942c99456d61450693a42eaf05a0c706c179cf2679362de3"
-        hex"af084e4ada2f4a07c44b330994db73c5df461ed89de289165e07f27c9821e625dba628b3debe191f19946d3809db8d44e07d6ce18ae6c60f22ebe1f8"
-        hex"61801a42487df9f4b4a5de1b6cc75707c01ba9e92d6c585bdf5b5db9e6e18dd771d915fd1d3ee50182155e1746eb0f1767427b8e173548f977bffe95"
-        hex"047e122668ec5640ba995aa7190c650b7e85d4ebe98e8c0930315b2557454d444c7d70e7a9591d13251098e5d61592119343c9bc2d899974bb3c7506"
-        hex"d98d88626b16ea426bbce555cb79712356714e22658ddfc8889ad660a2dad5edbe876371ebd667573bf3acf33044a9b597a2b11e28241d5b45b1f37e"
+        hex"1a26533b4ddd228932967f0ea4bf23ad25ef972d2ca5ca87408ebe9dc9088ec0337d970ee9aaae652bfa1aa58753b67b4bb83a0a27bde83acb408f2f"
+        hex"1c0dcbc50f7a24930013a10cc12dbf739ab1cba507ccb8193082bcd668533b1d5cccae1a09021625392aa964add4d119ce61615d73d2cf23f58a8c64"
+        hex"a8aa482b198b5bf4a4a54dc97c667b1b3156cefde1f1bd71aaa2c120b840885a9e2d5ae17beb5cf2fb2caca0c585b4551f5cc386dc28afdf1bbc3013"
+        hex"a24e528a47b01649e0f101d8b9d81ad10f3edf9a6d3fdafdaa3a20ab199715193896769d75197e77160adfb7fe9114ba2612ccd7206603b1716ae65a"
+        hex"bb7a530c95930c7c861dbb9727f6677784637d1bf82ec64fb59adc428d40d0d1c343890aa74e4b33f7a21994257764a24c1043c11fb2631be148db4a"
+        hex"688968d17f1cc3004e0f84f20ba6489cc29fc0992527525b3cead62c40b513a53db6afb7ef397e040858dbe604b7e793e45232d9ea343f6878da81f8"
+        hex"b640db7d0f7e4efa839b8c28a3361e832446893194092a67581a96d84bdc0dcbeb06aa1faa52eb394848812fa773f42774dce5d6ff18a50ce23d41f6"
+        hex"b8442303be96124186ed8bb6487e2001a36a88e37a94e97a701143218b14fb62dbf1542d942a01e6b095d2d996c66c1e07219791bda08126680de6d2"
+        hex"a93502863b41597b544ecb05b9f2d20a68704a2704f3d0d5e6a44ef83181508dfcb89d13ae9c5044301cd02850bbb87fbdf0642c14f58647515f55fd"
+        hex"76ff7b043512102c0129be3c81bb6a0298f143b945304307d678fb337539cbaeb50c57010cc743f1663481f60e141667a7c6b6c811630a1580024c8d"
+        hex"f5dbdbcbb38e9d96e790fbfab575bf9f23fa40286e94189294d64e2524ef8ea6ff14c2f5eb877ba878d873754c183e0547d8ee5c5a0b1a4bcba80825"
+        hex"008d6382738a1b9de8584260319530970dc0ba65bdf368f99f1bc5d79eca7828ea8ed984c69a4be37020bc5b086fb379e285c43e494bc20846e505f5"
+        hex"ec4fcb1fe00540ff90adb4359879a32f17b1d3d99d9a6f3a376e9dbf0b8ac8f717f957090009e7402e5bf97427b7e73791d54eb7330230e029d2fa13"
+        hex"c2b3296c38ba822c91b5b90be64637610ed2ce83f6943f2fd5ccb20cecd7f5ccae95828d1ea5d42bbe09998351190223f98d20ac42c9bdb6264812f4"
+        hex"88341c635bc3815446ddc529039c568bfe392fc78b0bb67e6448b9ba419095a0807d8f66a38b67ce1c84d107e0844f090a5956324f53498ccddd4ca5"
+        hex"75b4ff21f90210c93f4a79aeec953a082009df26dd247057392523b8eb82d59c8e6b47c2a562e03347eb4dddd4ce2e146e243e5f655b2df07c15a209"
+        hex"bb48141b8c030e3dd1ae79691f80cd8a34e88028658ddfc8889ad660a2dad5edbe876371ebd667573bf3acf33044a9b597a2b11e28241d5b45b1f37e"
         hex"046e1442012e8b5e3fad1f13e89939cb18863373c71f171d2ed959f5d126135d7fbbdfc990dd1afee6321dbc67113997d4c6c066178473202feb6ed1"
         hex"a90a2e4f2a6235ceef54d716bc06bd96625a733a2aa41e61ae036f1228565328736a2a6ffd25c850f529719797045f51c895b7244d6e7026e0f02e0a"
-        hex"b129b1b6676b775f03203fb456e50563f0cc4c1d0a2ba44c2f2877a3c998b51697eebf461e6206e4034cb4333f39879084caca5871cba4b28085eee0"
-        hex"913b4f06b83af8f98e9de281c37d9a60efdb9117d9f8568b3684d376c571bc2e6e8d550bb4f9599ce5829b06ba75e0adb8f4b3a0b659d20c5bfae1bf"
+        hex"b129b1b6676b775f03203fb456e50563f0cc4c1d0a2ba44c2f2877a3c998b516cf1457bd30e0f1265c8bd0fa80a458f2862db0b2261d95f3842c41ef"
+        hex"35331e25f0dc429cc575e587dfd58f66b68dd1064763f502bfe5820b647132e9db6c0825b4f9599ce5829b06ba75e0adb8f4b3a0b659d20c5bfae1bf"
         hex"1f6c1fbc40fae62de0355c60bbae1a291774a7f0cad116cd135f9cc8456f738d014f2ed52d13da187795dcc0d8149810464b4d6d39da7092831dd70d"
         hex"dda9b60b18fab5e70c0fed0dc4b5464ff8920b69758e7480d6b2a71122a0f02a7bb520e7ce00472f5943c71e4526c8deb7e80c0acf28c47f2935adab"
-        hex"99225e98a1818cef4b4bc599058ca008c517bff698c47b1105d66cdb08a40f7835a324e6142156f536eb8773268f3226cd697520b5f88564febefa98"
-        hex"faededf4243c0e6518e500776b7e82049f816024904fb0f5fa1a948e0f78bbc1d9afc3249054993bd107729f97c3b4fae73f0a0bb052e04e333311e1"
-        hex"54012da7b05a0a9f5073d9b4e7f31002c029c124b1fc410f5b91c66c715d1dbb33a5c2f0911d50eedcc14b6c2d8bd786f2546b238b4a480c8d865bd8"
-        hex"719730c4548d26d88b34024836b7b0ff0199ccb77e96f9a12af3cf0374993dad386f7d1454c43d8ad84020123fe51adb17b20e16755999f8335bcb00"
-        hex"06efe595b621406f68fbabc21e9bf5a1d50c264ea052145f35330d43c4383e30660d105d6cf1198c00a099e718792b52c42362e4eca92ae6b25dc6ad"
-        hex"8ab00c10e34c9595b9d991ba21c06bb1430cc22830de63c50d85a372c6e0bab699365f1fd78161c13a8221f416102220a62e56929e970847a6c1b9ff"
-        hex"f3cf22d931a9d30a431dc606b5ac3b2af201824bf04fb2f87a93d30eda75df4c9f25989adf45bf147cddb031ed795792a9e1606d6428c383225fd7d2"
-        hex"c908e7dc74271a1b0ec139248f7505e39a0f2c517bc251535a5542b699dddb8cb56f4f53f34e99a2a48c3a159ac80a31bc6e6573dad1be520171e284"
-        hex"d1c809cc9ec762936339cbea19daa4074bbaf91546801cfb9d4ff84280832eaa56bacf5db41ba054afe3a5f99761570954fc5009cf04f5ae07c773bf"
-        hex"4836bef5e11e00871a9c56e523387128249e17233ecfdd473530cac7e60a480350db97b43487ba4ed9cee412f9deb2b6c5e56a01aa173d952b3f4bc3"
-        hex"a7abffb2c989f681ce38980326daef06c5019b976b179922a3f2c41d23dedf50b3c11b9fcb44aeb8fc7069897ee8705dd626b2b05a666311fb4ef445"
-        hex"ba7f7d5a66b631a97d33ed5ff6889b09bc94e34fe993c015f8e3981e6e2a9165bb547d8c88af03609dacc237d38b1dd39f9d002921c331af82f01b22"
-        hex"c5e77bff73dc39770998f43292b2f39341b1ff47087560eceb21e93a476e960fdf92a72e2c05632ca1fd514c90a42bec24e11393c244004efc70b26a"
-        hex"6cb4171f3028d919e90cb5504ed5c03cd1bb111984343be7c41a7fbd9e998f6bafe0f9116ad7e277dd22e04762ac8321598c88629013cf928e5f83d9"
-        hex"614b8f91722e45265a4b47d418e32ea1cffa40527f351b7d4988de72d35cc2d9d025a37b3106a10e9149cca6f75ac2653365cdd9b23a2974379e41d7"
-        hex"a53fc7a2c7b9b6e422559612407dc6bf399b39c02a84f5154c69c83a595863646ace33b256e2bcf1a3ae641cd1f64e9b9efbf76c24e9dbda1723f08f"
-        hex"63e3d8a3d49836b2874fa6d39bd9f923aa8f52bc5b5f37aef032a65c8741d792e2a05932262a9c9e277dc0cb05be702a7e5eb1722282aa644a0a425d"
-        hex"c7b840d910758c070140461426a966d217c38828b04f464b1a4f54cde2636aff77fe84e93f5f0efa567415f09390d981cb469a0b";
+        hex"99225e98a1818cef4b4bc599058ca008c517bff698c47b1105d66cdb08a40f7835a324e6142156f536eb8773268f32266dd630a2c0dec9433a3d27b5"
+        hex"87929c51957b80036d179eee9083e4fae056121f69f586012999683e2f7164014b20ef8e9a6b0f169421bbc203687ac8ccd43501ab65b77ecfd68aac"
+        hex"f0062562160711ec5d029abe9926932ee391643605301e1ce72c3bb0a0e2defd0303e082db88d581d4aeb37fe64d019977e5e619428939038f85a15e"
+        hex"f32f9709e0bd484245cff912287d7c44c7f1dfe082209a1fe8ab8b0f35baa27d036062ff5cb3d98fa653772d79745450344a471d6a42d7a223efd00d"
+        hex"0177a3d29cceb4c694cd9d36816cd0bfaad0037dfc344f203d13877b26cff40a53ae19cf3fc0779f6a57675cbc543a395c0c17798ad0aa6757b6ec3b"
+        hex"2a7bcb01b8331077ab9adf8c58c5d358f257a8a8c476394902d116e136dc3a028e05e20d0c7939325c6d43f698ae6b44f3b1ab5bbcddb3993d66fd1e"
+        hex"0d048b4316aa801fda12c22bf0e6dc14598b8d17e923e9f937c293a537965ef8f8abf46fe39ac218e8d719cadfdabb078a94de48958228d31b3d8516"
+        hex"91233e25e2b277e3b67a512b6ebb70bea1fbac99532e30541a8ea3cda423562871a162566647af92f342b107ee7cdf22526b9fb68b2fa5f1b5454e15"
+        hex"e686ccbd1ea704fe8db00e2fd65c2b1b57b68b632c744074965828a28d43a71ec1244cb14c2adda60ecdef2f01090a03c080e55049f3c202767f05ba"
+        hex"98a844219f7b11c313cdaa6b97b812d69f2e870eaba0ad45e99d904f2ff76f3a9447e69a35e8aa0fc8c911cce2eb5b9e4a120105710e5ad0862e128a"
+        hex"a3c86588e8d87249bae0686dd5e7a1297d2456fba016f32af3be194a8a6a1be78fda17e9dfdf98bd20b37e4ff6e0b0d1a66fd9ff54f9c91d706627f4"
+        hex"952e0c42739989abd573d048323d5e3986394df4ca0a1503d40d02025ad5db2c45273d6468a596be69779994560cfb92b3e3190a80390aaa864fc221"
+        hex"e17d40eb0f5fb4241dbf997ecd6054147fb87a4dadb491b80bff1856d02bbc0bec331297d0fdc302de3afd30c485bbd34237579fb6819904b4ef3c9c"
+        hex"511c41022a5f090e727d3056682890a3a6c0305a7e7f6cb354a8822967b70444a231ee038fe821ca3e8b33e281628fe3ff0468c24939814c98398cde"
+        hex"22f006a9fbdbb029c583d43367a6a9a7e705a3595c220807ddbf85d2bb29b88c29af407331b6da2b4d21660c5bd49227b084ec60d399f4a7be3eb70f"
+        hex"eaea48635008b62fa3c05413bd31fa2f22e75e8bf08b1636ed5cbb46880aebdbf2e6db7c6e7aa876ae8bbd00403d04358aaa9d195fab9dd2998af763"
+        hex"48dfe28e77eba337337ea30b0331832d19ef34fe0c4d7a642b48214a50f3ce80b317ad6b1a3e4216c5a5ec3c7599e02120858b2baa53c135f2725a2d"
+        hex"b1aeea6000568cda82a1ccba01ec5e03a46ea2125c29fe5ad32fa6b3cc205e6e6757a44ee7d4c209433140508c2fbd704d0d0e2e";
 }

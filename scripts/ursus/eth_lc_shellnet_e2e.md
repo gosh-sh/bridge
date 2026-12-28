@@ -25,10 +25,12 @@ tvm-sdk#284 co-deploys with this contract (every node on the opcode decider).
 
 1. `eth-lc-relayer beacon-watch --beacon-url $BEACON_URL` — slots parse.
 2. `bridge-owner set-gloas-fork-slot --slot 11296768` (Sepolia; mainnet
-   `18446744073709551615` while Gloas is unscheduled). Required after
+   `16179200`). Required after
    `deployLightClient` (and again if the published slot later changes);
    `submitUpdate` and `submitRotate` revert 256 until it runs. The daemon
-   does not set it.
+   does not set it. Then `bridge-owner set-fork-schedule` with two beacon
+   URLs of different operators: both calls revert 263 until it runs, and
+   265 past an Ethereum fork the schedule does not hold.
 3. `eth-lc-relayer prove-one --beacon-url $BEACON_URL --step-prover-bin … --srs-path … --out-dir ./bundle`
    on **n14** (~k=19, tens of GB). `COMMITTEE_JSON_PATH` is filled by the
    relayer from `light_client/updates`. Synthetic OsRng committee is a bug.

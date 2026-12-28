@@ -50,6 +50,8 @@ pub(crate) struct Taken {
     /// The checkpoint last reported as signed too thinly, so it is reported
     /// once.
     thin: Option<u64>,
+    /// The checkpoint last reported as signed across a fork.
+    crossing: Option<u64>,
 }
 
 impl Taken {
@@ -67,6 +69,7 @@ impl Taken {
             latest: None,
             network,
             thin: None,
+            crossing: None,
         }
     }
 
@@ -138,6 +141,19 @@ impl Taken {
                     needed = MIN_PARTICIPATION,
                     "checkpoint signed by too few of the committee for the light client; waiting \
                      for a version signed by more"
+                );
+            }
+            return Ok(());
+        }
+        if latest.crosses_fork {
+            if self.crossing != Some(latest.finalized_slot) {
+                self.crossing = Some(latest.finalized_slot);
+                warn!(
+                    slot = latest.finalized_slot,
+                    attested = latest.attested_slot,
+                    signed_in = latest.signature_slot,
+                    "checkpoint attested before a fork and signed after it, which the light \
+                     client refuses; waiting for a later version"
                 );
             }
             return Ok(());

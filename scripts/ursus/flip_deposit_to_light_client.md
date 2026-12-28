@@ -36,12 +36,16 @@ owner's machine. The daemon uses an unprivileged key. Keep the light-client owne
 3. Pin the Gloas fork slot. The constructor does not set it, and
    `submitUpdate` / `submitRotate` revert 256 until it is set:
    `bridge-owner set-gloas-fork-slot --slot 11296768` on Sepolia,
-   `--slot 18446744073709551615` on mainnet while Gloas is unscheduled.
+   `--slot 16179200` on mainnet.
    The daemon does not call this itself. A later published date is the
    same `set-gloas-fork-slot` call, including after `disableOwnerRotation`.
    The daemon stalls with `ProofFailed` and names `setGloasForkSlot`
    rather than proving into 255. `getGloasForkSlot()` returns
    `(slot, isSet)`. Slot table: `docs/eth-light-client.md` §4.5.
+   Then write the fork schedule with `bridge-owner set-fork-schedule` and two
+   beacon URLs of different operators; both calls revert 263 until it is set.
+   Repeat it before every Ethereum fork, including after the flip: past a fork
+   the schedule does not hold, the light client refuses every proof (265).
 4. For a deliberate test flip only, check that the first `submitUpdate` has landed.
    Run the following on the owner's machine.
 

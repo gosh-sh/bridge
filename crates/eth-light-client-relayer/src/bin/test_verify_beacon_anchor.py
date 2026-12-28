@@ -17,7 +17,7 @@ import tempfile
 from pathlib import Path
 
 import verify_beacon_anchor as anchor_cli
-from verify_beacon_anchor import provider_host, verify
+from verify_beacon_anchor import fork_schedule, provider_host, verify
 
 
 GENESIS = 1655733600
@@ -129,6 +129,41 @@ class AnchorTests(unittest.TestCase):
         self.proposal["commitment"] = "0x" + "6f" * 32
         with self.assertRaisesRegex(ValueError, "commitment differs"):
             self.verify()
+
+    def forks(self, **changes):
+        # Sepolia's schedule; two forks at one epoch are the shape Hoodi has.
+        spec = {"SLOTS_PER_EPOCH": "32", "GENESIS_FORK_VERSION": "0x90000069",
+                "ALTAIR_FORK_VERSION": "0x90000070", "ALTAIR_FORK_EPOCH": "0",
+                "FULU_FORK_VERSION": "0x90000075", "FULU_FORK_EPOCH": "272640",
+                "GLOAS_FORK_VERSION": "0x90000076", "GLOAS_FORK_EPOCH": "353024",
+                "HEZE_FORK_VERSION": "0x90000077", "HEZE_FORK_EPOCH": str(2**64 - 1),
+                "EIP7928_FORK_VERSION": "0x90000078"}
+        spec.update(changes)
+        return spec
+
+    def fork_schedule(self):
+        return fork_schedule([self.first.__getitem__, self.second.__getitem__])
+
+    def test_fork_schedule_lists_what_both_providers_scheduled(self):
+        for peer in (self.first, self.second):
+            peer["/eth/v1/config/spec"]["data"].update(self.forks())
+        self.assertEqual(self.fork_schedule(), {
+            "chainId": CHAIN, "forkSlots": [0, 8724480, 11296768],
+            "forkVersions": [0x90000070, 0x90000075, 0x90000076]})
+
+    def test_fork_schedule_refuses_disagreement_wrong_network_and_disorder(self):
+        first, second = (peer["/eth/v1/config/spec"]["data"] for peer in (self.first, self.second))
+        first.update(self.forks())
+        second.update(self.forks(GLOAS_FORK_EPOCH="353025"))
+        with self.assertRaisesRegex(ValueError, "disagree"):
+            self.fork_schedule()
+        second.update(self.forks(DEPOSIT_CHAIN_ID="1"))
+        with self.assertRaisesRegex(ValueError, "wrong network"):
+            self.fork_schedule()
+        for peer in (first, second):
+            peer.update(self.forks(GLOAS_FORK_VERSION="0x90000074", DEPOSIT_CHAIN_ID=str(CHAIN)))
+        with self.assertRaisesRegex(ValueError, "do not grow"):
+            self.fork_schedule()
 
     def test_bootstrap_must_match_the_selected_block(self):
         _, different, _ = fixture(self.slot + 1, "gloas", 2945)

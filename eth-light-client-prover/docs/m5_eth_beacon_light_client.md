@@ -87,8 +87,9 @@ deposits whose block the light client has anchored.
 ## VK_BLOB embed
 
 `bytes constant VK_BLOB` = `eth-light-client-prover/fixtures/step_vkblob/step_vk_blob.bin`
-(12 452 B, Base **v1** Blake2b, **11 PI** — 2-level committee commitment at [5] +
-attested `state_root` at [8|9] + `gloas_fork_slot` at [10], sha256 `581910a7…67f397db`). Rotate with:
+(12 452 B, Base **v1** Blake2b, **14 PI** — 2-level committee commitment at [5] +
+attested `state_root` at [8|9] + `gloas_fork_slot` at [10] + `genesis_validators_root` at [11|12] +
+`fork_version` at [13], sha256 `8f5d9e20…9afe2d1c`). Rotate with:
 
 ```bash
 cd eth-light-client-prover && cargo run --release --example export_step_vk_blob   # re-emit
@@ -99,9 +100,9 @@ scripts/embed_step_vk_blob.py --check ../acki-nacki/contracts/exchange/EthBeacon
 ```
 
 `bytes constant ROTATE_VK_BLOB` = `fixtures/rotate_vkblob/rotate_vk_blob.bin`
-(Base **v1** Blake2b, **17 PI** — 12 KZG accumulator limbs +
-[current, next, period, gloas_fork_slot, attested_slot], `accumulator_limbs=12` in the header so the opcode runs
-the decider, sha256 `60c0af2a…e2df58d3`). Rotate with
+(Base **v1** Blake2b, **20 PI** — 12 KZG accumulator limbs +
+[current, next, period, gloas_fork_slot, attested_slot, genesis_validators_root hi, lo, fork_version],
+`accumulator_limbs=12` in the header so the opcode runs the decider, sha256 `77473a94…7b3a2f6e`). Rotate with
 `EMIT_VKBLOB=1 cargo run --release --features aggregation --example rotate_tree_n8`
 (big-RAM host), then `scripts/embed_rotate_vk_blob.py` +
 `scripts/sync_rotate_opcode_fixtures_to_tvm_sdk.sh`. tvm-sdk#284 **co-deploys

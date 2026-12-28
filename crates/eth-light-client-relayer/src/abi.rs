@@ -28,6 +28,7 @@ pub fn light_client_abi() -> tvm_client::abi::Abi {
             "rePushAnchor",
             "getConfig",
             "getGloasForkSlot",
+            "getForkSchedule",
             "getCommitteeState",
             "getTrustState",
             "getHead",
@@ -87,7 +88,9 @@ mod tests {
                         | "disableOwnerRotation"
                         | "disableOwnerAnchorsOn"
                         | "setGloasForkSlot"
+                        | "setForkSchedule"
                         | "reAnchorCheckpoint"
+                        | "reAnchorCommittee"
                         | "setPubkey"
                         | "updateCode"
                 ));
@@ -107,6 +110,7 @@ mod tests {
             "setCommitteeCommitment",
             "setGloasForkSlot",
             "getGloasForkSlot",
+            "getForkSchedule",
             "getCommitteeState",
             "getTrustState",
             "reAnchorCheckpoint",

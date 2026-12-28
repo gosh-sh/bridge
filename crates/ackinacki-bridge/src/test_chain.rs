@@ -1516,7 +1516,7 @@ mod tests {
         // sold 0.80.1 build with owner-only treasury backing credits.
         assert_eq!(
             &hash[..8],
-            "7510236a",
+            "31a855f6",
             "full code hash {hash} — put the first eight hex digits in CHANGELOG"
         );
     }

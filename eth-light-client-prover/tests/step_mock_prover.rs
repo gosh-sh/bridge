@@ -16,9 +16,14 @@ use eth_light_client_prover::fork::{
     EXECUTION_BRANCH_LEN, FINALITY_BRANCH_LEN, GLOAS_NOT_SCHEDULED, SEPOLIA_GLOAS_FORK_SLOT,
 };
 use eth_light_client_prover::live_witness::{synthetic_step_witness, update_headers, ChainParams};
+use eth_light_client_prover::signing::{
+    MAINNET_GENESIS_VALIDATORS_ROOT, SEPOLIA_GENESIS_VALIDATORS_ROOT,
+};
 use eth_light_client_prover::ssz::load_node;
 use eth_light_client_prover::step::{
-    pack_step_instances, verify_step, StepWitness, STEP_GLOAS_FORK_SLOT_INDEX, STEP_INSTANCE_LEN,
+    pack_step_instances, verify_step, StepWitness, STEP_FORK_VERSION_INDEX,
+    STEP_GENESIS_VALIDATORS_ROOT_HI_INDEX, STEP_GENESIS_VALIDATORS_ROOT_LO_INDEX,
+    STEP_GLOAS_FORK_SLOT_INDEX, STEP_INSTANCE_LEN,
 };
 use gosh_sha256_chip::Sha256Chip;
 use halo2_base::gates::circuit::builder::BaseCircuitBuilder;
@@ -148,6 +153,9 @@ fn native_instances() -> Vec<Fr> {
         le16(&asr[0..16]),
         le16(&asr[16..32]),
         Fr::from(SYNTH_GLOAS_FORK_SLOT),
+        le16(&MAINNET_GENESIS_VALIDATORS_ROOT[0..16]),
+        le16(&MAINNET_GENESIS_VALIDATORS_ROOT[16..32]),
+        Fr::from(0x9000_0076u64),
     ]
 }
 
@@ -165,7 +173,9 @@ fn build_synth_instances(
     let bh = load_node(ctx, &synth_bh());
     let asr = load_node(ctx, &synth_asr());
     let g = ctx.load_witness(Fr::from(SYNTH_GLOAS_FORK_SLOT));
-    pack_step_instances(ctx, gate, a, f, &fbr, p, c, &bh, &asr, g)
+    let gvr = load_node(ctx, &MAINNET_GENESIS_VALIDATORS_ROOT);
+    let v = ctx.load_witness(Fr::from(0x9000_0076u64));
+    pack_step_instances(ctx, gate, a, f, &fbr, p, c, &bh, &asr, g, &gvr, v)
 }
 
 /// Fast test: the instance layout is exactly [`STEP_INSTANCE_LEN`] elements in the
@@ -348,18 +358,56 @@ fn step_rejects_fulu_branches_under_a_wrong_fork_slot() {
     assert!(mock_prove_step(&w, None).is_err());
 }
 
+/// What the circuit exposes for `w`.
+fn step_instance_values(w: &StepWitness) -> Vec<Fr> {
+    let mut b = BaseCircuitBuilder::<Fr>::default().use_k(23).use_lookup_bits(22).use_instance_columns(1);
+    let range = RangeChip::new(22, b.lookup_manager().clone());
+    let sha = Sha256Chip::new(&range);
+    verify_step(b.pool(0), &range, &sha, w).instances.iter().map(|c| *c.value()).collect()
+}
+
 /// The fork slot is a public input: the proof does not verify against another.
 #[test]
 #[ignore = "full step circuit, negative; run on n14"]
 fn step_binds_the_gloas_fork_slot_instance() {
     let w = build_gloas_witness();
-    let mut vals = {
-        let mut b = BaseCircuitBuilder::<Fr>::default().use_k(23).use_lookup_bits(22).use_instance_columns(1);
-        let range = RangeChip::new(22, b.lookup_manager().clone());
-        let sha = Sha256Chip::new(&range);
-        verify_step(b.pool(0), &range, &sha, &w).instances.iter().map(|c| *c.value()).collect::<Vec<_>>()
-    };
+    let mut vals = step_instance_values(&w);
     assert_eq!(vals[STEP_GLOAS_FORK_SLOT_INDEX], Fr::from(SEPOLIA_GLOAS_FORK_SLOT));
     vals[STEP_GLOAS_FORK_SLOT_INDEX] += Fr::ONE;
     assert!(mock_prove_step(&w, Some(vals)).is_err());
+}
+
+/// The signing domain is public: the exposed pair is the one the signature was
+/// checked under, and the proof verifies against no other network or fork.
+#[test]
+#[ignore = "full step circuit, negative; run on n14"]
+fn step_binds_the_signing_domain_instances() {
+    let w = build_gloas_witness();
+    let vals = step_instance_values(&w);
+    let sepolia = [
+        (STEP_GENESIS_VALIDATORS_ROOT_HI_INDEX, le16(&SEPOLIA_GENESIS_VALIDATORS_ROOT[0..16])),
+        (STEP_GENESIS_VALIDATORS_ROOT_LO_INDEX, le16(&SEPOLIA_GENESIS_VALIDATORS_ROOT[16..32])),
+        (STEP_FORK_VERSION_INDEX, Fr::from(0x9000_0076u64)),
+    ];
+    for (index, want) in sepolia {
+        assert_eq!(vals[index], want, "instance {index}");
+        let mut other = vals.clone();
+        other[index] += Fr::ONE;
+        assert!(mock_prove_step(&w, Some(other)).is_err(), "instance {index}");
+    }
+}
+
+/// A signature made under another network's domain cannot be exposed as this
+/// network's: with the witness domain swapped the pairing does not hold.
+#[test]
+#[ignore = "full step circuit, negative; run on n14"]
+fn step_rejects_a_signature_of_another_domain() {
+    for change in [
+        |w: &mut StepWitness| w.genesis_validators_root = MAINNET_GENESIS_VALIDATORS_ROOT,
+        |w: &mut StepWitness| w.fork_version = [0x90, 0x00, 0x00, 0x75],
+    ] {
+        let mut w = build_gloas_witness();
+        change(&mut w);
+        assert!(mock_prove_step(&w, None).is_err());
+    }
 }

@@ -22,7 +22,10 @@
 //! 5. [`combine_committee_commitment`] folds the N shard Poseidon digests +
 //!    aggregate into the committee commitment (`next_commit`).
 //! 6. exposes rotate public inputs `[current_commit, next_commit, period,
-//!    gloas_fork_slot, attested_slot]` after the 12-limb KZG accumulator.
+//!    gloas_fork_slot, attested_slot, genesis_validators_root_hi,
+//!    genesis_validators_root_lo, fork_version]` after the 12-limb KZG
+//!    accumulator, and requires the step's finalized header to lie in the
+//!    attested one's sync-committee period.
 //!
 //! ## Accumulator (KZG decider)
 //!
@@ -37,17 +40,20 @@
 //! Feature-gated behind `aggregation` (pulls `snark-verifier{,-sdk}`).
 
 use crate::committee::{native_sync_committee_root_from_subtrees, sync_committee_root_from_subtrees};
-use crate::rotate::{combine_committee_commitment, new_committee_hasher, SHARD_INSTANCE_LEN};
+use crate::rotate::{
+    combine_committee_commitment, new_committee_hasher, step_period_and_domain, sync_period,
+    SHARD_INSTANCE_LEN,
+};
 use crate::fork::{
     assert_is_gloas, is_gloas, NEXT_SYNC_COMMITTEE_GINDEX_ELECTRA, NEXT_SYNC_COMMITTEE_GINDEX_GLOAS,
     SYNC_COMMITTEE_BRANCH_LEN,
 };
+use crate::signing::{SEPOLIA_FORK_VERSION_GLOAS, SEPOLIA_GENESIS_VALIDATORS_ROOT};
 use crate::ssz::{
     load_bytes, load_node, merkle_depth, native_merkle_branch_root_either,
     verify_merkle_branch_either, Node,
 };
-use crate::mainnet::SLOTS_PER_SYNC_PERIOD;
-use crate::step::{STEP_GLOAS_FORK_SLOT_INDEX, STEP_INSTANCE_LEN};
+use crate::step::{STEP_ATTESTED_SLOT_INDEX, STEP_GLOAS_FORK_SLOT_INDEX, STEP_INSTANCE_LEN};
 
 use gosh_sha256_chip::Sha256Chip;
 
@@ -73,17 +79,15 @@ use snark_verifier_sdk::{CircuitExt, Snark, SHPLONK};
 pub const NUM_ACCUMULATOR_INSTANCES: usize = 12;
 
 /// Rotate public inputs appended after the accumulator: `[current_commit,
-/// next_commit, period, gloas_fork_slot, attested_slot]` (R2 self-contained
-/// layout — see `EthBeaconLightClient`). `period` is
+/// next_commit, period, gloas_fork_slot, attested_slot,
+/// genesis_validators_root_hi, genesis_validators_root_lo, fork_version]` (R2
+/// self-contained layout — see `EthBeaconLightClient`). `period` is
 /// [`crate::mainnet::rotate_period`] of the attested slot, constrained
 /// in-circuit. `attested_slot` is the signed header when a step snark is
-/// folded. The circuit accepts any `gloas_fork_slot`, so the consumer must
-/// require its network's.
-pub const NUM_ROTATE_PUBLIC_INPUTS: usize = 5;
-
-/// Index of the attested slot in a verified step proof's public instances. When
-/// a step snark is folded, the `next_sync_committee` index is chosen by it.
-pub const STEP_ATTESTED_SLOT_INDEX: usize = 0;
+/// folded, and the last three are that signature's domain, as the step exposes
+/// them. The circuit accepts any `gloas_fork_slot` and any domain, so the
+/// consumer must require its network's.
+pub const NUM_ROTATE_PUBLIC_INPUTS: usize = 8;
 
 /// Index of the signing committee's Poseidon `committee_commitment` in a verified
 /// step proof's public instances (`crate::step::pack_step_instances`). When a step
@@ -122,6 +126,12 @@ pub struct RotateGlueWitness {
     /// Gloas fork slot of the network. Exposed; bound to the step's when a step
     /// snark is folded.
     pub gloas_fork_slot: u64,
+    /// `genesis_validators_root` of the signing domain. Exposed; taken from the
+    /// step snark instead when one is folded.
+    pub genesis_validators_root: [u8; 32],
+    /// `fork_version` of the signing domain. Exposed; taken from the step snark
+    /// instead when one is folded.
+    pub fork_version: [u8; 4],
     /// Previous committee commitment (R2 passthrough). Used only when the circuit
     /// is built WITHOUT a step snark; when a step snark is folded (`bls-bind`),
     /// `current_commit` is bound to the verified step proof's `committee_commitment`
@@ -169,6 +179,8 @@ impl RotateGlueWitness {
             state_root,
             attested_slot,
             gloas_fork_slot,
+            genesis_validators_root: SEPOLIA_GENESIS_VALIDATORS_ROOT,
+            fork_version: SEPOLIA_FORK_VERSION_GLOAS,
             current_commit,
         }
     }
@@ -195,6 +207,13 @@ fn le_field(
         base *= Fr::from(256u64);
     }
     acc
+}
+
+/// Native twin of [`le_field`] over one 16-byte half of a root.
+fn native_le16(half: &[u8]) -> Fr {
+    let mut repr = [0u8; 32];
+    repr[..16].copy_from_slice(half);
+    Fr::from_bytes(&repr).expect("a 16-byte number is a canonical Fr")
 }
 
 /// Reconstruct a shard's 32-byte subtree `Node` from its verified `(hi, lo)` limbs:
@@ -235,8 +254,9 @@ impl RotateAggregationCircuit {
     /// Build the circuit for `stage`. `snarks` are the N committee-shard/tree-node
     /// inputs (`witness.subtree_roots` must be in the same order). When `step_snark`
     /// is `Some`, it is folded as an ADDITIONAL inner input (a light-client step
-    /// proof, [`STEP_INSTANCE_LEN`] instances) and TWO bindings replace witnessed
-    /// values (R2 opt-1): the rotate `current_commit` PI is bound to the step's
+    /// proof, [`STEP_INSTANCE_LEN`] instances), its signing domain is exposed, its
+    /// finalized header must lie in the attested period, and TWO bindings replace
+    /// witnessed values (R2 opt-1): the rotate `current_commit` PI is bound to the step's
     /// verified `committee_commitment` (`bls-bind`), and the
     /// `next_sync_committee_branch` anchor `state_root` is bound to the step's
     /// verified attested `state_root` (`bls-state-root`). When `None`, both fall back
@@ -368,10 +388,22 @@ impl RotateAggregationCircuit {
             } else {
                 ctx.load_witness(witness.current_commit)
             };
-            // period = attested_slot / 8192 + 1. `assert_is_gloas` above has
-            // range-checked the slot to 64 bits, which `div_mod` relies on.
-            let (attested_period, _) =
-                range.div_mod(ctx, attested_slot, SLOTS_PER_SYNC_PERIOD, 64);
+            // period = attested_slot / 8192 + 1. The period and the signing domain
+            // come from the folded step proof when there is one.
+            let (attested_period, [gvr_hi, gvr_lo, fork_version]) = if has_step {
+                step_period_and_domain(ctx, &range, &out.previous_instances[n_committee_inputs])
+            } else {
+                let gvr = &witness.genesis_validators_root;
+                (
+                    sync_period(ctx, &range, attested_slot),
+                    [
+                        native_le16(&gvr[..16]),
+                        native_le16(&gvr[16..]),
+                        Fr::from(u32::from_be_bytes(witness.fork_version) as u64),
+                    ]
+                    .map(|v| ctx.load_witness(v)),
+                )
+            };
             let period = gate.add(ctx, attested_period, QuantumCell::Constant(Fr::ONE));
             vec![
                 current_commit,
@@ -379,6 +411,9 @@ impl RotateAggregationCircuit {
                 period,
                 gloas_fork_slot,
                 attested_slot,
+                gvr_hi,
+                gvr_lo,
+                fork_version,
             ]
         };
 

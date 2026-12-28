@@ -1121,8 +1121,9 @@ impl<S: BeaconSource, P: ProofGenerator + 'static, A: AnSubmitter> Relayer<S, P,
                             rotate.ready = None;
                             RotateDir::new(&rotate.work_dir, from_period).remove();
                         },
-                        // Gloas slot unset: the proof waits for the owner.
-                        256 | 261 => {},
+                        // Gloas slot or fork schedule unset, or without the
+                        // proof's version: the proof waits for the owner.
+                        256 | 261 | 263 | 265 => {},
                         // The contract's own refusal is not proven again by
                         // this process.
                         _ => {
@@ -3935,6 +3936,41 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(r.state().last_finalized_slot, None);
+    }
+
+    /// The schedule changed between the check and the send: the proof is sent
+    /// again once the contract takes it.
+    #[tokio::test]
+    async fn a_rotate_refused_over_the_fork_schedule_is_kept() {
+        for code in [263, 265] {
+            let p = SLOTS_PER_SYNC_PERIOD;
+            let dir = tempdir().unwrap();
+            let mut rig = rotate_rig(
+                vec![
+                    update(p + 70, p + 64),
+                    update(p + 102, p + 96),
+                    update(p + 134, p + 128),
+                ],
+                crate::rotate::MockRotateRunner::new([0xC0; 32]),
+                dir.path(),
+            );
+            rig.submitter.script_rotate(vec![SubmitOutcome::Rejected {
+                reason: format!("submitRotate failed: (exit_code={code})"),
+                exit_code: Some(code),
+            }]);
+            let r = &mut rig.relayer;
+            r.tick().await.unwrap();
+            r.tick().await.unwrap();
+            r.wait_for_rotate().await;
+            r.tick().await.unwrap();
+            assert_eq!(rig.submitter.rotate_submits(), 1);
+            let out = r.tick().await.unwrap();
+            assert!(
+                matches!(out, TickOutcome::Rotated { .. }),
+                "{code}: {out:?}"
+            );
+            assert_eq!(rig.runner.runs().len(), 3);
+        }
     }
 
     /// What the contract's `getForkSchedule` would refuse is not proven.

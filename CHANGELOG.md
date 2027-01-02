@@ -23,6 +23,12 @@ assigns it when the release is tagged.
 
 ### Breaking Changes
 
+- AN registry format 3 removes deprecated USDC `maxTvl` from `setBridgeToken`,
+  `getDepositLimits` and both token-config getters. Update the contract, ABIs,
+  clients and operator calls together. Configure NACKL caps after registration
+  with `setNacklMaxTvl` and read them with `getNacklMaxTvl`; legacy upgrades preserve
+  existing NACKL caps and balances. USDC TVL stays on EVM only (bridge-audit#161, #301).
+
 - `bridge-owner set-committee`, `re-anchor-committee` and `re-anchor-checkpoint` now require two beacon URLs run by different operators and the matching `export_step_vk_blob` before reading the owner key. Install Python 3 and supply `BEACON_URL`, `INDEPENDENT_BEACON_URL` and `--step-prover-bin` on the owner machine.
 
 - Owner deployments through `DeployRealBridge` now require `--ffi`, a trusted `verify_bridge_bootstrap` executable, an independently approved AN checkpoint and two independent public GraphQL providers through `BRIDGE_BOOTSTRAP_*`. The checkpoint must match all five genesis inputs before the script reads the deployment key.

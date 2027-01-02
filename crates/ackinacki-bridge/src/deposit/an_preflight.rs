@@ -35,8 +35,8 @@ impl std::fmt::Display for BridgeVersion {
 }
 
 /// The oldest bridge this getter-only CLI supports. It reads the limit getters
-/// `getWithdrawalWindow`, six-field token configs and `getDepositLimits` as
-/// `(maxTvl, dailyLimit, outstanding)`, and the bridge's `finalizeDeposit`
+/// `getWithdrawalWindow`, five-field token configs and `getDepositLimits` as
+/// `(dailyLimit, outstanding)`, and the bridge's `finalizeDeposit`
 /// checks the deposit's receipt proof, `(chainId, header, txIndex,
 /// receiptProof, logIndex)`, at the gas cost the CLI's estimate is fitted to.
 pub const MIN_BRIDGE_VERSION: Option<BridgeVersion> = Some(BridgeVersion(1, 20, 0));
@@ -71,7 +71,6 @@ pub async fn read_volume_limits(
             .ok_or_else(|| refuse(format!("getDepositLimits: invalid {name}: {out}")))
     };
     Ok(crate::deposit::evm::VolumeLimits {
-        max_tvl: field("maxTvl")?,
         daily_limit: field("dailyLimit")?,
         outstanding: field("outstanding")?,
     })
@@ -128,7 +127,6 @@ fn token_deposit_limits(
         ));
     }
     Ok(crate::deposit::evm::VolumeLimits {
-        max_tvl: number("maxTvl")?,
         daily_limit: number("dailyLimit")?,
         outstanding: number("outstanding")?,
     })
@@ -994,7 +992,7 @@ mod token_listing_tests {
 
     fn listing() -> serde_json::Value {
         json!({"listed": true, "tokenId": "4", "depositsEnabled": true,
-               "maxTvl": "10000000000000000000", "dailyLimit": "1000000000000000000",
+               "dailyLimit": "1000000000000000000",
                "outstanding": "5000000000000000000"})
     }
 
@@ -1012,7 +1010,6 @@ mod token_listing_tests {
             "listed",
             "tokenId",
             "depositsEnabled",
-            "maxTvl",
             "dailyLimit",
             "outstanding",
         ] {

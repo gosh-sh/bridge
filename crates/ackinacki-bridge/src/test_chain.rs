@@ -179,7 +179,7 @@ pub(crate) async fn deployed_usdc_bridge_with(
         call_set: Some(CallSet {
             function_name: "setBridgeToken".into(),
             input: Some(json!({"chainId": "11155111", "evmToken": "28656894849625547415758526131691823914822206725",
-                "tokenId": 3, "maxTvl": "10000000000", "dailyLimit": "50000000",
+                "tokenId": 3, "dailyLimit": "50000000",
                 "depositsEnabled": true})),
             ..Default::default()
         }),
@@ -348,17 +348,21 @@ fn with_bridged_totals(boc: &str, minted: u128, burned: u128) -> String {
             token.value = u32_u128_map(burned);
         }
         if token.name == "_bridgeTokens" {
-            let field = contract.fields().iter().find(|field| field.name == token.name)
+            let field = contract
+                .fields()
+                .iter()
+                .find(|field| field.name == token.name)
                 .expect("the registry field is in the shipped ABI");
             token.value = tvm_abi::token::Tokenizer::tokenize_parameter(
                 &field.kind,
                 &json!({"11155111": {"3": {
-                    "evmToken": "0", "maxTvl": "0", "dailyLimit": "0",
+                    "evmToken": "0", "dailyLimit": "0",
                     "outstanding": minted.saturating_sub(burned).to_string(),
                     "depositsEnabled": false
                 }}}),
                 &token.name,
-            ).expect("the initial USDC registry counter matches the shipped ABI");
+            )
+            .expect("the initial USDC registry counter matches the shipped ABI");
         }
     }
     let builder = tvm_abi::TokenValue::pack_values_into_chain(
@@ -398,7 +402,7 @@ async fn bridge_with_token_lane(
             function_name: "setBridgeToken".into(),
             input: Some(
                 json!({"chainId": "11155111", "evmToken": "28656894849625547415758526131691823914822206725", "tokenId": 3,
-                "maxTvl": "10000000000", "dailyLimit": "50000000", "depositsEnabled": true}),
+                "dailyLimit": "50000000", "depositsEnabled": true}),
             ),
             ..Default::default()
         }),
@@ -461,15 +465,20 @@ async fn bridge_with_token_lane(
             let tvm_abi::TokenValue::Tuple(config) = &mut entry else {
                 panic!("token config");
             };
-            for (name, value) in [
-                ("maxTvl", amount * 10),
-                ("dailyLimit", amount),
-                ("outstanding", amount),
-            ] {
+            for (name, value) in [("dailyLimit", amount), ("outstanding", amount)] {
                 config.iter_mut().find(|f| f.name == name).unwrap().value =
                     tvm_abi::TokenValue::Uint(tvm_abi::Uint::new(value, 128));
             }
             tokens.insert(token_id.to_string(), entry);
+        }
+        if field.name == "_nacklMaxTvl" && token_id == 1 {
+            let tvm_abi::TokenValue::Map(_, _, caps) = &mut field.value else {
+                panic!("NACKL cap map");
+            };
+            caps.insert(
+                "11155111".into(),
+                tvm_abi::TokenValue::Uint(tvm_abi::Uint::new(amount * 10, 128)),
+            );
         }
         if field.name == "_bridgeTokenIds" {
             let tvm_abi::TokenValue::Map(_, _, chains) = &mut field.value else {
@@ -1396,8 +1405,14 @@ mod tests {
             .await["outstanding"],
             "1000000"
         );
-        let refused = owner_call_for_upgrade(&ctx, &address, &boc, "setBridgeToken", json!({"chainId": "11155111", "evmToken": "85", "tokenId": 4,
-            "maxTvl": "10000000000000000000", "dailyLimit": "1000000000000000000", "depositsEnabled": true}))
+        let refused = owner_call_for_upgrade(
+            &ctx,
+            &address,
+            &boc,
+            "setBridgeToken",
+            json!({"chainId": "11155111", "evmToken": "85", "tokenId": 4,
+            "dailyLimit": "1000000000000000000", "depositsEnabled": true}),
+        )
         .await
         .expect("a special account records the refused call")
         .transaction;
@@ -1413,7 +1428,7 @@ mod tests {
             &boc,
             "setBridgeToken",
             json!({"chainId": "11155111", "evmToken": "85", "tokenId": 3,
-            "maxTvl": "10000000000", "dailyLimit": "50000000", "depositsEnabled": true}),
+            "dailyLimit": "50000000", "depositsEnabled": true}),
         )
         .await
         .unwrap()
@@ -1529,16 +1544,31 @@ mod tests {
         let ctx = Arc::new(ClientContext::new(ClientConfig::default()).unwrap());
         let (id, boc) = deployed_usdc_bridge(false).await;
         let answer = crate::preflight::call_bridge_getter(
-            &ctx, &format!("0:{id}"), &boc, "getVersion", json!({}),
-        ).await.unwrap();
+            &ctx,
+            &format!("0:{id}"),
+            &boc,
+            "getVersion",
+            json!({}),
+        )
+        .await
+        .unwrap();
         let version = BridgeVersion::parse(answer["value0"].as_str().unwrap()).unwrap();
         let released = version_verdict(
-            version, Some(BridgeVersion(1, 20, 0)), BridgeVersion(1, 23, 0), false,
-        ).expect_err("the released deposit CLI must refuse the changed storage-layout version");
+            version,
+            Some(BridgeVersion(1, 20, 0)),
+            BridgeVersion(1, 23, 0),
+            false,
+        )
+        .expect_err("the released deposit CLI must refuse the changed storage-layout version");
         assert!(released.contains("newer than"), "{released}");
         assert!(version_verdict(
-            version, MIN_BRIDGE_VERSION, NEWEST_KNOWN_BRIDGE_VERSION, false,
-        ).unwrap().is_empty());
+            version,
+            MIN_BRIDGE_VERSION,
+            NEWEST_KNOWN_BRIDGE_VERSION,
+            false,
+        )
+        .unwrap()
+        .is_empty());
     }
 
     /// A signed body cannot be replayed by changing unsigned envelope fields.

@@ -95,8 +95,7 @@ def set_withdrawal_limit(key_path) -> None:
     result = common.call_contract(
         USDC_BRIDGE_ADDRESS, be.USDC_BRIDGE_ABI, key_path, "setBridgeToken",
         {"chainId": str(DST_CHAIN_ID), "evmToken": str(LOCAL_EVM_USDC),
-         "tokenId": USDC_TOKEN_ID, "maxTvl": str(LOCAL_DAILY_LIMIT),
-         "dailyLimit": str(LOCAL_DAILY_LIMIT), "depositsEnabled": False},
+         "tokenId": USDC_TOKEN_ID, "dailyLimit": str(LOCAL_DAILY_LIMIT), "depositsEnabled": False},
         True,
     )
     if not isinstance(result, dict) or not common.is_ok(result):

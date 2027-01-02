@@ -2023,10 +2023,10 @@ impl World {
         ]);
         an.getter(W_BRIDGE_ACC, "getTokenDepositConfig", vec![
             serde_json::json!({"listed": true, "tokenId": "3", "depositsEnabled": true,
-                "maxTvl": "10000000000", "dailyLimit": "50000000", "outstanding": "0"}),
+                "dailyLimit": "50000000", "outstanding": "0"}),
         ]);
         an.getter(W_BRIDGE_ACC, "getDepositLimits", vec![
-            serde_json::json!({"maxTvl": "10000000000", "dailyLimit": "50000000", "outstanding": "0"}),
+            serde_json::json!({"dailyLimit": "50000000", "outstanding": "0"}),
         ]);
         an.getter(W_BRIDGE_ACC, "isPaused", vec![
             serde_json::json!({ "value0": false }),

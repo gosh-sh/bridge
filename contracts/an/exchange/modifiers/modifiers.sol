@@ -5,7 +5,6 @@ import "./errors.sol";
 abstract contract eccBridgeModifiers is eccBridgeErrors {
     struct BridgeTokenConfig {
         uint256 evmToken;
-        uint128 maxTvl;
         uint128 dailyLimit;
         uint128 outstanding;
         bool depositsEnabled;
@@ -16,7 +15,7 @@ abstract contract eccBridgeModifiers is eccBridgeErrors {
         uint128 amount;
     }
 
-    uint8 constant REGISTRY_FORMAT = 2;
+    uint8 constant REGISTRY_FORMAT = 3;
 
     uint64 constant MIN_BALANCE = 100 vmshell;
 

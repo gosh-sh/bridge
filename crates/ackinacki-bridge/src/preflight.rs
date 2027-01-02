@@ -415,13 +415,29 @@ pub async fn run_for_token(
                 source: None,
             });
         }
-        let (max_tvl, outstanding) = if let Some((max_tvl, outstanding, _)) = token_config {
-            (max_tvl, outstanding)
+        let outstanding = if let Some((outstanding, _)) = token_config {
+            outstanding
         } else {
-            let (max_tvl, _, outstanding) =
+            let (_, outstanding) =
                 call_get_deposit_limits(&context, &usdc_bridge_legacy, &bridge_boc, to.chain_id)
                     .await?;
-            (max_tvl, outstanding)
+            outstanding
+        };
+        let max_tvl = if nackl {
+            let out = call_bridge_getter(
+                &context,
+                &usdc_bridge_legacy,
+                &bridge_boc,
+                "getNacklMaxTvl",
+                json!({"chainId": to.chain_id.to_string()}),
+            )
+            .await?;
+            json_u128(&out["maxTvl"]).ok_or_else(|| CliError::Preflight {
+                reason: format!("getNacklMaxTvl: invalid maxTvl: {out}"),
+                source: None,
+            })?
+        } else {
+            0
         };
         let window = {
             let window = call_bridge_getter(
@@ -449,22 +465,22 @@ pub async fn run_for_token(
                     .to_string()
             } else if amount.0 > daily_limit {
                 format!(
-                    "is {daily_limit} base units per rolling 24 hours, so this amount can \
-                     never fit; withdraw at most {daily_limit} at a time"
+                    "is {daily_limit} base units per rolling 24 hours, so this amount can never \
+                     fit; withdraw at most {daily_limit} at a time"
                 )
             } else {
                 format!(
-                    "is {daily_limit} base units and {used} were withdrawn in the current \
-                     hour and the 24 before it (getWithdrawalWindow); {} fits now. The window \
-                     frees as each hour's withdrawals age out, at most 25 hours after they \
-                     were made; re-run then",
+                    "is {daily_limit} base units and {used} were withdrawn in the current hour \
+                     and the 24 before it (getWithdrawalWindow); {} fits now. The window frees as \
+                     each hour's withdrawals age out, at most 25 hours after they were made; \
+                     re-run then",
                     daily_limit.saturating_sub(used)
                 )
             };
             CliError::Preflight {
                 reason: format!(
-                    "the Acki Nacki bridge's daily withdrawal limit for ECC[{token_id}] to \
-                     chain {} {detail}. initiateWithdrawal of {} would be refunded with 247 \
+                    "the Acki Nacki bridge's daily withdrawal limit for ECC[{token_id}] to chain \
+                     {} {detail}. initiateWithdrawal of {} would be refunded with 247 \
                      (ERR_DAILY_LIMIT, AN daily withdrawal limit). Nothing was sent.",
                     to.chain_id, amount.0
                 ),
@@ -550,7 +566,7 @@ pub async fn run_for_token(
     }
 
     Ok(PreflightReport {
-        evm_token: token_config.map(|(_, _, token)| token),
+        evm_token: token_config.map(|(_, token)| token),
         token_id,
         from: from.clone(),
         to: *to,
@@ -928,14 +944,14 @@ async fn call_get_total_bridged_for_token(
     Ok((minted, burned))
 }
 
-/// Read the deployed bridge's USDC `maxTvl`, daily withdrawal limit and
+/// Read the deployed bridge's USDC daily withdrawal limit and
 /// destination-chain inventory.
 async fn call_get_deposit_limits(
     ctx: &Arc<ClientContext>,
     bridge_legacy: &str,
     bridge_boc: &str,
     chain_id: u64,
-) -> CliResult<(u128, u128, u128)> {
+) -> CliResult<(u128, u128)> {
     let out = call_bridge_getter(
         ctx,
         bridge_legacy,
@@ -950,14 +966,10 @@ async fn call_get_deposit_limits(
             source: None,
         })
     };
-    Ok((
-        field("maxTvl")?,
-        field("dailyLimit")?,
-        field("outstanding")?,
-    ))
+    Ok((field("dailyLimit")?, field("outstanding")?))
 }
 
-/// Read the immutable token address, `maxTvl` and destination-chain
+/// Read the immutable token address and destination-chain
 /// inventory.
 async fn call_get_token_withdrawal_limits(
     ctx: &Arc<ClientContext>,
@@ -965,7 +977,7 @@ async fn call_get_token_withdrawal_limits(
     boc: &str,
     chain_id: u64,
     token_id: u32,
-) -> CliResult<Option<(u128, u128, Address)>> {
+) -> CliResult<Option<(u128, Address)>> {
     let out = call_bridge_getter(
         ctx,
         bridge,
@@ -998,7 +1010,6 @@ async fn call_get_token_withdrawal_limits(
             source: None,
         })?;
     Ok(Some((
-        field("maxTvl")?,
         field("outstanding")?,
         Address::from_slice(&token.to_be_bytes::<32>()[12..]),
     )))
@@ -3703,13 +3714,13 @@ pub(crate) mod tests {
             call_get_deposit_limits(&ctx, &format!("0:{id}"), &boc, 11155111)
                 .await
                 .unwrap(),
-            (10_000_000_000, 50_000_000, 50_000_000)
+            (50_000_000, 50_000_000)
         );
         assert_eq!(
             call_get_deposit_limits(&ctx, &format!("0:{id}"), &boc, 8453)
                 .await
                 .unwrap(),
-            (0, 0, 0)
+            (0, 0)
         );
     }
 

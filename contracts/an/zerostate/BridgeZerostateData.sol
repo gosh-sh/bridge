@@ -47,12 +47,13 @@ contract BridgeZerostateData is eccBridgeModifiers {
         mapping(uint256 => mapping(uint32 => BridgeTokenConfig)) bridgeTokens;
         mapping(uint256 => mapping(uint256 => uint32)) bridgeTokenIds;
         mapping(uint256 => mapping(uint160 => uint128)) nacklLockedTo;
+        mapping(uint256 => uint128) nacklMaxTvl;
         mapping(uint256 => mapping(uint32 => mapping(uint8 => WithdrawalBucket))) withdrawalWindow;
         if (outstanding != 0) {
             bridgeTokens[chainId][USDC_ECC_ID].outstanding = outstanding;
         }
         return abi.encode(voucherCode, bridgeTokens, bridgeTokenIds,
-                          abi.encode(nacklLockedTo, REGISTRY_FORMAT, withdrawalWindow));
+                          abi.encode(nacklLockedTo, REGISTRY_FORMAT, withdrawalWindow, nacklMaxTvl));
     }
 
     /// @notice Upgrade payload for a pre-registry bridge: install the new

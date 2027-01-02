@@ -1670,11 +1670,14 @@ version is the build constant `MIN_BRIDGE_VERSION`
 (`src/deposit/an_preflight.rs`). Preflight reads the bridge's `getVersion()`
 and refuses an older bridge with exit 2. `--resume` refuses it as well, with
 the exit code of the operation's stage, since the deposit may be on chain
-already. The minimum is `1.20.0`, the bridge the CLI's gas estimate for the
+already. This build also requires the registry-format-3 ABI: deploy the matching AN contract and
+CLI together; an older ABI is refused when its getters cannot be read. The deprecated
+USDC `maxTvl` is no longer a configuration argument or getter field.
+The minimum source version is `1.20.0`, the bridge the CLI's gas estimate for the
 receipt proof is fitted to; 1.19.0 and older check a receipt at another cost,
 1.18.0 and older also answer the limit getters this build reads
-(`getWithdrawalWindow`, six-field token configs, `getDepositLimits` as
-`(maxTvl, dailyLimit, outstanding)`) in another shape, and the oldest expect a
+(`getWithdrawalWindow`, five-field token configs, `getDepositLimits` as
+`(dailyLimit, outstanding)`, plus the separate `getNacklMaxTvl`) in another shape, and the oldest expect a
 Halo2 proof this CLI no longer makes. `withdraw` preflight refuses an older
 bridge as well. A bridge newer than the newest this build was checked against
 (`NEWEST_KNOWN_BRIDGE_VERSION`, `1.24.0`) is refused by a released CLI too,

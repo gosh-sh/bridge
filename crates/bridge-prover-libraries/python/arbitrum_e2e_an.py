@@ -197,7 +197,7 @@ def main():
         elif cmd == "trust" and len(args) in (1, 2):
             usdc_token = int("75faf114eafb1BDbe2F0316DF893fd58CE46AA4d", 16)
             owner_call("setBridgeToken", {"chainId": str(ARB_SEPOLIA), "evmToken": str(usdc_token),
-                                          "tokenId": 3, "maxTvl": "10000000000", "dailyLimit": "10000000000",
+                                          "tokenId": 3, "dailyLimit": "10000000000",
                                           "depositsEnabled": True})
             listed = until(lambda: truth(getter("getTokenDepositConfig", {
                 "chainId": str(ARB_SEPOLIA), "evmToken": str(usdc_token)}).get("listed")))
@@ -215,8 +215,9 @@ def main():
             if len(args) == 2:
                 nackl = int(args[1], 16)
                 owner_call("setBridgeToken", {"chainId": str(ARB_SEPOLIA), "evmToken": str(nackl),
-                                              "tokenId": NACKL_ID, "maxTvl": str(NACKL_DAILY_LIMIT * 10),
-                                              "dailyLimit": str(NACKL_DAILY_LIMIT), "depositsEnabled": True})
+                                              "tokenId": NACKL_ID, "dailyLimit": str(NACKL_DAILY_LIMIT), "depositsEnabled": True})
+                owner_call("setNacklMaxTvl", {"chainId": str(ARB_SEPOLIA),
+                                              "maxTvl": str(NACKL_DAILY_LIMIT * 10)})
                 registered = until(lambda: truth(getter("getTokenDepositConfig", {
                     "chainId": str(ARB_SEPOLIA), "evmToken": str(nackl)}).get("listed")))
                 answer.append(f"NACKL_REGISTERED={str(bool(registered)).lower()}")

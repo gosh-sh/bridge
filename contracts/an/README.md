@@ -187,15 +187,14 @@ pin is moved.
 ### Registering bridged currencies
 
 Before opening deposits from a source chain, call
-`setBridgeToken(chainId, evmToken, tokenId, maxTvl, dailyLimit, depositsEnabled)` as the AN owner.
+`setBridgeToken(chainId, evmToken, tokenId, dailyLimit, depositsEnabled)` as the AN owner.
 USDC is registered under ECC id `3` and NACKL under id `1`; any other id is refused with `242`. Both sides must use the same ECC id and ERC-20 address. Amounts and limits use the token's base units. The association is
-immutable; subsequent calls can raise `maxTvl` (lowering it is refused with `242`), change
-`dailyLimit` (it must stay above zero, `242`) and the deposit switch, retaining outstanding
+immutable; subsequent calls can change `dailyLimit` (it must stay above zero, `242`) and the deposit switch, retaining outstanding
 inventory. There is no per-transfer limit and no protocol constant above the owner's figures.
-`getTokenDepositConfig(chainId, evmToken)` returns `(listed, tokenId, maxTvl, dailyLimit,
+`getTokenDepositConfig(chainId, evmToken)` returns `(listed, tokenId, dailyLimit,
 outstanding, depositsEnabled)` and `getTokenWithdrawalConfig(chainId, tokenId)` returns
-`(listed, evmToken, maxTvl, dailyLimit, outstanding, depositsEnabled)`. An unregistered pair reads
-`listed = false`, `maxTvl = 0`, `dailyLimit = 0` and deposits disabled; `outstanding` for id 3 is
+`(listed, evmToken, dailyLimit, outstanding, depositsEnabled)`. An unregistered pair reads
+`listed = false`, `dailyLimit = 0` and deposits disabled; `outstanding` for id 3 is
 still the chain's USDC counter. Closing or throttling deposits does not touch withdrawals.
 `finalizeDeposit` reads the token from the `Deposit` log, and DepositVoucher
 1.6.0 calls `confirmTokenDeposit` to mint its registered ECC currency. `initiateWithdrawal`
@@ -207,8 +206,11 @@ refunded with 246 before any burn or lock.
 
 NACKL is Acki Nacki's own currency, so the bridge never mints or burns it
 ([`docs/NACKL-bridge-extension.md`](../../docs/NACKL-bridge-extension.md)). Register it with
-`setBridgeToken(chainId, <ERC20 NACKL on that chain>, 1, maxTvl, dailyLimit, true)`. For NACKL
-`maxTvl` is the most NACKL the bridge may hold locked for that chain.
+`setBridgeToken(chainId, <ERC20 NACKL on that chain>, 1, dailyLimit, true)`, then call
+`setNacklMaxTvl(chainId, maxTvl)`. The separate cap is the most NACKL the bridge may hold
+locked for that chain; `getNacklMaxTvl(chainId)` returns it. A fresh lane has a zero cap,
+so locks are refused until it is configured. The cap can only increase; reducing it is
+refused with 242. Registering a lane or changing its daily limit does not reset this cap.
 
 - A NACKL `initiateWithdrawal` keeps the NACKL on the bridge: the lock. It adds the amount to the
   chain's NACKL `outstanding` (`getTokenWithdrawalConfig(chainId, 1)`) and to
@@ -223,10 +225,10 @@ NACKL is Acki Nacki's own currency, so the bridge never mints or burns it
 - `mintAndSendTokenBridged` refuses id `1` with 242, and `getTotalBridged(1)` stays `(0, 0)`.
 - `updateCode` carries the locks, the amounts locked for each EVM bridge and the daily
   withdrawal windows. From 1.17.0 the bridge starts with none of them.
-- From 1.17.0, each token config keeps `maxTvl`, `outstanding` and the deposit switch, and its
-  `dailyLimit` becomes the old `maxWithdrawal`, the largest payout one withdrawal could make
-  before. `maxTransfer` is dropped. Set the intended `dailyLimit` with `setBridgeToken` after
-  the upgrade.
+- Registry format 3 removes the deprecated USDC `maxTvl` field. Upgrades from formats 0–2
+  retain outstanding balances, token bindings, deposit switches and NACKL caps. The NACKL cap
+  moves to the separate cap map; the unused USDC cap is discarded. Format 0's `dailyLimit`
+  becomes the old `maxWithdrawal`. Set the intended daily limit after that legacy upgrade.
 
 The owner key can still replace the code with `updateCode`, and the bridge is a special account
 that may mint ECC: only the node refusing `MintToken` and `BurnToken` with id 1 from this address
@@ -355,6 +357,22 @@ to keep M's state that long: public endpoints keep about 128 blocks, half a
 minute, and miss many batches; a free Alchemy key keeps it. When an assertion ends at that block, it calls
 `proveBlock` with the parent-chain receipt.
 
+### Deprecated USDC TVL field and registry migration
+
+This interface removes the unused USDC TVL argument from `setBridgeToken` and the
+`maxTvl` result from `getDepositLimits`, `getTokenDepositConfig` and
+`getTokenWithdrawalConfig`. Update clients, bundled ABIs and operator calls together
+with the contract; the getter selectors and registration selector change. Old clients
+cannot read these new getters and must not be used for deposits or withdrawals.
+No USDC limit is added on AN; the EVM `tvlCap` remains authoritative under bridge-audit#161.
+
+Registry format 3 preserves balances, daily withdrawal windows, nonces and replay state.
+It accepts supported legacy formats 0, 1 and 2, reads their deprecated TVL field only
+for migration, preserves its value for NACKL, and discards it for USDC. Format 2's
+registry balances remain authoritative; only formats 0 and 1 use the legacy USDC
+counter dictionary. Existing upgrade allowlist-reset requirements still apply.
+Earlier code rejects registry format 3; a rollback needs a compatible migration.
+
 ## Transfer and network limits
 
 Acki Nacki sets no per-transfer limit on deposits or withdrawals; an amount only
@@ -367,8 +385,9 @@ checked against that cap. Yield and
 direct token donations do not increase that counter or its capacity.
 `MAX_DEPOSIT_AMOUNT = type(uint64).max` remains the deposit width guard.
 
-The USDC TVL cap is checked on the EVM bridge only; AN stores the USDC `maxTvl`
-but checks it nowhere. NACKL's TVL is checked on AN only, where NACKL is locked:
+The USDC TVL cap is checked on the EVM bridge only. The deprecated AN USDC `maxTvl`
+field has been removed from the current registry and ABI; it is read only to migrate old
+states. NACKL's TVL is checked on AN only, where NACKL is locked:
 `initiateWithdrawal` refunds with 235 when the chain's locked NACKL plus the
 amount would pass the owner's `maxTvl`.
 
@@ -386,7 +405,7 @@ USDC to a chain where USDC is not registered reads `dailyLimit = 0`, so it is
 refunded with 247 until the owner registers it. Deposits (EVM → AN) have no
 rate limit. `getWithdrawalWindow(chainId, tokenId)` returns `(dailyLimit, used)`.
 
-`getDepositLimits(chainId)` returns the USDC `maxTvl`, `dailyLimit` and
+`getDepositLimits(chainId)` returns the USDC `dailyLimit` and
 `outstanding` in base units; before USDC is registered for the chain the first
 two read 0. `confirmDeposit` and `fundTreasury` increase that chain's
 outstanding amount. A successful `initiateWithdrawal` decreases the
@@ -616,7 +635,7 @@ Deploy the bridge as a fresh pair with initial accounting encoded by
 `_bridgeTokens[chainId][tokenId].outstanding`; there is no separate USDC table.
 Set the initial USDC backing when the EVM treasury already holds it;
 `usdcChainId` assigns the unburned inventory to that chain's token record.
-The zerostate registry uses format 2 and is not enabled for deposits until
+The zerostate registry uses format 3 and is not enabled for deposits until
 the initializer registers its paired token and limit.
 
 The eleven-field upgrade envelope remains compatible. New writes carry all
@@ -835,14 +854,14 @@ ECC[3], supply these values before generating the zerostate:
 The encoder stores the amount in credited USDC inventory with zero burned and
 in the paired chain's outstanding counter. For positive backing, generation
 also registers the USDC withdrawal lane with its daily limit, reported
-`maxTvl` of zero, and deposits initially closed. Withdrawal capacity is
+no AN TVL setting, and deposits initially closed. Withdrawal capacity is
 available on the first block under the normal withdrawal checks. The module
 continues to accept the node's context version 1 schema, including `usdc_wallet`.
 
     python3 contracts/an/zerostate/test_zerostate_init.py
     scripts/check_zerostate_data_encoder.py
 
-AN `maxTvl` cannot decrease after registration, and AN no longer bounds deposits by it.
+AN has no USDC `maxTvl` setting. NACKL uses its separate, nondecreasing lock cap.
 To restrict new deposits, close them on EVM
 (`setTokenDepositsEnabled`) or lower the EVM TVL cap; earlier deposits stay payable.
 `finalizeDeposit` reads the AN deposit switch when the receipt arrives,

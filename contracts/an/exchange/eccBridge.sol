@@ -69,6 +69,15 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
         bool depositsEnabled;
     }
 
+    // Registry formats 1 and 2 stored an unused USDC TVL cap.
+    struct PreviousBridgeTokenConfig {
+        uint256 evmToken;
+        uint128 maxTvl;
+        uint128 dailyLimit;
+        uint128 outstanding;
+        bool depositsEnabled;
+    }
+
     event UsdcMigrated(address from, uint128 value);
     event UsdcMinted(address recipient, uint128 value);
     event WithdrawalInitiated(
@@ -150,6 +159,7 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
     mapping(uint32 => uint128) _totalBurnedBridgeByToken;
     mapping(uint256 => mapping(uint32 => BridgeTokenConfig)) _bridgeTokens;
     mapping(uint256 => mapping(uint256 => uint32)) _bridgeTokenIds;
+    mapping(uint256 => uint128) _nacklMaxTvl;
 
     // Code of DepositVoucher contract — deployed per inbound deposit for replay protection
     TvmCell _depositVoucherCode;
@@ -486,7 +496,8 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
                 return;
             }
         } else {
-            if (config.outstanding > config.maxTvl || amount > config.maxTvl - config.outstanding) {
+            if (config.outstanding > _nacklMaxTvl[dstChainId]
+                || amount > _nacklMaxTvl[dstChainId] - config.outstanding) {
                 _refundWithdrawal(currencies, dstChainId, recipient, tokenId, ERR_TVL_CAP);
                 return;
             }
@@ -774,31 +785,44 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
     }
 
     /// @notice Register USDC (id 3) or NACKL (id 1) for a chain once, then update its limits.
-    ///         The token/id association is immutable; `maxTvl` can only increase.
-    ///         `maxTvl` bounds the NACKL locked for the chain; for USDC it is
-    ///         stored and reported only. `dailyLimit` bounds what
+    ///         The token/id association is immutable. USDC TVL is configured on EVM.
+    ///         NACKL's lock cap is configured separately with setNacklMaxTvl.
+    ///         `dailyLimit` bounds what
     ///         `initiateWithdrawal` sends to the chain in this currency over
     ///         the current hour and the 24 before it; it must be above zero.
     ///         Closing or throttling deposits preserves pending confirmations and withdrawals.
     function setBridgeToken(uint256 chainId, uint256 evmToken, uint32 tokenId,
-                            uint128 maxTvl, uint128 dailyLimit, bool depositsEnabled)
+                            uint128 dailyLimit, bool depositsEnabled)
         public onlyOwnerPubkey(_ownerPubkey) accept saveMsg
     {
         require(chainId != 0 && evmToken != 0 && evmToken < (uint256(1) << 160), ERR_TOKEN_CONFIG);
         require(tokenId == USDC_ECC_ID || tokenId == NACKL_ECC_ID, ERR_TOKEN_CONFIG);
         require(dailyLimit > 0, ERR_TOKEN_CONFIG);
         BridgeTokenConfig config = _bridgeTokens[chainId][tokenId];
-        require(maxTvl >= config.maxTvl, ERR_TOKEN_CONFIG);
         require(config.evmToken == 0 || config.evmToken == evmToken, ERR_TOKEN_CONFIG);
         uint32 previousId = _bridgeTokenIds[chainId][evmToken];
         require(previousId == 0 || previousId == tokenId, ERR_TOKEN_CONFIG);
         config.evmToken = evmToken;
-        config.maxTvl = maxTvl;
         config.dailyLimit = dailyLimit;
         config.depositsEnabled = depositsEnabled;
         _bridgeTokens[chainId][tokenId] = config;
         _bridgeTokenIds[chainId][evmToken] = tokenId;
         ensureBalance();
+    }
+
+    /// @notice Set the NACKL lock cap for an already registered chain. It can only increase.
+    function setNacklMaxTvl(uint256 chainId, uint128 maxTvl)
+        public onlyOwnerPubkey(_ownerPubkey) accept saveMsg
+    {
+        require(chainId != 0 && _bridgeTokens[chainId][NACKL_ECC_ID].evmToken != 0,
+                ERR_TOKEN_CONFIG);
+        require(maxTvl >= _nacklMaxTvl[chainId], ERR_TOKEN_CONFIG);
+        _nacklMaxTvl[chainId] = maxTvl;
+        ensureBalance();
+    }
+
+    function getNacklMaxTvl(uint256 chainId) external view returns (uint128 maxTvl) {
+        return _nacklMaxTvl[chainId];
     }
 
     function _requireDepositToken(uint256 chainId, uint256 evmToken,
@@ -845,22 +869,22 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
     }
 
     function getTokenDepositConfig(uint256 chainId, uint256 evmToken) external view returns (
-        bool listed, uint32 tokenId, uint128 maxTvl, uint128 dailyLimit,
+        bool listed, uint32 tokenId, uint128 dailyLimit,
         uint128 outstanding, bool depositsEnabled
     ) {
         tokenId = _bridgeTokenIds[chainId][evmToken];
         BridgeTokenConfig config = _bridgeTokens[chainId][tokenId];
         listed = evmToken != 0 && config.evmToken == evmToken;
-        return (listed, tokenId, config.maxTvl, config.dailyLimit,
+        return (listed, tokenId, config.dailyLimit,
                 _tokenOutstanding(chainId, tokenId), config.depositsEnabled);
     }
 
     function getTokenWithdrawalConfig(uint256 chainId, uint32 tokenId) external view returns (
-        bool listed, uint256 evmToken, uint128 maxTvl, uint128 dailyLimit,
+        bool listed, uint256 evmToken, uint128 dailyLimit,
         uint128 outstanding, bool depositsEnabled
     ) {
         BridgeTokenConfig config = _bridgeTokens[chainId][tokenId];
-        return (config.evmToken != 0, config.evmToken, config.maxTvl, config.dailyLimit,
+        return (config.evmToken != 0, config.evmToken, config.dailyLimit,
                 _tokenOutstanding(chainId, tokenId), config.depositsEnabled);
     }
 
@@ -1223,7 +1247,7 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
         TvmCell registryState = abi.encode(
             userCell.toSlice().empty() ? _depositVoucherCode : userCell,
             _bridgeTokens, _bridgeTokenIds,
-            abi.encode(_nacklLockedTo, REGISTRY_FORMAT, _withdrawalWindow));
+            abi.encode(_nacklLockedTo, REGISTRY_FORMAT, _withdrawalWindow, _nacklMaxTvl));
         // Reserved wire slot for legacy decoders; all live counters are in registryState.
         mapping(uint256 => uint128) legacyOutstanding;
         TvmCell migrationCell = abi.encode(
@@ -1255,15 +1279,19 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
     ///         A non-empty `userCell` contains abi.encode(voucherCode,
     ///         bridgeTokens, bridgeTokenIds) and, from 1.19.0, a further
     ///         reference with abi.encode(nacklLockedTo, REGISTRY_FORMAT,
-    ///         withdrawalWindow). Without `REGISTRY_FORMAT` the token
+    ///         withdrawalWindow, nacklMaxTvl) in registry format 3. Older formats
+    ///         omit the separate NACKL cap and migrate it from the token records.
+    ///         Without `REGISTRY_FORMAT` the token
     ///         configs are the 1.17.0 and 1.18.0 ones (`LegacyBridgeTokenConfig`):
-    ///         `maxTvl`, `outstanding` and `depositsEnabled` are kept, and
+    ///         NACKL `maxTvl`, `outstanding` and `depositsEnabled` are kept, and
     ///         `dailyLimit` is set to the old `maxWithdrawal`, the largest
     ///         payout one withdrawal could make before.
     ///         For an upgrade from 1.15.0,
     ///         construct it with BridgeZerostateData.getTokenUpgradeData;
     ///         subsequent updateCode calls construct it automatically.
-    ///         Registry format 2 stores every outstanding counter in bridgeTokens;
+    ///         Registry format 3 removes deprecated USDC TVL storage; formats 0–2
+    ///         preserve NACKL caps in a separate map. Registry format 2 already
+    ///         stores every outstanding counter in bridgeTokens;
     ///         the legacy dictionary slot is empty. Formats 0 and 1 migrate the
     ///         legacy USDC dictionary into token records, including unregistered lanes.
     ///
@@ -1314,17 +1342,25 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
                 if (!extra.empty()) {
                     (format, _withdrawalWindow) = extra.load(uint8,
                         mapping(uint256 => mapping(uint32 => mapping(uint8 => WithdrawalBucket))));
+                    if (format == REGISTRY_FORMAT) {
+                        _nacklMaxTvl = extra.load(mapping(uint256 => uint128));
+                    }
                 }
             }
             require(format <= REGISTRY_FORMAT, ERR_TOKEN_CONFIG);
-            if (format == 1 || format == REGISTRY_FORMAT) {
+            if (format == REGISTRY_FORMAT) {
                 (, _bridgeTokens) = tokens.load(TvmCell,
                     mapping(uint256 => mapping(uint32 => BridgeTokenConfig)));
+            } else if (format == 1 || format == 2) {
+                (, mapping(uint256 => mapping(uint32 => PreviousBridgeTokenConfig)) previous)
+                    = tokens.load(TvmCell,
+                        mapping(uint256 => mapping(uint32 => PreviousBridgeTokenConfig)));
+                _bridgeTokens = _upgradePreviousTokens(previous);
             } else {
                 _bridgeTokens = _upgradeLegacyTokens(legacy);
             }
         }
-        if (format < REGISTRY_FORMAT) {
+        if (format < 2) {
             // Legacy USDC registry values were unused; the separate wire table is authoritative.
             for ((uint256 chainId, mapping(uint32 => BridgeTokenConfig) configs) : _bridgeTokens) {
                 if (configs.exists(USDC_ECC_ID)) {
@@ -1345,12 +1381,25 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
     }
 
     function _upgradeLegacyTokens(mapping(uint256 => mapping(uint32 => LegacyBridgeTokenConfig)) legacy)
-        private pure returns (mapping(uint256 => mapping(uint32 => BridgeTokenConfig)) tokens)
+        private returns (mapping(uint256 => mapping(uint32 => BridgeTokenConfig)) tokens)
     {
         for ((uint256 chainId, mapping(uint32 => LegacyBridgeTokenConfig) configs) : legacy) {
             for ((uint32 tokenId, LegacyBridgeTokenConfig old) : configs) {
-                tokens[chainId][tokenId] = BridgeTokenConfig(old.evmToken, old.maxTvl,
+                tokens[chainId][tokenId] = BridgeTokenConfig(old.evmToken,
                     old.maxWithdrawal, old.outstanding, old.depositsEnabled);
+                if (tokenId == NACKL_ECC_ID) _nacklMaxTvl[chainId] = old.maxTvl;
+            }
+        }
+    }
+
+    function _upgradePreviousTokens(mapping(uint256 => mapping(uint32 => PreviousBridgeTokenConfig)) previous)
+        private returns (mapping(uint256 => mapping(uint32 => BridgeTokenConfig)) tokens)
+    {
+        for ((uint256 chainId, mapping(uint32 => PreviousBridgeTokenConfig) configs) : previous) {
+            for ((uint32 tokenId, PreviousBridgeTokenConfig old) : configs) {
+                tokens[chainId][tokenId] = BridgeTokenConfig(old.evmToken,
+                    old.dailyLimit, old.outstanding, old.depositsEnabled);
+                if (tokenId == NACKL_ECC_ID) _nacklMaxTvl[chainId] = old.maxTvl;
             }
         }
     }
@@ -1386,10 +1435,10 @@ contract eccBridge is eccBridgeModifiers, BridgeReplayProtection, ISubscriber {
     }
 
     function getDepositLimits(uint256 chainId) external view returns (
-        uint128 maxTvl, uint128 dailyLimit, uint128 outstanding
+        uint128 dailyLimit, uint128 outstanding
     ) {
         BridgeTokenConfig config = _bridgeTokens[chainId][USDC_ECC_ID];
-        return (config.maxTvl, config.dailyLimit, config.outstanding);
+        return (config.dailyLimit, config.outstanding);
     }
 
     function getNacklLockedTo(uint256 chainId, uint160 evmBridge) external view returns (uint128) {

@@ -531,8 +531,9 @@ def main():
 
     tracer.log_phase(f"The owner opens the NACKL lane of chain {CHAIN}")
     owner_call("setBridgeToken", {"chainId": str(CHAIN), "evmToken": str(EVM_NACKL), "tokenId": NACKL_ID,
-                                  "maxTvl": str(1000 * NACKL), "dailyLimit": str(1000 * NACKL),
+                                  "dailyLimit": str(1000 * NACKL),
                                   "depositsEnabled": True})
+    owner_call("setNacklMaxTvl", {"chainId": str(CHAIN), "maxTvl": str(1000 * NACKL)})
     owner_call("setTrustedL1Bridge", {"chainId": str(CHAIN), "l1Bridge": str(EVM_BRIDGE), "allowed": True})
     owner_call("setEvmBridge", {"dstChainId": str(CHAIN), "evmBridge": str(EVM_BRIDGE)})
     wait_for("the lane registered, trusted and bound", lambda: (

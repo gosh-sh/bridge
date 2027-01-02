@@ -421,8 +421,6 @@ pub async fn read_token_listing(
 /// What the Acki Nacki bridge reports for one token on one chain, in base
 /// units. The EVM side reads its caps per listed token (`read_token_listing`).
 pub struct VolumeLimits {
-    /// The owner's `maxTvl`; it bounds only the NACKL locked for the chain.
-    pub max_tvl: U256,
     /// The owner's rolling 24-hour withdrawal limit.
     pub daily_limit: U256,
     /// Deposits minus completed payouts.

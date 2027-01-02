@@ -1347,7 +1347,7 @@ mod tests {
         );
         world.an.getter(W_BRIDGE_ACC, "getTokenDepositConfig", vec![
             serde_json::json!({"listed": true, "tokenId": "1", "depositsEnabled": true,
-                "maxTvl": (ONE * 10).to_string(), "dailyLimit": ONE.to_string(),
+                "dailyLimit": ONE.to_string(),
                 "outstanding": (ONE * 10).to_string()}),
         ]);
         let mut p = world.params(RunMode::DryRun);

@@ -234,7 +234,7 @@ class InitializeTest(unittest.TestCase):
         self.assertEqual(len(registrations), 1)
         self.assertEqual(params_argument(registrations[0]), {
             "chainId": "42161", "evmToken": "0x" + "fd" * 20, "tokenId": "3",
-            "maxTvl": "0", "dailyLimit": "2000000", "depositsEnabled": False,
+            "dailyLimit": "2000000", "depositsEnabled": False,
         })
         self.assertIn("--sign ./config/USDCBridge.keys.json", registrations[0])
         self.assertIn("add contract", commands[-1])

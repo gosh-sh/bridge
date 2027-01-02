@@ -106,7 +106,14 @@ class BridgeLimits(unittest.TestCase):
         if (amount != 0) legacyOutstanding[chainId] = amount;
         TvmCell registry;
         if (withRegistry) {
-            mapping(uint256 => mapping(uint32 => BridgeTokenConfig)) oldTokens = _bridgeTokens;
+            mapping(uint256 => mapping(uint32 => PreviousBridgeTokenConfig)) oldTokens;
+            for ((uint256 lane, mapping(uint32 => BridgeTokenConfig) configs) : _bridgeTokens) {
+                for ((uint32 tokenId, BridgeTokenConfig c) : configs) {
+                    oldTokens[lane][tokenId] = PreviousBridgeTokenConfig(c.evmToken,
+                        tokenId == NACKL_ECC_ID ? _nacklMaxTvl[lane] : 123,
+                        c.dailyLimit, c.outstanding, c.depositsEnabled);
+                }
+            }
             oldTokens[chainId][USDC_ECC_ID].outstanding = 999;
             registry = abi.encode(_depositVoucherCode, oldTokens, _bridgeTokenIds,
                                  abi.encode(_nacklLockedTo, format, _withdrawalWindow));
@@ -114,6 +121,25 @@ class BridgeLimits(unittest.TestCase):
         TvmCell data = abi.encode(_ownerPubkey, _usdcWallet, _totalMinted, _mintNonce,
             _mintAccumulatorNonce, _totalMintedBridgeByToken, _totalBurnedBridgeByToken,
             _depositVoucherCode, registry, legacyOutstanding, _messages);
+        onCodeUpgrade(data);
+    }
+    function testUpgradePreviousRegistry(uint8 format) public {
+        tvm.accept();
+        mapping(uint256 => mapping(uint32 => PreviousBridgeTokenConfig)) previous;
+        for ((uint256 chainId, mapping(uint32 => BridgeTokenConfig) configs) : _bridgeTokens) {
+            for ((uint32 tokenId, BridgeTokenConfig c) : configs) {
+                previous[chainId][tokenId] = PreviousBridgeTokenConfig(c.evmToken,
+                    tokenId == NACKL_ECC_ID ? _nacklMaxTvl[chainId] : 123,
+                    c.dailyLimit, c.outstanding, c.depositsEnabled);
+            }
+        }
+        TvmCell registry = abi.encode(_depositVoucherCode, previous, _bridgeTokenIds,
+                                     abi.encode(_nacklLockedTo, format, _withdrawalWindow));
+        mapping(uint256 => uint128) legacy;
+        if (format == 1) legacy = _testLegacyOutstanding();
+        TvmCell data = abi.encode(_ownerPubkey, _usdcWallet, _totalMinted, _mintNonce,
+            _mintAccumulatorNonce, _totalMintedBridgeByToken, _totalBurnedBridgeByToken,
+            _depositVoucherCode, registry, legacy, _messages);
         onCodeUpgrade(data);
     }
     function testLegacyUpgrade() public {
@@ -130,7 +156,8 @@ class BridgeLimits(unittest.TestCase):
         mapping(uint256 => mapping(uint32 => LegacyBridgeTokenConfig)) legacy;
         for ((uint256 chainId, mapping(uint32 => BridgeTokenConfig) configs) : _bridgeTokens) {
             for ((uint32 tokenId, BridgeTokenConfig c) : configs) {
-                legacy[chainId][tokenId] = LegacyBridgeTokenConfig(c.evmToken, 1, c.maxTvl,
+                legacy[chainId][tokenId] = LegacyBridgeTokenConfig(c.evmToken, 1,
+                    tokenId == NACKL_ECC_ID ? _nacklMaxTvl[chainId] : 123,
                     tokenId == NACKL_ECC_ID ? nacklMaxWithdrawal : usdcMaxWithdrawal,
                     c.outstanding, c.depositsEnabled);
             }
@@ -420,10 +447,18 @@ class BridgeLimits(unittest.TestCase):
         return self.set_bridge_token(token, token_id, max_tvl, daily_limit, chain, enabled, expect)
 
     def set_bridge_token(self, token, token_id, max_tvl, daily_limit, chain=1, enabled=True, expect=0):
-        return self.call("setBridgeToken", {
+        lower_nackl = token_id == 1 and max_tvl < self.nackl_cap(chain)
+        result = self.call("setBridgeToken", {
             "chainId": str(chain), "evmToken": str(token), "tokenId": token_id,
-            "maxTvl": str(max_tvl), "dailyLimit": str(daily_limit),
-            "depositsEnabled": enabled}, signed=True, expect=expect)
+            "dailyLimit": str(daily_limit), "depositsEnabled": enabled}, signed=True,
+            expect=0 if lower_nackl else expect)
+        if token_id == 1 and (expect == 0 or lower_nackl):
+            result = self.call("setNacklMaxTvl", {"chainId": str(chain), "maxTvl": str(max_tvl)},
+                               signed=True, expect=expect)
+        return result
+
+    def nackl_cap(self, chain=1):
+        return int(self.call("getNacklMaxTvl", {"chainId": str(chain)})["response"]["maxTvl"])
 
     def window(self, token_id=3, chain=1):
         got = self.call("getWithdrawalWindow", {"chainId": str(chain), "tokenId": token_id})["response"]
@@ -508,11 +543,53 @@ class BridgeLimits(unittest.TestCase):
         self.assertEqual(sent, [amount])
         self.credit(-amount)
 
+    def test_deprecated_usdc_tvl_is_absent_from_current_interface_and_storage(self):
+        abi = json.loads(self.abi.read_text())
+        functions = {f["name"]: f for f in abi["functions"]}
+        for method in ("setBridgeToken", "getDepositLimits", "getTokenDepositConfig",
+                       "getTokenWithdrawalConfig"):
+            self.assertNotIn("maxTvl", [p["name"] for p in
+                functions[method]["inputs"] + functions[method]["outputs"]])
+        field = next(f for f in abi["fields"] if f["name"] == "_bridgeTokens")
+        self.assertNotIn("maxTvl", [c["name"] for c in field["components"]])
+        self.assertEqual(self.nackl_cap(), 0)
+        self.assertEqual(self.nackl_cap(2), 0)
+
+    def test_nackl_cap_setter_requires_owner_registration_and_monotonic_cap(self):
+        self.call("setNacklMaxTvl", {"chainId": "1", "maxTvl": "1"}, expect=209)
+        self.call("setNacklMaxTvl", {"chainId": "1", "maxTvl": "1"}, signed=True, expect=242)
+        self.nackl(max_tvl=10 * NACKL)
+        self.call("setNacklMaxTvl", {"chainId": "1", "maxTvl": str(9 * NACKL)}, signed=True, expect=242)
+        self.assertEqual(self.nackl_cap(), 10 * NACKL)
+        self.assertEqual(self.nackl_cap(2), 0)
+        self.lock(10 * NACKL)
+        self.lock(1)
+        self.assertEqual(self.reason(), 235)
+
+    def test_previous_registries_discard_usdc_cap_and_preserve_nackl_and_accounting(self):
+        for format_value in (1, 2):
+            with self.subTest(format_value=format_value):
+                self.held = 0
+                self.setUp()
+                self.nackl(max_tvl=500 * NACKL, daily_limit=400 * NACKL)
+                self.lock(4 * NACKL)
+                self.fund(TRANSFER)
+                before = (self.bridged(), self.limits(), self.window(), self.window(1),
+                          self.call("getNonces")["response"], self.locked_to())
+                self.call("testUpgradePreviousRegistry", {"format": format_value})
+                self.assertEqual(self.nackl_cap(), 500 * NACKL)
+                self.assertNotIn("maxTvl", self.limits())
+                self.assertEqual((self.bridged(), self.limits(), self.window(), self.window(1),
+                                  self.call("getNonces")["response"], self.locked_to()), before)
+                self.call("updateCode", {"newcode": self.bridge_code, "userCell": ""}, signed=True)
+                self.assertEqual(self.nackl_cap(), 500 * NACKL)
+                self.assertEqual(self.locked(), 4 * NACKL)
+
     def test_nb_an_register_nackl_without_usdc_bounds(self):
         self.nackl(max_tvl=TVL * 1000, daily_limit=TRANSFER * 1000)
         config = self.token_limits(1)
         self.assertTrue(config["listed"])
-        self.assertEqual(int(config["maxTvl"]), TVL * 1000)
+        self.assertEqual(self.nackl_cap(), TVL * 1000)
         self.assertEqual(int(config["dailyLimit"]), TRANSFER * 1000)
         self.assertEqual(self.window(1), (TRANSFER * 1000, 0))
 
@@ -673,15 +750,15 @@ class BridgeLimits(unittest.TestCase):
                                                     "nacklMaxWithdrawal": str(3 * NACKL),
                                                     "withLocks": with_locks})
                 nackl = self.token_limits(1)
-                self.assertEqual((nackl["listed"], int(nackl["evmToken"], 0), int(nackl["maxTvl"]),
+                self.assertEqual((nackl["listed"], int(nackl["evmToken"], 0), self.nackl_cap(),
                                   int(nackl["dailyLimit"]), int(nackl["outstanding"]),
                                   nackl["depositsEnabled"]),
                                  (True, NACKL_TOKEN, 500 * NACKL, 3 * NACKL, 4 * NACKL, True))
                 usdc = self.token_limits(3)
-                self.assertEqual((usdc["listed"], int(usdc["evmToken"], 0), int(usdc["maxTvl"]),
+                self.assertEqual((usdc["listed"], int(usdc["evmToken"], 0),
                                   int(usdc["dailyLimit"]), int(usdc["outstanding"]),
                                   usdc["depositsEnabled"]),
-                                 (True, USDC_TOKEN, TVL, 2 * TRANSFER, TVL - 2 * TRANSFER, False))
+                                 (True, USDC_TOKEN, 2 * TRANSFER, TVL - 2 * TRANSFER, False))
                 self.assertEqual(int(self.token_limits(3, chain=2)["dailyLimit"]), 2 * TRANSFER)
                 self.assertEqual(self.locked_to(), 4 * NACKL if with_locks else 0)
                 self.assertEqual(self.window(3), (2 * TRANSFER, 0))
@@ -817,7 +894,8 @@ class BridgeLimits(unittest.TestCase):
         config = self.token_limits()
         self.assertTrue(config["listed"])
         self.assertEqual(int(config["evmToken"], 0), SECOND_TOKEN)
-        self.assertEqual((int(config["maxTvl"]), int(config["dailyLimit"])), (10**18, 10**19))
+        self.assertNotIn("maxTvl", config)
+        self.assertEqual(int(config["dailyLimit"]), 10**19)
         self.assertEqual(int(config["outstanding"]), 10**18)
         self.bind(1)
         self.withdraw_token(10**18)
@@ -838,7 +916,7 @@ class BridgeLimits(unittest.TestCase):
     def test_unregistered_usdc_is_refused_until_the_owner_sets_a_daily_limit(self):
         self.outstanding_fixture(3, TRANSFER)
         self.bind(3)
-        self.assertEqual(self.limits(3), {"maxTvl": "0", "dailyLimit": "0", "outstanding": str(TRANSFER)})
+        self.assertEqual(self.limits(3), {"dailyLimit": "0", "outstanding": str(TRANSFER)})
         self.assertEqual(self.window(3, chain=3), (0, 0))
         self.refund(self.withdraw(TRANSFER, chain=3), TRANSFER, 1_000_000_000, 247)
         self.register(USDC_TOKEN, 3, TVL, TRANSFER, chain=3, expect=0)
@@ -870,28 +948,28 @@ class BridgeLimits(unittest.TestCase):
         self.register(SECOND_TOKEN, 4, amount * 10, amount)
         self.confirm_token(deposit=100)
         self.finalize(deposit=101, amount=amount, token=SECOND_TOKEN)
-        self.register(SECOND_TOKEN, 4, amount, amount, expect=242)
+        self.register(SECOND_TOKEN, 4, amount, amount)
         self.confirm_token(deposit=101)
         self.assertEqual(int(self.token_limits()["outstanding"]), amount * 2)
 
     def test_usdc_registration_has_no_protocol_caps(self):
         self.register(USDC_TOKEN, 3, 1000 * TVL, 1000 * DAILY)
-        self.assertEqual(self.limits(), {"maxTvl": str(1000 * TVL), "dailyLimit": str(1000 * DAILY),
+        self.assertEqual(self.limits(), {"dailyLimit": str(1000 * DAILY),
                                          "outstanding": str(TVL - TRANSFER)})
-        self.register(USDC_TOKEN, 3, 1000 * TVL - 1, DAILY, expect=242)
+        self.register(USDC_TOKEN, 3, 1000 * TVL - 1, DAILY)
         self.register(USDC_TOKEN, 3, 1000 * TVL, 0, expect=242)
         self.register(USDC_TOKEN, 3, 1000 * TVL, 1)
         self.assertEqual(self.window(), (1, 0))
 
     def test_issue_98_values(self):
         limits = self.limits()
-        self.assertEqual(int(limits["maxTvl"]), TVL)
+        self.assertNotIn("maxTvl", limits)
         self.assertEqual(int(limits["dailyLimit"]), DAILY)
-        self.assertEqual(self.limits(9), {"maxTvl": "0", "dailyLimit": "0", "outstanding": "0"})
+        self.assertEqual(self.limits(9), {"dailyLimit": "0", "outstanding": "0"})
         config = self.token_limits(3, chain=9)
-        self.assertEqual((config["listed"], int(config["evmToken"], 0), config["maxTvl"],
+        self.assertEqual((config["listed"], int(config["evmToken"], 0),
                           config["dailyLimit"], config["outstanding"], config["depositsEnabled"]),
-                         (False, 0, "0", "0", "0", False))
+                         (False, 0, "0", "0", False))
 
     def test_finalize_refuses_before_accept_within_the_gas_credit(self):
         self.call("testStopAtAccept")
@@ -1081,7 +1159,7 @@ class BridgeLimits(unittest.TestCase):
     def test_upgrade_rejects_unknown_or_mixed_counter_formats(self):
         self.seed(TRANSFER)
         before = (self.bridged(), int(self.limits(1)["outstanding"]))
-        for format_value in (2, 3):
+        for format_value in (2, 4):
             with self.subTest(format_value=format_value):
                 self.call("testUpgradeFromSplitCounter", {"chainId": "1", "amount": str(TRANSFER),
                     "withRegistry": True, "format": format_value}, expect=242)
@@ -1214,7 +1292,7 @@ class BridgeLimits(unittest.TestCase):
                                                  "chainId": "2"})["response"]
         self.assertEqual(wire["legacyEmpty"], True)
         self.assertEqual(int(wire["stored"]), TRANSFER + 1)
-        self.assertEqual(int(wire["format"]), 2)
+        self.assertEqual(int(wire["format"]), 3)
         self.call("testLoadZerostate", {"cell": result["response"]["value0"]})
         self.bind(2)
         self.register(USDC_TOKEN, 3, 0, DAILY, chain=2, enabled=False)

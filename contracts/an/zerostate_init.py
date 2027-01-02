@@ -212,7 +212,7 @@ def initialize(ctx: dict) -> None:
         _debugger(ctx, abi=ctx["artefact"](BRIDGE_ABI), address=ctx["address"],
                   method="setBridgeToken",
                   params={"chainId": L1_CHAIN_ID, "evmToken": usdc_token, "tokenId": USDC_ECC_ID,
-                          "maxTvl": "0", "dailyLimit": str(daily_limit), "depositsEnabled": False},
+                          "dailyLimit": str(daily_limit), "depositsEnabled": False},
                   image=ctx["account_tvc"], keys=ctx["keys"])
 
     # The upgrade cell does not carry the light-client code either, and the

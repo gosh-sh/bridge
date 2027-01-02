@@ -22,7 +22,7 @@ class WithdrawalChainLimits(unittest.TestCase):
     def test_only_selected_chains_inventory_can_cover_withdrawal(self):
         def getter(address, abi, name, params):
             if name == "getDepositLimits":
-                return {"maxTvl": "10000000000", "dailyLimit": "50000000",
+                return {"dailyLimit": "50000000",
                         "outstanding": "1000000" if params["chainId"] == "11155111" else "0"}
             if name == "getWithdrawalWindow":
                 return {"dailyLimit": "50000000", "used": "0"}
@@ -59,7 +59,7 @@ class WithdrawalChainLimits(unittest.TestCase):
         for bound in ({"value0": "0"}, {"value0": "0x0"}, {}, None):
             def getter(address, abi, name, params, bound=bound):
                 if name == "getDepositLimits":
-                    return {"maxTvl": "10000000000", "dailyLimit": "50000000", "outstanding": "1000000"}
+                    return {"dailyLimit": "50000000", "outstanding": "1000000"}
                 if name == "getWithdrawalWindow":
                     return {"dailyLimit": "50000000", "used": "0"}
                 if name == "getEvmBridge":

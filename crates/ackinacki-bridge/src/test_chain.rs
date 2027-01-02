@@ -1528,10 +1528,10 @@ mod tests {
             .get_code_hash()
             .expect("an Active bridge has a code hash")
             .as_hex_string();
-        // sold 0.80.1 build with owner-only treasury backing credits.
+        // sold 0.80.1 build with registry format 3 and NACKL-only TVL storage.
         assert_eq!(
             &hash[..8],
-            "7510236a",
+            "cc4002f4",
             "full code hash {hash} — put the first eight hex digits in CHANGELOG"
         );
     }
